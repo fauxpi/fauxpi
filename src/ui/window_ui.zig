@@ -1215,10 +1215,15 @@ fn cardList(cx: *BuildContext, sh: *Shell) Widget {
         }).withKey(i);
     }
     // The cards scroll, as tall as they are up to what the window leaves
-    // for them; the button to make another stays below them.
+    // for them; the button to make another stays below them. Round and
+    // between the cards there is room for a card's focus ring, which is
+    // drawn outside it (and the scroll view would cut off).
     const list = cx.make(ScrollUpTo{
         .max_height = @max(120, @as(f32, @floatFromInt(sh.height)) - dialog_chrome),
-        .child = cx.make(kete.ScrollView{ .child = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 4, .children = rows }) }),
+        .child = cx.make(kete.ScrollView{ .child = cx.make(kete.Padding{
+            .padding = .all(focus_ring_room),
+            .child = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 2 * focus_ring_room - 4, .children = rows }),
+        }) }),
     });
     return cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
         list,
@@ -1229,6 +1234,9 @@ fn cardList(cx: *BuildContext, sh: *Shell) Widget {
         }) },
     }) });
 }
+
+/// How far a focus ring is drawn outside what has the focus.
+const focus_ring_room = 5;
 
 /// What the Manage SD Cards dialog has besides its list of cards (its
 /// title, the New Card button, its own button and the space round them), and
