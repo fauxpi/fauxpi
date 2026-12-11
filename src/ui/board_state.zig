@@ -276,17 +276,22 @@ pub const BoardState = struct {
 
     /// Sets the name the next card is made with, as typed.
     pub fn setNewCardName(self: *BoardState, name: []const u8) void {
-        self.assignNewCardName(name);
+        // The field has it already: it isn't made again (which would take its focus).
+        self.storeNewCardName(name);
         self.new_card_name_typed = true;
     }
 
     /// Sets the name the next card is made with, other than by typing (for
     /// a field showing it to start again).
     fn assignNewCardName(self: *BoardState, name: []const u8) void {
+        self.storeNewCardName(name);
+        self.new_card_name_gen +%= 1;
+    }
+
+    fn storeNewCardName(self: *BoardState, name: []const u8) void {
         const n = @min(name.len, self.new_card_name_buf.len);
         @memcpy(self.new_card_name_buf[0..n], name[0..n]);
         self.new_card_name_len = n;
-        self.new_card_name_gen +%= 1;
     }
 
     /// Picks the size of the next card (the image chosen then keeps it, if
@@ -1508,6 +1513,16 @@ test "the image chosen names the card, and sizes it, unless they were set" {
     b.setNewCardName("Mine");
     b.setPendingSdImageFile("/tmp/other.img", 100 * mb);
     try testing.expectEqualStrings("Mine", b.newCardName());
+}
+
+test "a name typed keeps the field it is typed in (and its focus)" {
+    var b = try BoardState.init(testing.allocator);
+    defer b.deinit();
+    const gen = b.new_card_name_gen;
+    b.setNewCardName("M");
+    b.setNewCardName("Mi");
+    try testing.expectEqualStrings("Mi", b.newCardName());
+    try testing.expectEqual(gen, b.new_card_name_gen);
 }
 
 test "a card named after its image doesn't take another card's name" {
