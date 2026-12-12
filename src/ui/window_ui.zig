@@ -105,6 +105,8 @@ pub const Shell = struct {
     /// How tall the board's drawing may be: less, above the display, for the
     /// display to fit.
     diagram_max_h: f32 = BoardDiagram.max_height,
+    /// What the pointer is over on the board, to say what it is.
+    board_tip: ?BoardDiagram.Tip = null,
     events: Events = .{},
     /// What each card's buttons in the SD card menu and dialog act on.
     card_actions: [max_cards]CardAction = undefined,
@@ -871,7 +873,10 @@ const Sheet = struct {
         const t = cx.theme();
         var items: [3]Widget = undefined;
         var n: usize = 0;
-        items[n] = cx.make(BoardDiagram{ .shell = sh });
+        items[n] = cx.make(BoardDiagram{
+            .shell = sh,
+            .child = if (sh.board_tip) |tip| cx.make(kete.Tooltip{ .text = tip.text, .child = cx.make(kete.SizedBox{}) }) else null,
+        });
         n += 1;
         items[n] = cx.make(kete.Align{ .height_factor = 1, .child = cx.make(kete.OutlinedButton{
             .label = "Settings",
@@ -922,9 +927,17 @@ const Sheet = struct {
 /// and the CPU its temperature.
 const BoardDiagram = struct {
     shell: *Shell,
+    /// The tooltip for what the pointer is over (`Shell.board_tip`), laid over it.
+    child: ?Widget = null,
 
     pub const State = struct {
         hovered: ?InteractiveTarget = null,
+    };
+
+    /// What a part of the board is, and where (in board millimetres).
+    pub const Tip = struct {
+        text: []const u8,
+        rect: board.Rect,
     };
 
     /// As tall as the drawing is at the sheet's width, up to this (or less,
@@ -932,8 +945,20 @@ const BoardDiagram = struct {
     const max_height = 300;
     const min_height = 180;
 
-    pub fn layout(self: *const BoardDiagram, _: *WidgetNode, c: Constraints) Size {
-        return c.constrain(self.size(c));
+    pub fn layout(self: *const BoardDiagram, n: *WidgetNode, c: Constraints) Size {
+        const sz = c.constrain(self.size(c));
+        if (n.childCount() > 0) {
+            const tip = self.shell.board_tip orelse return sz;
+            const tr = drawing.boardTransform(self.shell.status.board_model.drawing(), .{ .x = 0, .y = 0, .w = sz.w, .h = sz.h });
+            const x = @max(0, tr.x + tip.rect.x * tr.scale);
+            const y = @max(0, tr.y + tip.rect.y * tr.scale);
+            const w = @max(1, @min(sz.w, tr.x + (tip.rect.x + tip.rect.w) * tr.scale) - x);
+            const h = @max(1, @min(sz.h, tr.y + (tip.rect.y + tip.rect.h) * tr.scale) - y);
+            const ch = n.child(0);
+            _ = ch.layout(.tight(.{ .w = w, .h = h }));
+            ch.offset = .{ x, y };
+        }
+        return sz;
     }
 
     pub fn minSize(self: *const BoardDiagram, _: *WidgetNode, c: Constraints) Size {
@@ -960,10 +985,23 @@ const BoardDiagram = struct {
         });
     }
 
-    fn targetAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?InteractiveTarget {
+    fn toMm(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) [2]f32 {
         const d = self.shell.status.board_model.drawing();
         const tr = drawing.boardTransform(d, .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
-        return drawing.targetAt(d, .{ (pos[0] - tr.x) / tr.scale, (pos[1] - tr.y) / tr.scale }, self.shell.status.sd_connected);
+        return .{ (pos[0] - tr.x) / tr.scale, (pos[1] - tr.y) / tr.scale };
+    }
+
+    fn targetAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?InteractiveTarget {
+        return drawing.targetAt(self.shell.status.board_model.drawing(), self.toMm(n, pos), self.shell.status.sd_connected);
+    }
+
+    /// What to say about what is at `pos`: an interactive part, or the camera connector.
+    fn tipAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?Tip {
+        const d = self.shell.status.board_model.drawing();
+        const mm = self.toMm(n, pos);
+        if (drawing.hitAt(d, mm, self.shell.status.sd_connected)) |h| return .{ .text = drawing.describe(d, h.target), .rect = h.rect };
+        if (drawing.cameraAt(d, mm)) |r| return .{ .text = drawing.camera_description, .rect = r };
+        return null;
     }
 
     pub fn cursor(self: *const BoardDiagram, n: *WidgetNode, pos: Point) ?kete.PointerCursor {
@@ -972,8 +1010,14 @@ const BoardDiagram = struct {
 
     pub fn event(self: *const BoardDiagram, n: *WidgetNode, e: kete.Event) bool {
         switch (e) {
-            .motion => |pos| self.hover(n, self.targetAt(n, pos)),
-            .leave => self.hover(n, null),
+            .motion => |pos| {
+                self.hover(n, self.targetAt(n, pos));
+                self.showTip(n, self.tipAt(n, pos));
+            },
+            .leave => {
+                self.hover(n, null);
+                self.showTip(n, null);
+            },
             .press => |pr| return pr.button == .left and self.targetAt(n, pr.pos) != null,
             .release => |r| {
                 if (r.button != .left or !r.inside) return true;
@@ -985,6 +1029,14 @@ const BoardDiagram = struct {
             else => return false,
         }
         return true;
+    }
+
+    fn showTip(self: *const BoardDiagram, n: *WidgetNode, tip: ?Tip) void {
+        const sh = self.shell;
+        const same = if (sh.board_tip) |old| (if (tip) |new| old.text.ptr == new.text.ptr and std.meta.eql(old.rect, new.rect) else false) else tip == null;
+        if (same) return;
+        sh.board_tip = tip;
+        n.ui.needs_frame = true;
     }
 
     fn hover(_: *const BoardDiagram, n: *WidgetNode, target: ?InteractiveTarget) void {
@@ -2070,4 +2122,27 @@ test "the pointer on the Touch Display's picture touches it" {
     tw.ui.pointerButton(at, .left, false);
     try testing.expect(!touch.touching);
     try testing.expect(touch.lift_pending);
+}
+
+test "the board's connectors say what they are" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    tw.frame();
+    const cases = [_]struct { InteractiveTarget, []const u8 }{
+        .{ .hdmi, "HDMI" },
+        .{ .ethernet, "Ethernet" },
+        .{ .dsi, "Display (DSI)" },
+    };
+    for (cases) |case| {
+        const p = tw.targetPoint(case[0]).?;
+        tw.ui.pointerMotion(p);
+        tw.frame();
+        const bubble = tw.ui.tooltip_root orelse return error.NoTooltip;
+        try testing.expect(TestWindow.findText(bubble, case[1]) != null);
+    }
+    // Over nothing, none
+    tw.ui.pointerMotion(.{ 2, 400 });
+    tw.frame();
+    try testing.expect(tw.ui.tooltip_root == null);
 }

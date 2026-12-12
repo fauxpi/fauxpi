@@ -145,6 +145,17 @@ fn rectContainsMm(r: board.Rect, pt: [2]f32) bool {
 
 /// Hit-tests interactive connectors and peripherals at `pt` (in board millimetres).
 pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?InteractiveTarget {
+    return if (hitAt(drawing, pt, sd_connected)) |h| h.target else null;
+}
+
+/// An interactive connector or peripheral, and the area (in board millimetres) it is pressed in.
+pub const Hit = struct {
+    target: InteractiveTarget,
+    rect: board.Rect,
+};
+
+/// The interactive connector or peripheral at `pt` (in board millimetres), with where it is.
+pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
     const hl = HubLayout.forBoard(drawing);
 
     if (hl.has_external_hub) {
@@ -155,7 +166,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
             .w = hl.kbd_port_rect.w,
             .h = (hl.kbd_port_rect.y + hl.kbd_port_rect.h) - HubLayout.top_cable_min_y,
         };
-        if (rectContainsMm(kbd_hit, pt)) return .usb_keyboard;
+        if (rectContainsMm(kbd_hit, pt)) return .{ .target = .usb_keyboard, .rect = kbd_hit };
 
         const mouse_hit: board.Rect = .{
             .x = hl.mouse_port_rect.x,
@@ -163,7 +174,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
             .w = hl.mouse_port_rect.w,
             .h = (hl.mouse_port_rect.y + hl.mouse_port_rect.h) - HubLayout.top_cable_min_y,
         };
-        if (rectContainsMm(mouse_hit, pt)) return .usb_mouse;
+        if (rectContainsMm(mouse_hit, pt)) return .{ .target = .usb_mouse, .rect = mouse_hit };
 
         const eth_hit: board.Rect = .{
             .x = hl.eth_port_rect.x,
@@ -171,26 +182,22 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
             .w = hl.eth_port_rect.w,
             .h = (hl.eth_port_rect.y + hl.eth_port_rect.h) - HubLayout.top_cable_min_y,
         };
-        if (rectContainsMm(eth_hit, pt)) return .ethernet;
+        if (rectContainsMm(eth_hit, pt)) return .{ .target = .ethernet, .rect = eth_hit };
 
         // 2. USB Hub connecting cable (hub body itself is not clickable)
         if (hl.right_usb_plug) {
-            if (pt[0] >= drawing.width and pt[0] <= hl.hub_rect.x and
-                pt[1] >= hl.hub_rect.y and pt[1] <= hl.hub_rect.y + hl.hub_rect.h)
-            {
-                return .usb_hub;
-            }
+            const cable: board.Rect = .{ .x = drawing.width, .y = hl.hub_rect.y, .w = hl.hub_rect.x - drawing.width, .h = hl.hub_rect.h };
+            if (rectContainsMm(cable, pt)) return .{ .target = .usb_hub, .rect = cable };
         } else {
-            if (pt[0] >= 40.0 and pt[0] <= HubLayout.hub_cable_x + 3.0 and
-                pt[1] >= 42.0 and pt[1] <= hl.bottom_cable_max_y)
-            {
-                return .usb_hub;
-            }
-            if (pt[0] >= HubLayout.hub_cable_x - 3.0 and pt[0] <= HubLayout.hub_cable_x + 3.0 and
-                pt[1] >= hl.hub_rect.y + hl.hub_rect.h and pt[1] <= HubLayout.usb_cable_horiz_y + 2.0)
-            {
-                return .usb_hub;
-            }
+            const along: board.Rect = .{ .x = 40.0, .y = 42.0, .w = HubLayout.hub_cable_x + 3.0 - 40.0, .h = hl.bottom_cable_max_y - 42.0 };
+            if (rectContainsMm(along, pt)) return .{ .target = .usb_hub, .rect = along };
+            const up: board.Rect = .{
+                .x = HubLayout.hub_cable_x - 3.0,
+                .y = hl.hub_rect.y + hl.hub_rect.h,
+                .w = 6.0,
+                .h = HubLayout.usb_cable_horiz_y + 2.0 - (hl.hub_rect.y + hl.hub_rect.h),
+            };
+            if (rectContainsMm(up, pt)) return .{ .target = .usb_hub, .rect = up };
         }
     }
 
@@ -205,7 +212,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = p.rect.w + 1.0,
                     .h = (p.rect.y + p.rect.h) - HubLayout.gpio_cable_min_y,
                 };
-                if (rectContainsMm(gpio_hit, pt)) return .gpio;
+                if (rectContainsMm(gpio_hit, pt)) return .{ .target = .gpio, .rect = gpio_hit };
             },
             .micro_sd => {
                 const ext_w: f32 = if (sd_connected) 9.0 else HubLayout.sd_ext_left_mm;
@@ -215,10 +222,10 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = ext_w,
                     .h = p.rect.h,
                 };
-                if (rectContainsMm(sd_card_hit, pt)) return .sd_card;
-                if (rectContainsMm(p.rect, pt)) return .sd_connector;
+                if (rectContainsMm(sd_card_hit, pt)) return .{ .target = .sd_card, .rect = sd_card_hit };
+                if (rectContainsMm(p.rect, pt)) return .{ .target = .sd_connector, .rect = p.rect };
             },
-            .display => if (rectContainsMm(p.rect, pt)) return .dsi,
+            .display => if (rectContainsMm(p.rect, pt)) return .{ .target = .dsi, .rect = p.rect },
             .mini_hdmi, .hdmi => {
                 const hdmi_hit: board.Rect = .{
                     .x = p.rect.x,
@@ -226,7 +233,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = p.rect.w,
                     .h = hl.bottom_cable_max_y - p.rect.y,
                 };
-                if (rectContainsMm(hdmi_hit, pt)) return .hdmi;
+                if (rectContainsMm(hdmi_hit, pt)) return .{ .target = .hdmi, .rect = hdmi_hit };
             },
             .power => {
                 const pwr_hit: board.Rect = .{
@@ -235,7 +242,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = p.rect.w,
                     .h = hl.bottom_cable_max_y - p.rect.y,
                 };
-                if (rectContainsMm(pwr_hit, pt)) return .power;
+                if (rectContainsMm(pwr_hit, pt)) return .{ .target = .power, .rect = pwr_hit };
             },
             .audio => {
                 const audio_hit: board.Rect = .{
@@ -244,7 +251,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = p.rect.w,
                     .h = hl.bottom_cable_max_y - p.rect.y,
                 };
-                if (rectContainsMm(audio_hit, pt)) return .audio;
+                if (rectContainsMm(audio_hit, pt)) return .{ .target = .audio, .rect = audio_hit };
             },
             .usb_otg => {
                 const usb_hit: board.Rect = .{
@@ -253,7 +260,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                     .w = p.rect.w,
                     .h = hl.bottom_cable_max_y - p.rect.y,
                 };
-                if (rectContainsMm(usb_hit, pt)) return .usb_hub;
+                if (rectContainsMm(usb_hit, pt)) return .{ .target = .usb_hub, .rect = usb_hit };
             },
             .usb => {
                 if (hl.has_external_hub) {
@@ -263,7 +270,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                         .w = hl.hub_rect.x - p.rect.x,
                         .h = p.rect.h,
                     };
-                    if (rectContainsMm(usb_hit, pt)) return .usb_hub;
+                    if (rectContainsMm(usb_hit, pt)) return .{ .target = .usb_hub, .rect = usb_hit };
                 }
             },
             .usb_double => {
@@ -277,7 +284,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                         .h = p.rect.h,
                     };
                     if (rectContainsMm(usb_hit, pt)) {
-                        return if (idx == 0) .usb_keyboard else .usb_mouse;
+                        return .{ .target = if (idx == 0) .usb_keyboard else .usb_mouse, .rect = usb_hit };
                     }
                 }
             },
@@ -289,21 +296,57 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                         .w = hl.right_cable_max_x - p.rect.x,
                         .h = p.rect.h,
                     };
-                    if (rectContainsMm(eth_hit, pt)) return .ethernet;
+                    if (rectContainsMm(eth_hit, pt)) return .{ .target = .ethernet, .rect = eth_hit };
                 }
             },
             .soc, .soc_with_ram => {
-                if (!p.underside and rectContainsMm(p.rect, pt)) return .cpu;
+                if (!p.underside and rectContainsMm(p.rect, pt)) return .{ .target = .cpu, .rect = p.rect };
             },
             else => {},
         }
     }
     // The ribbon, under the SD card where they cross
     for (drawing.parts) |p| {
-        if (p.kind == .display and Ribbon.forConnector(p.rect, true, hl.bottom_cable_max_y).contains(pt)) return .dsi;
+        if (p.kind != .display) continue;
+        const rb = Ribbon.forConnector(p.rect, true, hl.bottom_cable_max_y);
+        if (rb.contains(pt)) return .{ .target = .dsi, .rect = rb.bounds() };
     }
     return null;
 }
+
+/// The name of a connector or socket (or of what is plugged into it), for its tooltip.
+pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const u8 {
+    const has = struct {
+        fn f(d: *const board.Board, kind: board.Kind) bool {
+            for (d.parts) |p| if (p.kind == kind) return true;
+            return false;
+        }
+    }.f;
+    return switch (target) {
+        .sd_connector => "Micro-SD card slot",
+        .sd_card => "Micro-SD card",
+        .gpio => if (has(drawing, .gpio)) "GPIO header" else "GPIO pins",
+        .hdmi => if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
+        .dsi => "Display (DSI)",
+        .audio => "Audio",
+        .power => "Power",
+        .usb_hub => if (has(drawing, .usb_otg)) "USB OTG" else "USB",
+        .usb_keyboard => "USB keyboard",
+        .usb_mouse => "USB mouse",
+        .ethernet => "Ethernet",
+        .cpu => "Processor",
+    };
+}
+
+/// The camera connector (CSI) at `pt` (in board millimetres), which nothing plugs into here.
+pub fn cameraAt(drawing: *const board.Board, pt: [2]f32) ?board.Rect {
+    for (drawing.parts) |p| {
+        if (p.kind == .camera and !p.underside and rectContainsMm(p.rect, pt)) return p.rect;
+    }
+    return null;
+}
+
+pub const camera_description = "Camera (CSI)";
 
 /// Draws board `b` fitted into `box`, with what `status` has connected.
 pub fn paintBoard(
