@@ -437,7 +437,10 @@ pub fn paintBoard(
         }
     }
 
-    // 1. The Touch Display's ribbon cable, under the SD card where they cross
+    // 1. The Touch Display's ribbon cable, under the SD card where they cross (and faded there)
+    const sd_card: ?Rect = for (b.parts) |part| {
+        if (part.kind == .micro_sd) break sdCardRect(map(tr, part.rect), s, status.sd_connected);
+    } else null;
     for (b.parts) |part| {
         if (part.kind != .display) continue;
         const hovered = look.hovered == .dsi;
@@ -450,6 +453,7 @@ pub fn paintBoard(
             t.surface,
             status.dsi_connected,
             hovered,
+            sd_card,
         );
     }
 
@@ -732,14 +736,21 @@ pub const Ribbon = struct {
         };
     }
 
-    /// The run from the fold down.
+    /// The run down, from below the run across (which covers it up to the fold), outlined
+    /// from its right edge round to its left.
     fn down(self: Ribbon) [4][2]f32 {
         return .{
-            .{ self.fold_x, self.top },
+            .{ self.fold_x, self.top + self.width },
             .{ self.fold_x, self.bottom },
             .{ self.fold_x - self.down_width, self.bottom },
             .{ self.fold_x - self.down_width, self.top + self.width },
         };
+    }
+
+    /// Its bounds, in board millimetres.
+    fn bounds(self: Ribbon) board.Rect {
+        const x = self.fold_x - self.down_width;
+        return .{ .x = x, .y = self.top, .w = self.end_x - x, .h = self.bottom - self.top };
     }
 
     pub fn contains(self: Ribbon, pt: [2]f32) bool {
@@ -759,6 +770,14 @@ const plug_icon_below_mm: f32 = 4.4;
 /// Draws the Touch Display's ribbon (`rb`, in board millimetres, placed by `tr`): its run down,
 /// then the run to the connector folded over it, with its stiffened end in the connector or,
 /// pulled out, beside it with the contacts showing.
+/// How faint the ribbon is where it passes the SD card, and how far from the card it takes to
+/// fade back in.
+const ribbon_under_card_alpha: f32 = 0.25;
+const ribbon_fade_mm: f32 = 6.0;
+
+/// Draws the Touch Display's ribbon, faded where it passes under `card` (on screen), if there
+/// is one, so the card stands out: rings around the card, each drawn clipped at its own
+/// opacity, fading back in further out.
 fn drawRibbon(
     c: *Canvas,
     rb: Ribbon,
@@ -768,8 +787,72 @@ fn drawRibbon(
     surface_bg: Color,
     connected: bool,
     hovered: bool,
+    card: ?Rect,
 ) void {
     const s = tr.scale;
+    const b = rb.bounds();
+    // Its bounds on screen, with room for its outline
+    const bounds = Rect.outset(.{ .x = tr.x + b.x * s, .y = tr.y + b.y * s, .w = b.w * s, .h = b.h * s }, 4);
+    const pass = struct {
+        fn draw(cv: *Canvas, clip: Rect, within: Rect, r: Ribbon, t: @TypeOf(tr), k: Color, a: Color, bg: Color, conn: bool, hov: bool, alpha: f32) void {
+            if (clip.w <= 0 or clip.h <= 0 or Rect.intersect(clip, within) == null) return;
+            const old = cv.clipTo(clip);
+            defer cv.restoreClip(old);
+            drawRibbonLayer(cv, r, t, k, a, bg, conn, hov, alpha);
+        }
+    }.draw;
+    const around = card orelse return drawRibbonLayer(c, rb, tr, ink, accent, surface_bg, connected, hovered, 1.0);
+
+    const fade = ribbon_fade_mm * s;
+    const steps: usize = @intFromFloat(std.math.clamp(@ceil(fade / 2.0), 4, 24));
+    const ringRect = struct {
+        fn f(r: Rect, d: f32) Rect {
+            const o = Rect.outset(r, d);
+            const x0 = @round(o.x);
+            const y0 = @round(o.y);
+            return .{ .x = x0, .y = y0, .w = @round(o.x + o.w) - x0, .h = @round(o.y + o.h) - y0 };
+        }
+    }.f;
+    var inner = ringRect(around, 0.5 * s);
+    pass(c, inner, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, ribbon_under_card_alpha);
+    for (1..steps + 2) |i| {
+        // Past the last ring, everything else, at full strength
+        const last = i == steps + 1;
+        const outer = if (last) Rect.outset(bounds, 1) else ringRect(around, 0.5 * s + fade * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps)));
+        const outer_all: Rect = if (last) .{
+            .x = @min(outer.x, inner.x),
+            .y = @min(outer.y, inner.y),
+            .w = @max(outer.x + outer.w, inner.x + inner.w) - @min(outer.x, inner.x),
+            .h = @max(outer.y + outer.h, inner.y + inner.h) - @min(outer.y, inner.y),
+        } else outer;
+        const t = if (last) 1.0 else (@as(f32, @floatFromInt(i)) - 0.5) / @as(f32, @floatFromInt(steps));
+        const alpha = std.math.lerp(ribbon_under_card_alpha, 1.0, t * t * (3 - 2 * t));
+        const o = outer_all;
+        // The ring between `inner` and `o`: above, below, left and right of `inner`
+        pass(c, .{ .x = o.x, .y = o.y, .w = o.w, .h = inner.y - o.y }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
+        pass(c, .{ .x = o.x, .y = inner.y + inner.h, .w = o.w, .h = o.y + o.h - (inner.y + inner.h) }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
+        pass(c, .{ .x = o.x, .y = inner.y, .w = inner.x - o.x, .h = inner.h }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
+        pass(c, .{ .x = inner.x + inner.w, .y = inner.y, .w = o.x + o.w - (inner.x + inner.w), .h = inner.h }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
+        inner = o;
+    }
+}
+
+/// Draws the ribbon at `alpha`.
+fn drawRibbonLayer(
+    c: *Canvas,
+    rb: Ribbon,
+    tr: anytype,
+    ink_full: Color,
+    accent_full: Color,
+    surface_full: Color,
+    connected: bool,
+    hovered: bool,
+    alpha: f32,
+) void {
+    const s = tr.scale;
+    const ink = ink_full.withAlpha(ink_full.a * alpha);
+    const accent = accent_full.withAlpha(accent_full.a * alpha);
+    const surface_bg = surface_full.withAlpha(surface_full.a * alpha);
     const toScreen = struct {
         fn f(t: @TypeOf(tr), pts: [4][2]f32) [4]Point {
             var out: [4]Point = undefined;
@@ -777,12 +860,13 @@ fn drawRibbon(
             return out;
         }
     }.f;
-    const tint = if (hovered) accent.withAlpha(0.22) else ink.withAlpha(0.14);
-    inline for (.{ rb.down(), rb.across() }) |pts| {
+    const tint = if (hovered) accent.withAlpha(0.22 * alpha) else ink.withAlpha(0.14 * alpha);
+    inline for (.{ rb.down(), rb.across() }, .{ false, true }) |pts, closed| {
         const poly = toScreen(tr, pts);
         c.fillPolygon(&poly, surface_bg);
         c.fillPolygon(&poly, tint);
-        c.strokePolyline(&poly, true, line_w, ink);
+        // The run down's top is under the run across
+        c.strokePolyline(&poly, closed, line_w, ink);
     }
 
     // The conductors, faintly, along each run
@@ -791,7 +875,7 @@ fn drawRibbon(
         const f: f32 = @as(f32, @floatFromInt(i)) / lines;
         const y = rb.top + rb.width * f;
         const x = rb.fold_x - rb.down_width * f;
-        const faint = ink.withAlpha(0.25);
+        const faint = ink.withAlpha(0.25 * alpha);
         // Each meets itself at the crease: across from there to the stiffener
         c.strokePolyline(&.{
             .{ tr.x + x * s, tr.y + y * s },
@@ -812,7 +896,7 @@ fn drawRibbon(
         .h = rb.width * s,
     };
     c.fillRect(end, surface_bg);
-    c.fillRect(end, if (hovered) accent.withAlpha(0.3) else ink.withAlpha(0.3));
+    c.fillRect(end, if (hovered) accent.withAlpha(0.3 * alpha) else ink.withAlpha(0.3 * alpha));
     c.strokeRect(end, line_w, ink);
     if (!connected) {
         // Its contacts, 15 at a millimetre apart
@@ -825,7 +909,7 @@ fn drawRibbon(
                 .y = tr.y + cy * s - @max(0.5, 0.2 * s),
                 .w = end.w - 0.8 * s,
                 .h = @max(1.0, 0.4 * s),
-            }, ink.withAlpha(0.75));
+            }, ink.withAlpha(0.75 * alpha));
         }
     }
 
@@ -839,6 +923,18 @@ fn drawRibbon(
         icon_sz,
         ink,
     );
+}
+
+/// Where the micro-SD card is on a left-facing SD slot (`slot_r`, on screen): seated in it, or
+/// pulled out to its left.
+fn sdCardRect(slot_r: Rect, s: f32, connected: bool) Rect {
+    const card_h = slot_r.h * 0.80;
+    const y = slot_r.y + (slot_r.h - card_h) * 0.5;
+    if (connected) {
+        const x = slot_r.x - 4.2 * s;
+        return .{ .x = x, .y = y, .w = slot_r.x + slot_r.w - x, .h = card_h };
+    }
+    return .{ .x = slot_r.x - 2.8 * s - 13.0 * s, .y = y, .w = 13.0 * s, .h = card_h };
 }
 
 /// Draws the micro-SD card on a left-facing SD slot:
