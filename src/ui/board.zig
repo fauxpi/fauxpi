@@ -334,6 +334,14 @@ pub const BoardModel = enum {
         return !self.hubKind().isBuiltIn();
     }
 
+    /// Whether it has the DSI display connector (the Zeros have none).
+    pub fn hasDisplayConnector(self: BoardModel) bool {
+        return switch (self) {
+            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus => true,
+            .pi_zero, .pi_zero_w, .pi_zero_2_w => false,
+        };
+    }
+
     pub fn isBcm2837(self: BoardModel) bool {
         return switch (self) {
             .pi_3_a_plus, .pi_3_b_plus, .pi_zero_2_w => true,

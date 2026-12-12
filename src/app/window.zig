@@ -10,6 +10,7 @@ const portal = @import("portal.zig");
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
 const VirtualNetwork = @import("../usb/net.zig").VirtualNetwork;
 const Gpio = @import("../soc/gpio.zig").Gpio;
+const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
 const board_state = @import("../ui/board_state.zig");
 const window_ui = @import("../ui/window_ui.zig");
 
@@ -28,6 +29,8 @@ pub const Window = struct {
 
     /// 1x simulated HDMI framebuffer (`display_width * display_height`)
     hdmi_fb: []u32,
+    /// The Touch Display's framebuffer (its panel's size)
+    dsi_fb: []u32,
 
     closed: bool = false,
     ui_dirty: bool = true,
@@ -54,6 +57,7 @@ pub const Window = struct {
         display_height: u32,
         hid: *UsbHidComposite,
         gpio: *Gpio,
+        touch: *TouchDisplay,
     ) !*Window {
         var board = try board_state.BoardState.init(gpa);
         errdefer board.deinit();
@@ -61,6 +65,11 @@ pub const Window = struct {
         const hdmi_fb = try gpa.alloc(u32, @as(usize, display_width) * @as(usize, display_height));
         errdefer gpa.free(hdmi_fb);
         @memset(hdmi_fb, 0xFF101418);
+        const dsi_w: u32 = touch.model.width();
+        const dsi_h: u32 = touch.model.height();
+        const dsi_fb = try gpa.alloc(u32, @as(usize, dsi_w) * dsi_h);
+        errdefer gpa.free(dsi_fb);
+        @memset(dsi_fb, 0xFF000000);
 
         var status: board_state.SystemStatus = .{
             .serial_u64 = board.parsedSerial(),
@@ -100,19 +109,29 @@ pub const Window = struct {
             .display_width = display_width,
             .display_height = display_height,
             .hdmi_fb = hdmi_fb,
+            .dsi_fb = dsi_fb,
             .hid = hid,
             .gpio = gpio,
             .board = board,
             .status = status,
             .shell = undefined,
         };
-        win.shell = try .init(&win.board, &win.status, gpio, .{ .width = display_width, .height = display_height, .fb = hdmi_fb });
+        win.shell = try .init(
+            &win.board,
+            &win.status,
+            gpio,
+            .{ .width = display_width, .height = display_height, .fb = hdmi_fb },
+            .{ .width = dsi_w, .height = dsi_h, .fb = dsi_fb },
+        );
         win.shell.hid = hid;
+        win.shell.touch = touch;
         if (display_width <= kete.gfx.Image.max_size and display_height <= kete.gfx.Image.max_size) {
             win.shell.hdmi.image = .init(win.hdmi_fb, display_width, display_height);
             // Each of the guest's pixels a sharp square, as a monitor shows it.
             win.shell.hdmi.image.?.nearest = true;
         }
+        win.shell.dsi.image = .init(win.dsi_fb, dsi_w, dsi_h);
+        win.shell.dsi.image.?.nearest = true;
         win.kwin = try app.openWindow(.{
             .title = status.board_model.windowTitle(),
             .root = .of(&win.root),
@@ -132,6 +151,7 @@ pub const Window = struct {
         self.app.deinit();
         self.board.deinit();
         self.gpa.free(self.hdmi_fb);
+        self.gpa.free(self.dsi_fb);
         self.gpa.destroy(self);
     }
 
@@ -139,16 +159,20 @@ pub const Window = struct {
         self.closed = true;
     }
 
-    /// Returns the 1x simulated HDMI framebuffer (`display_width * display_height`).
+    /// Returns the framebuffer of the display shown (HDMI's, or the Touch Display's).
     pub fn displayPixels(self: *Window) []u32 {
-        return self.hdmi_fb;
+        return switch (self.status.shownDisplay()) {
+            .hdmi => self.hdmi_fb,
+            .dsi => self.dsi_fb,
+        };
     }
 
-    pub fn notifyHdmiUpdated(self: *Window) void {
-        const hdmi = &self.shell.hdmi;
-        hdmi.gen +%= 1;
-        if (hdmi.gen == 0) hdmi.gen = 1;
-        if (hdmi.image) |*img| img.changed();
+    /// The shown display's framebuffer changed.
+    pub fn notifyDisplayUpdated(self: *Window) void {
+        const screen = self.shell.screen();
+        screen.gen +%= 1;
+        if (screen.gen == 0) screen.gen = 1;
+        if (screen.image) |*img| img.changed();
     }
 
     /// Has the window drawn again (by `present`, or the next wait).

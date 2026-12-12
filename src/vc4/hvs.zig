@@ -215,33 +215,57 @@ pub const Hvs = struct {
         }
     }
 
-    /// Returns true if any HVS channel has an active display list configured.
-    pub fn isActive(self: *const Hvs) bool {
-        if ((self.dispctrl & (1 << 31)) == 0) return false;
-        for (0..3) |ch| {
+    /// The displays the HVS feeds, each through a PixelValve.
+    pub const Output = enum {
+        /// Channel 1, through PixelValve 2. Channel 0 (for PixelValve 0: DSI0 and DPI, which
+        /// nothing is plugged into) is shown here too, for guests that use it, unless it is
+        /// muxed to DSI1.
+        hdmi,
+        /// The display connector's DSI1, through PixelValve 1: the channel `SCALER_DISPCTRL`'s
+        /// DSP3 mux picks (Linux uses channel 0 or 2), once that channel is enabled.
+        dsi,
+    };
+
+    pub const SCALER_DISPCTRL_DSP3_MUX_SHIFT = 18;
+
+    /// The channel that feeds PixelValve 1 (DSI1), if one does (3 turns it off).
+    fn dsp3Channel(self: *const Hvs) ?usize {
+        const mux: usize = (self.dispctrl >> SCALER_DISPCTRL_DSP3_MUX_SHIFT) & 3;
+        return if (mux < 3) mux else null;
+    }
+
+    /// The channel with a display list for `output`, if there is one.
+    pub fn activeChannel(self: *const Hvs, output: Output) ?usize {
+        if ((self.dispctrl & (1 << 31)) == 0) return null;
+        var buf: [2]usize = undefined;
+        const channels: []const usize = switch (output) {
+            .hdmi => if (self.dsp3Channel() == 0) &.{1} else &.{ 1, 0 },
+            .dsi => blk: {
+                const ch = self.dsp3Channel() orelse return null;
+                if ((self.chan_ctrl[ch] & SCALER_DISPCTRLX_ENABLE) == 0) return null;
+                buf[0] = ch;
+                break :blk buf[0..1];
+            },
+        };
+        for (channels) |ch| {
             const head = self.displact[ch] & DLIST_MASK;
-            if ((self.dlist[head] & SCALER_CTL0_END) == 0 and (self.dlist[head] & SCALER_CTL0_VALID) != 0) {
-                return true;
-            }
+            const ctl0 = self.dlist[head];
+            if ((ctl0 & SCALER_CTL0_END) == 0 and (ctl0 & SCALER_CTL0_VALID) != 0) return ch;
         }
-        return false;
+        return null;
+    }
+
+    /// Returns true if `output` has an active display list.
+    pub fn isActive(self: *const Hvs, output: Output) bool {
+        return self.activeChannel(output) != null;
     }
 
     /// Computes a fast 64-bit Wyhash signature over the active HVS display list and plane backing memory.
     /// Used to skip re-compositing 1280x720 frames when neither DLIST nor scanout pixel data changed.
-    pub fn computeActivePlanesHash(self: *const Hvs, ram: []const u8, width: u32, height: u32) u64 {
+    pub fn computeActivePlanesHash(self: *const Hvs, ram: []const u8, output: Output, width: u32, height: u32) u64 {
         const prof_start = profile.now();
         defer profile.end(.hvs_hash, prof_start);
-        var active_ch: ?usize = null;
-        for ([_]usize{ 1, 0, 2 }) |ch| {
-            const head = self.displact[ch] & DLIST_MASK;
-            const ctl0 = self.dlist[head];
-            if ((ctl0 & SCALER_CTL0_END) == 0 and (ctl0 & SCALER_CTL0_VALID) != 0) {
-                active_ch = ch;
-                break;
-            }
-        }
-        const ch = active_ch orelse return 0;
+        const ch = self.activeChannel(output) orelse return 0;
 
         var hasher = std.hash.Wyhash.init(0x9E3779B97F4A7C15);
         const hdr = [3]u32{ self.dispctrl & (1 << 31), self.chan_bkgnd[ch], self.displact[ch] };
@@ -322,24 +346,14 @@ pub const Hvs = struct {
         return hasher.final();
     }
 
-    /// Composites the active HVS display list into `out_argb` (`width * height` pixels of `0xFFRRGGBB`).
-    pub fn compositeFrame(self: *const Hvs, ram: []const u8, out_argb: []u32, width: u32, height: u32) bool {
+    /// Composites the display list for `output` into `out_argb` (`width * height` pixels of `0xFFRRGGBB`).
+    pub fn compositeFrame(self: *const Hvs, ram: []const u8, output: Output, out_argb: []u32, width: u32, height: u32) bool {
         const prof_start = profile.now();
         defer profile.end(.hvs_compose, prof_start);
         profile.count(.display_frames, 1);
         if (out_argb.len < width * height) return false;
 
-        // Find active channel (HDMI on BCM2835 uses channel 1, fallback to 0 or 2)
-        var active_ch: ?usize = null;
-        for ([_]usize{ 1, 0, 2 }) |ch| {
-            const head = self.displact[ch] & DLIST_MASK;
-            const ctl0 = self.dlist[head];
-            if ((ctl0 & SCALER_CTL0_END) == 0 and (ctl0 & SCALER_CTL0_VALID) != 0) {
-                active_ch = ch;
-                break;
-            }
-        }
-        const ch = active_ch orelse return false;
+        const ch = self.activeChannel(output) orelse return false;
 
         var idx: usize = self.displact[ch] & DLIST_MASK;
         var planes_drawn: usize = 0;
@@ -819,17 +833,7 @@ pub const Hvs = struct {
     /// and returns its current hotspot `(x, y)` in HDMI display coordinates if visible.
     pub fn getCursorHotspot(self: *const Hvs, ram: []const u8) ?[2]i32 {
         if ((self.dispctrl & (1 << 31)) == 0) return null;
-
-        var active_ch: ?usize = null;
-        for ([_]usize{ 1, 0, 2 }) |ch| {
-            const head = self.displact[ch] & DLIST_MASK;
-            const ctl0 = self.dlist[head];
-            if ((ctl0 & SCALER_CTL0_END) == 0 and (ctl0 & SCALER_CTL0_VALID) != 0) {
-                active_ch = ch;
-                break;
-            }
-        }
-        const ch = active_ch orelse return null;
+        const ch = self.activeChannel(.hdmi) orelse return null;
 
         var idx: usize = self.displact[ch] & DLIST_MASK;
         var planes_seen: usize = 0;
@@ -930,7 +934,7 @@ test "HVS DLIST plane compositing" {
     hvs.write32(0x0024, 16);
 
     var out: [4]u32 = @splat(0);
-    try std.testing.expect(hvs.compositeFrame(&ram, &out, 2, 2));
+    try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, 2, 2));
     try std.testing.expectEqual(@as(u32, 0xff00ff00), out[0]);
     try std.testing.expectEqual(@as(u32, 0xff00ff00), out[3]);
 }
@@ -963,7 +967,7 @@ test "HVS T-tiled RGB565 plane compositing (direct scanout of maximized window)"
     hvs.write32(0x0024, 16);
 
     var out: [128 * 69]u32 = @splat(0);
-    try std.testing.expect(hvs.compositeFrame(&ram, &out, w, h));
+    try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, w, h));
     for (out) |px| {
         try std.testing.expectEqual(@as(u32, 0xff0000ff), px);
     }
@@ -1063,7 +1067,7 @@ test "HVS Linear RGB565 SIMD scanline and offset T-tiled ARGB8888 overlay compos
     hvs.write32(0x0024, 16);
 
     var out: [40 * 24]u32 = @splat(0);
-    try std.testing.expect(hvs.compositeFrame(&ram, &out, out_w, out_h));
+    try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, out_w, out_h));
     for (0..out_h) |y| {
         for (0..out_w) |x| {
             const in_ov = (x >= 3 and x < 3 + ov_w and y >= 2 and y < 2 + ov_h);
@@ -1124,7 +1128,7 @@ test "HVS scaled T-tiled plane compositing matches exact integer division" {
     hvs.write32(0x0024, 16);
 
     var out: [59 * 41]u32 = @splat(0);
-    try std.testing.expect(hvs.compositeFrame(&ram, &out, dst_w, dst_h));
+    try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, dst_w, dst_h));
 
     for (0..dst_h) |py| {
         const sy = (@as(u32, @intCast(py)) * src_h) / dst_h;
@@ -1157,10 +1161,50 @@ test "HVS planes' hash changes with any pixel, not just those sampled" {
     for (words, 0..) |v, i| hvs.write32(Hvs.DLIST_OFFSET + @as(u32, @intCast(i)) * 4, v);
     hvs.write32(0x24, 0);
     hvs.write32(0x00, 1 << 31);
-    const before = hvs.computeActivePlanesHash(ram, w, h);
+    const before = hvs.computeActivePlanesHash(ram, .hdmi, w, h);
     try std.testing.expect(before != 0);
-    try std.testing.expectEqual(before, hvs.computeActivePlanesHash(ram, w, h));
+    try std.testing.expectEqual(before, hvs.computeActivePlanesHash(ram, .hdmi, w, h));
     // A pixel at byte 128 of a 256-byte stretch (sampling read only the first 64 of each).
     ram[0x1000 + 300 * w * 4 + 640 * 4 + 128] ^= 0xff;
-    try std.testing.expect(hvs.computeActivePlanesHash(ram, w, h) != before);
+    try std.testing.expect(hvs.computeActivePlanesHash(ram, .hdmi, w, h) != before);
+}
+
+test "HVS feeds DSI from the channel the DSP3 mux picks, once enabled, and not HDMI" {
+    var hvs: Hvs = .{};
+    var ram: [0x2000]u8 = @splat(0);
+    std.mem.writeInt(u32, ram[0x1000..][0..4], 0xff112233, .little);
+    // A 1x1 unity plane at 0x1000 in display list 0, and an empty list at 8 for channels 0 and 1.
+    const words = [_]u32{
+        Hvs.SCALER_CTL0_VALID | Hvs.SCALER_CTL0_UNITY | (7 << 24) | 7,
+        0,
+        (1 << 16) | 1,
+        0,
+        0xc0001000,
+        0,
+        4,
+        Hvs.SCALER_CTL0_END,
+        Hvs.SCALER_CTL0_END,
+    };
+    for (words, 0..) |v, i| hvs.write32(Hvs.DLIST_OFFSET + @as(u32, @intCast(i)) * 4, v);
+    hvs.write32(0x20, 8);
+    hvs.write32(0x24, 8);
+    hvs.write32(0x28, 0);
+    var out: [1]u32 = .{0};
+    // Channel 2, muxed to PixelValve 1
+    hvs.write32(0x00, (1 << 31) | (2 << Hvs.SCALER_DISPCTRL_DSP3_MUX_SHIFT));
+    try std.testing.expect(!hvs.isActive(.dsi));
+    hvs.write32(0x60, Hvs.SCALER_DISPCTRLX_ENABLE);
+    try std.testing.expect(hvs.compositeFrame(&ram, .dsi, &out, 1, 1));
+    try std.testing.expect(!hvs.isActive(.hdmi));
+    // Channel 0 (as the Raspberry Pi kernel has it), not shown on HDMI too
+    hvs.write32(0x20, 0);
+    hvs.write32(0x28, 8);
+    hvs.write32(0x00, 1 << 31);
+    try std.testing.expect(!hvs.isActive(.dsi));
+    hvs.write32(0x40, Hvs.SCALER_DISPCTRLX_ENABLE);
+    try std.testing.expect(hvs.compositeFrame(&ram, .dsi, &out, 1, 1));
+    try std.testing.expect(!hvs.isActive(.hdmi));
+    // Muxed off
+    hvs.write32(0x00, (1 << 31) | (3 << Hvs.SCALER_DISPCTRL_DSP3_MUX_SHIFT));
+    try std.testing.expect(!hvs.isActive(.dsi));
 }

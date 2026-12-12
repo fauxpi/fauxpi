@@ -11,6 +11,7 @@ const fat32 = @import("fat32.zig");
 const fdt = @import("fdt.zig");
 const bluetooth = @import("../soc/bluetooth.zig");
 const BoardModel = @import("../ui/board.zig").BoardModel;
+const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
 
 pub const kernel_load_addr: u32 = 0x0000_8000;
 pub const kernel64_load_addr: u32 = 0x0020_0000;
@@ -69,6 +70,8 @@ pub const BootConfig = struct {
     auto_initramfs: bool = false,
     dt_directives: [max_dt_directives]DtDirective = undefined,
     dt_directive_count: usize = 0,
+    /// `display_auto_detect=1`: apply the overlay for a DSI display found on the display bus.
+    display_auto_detect: bool = false,
 
     pub fn parse(text: []const u8) BootConfig {
         return parseForModel(text, .pi_zero);
@@ -141,6 +144,8 @@ pub const BootConfig = struct {
                 cfg.auto_initramfs = std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
             } else if (std.mem.eql(u8, key, "device_tree")) {
                 cfg.device_tree = val;
+            } else if (std.mem.eql(u8, key, "display_auto_detect")) {
+                cfg.display_auto_detect = std.mem.eql(u8, val, "1");
             } else if (std.mem.eql(u8, key, "overlay_prefix")) {
                 cfg.overlay_prefix = val;
             } else if (std.mem.eql(u8, key, "dtoverlay") or std.mem.eql(u8, key, "device_tree_overlay") or
@@ -266,6 +271,38 @@ pub fn loadFromSdImageForModel(
     sd_image: []const u8,
     board_model: BoardModel,
 ) !BootResult {
+    return loadFromSdImageWithDisplay(allocator, ram, sd_image, board_model, null, .{ 1280, 720 });
+}
+
+/// The overlays config.txt asks for, and (with `display_auto_detect=1`) the one for the DSI
+/// display the firmware finds on the display bus, after them.
+pub fn overlaysWithDisplay(
+    cfg: *const BootConfig,
+    allocator: std.mem.Allocator,
+    dsi_display: ?TouchDisplay.Model,
+) ![]DtOverlay {
+    const overlays = try cfg.dtOverlays(allocator);
+    const display = dsi_display orelse return overlays;
+    if (!cfg.display_auto_detect) return overlays;
+    const name = display.overlayName();
+    for (overlays) |o| if (std.mem.eql(u8, o.name, name)) return overlays;
+    const all = try allocator.alloc(DtOverlay, overlays.len + 1);
+    @memcpy(all[0..overlays.len], overlays);
+    all[overlays.len] = .{ .name = name };
+    return all;
+}
+
+/// Loads a Raspberry Pi system for `board_model` from an SD card image (`sd_image`) into `ram`,
+/// with `dsi_display` plugged into its display connector (or none), and the firmware's
+/// framebuffer `framebuffer_size` (on the Touch Display, if there is one, else HDMI).
+pub fn loadFromSdImageWithDisplay(
+    allocator: std.mem.Allocator,
+    ram: []u8,
+    sd_image: []const u8,
+    board_model: BoardModel,
+    dsi_display: ?TouchDisplay.Model,
+    framebuffer_size: [2]u32,
+) !BootResult {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -342,7 +379,7 @@ pub fn loadFromSdImageForModel(
         (fs.readFileAlloc(alloc, "cmdline.txt") catch "");
     const full_cmdline = std.mem.trim(u8, raw_cmdline, " \t\r\n");
 
-    const overlays = try cfg.dtOverlays(alloc);
+    const overlays = try overlaysWithDisplay(&cfg, alloc, dsi_display);
     for (overlays) |*o| {
         if (o.name.len == 0) continue;
         const p = try std.fmt.allocPrint(alloc, "{s}{s}{s}.dtbo", .{ cfg.os_prefix, cfg.overlay_prefix, o.name });
@@ -360,6 +397,7 @@ pub fn loadFromSdImageForModel(
         .kms_framebuffer = for (overlays) |o| {
             if (o.dtbo != null and std.mem.startsWith(u8, o.name, "vc4-kms-v3d")) break true;
         } else false,
+        .framebuffer_size = framebuffer_size,
     });
 }
 
@@ -379,6 +417,8 @@ pub const KernelStart = struct {
     enable_uart: ?bool = null,
     /// `dtoverlay=vc4-kms-v3d`: the KMS display driver takes over the firmware's framebuffer.
     kms_framebuffer: bool = false,
+    /// The size of the framebuffer the firmware set up (for the kernel's early console).
+    framebuffer_size: [2]u32 = .{ 1280, 720 },
 };
 
 const SliceLzma2Buffer = struct {
@@ -688,7 +728,7 @@ pub fn loadDirectWithOverlays(
     var tree = try fdt.Tree.parse(alloc, dtb_bytes);
 
     applyDtOverlays(alloc, &tree, overlays);
-    try tree.patchForPiZero(start.ram_bytes - default_gpu_mem_bytes, cmdline, initrd_range, start.enable_uart, start.kms_framebuffer);
+    try tree.patchForPiZero(start.ram_bytes - default_gpu_mem_bytes, cmdline, initrd_range, start.enable_uart, start.kms_framebuffer, start.framebuffer_size);
     if (is_aarch64) {
         try tree.configureSpinTable64();
     }
@@ -828,4 +868,22 @@ test "raw AArch64 kernels load at kernel_address or 0x80000" {
 
     const res2 = try loadDirectWithOverlays(alloc, ram, &kernel, dtb, null, "", &.{}, .{ .aarch64 = true, .kernel_address = 0x100000 });
     try std.testing.expectEqual(@as(u32, 0x100000), res2.entry_pc);
+}
+
+test "display_auto_detect applies the Touch Display's overlay, once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const auto = BootConfig.parseForModel("dtoverlay=vc4-kms-v3d\ndisplay_auto_detect=1\n", .pi_3_b_plus);
+    const with_display = try overlaysWithDisplay(&auto, a, .original);
+    try std.testing.expectEqual(@as(usize, 2), with_display.len);
+    try std.testing.expectEqualStrings("vc4-kms-dsi-7inch", with_display[1].name);
+    try std.testing.expectEqual(@as(usize, 1), (try overlaysWithDisplay(&auto, a, null)).len);
+
+    // Not without display_auto_detect, nor twice when config.txt names it
+    const manual = BootConfig.parseForModel("dtoverlay=vc4-kms-v3d\n", .pi_3_b_plus);
+    try std.testing.expectEqual(@as(usize, 1), (try overlaysWithDisplay(&manual, a, .original)).len);
+    const both = BootConfig.parseForModel("display_auto_detect=1\ndtoverlay=vc4-kms-dsi-7inch\n", .pi_3_b_plus);
+    try std.testing.expectEqual(@as(usize, 1), (try overlaysWithDisplay(&both, a, .original)).len);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const TouchDisplay = @import("touch_display.zig").TouchDisplay;
 
 /// BCM2835 Broadcom Serial Controller (`brcm,bcm2835-i2c`)
 /// Used for BSC0 (`0x20205000`), BSC1 (`0x20804000`), and BSC2 (`0x20805000` HDMI DDC).
@@ -30,6 +31,9 @@ pub const BscController = struct {
     pub const S_CLKT: u32 = 1 << 9;
 
     has_hdmi_edid: bool = false,
+    /// The Touch Display's chips, when its bus is wired to this controller (BSC0, through the
+    /// display bus pins) and a display is plugged in.
+    display: ?*TouchDisplay = null,
     edid: [256]u8 = buildHdmiEdid(1280, 720),
 
     c: u32 = 0,
@@ -79,6 +83,10 @@ pub const BscController = struct {
             0x08 => self.dlen,
             0x0c => self.slave_addr,
             0x10 => blk: { // FIFO read
+                if (self.rx_remaining > 0 and self.displayAcks()) {
+                    self.rx_remaining -= 1;
+                    break :blk self.display.?.readByte(@intCast(self.slave_addr));
+                }
                 if (self.rx_remaining > 0) {
                     const b = self.edid[self.edid_offset];
                     self.edid_offset +%= 1;
@@ -113,7 +121,9 @@ pub const BscController = struct {
             0x0c => self.slave_addr = val & 0x7f,
             0x10 => { // FIFO write
                 const byte: u8 = @truncate(val);
-                if (self.has_hdmi_edid) {
+                if (self.tx_remaining > 0 and self.displayAcks()) {
+                    self.display.?.writeByte(@intCast(self.slave_addr), byte);
+                } else if (self.has_hdmi_edid) {
                     if (self.slave_addr == 0x50) {
                         self.edid_offset = byte;
                     } else if (self.slave_addr == 0x30) {
@@ -139,7 +149,8 @@ pub const BscController = struct {
         self.tx_remaining = 0;
         self.rx_remaining = 0;
 
-        const valid_slave = self.has_hdmi_edid and (self.slave_addr == 0x50 or self.slave_addr == 0x30);
+        const valid_slave = (self.has_hdmi_edid and (self.slave_addr == 0x50 or self.slave_addr == 0x30)) or
+            self.displayAcks();
         if (!valid_slave) {
             self.s |= S_ERR | S_DONE;
             return;
@@ -150,12 +161,21 @@ pub const BscController = struct {
             return;
         }
 
+        if (self.displayAcks()) {
+            const addr: u7 = @intCast(self.slave_addr);
+            if ((self.c & C_READ) != 0) self.display.?.beginRead(addr) else self.display.?.beginWrite(addr);
+        }
         if ((self.c & C_READ) != 0) {
             self.rx_remaining = self.dlen;
             self.s |= S_DONE;
         } else {
             self.tx_remaining = self.dlen;
         }
+    }
+
+    fn displayAcks(self: *const BscController) bool {
+        const d = self.display orelse return false;
+        return d.acks(@intCast(self.slave_addr));
     }
 
     /// Generates a 256-byte EDID (Block 0: EDID 1.3 + Detailed Timing Descriptor for `width`x`height`@60Hz,

@@ -31,6 +31,8 @@ pub const InteractiveTarget = enum {
     sd_card,
     gpio,
     hdmi,
+    /// The Touch Display's ribbon cable, and the display connector it goes in.
+    dsi,
     audio,
     power,
     usb_hub,
@@ -216,6 +218,7 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
                 if (rectContainsMm(sd_card_hit, pt)) return .sd_card;
                 if (rectContainsMm(p.rect, pt)) return .sd_connector;
             },
+            .display => if (rectContainsMm(p.rect, pt)) return .dsi,
             .mini_hdmi, .hdmi => {
                 const hdmi_hit: board.Rect = .{
                     .x = p.rect.x,
@@ -295,6 +298,10 @@ pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?In
             else => {},
         }
     }
+    // The ribbon, under the SD card where they cross
+    for (drawing.parts) |p| {
+        if (p.kind == .display and Ribbon.forConnector(p.rect, true, hl.bottom_cable_max_y).contains(pt)) return .dsi;
+    }
     return null;
 }
 
@@ -340,6 +347,7 @@ pub fn paintBoard(
         const part_hovered = switch (part.kind) {
             .micro_sd => look.hovered == .sd_connector or (status.sd_connected and look.hovered == .sd_card),
             .mini_hdmi, .hdmi => look.hovered == .hdmi,
+            .display => look.hovered == .dsi,
             .audio => look.hovered == .audio,
             .power => look.hovered == .power,
             .usb_otg => look.hovered == .usb_hub,
@@ -429,7 +437,23 @@ pub fn paintBoard(
         }
     }
 
-    // 1. Micro-SD card (connected into slot or pulled out to the left)
+    // 1. The Touch Display's ribbon cable, under the SD card where they cross
+    for (b.parts) |part| {
+        if (part.kind != .display) continue;
+        const hovered = look.hovered == .dsi;
+        drawRibbon(
+            c,
+            Ribbon.forConnector(part.rect, status.dsi_connected, hl.bottom_cable_max_y),
+            tr,
+            if (hovered) t.primary else ink,
+            t.primary,
+            t.surface,
+            status.dsi_connected,
+            hovered,
+        );
+    }
+
+    // 2. Micro-SD card (connected into slot or pulled out to the left)
     const sd_card_name = look.sd_card_name orelse "";
     const show_sd_warning = !status.sd_connected and (status.power_connected or look.hovered == .power);
     for (b.parts) |part| {
@@ -456,7 +480,7 @@ pub fn paintBoard(
         }
     }
 
-    // 2. USB peripherals:
+    // 3. USB peripherals:
     //    - On Zero / A+ boards (`hl.has_external_hub`): external 3-port USB Hub with Ethernet
     //    - On B boards (`!hl.has_external_hub`): direct USB Keyboard, USB Mouse, and Ethernet plugs on the board's sockets
     if (hl.has_external_hub) {
@@ -515,7 +539,7 @@ pub fn paintBoard(
         }
     }
 
-    // 3. HDMI, Power, and 3.5 mm Audio cables & plugs on the bottom edge
+    // 4. HDMI, Power, and 3.5 mm Audio cables & plugs on the bottom edge
     for (b.parts) |part| {
         const is_hdmi = (part.kind == .mini_hdmi or part.kind == .hdmi);
         const is_power = (part.kind == .power);
@@ -660,6 +684,161 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             c.strokeRoundedRect(lens, .all(0.15 * s), line_w, ink.withAlpha(0.75));
         },
     }
+}
+
+/// The Touch Display's flat ribbon cable (in board millimetres): from the display connector
+/// it runs left off the board, folds and runs down off the bottom of the drawing (the only way
+/// down clear of the power and HDMI cables, passing under the SD card). The run down is drawn
+/// narrower than the ribbon, as a cable is, with the fold steeper than 45 degrees to suit.
+pub const Ribbon = struct {
+    /// Its top edge, and its width (that of the connector's slot, less a little).
+    top: f32,
+    width: f32,
+    /// Where its end is: in the connector's slot, or (pulled out) just left of the connector.
+    end_x: f32,
+    /// The right edge of the run down, where the fold starts at the top.
+    fold_x: f32,
+    /// The run down's width.
+    down_width: f32,
+    bottom: f32,
+
+    /// How far it is pulled out of the connector when disconnected.
+    const pulled_out: f32 = 2.6;
+    /// How far left of the connector it folds down.
+    const run_left: f32 = 6.0;
+    const down_width_mm: f32 = 6.0;
+    /// The stiffened end, with the contacts, that goes in the connector.
+    const stiffener: f32 = 2.4;
+
+    pub fn forConnector(r: board.Rect, connected: bool, bottom: f32) Ribbon {
+        const width = r.h - 5.0;
+        return .{
+            .top = r.y + (r.h - width) / 2,
+            .width = width,
+            .end_x = if (connected) r.x + r.w * 0.5 else r.x - pulled_out,
+            .fold_x = r.x - run_left,
+            .down_width = down_width_mm,
+            .bottom = bottom,
+        };
+    }
+
+    /// The run from the connector to the fold.
+    fn across(self: Ribbon) [4][2]f32 {
+        return .{
+            .{ self.end_x, self.top },
+            .{ self.fold_x, self.top },
+            .{ self.fold_x - self.down_width, self.top + self.width },
+            .{ self.end_x, self.top + self.width },
+        };
+    }
+
+    /// The run from the fold down.
+    fn down(self: Ribbon) [4][2]f32 {
+        return .{
+            .{ self.fold_x, self.top },
+            .{ self.fold_x, self.bottom },
+            .{ self.fold_x - self.down_width, self.bottom },
+            .{ self.fold_x - self.down_width, self.top + self.width },
+        };
+    }
+
+    pub fn contains(self: Ribbon, pt: [2]f32) bool {
+        const x = pt[0];
+        const y = pt[1];
+        // The fold runs from the top of the run down's right edge to the bottom of its left
+        const k = self.down_width / self.width;
+        if (y >= self.top and y <= self.top + self.width and x <= self.end_x and x >= self.fold_x - (y - self.top) * k) return true;
+        return x >= self.fold_x - self.down_width and x <= self.fold_x and y <= self.bottom and y >= self.top + (self.fold_x - x) / k;
+    }
+};
+
+/// How far below the board's bottom edge the bottom-facing plugs' icons are centred (a plug
+/// body 5.4 mm tall starts about 1.7 mm below it).
+const plug_icon_below_mm: f32 = 4.4;
+
+/// Draws the Touch Display's ribbon (`rb`, in board millimetres, placed by `tr`): its run down,
+/// then the run to the connector folded over it, with its stiffened end in the connector or,
+/// pulled out, beside it with the contacts showing.
+fn drawRibbon(
+    c: *Canvas,
+    rb: Ribbon,
+    tr: anytype,
+    ink: Color,
+    accent: Color,
+    surface_bg: Color,
+    connected: bool,
+    hovered: bool,
+) void {
+    const s = tr.scale;
+    const toScreen = struct {
+        fn f(t: @TypeOf(tr), pts: [4][2]f32) [4]Point {
+            var out: [4]Point = undefined;
+            for (pts, 0..) |p, i| out[i] = .{ t.x + p[0] * t.scale, t.y + p[1] * t.scale };
+            return out;
+        }
+    }.f;
+    const tint = if (hovered) accent.withAlpha(0.22) else ink.withAlpha(0.14);
+    inline for (.{ rb.down(), rb.across() }) |pts| {
+        const poly = toScreen(tr, pts);
+        c.fillPolygon(&poly, surface_bg);
+        c.fillPolygon(&poly, tint);
+        c.strokePolyline(&poly, true, line_w, ink);
+    }
+
+    // The conductors, faintly, along each run
+    const lines = 5;
+    for (1..lines) |i| {
+        const f: f32 = @as(f32, @floatFromInt(i)) / lines;
+        const y = rb.top + rb.width * f;
+        const x = rb.fold_x - rb.down_width * f;
+        const faint = ink.withAlpha(0.25);
+        // Each meets itself at the crease: across from there to the stiffener
+        c.strokePolyline(&.{
+            .{ tr.x + x * s, tr.y + y * s },
+            .{ tr.x + (rb.end_x - Ribbon.stiffener) * s, tr.y + y * s },
+        }, false, 1.0, faint);
+        // and down from there
+        c.strokePolyline(&.{
+            .{ tr.x + x * s, tr.y + y * s },
+            .{ tr.x + x * s, tr.y + rb.bottom * s },
+        }, false, 1.0, faint);
+    }
+
+    // The stiffened end
+    const end: Rect = .{
+        .x = tr.x + (rb.end_x - Ribbon.stiffener) * s,
+        .y = tr.y + rb.top * s,
+        .w = Ribbon.stiffener * s,
+        .h = rb.width * s,
+    };
+    c.fillRect(end, surface_bg);
+    c.fillRect(end, if (hovered) accent.withAlpha(0.3) else ink.withAlpha(0.3));
+    c.strokeRect(end, line_w, ink);
+    if (!connected) {
+        // Its contacts, 15 at a millimetre apart
+        const contacts = 15;
+        const pitch = rb.width / contacts;
+        for (0..contacts) |i| {
+            const cy = rb.top + pitch * (@as(f32, @floatFromInt(i)) + 0.5);
+            c.fillRect(.{
+                .x = end.x + 0.4 * s,
+                .y = tr.y + cy * s - @max(0.5, 0.2 * s),
+                .w = end.w - 0.8 * s,
+                .h = @max(1.0, 0.4 * s),
+            }, ink.withAlpha(0.75));
+        }
+    }
+
+    // What it is, on its run down, in line with the bottom edge's plugs' icons
+    const icon_sz = 3.5 * s;
+    const icon_cy = rb.bottom - HubLayout.bottom_ext_mm + plug_icon_below_mm;
+    c.drawIcon(
+        .touch_app,
+        tr.x + (rb.fold_x - rb.down_width * 0.5) * s - icon_sz * 0.5,
+        tr.y + icon_cy * s - icon_sz * 0.5,
+        icon_sz,
+        ink,
+    );
 }
 
 /// Draws the micro-SD card on a left-facing SD slot:
@@ -1554,5 +1733,27 @@ test "every board offers its connectors, and what is plugged into them" {
         }
         // A hub is plugged into boards without their own USB ports.
         try std.testing.expectEqual(HubLayout.forBoard(b).has_external_hub, found.contains(.usb_hub));
+        // The Touch Display's ribbon, on boards with the display connector.
+        try std.testing.expectEqual(model.hasDisplayConnector(), found.contains(.dsi));
     }
+}
+
+test "the ribbon runs from the display connector, folds, and runs down off the drawing" {
+    const b = board.BoardModel.pi_3_b_plus.drawing();
+    const hl = HubLayout.forBoard(b);
+    const conn = for (b.parts) |p| {
+        if (p.kind == .display) break p.rect;
+    } else return error.TestUnexpectedResult;
+    const rb = Ribbon.forConnector(conn, true, hl.bottom_cable_max_y);
+    const mid_y = rb.top + rb.width / 2;
+    // Across, from the connector to the fold
+    try std.testing.expect(rb.contains(.{ conn.x, mid_y }));
+    // Down, off the bottom of the drawing, within its bounds
+    try std.testing.expect(rb.contains(.{ rb.fold_x - rb.down_width / 2, hl.bottom_cable_max_y - 0.5 }));
+    try std.testing.expect(!rb.contains(.{ rb.fold_x - rb.down_width - 0.5, hl.bottom_cable_max_y - 0.5 }));
+    try std.testing.expect(rb.down_width < rb.width);
+    // Not past the fold's outside corner
+    try std.testing.expect(!rb.contains(.{ rb.fold_x - rb.down_width + 0.5, rb.top + 0.5 }));
+    // Pulled out, its end is clear of the connector
+    try std.testing.expect(Ribbon.forConnector(conn, false, hl.bottom_cable_max_y).end_x < conn.x);
 }

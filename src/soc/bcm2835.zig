@@ -16,6 +16,8 @@ const v3d_mod = @import("../vc4/v3d.zig");
 const hvs_mod = @import("../vc4/hvs.zig");
 const pv_mod = @import("../vc4/pixelvalve.zig");
 const hdmi_mod = @import("../vc4/hdmi.zig");
+const dsi_mod = @import("../vc4/dsi.zig");
+const touch_display_mod = @import("touch_display.zig");
 const audio_mod = @import("audio.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
@@ -78,6 +80,15 @@ pub const Bcm2835 = struct {
     pv2: pv_mod.PixelValve = .{},
     hdmi: hdmi_mod.Hdmi = .{},
     txp: hdmi_mod.Txp = .{},
+    dsi1: dsi_mod.Dsi1 = .{},
+    /// The Touch Display on the DSI connector (when `dsi_connected`).
+    touch_display: touch_display_mod.TouchDisplay = .{},
+    dsi_connected: bool = false,
+    /// The output the firmware's framebuffer is on: the Touch Display when it is plugged in at
+    /// boot (as `display_default_lcd=1`, the firmware's default, has it), else HDMI.
+    fb_output: Output = .hdmi,
+    /// The output last rendered by `renderDisplayFrameIfChanged`.
+    last_output: Output = .hdmi,
     audio_fifo: audio_mod.AudioFifo = .{},
     vchiq: audio_mod.Vchiq = .{},
     pwm: audio_mod.PwmAudio = .{},
@@ -133,6 +144,8 @@ pub const Bcm2835 = struct {
         self.pv2 = .{};
         self.hdmi = .{};
         self.txp = .{};
+        self.dsi1 = .{};
+        self.touch_display = .{ .model = self.touch_display.model };
         self.audio_fifo = .{};
         self.vchiq = .{};
         self.pwm = .{};
@@ -357,7 +370,28 @@ pub const Bcm2835 = struct {
 
     fn busWrite32Opaque(ctx: *anyopaque, raw_addr: u32, val: u32) void {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
+        // DSI1 takes writes from the DMA engine only (see `Dsi1`)
+        const addr = normalizeAddr(raw_addr);
+        if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) {
+            self.dsi1.dmaWrite32((addr - dsi_mod.Dsi1.BASE_ADDR) & ~@as(u32, 3), val);
+            self.updateIrqsBank2();
+            return;
+        }
         self.write32(raw_addr, val);
+    }
+
+    /// Wires the Touch Display's chips to BSC0 when one is plugged in and BSC0 is muxed onto the
+    /// display bus: GPIO 44/45 on ALT1 (BCM2837 boards) or GPIO 28/29 on ALT0 (BCM2835 boards).
+    fn syncDisplayBus(self: *Bcm2835) void {
+        const routed = (self.gpio.getPinFunction(44) == .alt1 and self.gpio.getPinFunction(45) == .alt1) or
+            (self.gpio.getPinFunction(28) == .alt0 and self.gpio.getPinFunction(29) == .alt0);
+        self.bsc0.display = if (self.dsi_connected and routed) &self.touch_display else null;
+    }
+
+    /// Plugs the Touch Display's ribbon cable into the DSI connector, or pulls it out.
+    pub fn setDsiConnected(self: *Bcm2835, connected: bool) void {
+        self.dsi_connected = connected;
+        if (!connected) self.touch_display.setTouch(false, 0, 0);
     }
 
     fn busReadFifoBulkOpaque(ctx: *anyopaque, raw_addr: u32, dst: []u8) bool {
@@ -401,6 +435,7 @@ pub const Bcm2835 = struct {
         bsc0,
         pv0,
         pv1,
+        dsi1,
         pwm,
         thermal,
         aux_uart,
@@ -440,6 +475,7 @@ pub const Bcm2835 = struct {
             .{ .base = i2c_mod.BscController.BSC0_BASE, .size = i2c_mod.BscController.SIZE, .tag = .bsc0 },
             .{ .base = pv_mod.PixelValve.PV0_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv0 },
             .{ .base = pv_mod.PixelValve.PV1_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv1 },
+            .{ .base = dsi_mod.Dsi1.BASE_ADDR, .size = dsi_mod.Dsi1.SIZE, .tag = .dsi1 },
             .{ .base = audio_mod.PwmAudio.BASE_ADDR, .size = audio_mod.PwmAudio.SIZE, .tag = .pwm },
             .{ .base = pm_mod.Thermal.BASE_ADDR, .size = pm_mod.Thermal.SIZE, .tag = .thermal },
             .{ .base = uart_mod.AuxMiniUart.BASE_ADDR, .size = uart_mod.AuxMiniUart.SIZE, .tag = .aux_uart },
@@ -483,6 +519,7 @@ pub const Bcm2835 = struct {
         self.intc.raw_level[2] = @as(u32, @intFromBool(self.mphi.irqPending())) |
             (@as(u32, @intFromBool(self.hvs.irqPending())) << 1) |
             (@as(u32, @intFromBool(self.pv2.irqPending())) << 10) |
+            (@as(u32, @intFromBool(self.dsi1.irqPending())) << 12) |
             (@as(u32, @intFromBool(self.pv0.irqPending())) << 13) |
             (@as(u32, @intFromBool(self.pv1.irqPending())) << 14) |
             (@as(u32, @intFromBool(self.smi.irqPending())) << 16) |
@@ -584,13 +621,41 @@ pub const Bcm2835 = struct {
         return .{ .act_on = act_on, .pwr_on = pwr_on };
     }
 
-    /// Composites the current HDMI frame (`width * height` pixels of `0xFFRRGGBB`) from HVS or Mailbox FB.
-    pub fn renderDisplayFrame(self: *const Bcm2835, out_argb: []u32, width: u32, height: u32) bool {
-        if (!self.hdmi.connected) return false;
-        if (self.hvs.compositeFrame(self.vc_ram, out_argb, width, height)) {
+    pub const Output = hvs_mod.Hvs.Output;
+
+    /// The size of `output`'s picture.
+    pub fn outputSize(self: *const Bcm2835, output: Output) struct { width: u16, height: u16 } {
+        return switch (output) {
+            .hdmi => .{ .width = self.display_width, .height = self.display_height },
+            .dsi => .{ .width = self.touch_display.model.width(), .height = self.touch_display.model.height() },
+        };
+    }
+
+    /// Whether a display is plugged into `output`.
+    pub fn outputConnected(self: *const Bcm2835, output: Output) bool {
+        return switch (output) {
+            .hdmi => self.hdmi.connected,
+            .dsi => self.dsi_connected,
+        };
+    }
+
+    /// Puts the firmware's framebuffer on the Touch Display if one is plugged in (at boot).
+    pub fn placeFirmwareFramebuffer(self: *Bcm2835) void {
+        self.fb_output = if (self.dsi_connected) .dsi else .hdmi;
+        const size = self.outputSize(self.fb_output);
+        self.mailbox.fb_width = size.width;
+        self.mailbox.fb_height = size.height;
+        self.mailbox.fb_virt_width = size.width;
+        self.mailbox.fb_virt_height = size.height;
+    }
+
+    /// Composites the current frame of `output` (`width * height` pixels of `0xFFRRGGBB`) from HVS or Mailbox FB.
+    pub fn renderDisplayFrame(self: *const Bcm2835, output: Output, out_argb: []u32, width: u32, height: u32) bool {
+        if (!self.outputConnected(output)) return false;
+        if (self.hvs.compositeFrame(self.vc_ram, output, out_argb, width, height)) {
             return true;
         }
-        return self.renderMailboxFb(out_argb, width, height);
+        return self.fb_output == output and self.renderMailboxFb(out_argb, width, height);
     }
 
     fn renderMailboxFb(self: *const Bcm2835, out_argb: []u32, width: u32, height: u32) bool {
@@ -668,47 +733,60 @@ pub const Bcm2835 = struct {
         return (v & ga) | ((v & lo) << @splat(16)) | ((v >> @splat(16)) & lo);
     }
 
-    /// Composites the current HDMI frame only if the display list, V3D output, or scanout RAM changed.
+    /// Composites the current frame of `output` (`outputSize` pixels) only if the display list,
+    /// V3D output, or scanout RAM changed.
     pub fn renderDisplayFrameIfChanged(
         self: *Bcm2835,
+        output: Output,
         out_argb: []u32,
-        width: u32,
-        height: u32,
-        force: bool,
+        force_redraw: bool,
         cpu_was_active: bool,
     ) struct { active: bool, changed: bool } {
-        if (!self.hdmi.connected) {
+        const size = self.outputSize(output);
+        const width: u32 = size.width;
+        const height: u32 = size.height;
+        const force = force_redraw or output != self.last_output;
+        self.last_output = output;
+        if (!self.outputConnected(output)) {
             self.last_display_hash = 0;
             self.last_display_was_hvs = false;
             return .{ .active = false, .changed = false };
+        }
+        // The Touch Display's backlight is off: black, whatever is sent to it
+        if (output == .dsi and !self.touch_display.lit()) {
+            const was_dark = self.last_display_hash == dark_display_hash and !force;
+            @memset(out_argb[0 .. width * height], 0xFF000000);
+            self.last_display_hash = dark_display_hash;
+            self.last_display_was_hvs = false;
+            return .{ .active = true, .changed = !was_dark };
         }
 
         const dlist_dirty = self.hvs.dlist_updated;
         self.hvs.dlist_updated = false;
         const v3d_dirty = self.v3d.takeFrameDirty();
 
-        if (self.hvs.isActive()) {
+        if (self.hvs.isActive(output)) {
             if (!force and self.last_display_was_hvs and !dlist_dirty and !v3d_dirty) {
                 if (!cpu_was_active) {
                     return .{ .active = true, .changed = false };
                 }
-                const h = self.hvs.computeActivePlanesHash(self.vc_ram, width, height);
+                const h = self.hvs.computeActivePlanesHash(self.vc_ram, output, width, height);
                 if (h != 0 and h == self.last_display_hash) {
                     return .{ .active = true, .changed = false };
                 }
-                if (self.hvs.compositeFrame(self.vc_ram, out_argb, width, height)) {
+                if (self.hvs.compositeFrame(self.vc_ram, output, out_argb, width, height)) {
                     self.last_display_hash = h;
                     self.last_display_was_hvs = true;
                     return .{ .active = true, .changed = true };
                 }
-            } else if (self.hvs.compositeFrame(self.vc_ram, out_argb, width, height)) {
-                self.last_display_hash = self.hvs.computeActivePlanesHash(self.vc_ram, width, height);
+            } else if (self.hvs.compositeFrame(self.vc_ram, output, out_argb, width, height)) {
+                self.last_display_hash = self.hvs.computeActivePlanesHash(self.vc_ram, output, width, height);
                 self.last_display_was_hvs = true;
                 return .{ .active = true, .changed = true };
             }
         }
 
-        if (self.mailbox.fb_allocated) {
+        if (self.mailbox.fb_allocated and self.fb_output == output) {
             const fb_phys = self.mailbox.fb_bus_addr & vc_bus.ramMask(self.vc_ram.len);
             const fb_w = self.mailbox.fb_width;
             const fb_h = self.mailbox.fb_height;
@@ -741,6 +819,9 @@ pub const Bcm2835 = struct {
         self.last_display_was_hvs = false;
         return .{ .active = false, .changed = false };
     }
+
+    /// `last_display_hash` for a frame left black by the Touch Display's backlight being off.
+    const dark_display_hash: u64 = 1;
 
     fn normalizeAddr(addr: u32) u32 {
         // VideoCore bus addresses (0x7e000000..0x7effffff) and BCM2837 physical peripheral
@@ -866,9 +947,13 @@ pub const Bcm2835 = struct {
                 .i2s => if (addr -% audio_mod.I2sPcm.BASE_ADDR < audio_mod.I2sPcm.SIZE) self.i2s.read32(addr - audio_mod.I2sPcm.BASE_ADDR) else 0,
                 .spi0 => if (addr -% spi_mod.Spi0.BASE_ADDR < spi_mod.Spi0.SIZE) self.spi0.read32(addr - spi_mod.Spi0.BASE_ADDR) else 0,
                 .smi => if (addr -% smi_mod.Smi.BASE_ADDR < smi_mod.Smi.SIZE) self.smi.read32(addr - smi_mod.Smi.BASE_ADDR) else 0,
-                .bsc0 => if (addr -% i2c_mod.BscController.BSC0_BASE < i2c_mod.BscController.SIZE) self.bsc0.read32(addr - i2c_mod.BscController.BSC0_BASE) else 0,
+                .bsc0 => if (addr -% i2c_mod.BscController.BSC0_BASE < i2c_mod.BscController.SIZE) blk: {
+                    self.syncDisplayBus();
+                    break :blk self.bsc0.read32(addr - i2c_mod.BscController.BSC0_BASE);
+                } else 0,
                 .pv0 => if (addr -% pv_mod.PixelValve.PV0_BASE < pv_mod.PixelValve.SIZE) self.pv0.read32(addr - pv_mod.PixelValve.PV0_BASE) else 0,
                 .pv1 => if (addr -% pv_mod.PixelValve.PV1_BASE < pv_mod.PixelValve.SIZE) self.pv1.read32(addr - pv_mod.PixelValve.PV1_BASE) else 0,
+                .dsi1 => if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) self.dsi1.read32(addr - dsi_mod.Dsi1.BASE_ADDR) else 0,
                 .pwm => if (addr -% audio_mod.PwmAudio.BASE_ADDR < audio_mod.PwmAudio.SIZE) self.pwm.read32(addr - audio_mod.PwmAudio.BASE_ADDR) else 0,
                 .thermal => if (addr -% pm_mod.Thermal.BASE_ADDR < pm_mod.Thermal.SIZE) self.thermal.read32(addr - pm_mod.Thermal.BASE_ADDR) else 0,
                 .aux_uart => if (addr -% uart_mod.AuxMiniUart.BASE_ADDR < uart_mod.AuxMiniUart.SIZE) blk: {
@@ -1011,6 +1096,7 @@ pub const Bcm2835 = struct {
                     self.updateIrqsBank2();
                 },
                 .bsc0 => if (addr -% i2c_mod.BscController.BSC0_BASE < i2c_mod.BscController.SIZE) {
+                    self.syncDisplayBus();
                     self.bsc0.write32(addr - i2c_mod.BscController.BSC0_BASE, val);
                     self.updateIrqsBank2();
                 },
@@ -1022,6 +1108,8 @@ pub const Bcm2835 = struct {
                     self.pv1.write32(addr - pv_mod.PixelValve.PV1_BASE, val);
                     self.updateIrqsBank2();
                 },
+                // DSI1 drops writes from the ARM (see `Dsi1`)
+                .dsi1 => if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) self.dsi1.armWrite32(addr - dsi_mod.Dsi1.BASE_ADDR, val),
                 .pwm => if (addr -% audio_mod.PwmAudio.BASE_ADDR < audio_mod.PwmAudio.SIZE) {
                     self.pwm.write32(addr - audio_mod.PwmAudio.BASE_ADDR, val, &self.audio_fifo, self.audio_connected);
                 },
@@ -1398,7 +1486,7 @@ test "Bcm2835 renderDisplayFrameIfChanged dirty-frame detection and SIMD Mailbox
     var out: [16 * 8]u32 = @splat(0);
 
     // 1. Before FB allocation or HVS setup: inactive and unchanged
-    const r0 = soc.renderDisplayFrameIfChanged(&out, w, h, true, true);
+    const r0 = soc.renderDisplayFrameIfChanged(.hdmi, &out, true, true);
     try std.testing.expect(!r0.active);
     try std.testing.expect(!r0.changed);
 
@@ -1410,19 +1498,19 @@ test "Bcm2835 renderDisplayFrameIfChanged dirty-frame detection and SIMD Mailbox
     soc.mailbox.fb_depth = 32;
     std.mem.writeInt(u32, ram[0x1000..0x1004], 0x00112233, .little);
 
-    const r1 = soc.renderDisplayFrameIfChanged(&out, w, h, true, true);
+    const r1 = soc.renderDisplayFrameIfChanged(.hdmi, &out, true, true);
     try std.testing.expect(r1.active);
     try std.testing.expect(r1.changed);
     try std.testing.expectEqual(@as(u32, 0xFF112233), out[0]);
 
     // 3. Subsequent frame with no RAM changes: skipped (changed == false) even if CPU was active
-    const r2 = soc.renderDisplayFrameIfChanged(&out, w, h, false, true);
+    const r2 = soc.renderDisplayFrameIfChanged(.hdmi, &out, false, true);
     try std.testing.expect(r2.active);
     try std.testing.expect(!r2.changed);
 
     // 4. Modify pixel in-place in RAM: detected and re-rendered
     std.mem.writeInt(u32, ram[0x1000 + 15 * 4 ..][0..4], 0x00AABBCC, .little);
-    const r3 = soc.renderDisplayFrameIfChanged(&out, w, h, false, true);
+    const r3 = soc.renderDisplayFrameIfChanged(.hdmi, &out, false, true);
     try std.testing.expect(r3.active);
     try std.testing.expect(r3.changed);
     try std.testing.expectEqual(@as(u32, 0xFFAABBCC), out[15]);
@@ -1449,18 +1537,98 @@ test "Bcm2835 Mailbox FB scanout follows the pixel order" {
 
     // Default BGR order: byte 0 is blue
     try std.testing.expectEqual(@as(u32, 0), soc.mailbox.fb_pixel_order);
-    try std.testing.expect(soc.renderDisplayFrameIfChanged(&out, w, h, true, true).changed);
+    try std.testing.expect(soc.renderDisplayFrameIfChanged(.hdmi, &out, true, true).changed);
     try std.testing.expectEqual(@as(u32, 0xFF0000FF), out[0]);
     try std.testing.expectEqual(@as(u32, 0xFF0000FF), out[9]);
 
     // RGB order: byte 0 is red, and changing the order alone redraws the frame
     soc.mailbox.fb_pixel_order = 1;
-    try std.testing.expect(soc.renderDisplayFrameIfChanged(&out, w, h, false, true).changed);
+    try std.testing.expect(soc.renderDisplayFrameIfChanged(.hdmi, &out, false, true).changed);
     try std.testing.expectEqual(@as(u32, 0xFFFF0000), out[0]);
     try std.testing.expectEqual(@as(u32, 0xFFFF0000), out[9]);
 
     // Scaled scanout path honours it too
     var big: [32 * 16]u32 = @splat(0);
-    try std.testing.expect(soc.renderDisplayFrame(&big, 32, 16));
+    try std.testing.expect(soc.renderDisplayFrame(.hdmi, &big, 32, 16));
     try std.testing.expectEqual(@as(u32, 0xFFFF0000), big[0]);
+}
+
+test "Bcm2835 puts the firmware framebuffer on the Touch Display plugged in at boot, dark with the backlight off" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setDsiConnected(true);
+    soc.placeFirmwareFramebuffer();
+    try std.testing.expectEqual(@as(u32, 800), soc.mailbox.fb_width);
+    try std.testing.expectEqual(@as(u32, 480), soc.mailbox.fb_height);
+    soc.mailbox.fb_allocated = true;
+    soc.mailbox.fb_bus_addr = 0x40001000;
+    soc.mailbox.fb_depth = 32;
+    std.mem.writeInt(u32, ram[0x1000..0x1004], 0x00112233, .little);
+
+    const out = try gpa.alloc(u32, 1280 * 720);
+    defer gpa.free(out);
+    const r = soc.renderDisplayFrameIfChanged(.dsi, out, true, true);
+    try std.testing.expect(r.active and r.changed);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), out[0]);
+    // Not on HDMI too
+    try std.testing.expect(!soc.renderDisplayFrameIfChanged(.hdmi, out, true, true).active);
+
+    // The guest's driver turns the backlight off: black, drawn once
+    soc.touch_display.attiny_regs[0x86] = 0;
+    const dark = soc.renderDisplayFrameIfChanged(.dsi, out, false, true);
+    try std.testing.expect(dark.active and dark.changed);
+    try std.testing.expectEqual(@as(u32, 0xFF000000), out[0]);
+    try std.testing.expect(!soc.renderDisplayFrameIfChanged(.dsi, out, false, true).changed);
+
+    // Unplugged, it shows nothing
+    soc.setDsiConnected(false);
+    try std.testing.expect(!soc.renderDisplayFrameIfChanged(.dsi, out, false, true).active);
+}
+
+test "Bcm2835 wires the Touch Display's chips to BSC0 only through the display bus pins" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setDsiConnected(true);
+    const readId = struct {
+        fn f(s: *Bcm2835) u32 {
+            const C = i2c_mod.BscController;
+            s.writeMmio32(C.BSC0_BASE + 0x0c, 0x45);
+            s.writeMmio32(C.BSC0_BASE + 0x08, 1);
+            s.writeMmio32(C.BSC0_BASE + 0x00, C.C_I2CEN | C.C_ST);
+            s.writeMmio32(C.BSC0_BASE + 0x10, 0x80);
+            s.writeMmio32(C.BSC0_BASE + 0x04, C.S_DONE);
+            s.writeMmio32(C.BSC0_BASE + 0x00, C.C_I2CEN | C.C_ST | C.C_READ);
+            if ((s.readMmio32(C.BSC0_BASE + 0x04) & C.S_ERR) != 0) return 0x100;
+            return s.readMmio32(C.BSC0_BASE + 0x10);
+        }
+    }.f;
+    // BSC0 on GPIO 0/1 (the header): no answer
+    soc.gpio.setPinFunction(0, .alt0);
+    soc.gpio.setPinFunction(1, .alt0);
+    try std.testing.expectEqual(@as(u32, 0x100), readId(&soc));
+    // On GPIO 44/45 (ALT1), the display bus: the ATtiny's id
+    soc.gpio.setPinFunction(44, .alt1);
+    soc.gpio.setPinFunction(45, .alt1);
+    try std.testing.expectEqual(@as(u32, 0xde), readId(&soc));
+    // Unplugged: no answer
+    soc.setDsiConnected(false);
+    try std.testing.expectEqual(@as(u32, 0x100), readId(&soc));
+}
+
+test "Bcm2835 DSI1 takes register writes from the DMA engine only" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    const ctrl = 0x7e700000;
+    soc.write32(ctrl, 1);
+    try std.testing.expect(!soc.dsi1.enabled());
+    Bcm2835.busWrite32Opaque(&soc, ctrl, 1);
+    try std.testing.expect(soc.dsi1.enabled());
+    try std.testing.expectEqual(@as(u32, 0x00647369), soc.read32(0x7e70008c));
 }

@@ -81,7 +81,12 @@ pub const SystemStatus = struct {
     hdmi_width: u16 = 1280,
     hdmi_height: u16 = 720,
     hdmi_connected: bool = true,
-    hdmi_active: bool = false,
+    /// The Touch Display's ribbon cable is in the display (DSI) connector.
+    dsi_connected: bool = false,
+    /// The display shown when both are connected.
+    shown_display: DisplayOutput = .hdmi,
+    /// The shown display has a picture.
+    display_active: bool = false,
     audio_connected: bool = true,
     power_connected: bool = false,
     sd_connected: bool = false,
@@ -93,6 +98,41 @@ pub const SystemStatus = struct {
     act_led_on: bool = false,
     pwr_led_on: bool = false,
     cpu_temperature_c: u8 = 42,
+
+    /// Whether the Touch Display is plugged in (into a board with the connector for it).
+    pub fn dsiPluggedIn(self: *const SystemStatus) bool {
+        return self.dsi_connected and self.board_model.hasDisplayConnector();
+    }
+
+    /// The display the window shows: the one connected, or the one chosen if both are.
+    pub fn shownDisplay(self: *const SystemStatus) DisplayOutput {
+        if (!self.dsiPluggedIn()) return .hdmi;
+        if (!self.hdmi_connected) return .dsi;
+        return self.shown_display;
+    }
+
+    /// Whether the shown display is plugged in.
+    pub fn shownDisplayConnected(self: *const SystemStatus) bool {
+        return switch (self.shownDisplay()) {
+            .hdmi => self.hdmi_connected,
+            .dsi => true,
+        };
+    }
+};
+
+/// The board's display outputs.
+pub const DisplayOutput = enum {
+    hdmi,
+    /// The Touch Display, on the display connector.
+    dsi,
+
+    pub fn id(self: DisplayOutput) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromId(s: []const u8) ?DisplayOutput {
+        return std.meta.stringToEnum(DisplayOutput, s);
+    }
 };
 
 /// Security of the emulated Wi-Fi access point
@@ -447,6 +487,8 @@ pub const BoardState = struct {
         sd_connected: ?bool = null,
         gpio_connected: ?bool = null,
         hdmi_connected: ?bool = null,
+        dsi_connected: ?bool = null,
+        shown_display: ?[]const u8 = null,
         audio_connected: ?bool = null,
         usb_hub_connected: ?bool = null,
         usb_keyboard_connected: ?bool = null,
@@ -506,6 +548,8 @@ pub const BoardState = struct {
             \\  "sd_connected": {},
             \\  "gpio_connected": {},
             \\  "hdmi_connected": {},
+            \\  "dsi_connected": {},
+            \\  "shown_display": "{s}",
             \\  "audio_connected": {},
             \\  "usb_hub_connected": {},
             \\  "usb_keyboard_connected": {},
@@ -527,6 +571,8 @@ pub const BoardState = struct {
                 status.sd_connected,
                 status.gpio_connected,
                 status.hdmi_connected,
+                status.dsi_connected,
+                status.shown_display.id(),
                 status.audio_connected,
                 status.usb_hub_connected,
                 status.usb_keyboard_connected,
@@ -594,6 +640,10 @@ pub const BoardState = struct {
         if (cfg.dhcp_enabled) |v| status.dhcp_enabled = v;
         if (cfg.gpio_connected) |v| status.gpio_connected = v;
         if (cfg.hdmi_connected) |v| status.hdmi_connected = v;
+        if (cfg.dsi_connected) |v| status.dsi_connected = v;
+        if (cfg.shown_display) |v| {
+            if (DisplayOutput.fromId(v)) |o| status.shown_display = o;
+        }
         if (cfg.audio_connected) |v| status.audio_connected = v;
         if (cfg.usb_hub_connected) |v| status.usb_hub_connected = v;
         if (cfg.usb_keyboard_connected) |v| status.usb_keyboard_connected = v;
@@ -1377,6 +1427,8 @@ test "the settings, and the card images, are kept in the data directory" {
         status.dhcp_enabled = false;
         status.sd_connected = true;
         status.hdmi_connected = false;
+        status.dsi_connected = true;
+        status.shown_display = .dsi;
         b.selected_sd_card_idx = 0;
         try b.saveSettings(status);
     }
@@ -1399,6 +1451,8 @@ test "the settings, and the card images, are kept in the data directory" {
     try testing.expect(!status.dhcp_enabled);
     try testing.expect(status.sd_connected);
     try testing.expect(!status.hdmi_connected);
+    try testing.expect(status.dsi_connected);
+    try testing.expectEqual(DisplayOutput.dsi, status.shown_display);
 
     try testing.expectEqual(@as(usize, 2), b.sd_cards.items.len);
     try testing.expectEqualStrings("Card 1", b.activeSdCardName());

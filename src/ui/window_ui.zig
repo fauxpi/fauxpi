@@ -19,6 +19,7 @@ const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const Gpio = @import("../soc/gpio.zig").Gpio;
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
+const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
 
 const Widget = kete.Widget;
 const BuildContext = kete.BuildContext;
@@ -41,7 +42,8 @@ pub const title_bar_height: u32 = 44;
 pub const gpio_panel_height: u32 = 136;
 
 /// The guest's HDMI output.
-pub const Hdmi = struct {
+/// A display's picture (HDMI's, or the Touch Display's).
+pub const Screen = struct {
     /// Its size, in the guest's pixels.
     width: u32,
     height: u32,
@@ -80,9 +82,13 @@ pub const Shell = struct {
     gpio: *Gpio,
     /// The guest's USB keyboard and mouse (and network adapter), if it has them.
     hid: ?*UsbHidComposite = null,
+    /// The Touch Display's touch controller, which the pointer on its picture presses.
+    touch: ?*TouchDisplay = null,
     /// The text font, to measure what the drawings write.
     font: canvas_mod.Font,
-    hdmi: Hdmi,
+    hdmi: Screen,
+    /// The Touch Display's picture.
+    dsi: Screen,
 
     /// Whether the sheet is shown over the display (when the window is too
     /// small for it to stay above it), and its settings are.
@@ -105,13 +111,25 @@ pub const Shell = struct {
 
     const max_cards = 64;
 
-    pub fn init(b: *BoardState, status: *SystemStatus, gpio: *Gpio, hdmi: Hdmi) !Shell {
+    pub fn init(b: *BoardState, status: *SystemStatus, gpio: *Gpio, hdmi: Screen, dsi: Screen) !Shell {
         return .{
             .board = b,
             .status = status,
             .gpio = gpio,
             .font = try canvas_mod.Font.init(canvas_mod.fira_ttf),
             .hdmi = hdmi,
+            .dsi = dsi,
+        };
+    }
+
+    /// The picture of the display shown.
+    pub fn screen(sh: anytype) switch (@TypeOf(sh)) {
+        *Shell => *Screen,
+        else => *const Screen,
+    } {
+        return switch (sh.status.shownDisplay()) {
+            .hdmi => &sh.hdmi,
+            .dsi => &sh.dsi,
         };
     }
 
@@ -130,8 +148,13 @@ pub const Shell = struct {
         switch (target) {
             .hdmi => {
                 st.hdmi_connected = !st.hdmi_connected;
-                if (!st.hdmi_connected) st.hdmi_active = false;
+                // What is shown may change
+                st.display_active = false;
                 sh.gpio.setExternalPin(46, !st.hdmi_connected);
+            },
+            .dsi => {
+                st.dsi_connected = !st.dsi_connected;
+                st.display_active = false;
             },
             .audio => st.audio_connected = !st.audio_connected,
             .power => {
@@ -139,7 +162,7 @@ pub const Shell = struct {
                 if (st.power_connected) {
                     sh.events.power_on = true;
                 } else {
-                    st.hdmi_active = false;
+                    st.display_active = false;
                     sh.gpio.resetSocState();
                 }
                 return;
@@ -339,6 +362,24 @@ pub const Shell = struct {
         sh.changed();
     }
 
+    /// Shows `output` (when both displays are connected).
+    pub fn showDisplay(sh: *Shell, output: board_state.DisplayOutput) void {
+        if (sh.status.shown_display == output) return;
+        sh.status.shown_display = output;
+        sh.status.display_active = false;
+        // The touch screen no longer under the pointer
+        if (sh.touch) |t| t.setTouch(false, 0, 0);
+        sh.changed();
+    }
+
+    pub fn showHdmi(sh: *Shell) void {
+        sh.showDisplay(.hdmi);
+    }
+
+    pub fn showDsi(sh: *Shell) void {
+        sh.showDisplay(.dsi);
+    }
+
     pub fn toggleSheet(sh: *Shell) void {
         sh.sheet_open = !sh.sheet_open;
         // Over the display, it takes the keyboard from the guest.
@@ -467,7 +508,7 @@ const TitleBar = struct {
     pub fn build(self: *const TitleBar, cx: *BuildContext) Widget {
         const sh = self.shell;
         const t = cx.theme();
-        var items: [2]Widget = undefined;
+        var items: [3]Widget = undefined;
         var n: usize = 0;
         items[n] = cx.make(kete.Text{
             .text = sh.status.board_model.windowTitle(),
@@ -476,6 +517,15 @@ const TitleBar = struct {
             .ellipsis = true,
         });
         n += 1;
+        // Which display is shown, when both are connected
+        if (sh.status.hdmi_connected and sh.status.dsiPluggedIn()) {
+            const shown = sh.status.shownDisplay();
+            items[n] = cx.make(kete.PillBar{ .children = cx.makeAll(.{
+                kete.PillButton{ .label = "HDMI", .icon = .monitor, .selected = shown == .hdmi, .first = true, .on_press = .of(sh, Shell.showHdmi) },
+                kete.PillButton{ .label = "DSI", .icon = .touch_app, .selected = shown == .dsi, .last = true, .on_press = .of(sh, Shell.showDsi) },
+            }) });
+            n += 1;
+        }
         if (!sh.sheet_docked) {
             // The board, and which way the sheet goes: tinted while it is open.
             items[n] = if (sh.sheet_open) cx.make(kete.TonalButton{
@@ -532,7 +582,7 @@ const Body = struct {
         const sh = self.shell;
         const size = c.biggest();
         const sheet_w = @min(@min(@max(size.w - 32, 360), 740), size.w);
-        const disp_h = @min(size.h, @as(f32, @floatFromInt(sh.hdmi.height)));
+        const disp_h = @min(size.h, @as(f32, @floatFromInt(sh.screen().height)));
         // Above the display if the board (drawn smaller, if need be) and its
         // Settings button fit there.
         const above = size.h - disp_h - margin;
@@ -586,8 +636,8 @@ const DisplayArea = struct {
     pub fn layout(self: *const DisplayArea, _: *WidgetNode, c: Constraints) Size {
         const sh = self.shell;
         const size = c.biggest();
-        const w = @min(size.w, @as(f32, @floatFromInt(sh.hdmi.width)));
-        const h = @min(size.h, @as(f32, @floatFromInt(sh.hdmi.height)));
+        const w = @min(size.w, @as(f32, @floatFromInt(sh.screen().width)));
+        const h = @min(size.h, @as(f32, @floatFromInt(sh.screen().height)));
         sh.display_area = size;
         sh.display_rect = .{ .x = @floor((size.w - w) / 2), .y = @floor((size.h - h) / 2), .w = w, .h = h };
         return size;
@@ -609,23 +659,27 @@ const DisplayArea = struct {
             c.fillRect(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, theme.surface);
             c.strokeRect(dr.outset(1.0), 1.0, theme.outline_variant);
         }
-        if (!st.hdmi_connected or !st.hdmi_active) return paintNoSignal(&c, dr, st.hdmi_connected);
+        if (!st.display_active) {
+            // A panel with no picture is dark; a monitor says why
+            if (st.shownDisplay() == .dsi) return c.fillRect(dr, Color.rgb(0x000000));
+            return paintNoSignal(&c, dr, st.hdmi_connected);
+        }
         const r = sh.display_rect;
-        if (sh.hdmi.image) |*img| {
+        if (sh.screen().image) |*img| {
             // HDMI has no transparency: whatever alpha the pixels have, they
             // are over black.
             const kc = p.canvas();
             kc.fillRect(r, .{ .r = 0, .g = 0, .b = 0 });
             kc.drawImage(img, r, 1);
         } else {
-            p.gpuWith(.{ .bounds = r, .key = sh.hdmi.gen, .fills = true }, sh, drawHdmi);
+            p.gpuWith(.{ .bounds = r, .key = sh.screen().gen, .fills = true }, sh, drawScreen);
         }
     }
 
     /// Scales the HDMI framebuffer into the display's rectangle in `area`
     /// (the whole widget's: the bounds only say where it draws), nearest
     /// pixel, so it stays sharp.
-    fn drawHdmi(sh: *const Shell, target: *kete.gfx.software.Image, area: kete.gfx.GpuArea) anyerror!void {
+    fn drawScreen(sh: *const Shell, target: *kete.gfx.software.Image, area: kete.gfx.GpuArea) anyerror!void {
         const box = area.viewport;
         if (box.width == 0 or box.height == 0 or sh.display_area.w <= 0) return;
         const s = @as(f32, @floatFromInt(box.width)) / sh.display_area.w;
@@ -639,13 +693,13 @@ const DisplayArea = struct {
         if (vp.width == 0 or vp.height == 0) return;
         const full: kete.gfx.Viewport = .{ .width = target.width, .height = target.height };
         const sc = full.intersect(if (area.scissor) |cut| vp.intersect(cut) orelse return else vp) orelse return;
-        const dw: usize = sh.hdmi.width;
-        const dh: usize = sh.hdmi.height;
+        const dw: usize = sh.screen().width;
+        const dh: usize = sh.screen().height;
         const stride = target.rowStride();
         for (0..sc.height) |row| {
             const y: usize = @intCast(sc.y + @as(i32, @intCast(row)));
             const local_y = y - @as(usize, @intCast(vp.y));
-            const src_row = sh.hdmi.fb[(local_y * dh / vp.height) * dw ..][0..dw];
+            const src_row = sh.screen().fb[(local_y * dh / vp.height) * dw ..][0..dw];
             const dst = target.pixels[y * stride ..];
             for (0..sc.width) |col| {
                 const x: usize = @intCast(sc.x + @as(i32, @intCast(col)));
@@ -660,8 +714,9 @@ const DisplayArea = struct {
         return if (rectOf(self.shell.display_rect).contains(pos)) .crosshair else .default;
     }
 
-    pub fn event(self: *const DisplayArea, _: *WidgetNode, e: kete.Event) bool {
+    pub fn event(self: *const DisplayArea, n: *WidgetNode, e: kete.Event) bool {
         const sh = self.shell;
+        if (sh.status.shownDisplay() == .dsi) return self.touchEvent(n, e);
         const hid = sh.hid orelse return false;
         switch (e) {
             .motion => |pos| {
@@ -694,14 +749,38 @@ const DisplayArea = struct {
         return true;
     }
 
+    /// The pointer on the Touch Display's picture is a finger: pressing the
+    /// left button touches the screen, and moving with it held drags.
+    fn touchEvent(self: *const DisplayArea, _: *WidgetNode, e: kete.Event) bool {
+        const touch = self.shell.touch orelse return false;
+        switch (e) {
+            .press => |pr| {
+                if (pr.button != .left or !rectOf(self.shell.display_rect).contains(pr.pos)) return false;
+                const at = self.guestPoint(pr.pos);
+                touch.setTouch(true, @intCast(at[0]), @intCast(at[1]));
+            },
+            .motion => |pos| {
+                if (!touch.touching) return false;
+                const at = self.guestPoint(pos);
+                touch.setTouch(true, @intCast(at[0]), @intCast(at[1]));
+            },
+            .release => |rl| {
+                if (rl.button != .left or !touch.touching) return false;
+                touch.setTouch(false, 0, 0);
+            },
+            else => return false,
+        }
+        return true;
+    }
+
     /// Where `pos` (in the widget) is on the guest's display, in its pixels.
     fn guestPoint(self: *const DisplayArea, pos: Point) [2]i32 {
         const sh = self.shell;
         const dr = sh.display_rect;
-        const fx = if (dr.w > 0) (pos[0] - dr.x) * @as(f32, @floatFromInt(sh.hdmi.width)) / dr.w else 0;
-        const fy = if (dr.h > 0) (pos[1] - dr.y) * @as(f32, @floatFromInt(sh.hdmi.height)) / dr.h else 0;
-        const max_x: f32 = @floatFromInt(@max(sh.hdmi.width, 1) - 1);
-        const max_y: f32 = @floatFromInt(@max(sh.hdmi.height, 1) - 1);
+        const fx = if (dr.w > 0) (pos[0] - dr.x) * @as(f32, @floatFromInt(sh.screen().width)) / dr.w else 0;
+        const fy = if (dr.h > 0) (pos[1] - dr.y) * @as(f32, @floatFromInt(sh.screen().height)) / dr.h else 0;
+        const max_x: f32 = @floatFromInt(@max(sh.screen().width, 1) - 1);
+        const max_y: f32 = @floatFromInt(@max(sh.screen().height, 1) - 1);
         return .{ @intFromFloat(std.math.clamp(@floor(fx), 0, max_x)), @intFromFloat(std.math.clamp(@floor(fy), 0, max_y)) };
     }
 };
@@ -1539,7 +1618,7 @@ const TestWindow = struct {
         const tw = try testing.allocator.create(TestWindow);
         errdefer testing.allocator.destroy(tw);
         tw.* = .{ .board = try BoardState.init(testing.allocator), .width = width, .height = height };
-        tw.shell = try .init(&tw.board, &tw.status, &tw.gpio, .{ .width = 1280, .height = 720 });
+        tw.shell = try .init(&tw.board, &tw.status, &tw.gpio, .{ .width = 1280, .height = 720 }, .{ .width = 800, .height = 480 });
         tw.ui = try kete.ui.WindowUi.createDefault(testing.allocator, testing.io);
         tw.ui.attachRenderer(tw.ui.shared.software_renderer.renderer(), false);
         tw.frame();
@@ -1936,4 +2015,59 @@ test "long file names are shortened in the middle" {
     var buf: [max_file_name + 4]u8 = undefined;
     try testing.expectEqualStrings("raspios.img", shortName(&buf, "raspios.img"));
     try testing.expectEqualStrings("2025-05-13-raspios…-bookworm-lite.img", shortName(&buf, "2025-05-13-raspios-bookworm-arm64-bookworm-lite.img"));
+}
+
+test "the Touch Display's ribbon plugs in, and the title bar then picks the display shown" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    tw.frame();
+    try testing.expect(tw.find(kete.PillBar) == null);
+
+    tw.click(tw.targetPoint(.dsi).?);
+    try testing.expect(tw.status.dsi_connected);
+    try testing.expectEqual(board_state.DisplayOutput.hdmi, tw.status.shownDisplay());
+    try testing.expectEqual(@as(f32, 1280), tw.shell.display_rect.w);
+
+    // Both connected: the toggle picks one, the display taking its size
+    var segments: std.ArrayList(*WidgetNode) = .empty;
+    defer segments.deinit(testing.allocator);
+    try findAll(tw.ui.root.?, kete.PillButton, &segments);
+    try testing.expectEqual(@as(usize, 2), segments.items.len);
+    tw.click(TestWindow.centre(segments.items[1]));
+    try testing.expectEqual(board_state.DisplayOutput.dsi, tw.status.shownDisplay());
+    try testing.expectEqual(@as(f32, 800), tw.shell.display_rect.w);
+    try testing.expectEqual(@as(f32, 480), tw.shell.display_rect.h);
+
+    // HDMI out: the Touch Display alone, and no toggle
+    tw.click(tw.targetPoint(.hdmi).?);
+    try testing.expect(tw.find(kete.PillBar) == null);
+    try testing.expectEqual(board_state.DisplayOutput.dsi, tw.status.shownDisplay());
+
+    // A Zero has no display connector: HDMI is shown, whatever was plugged in
+    tw.status.board_model = .pi_zero_2_w;
+    try testing.expectEqual(board_state.DisplayOutput.hdmi, tw.status.shownDisplay());
+}
+
+test "the pointer on the Touch Display's picture touches it" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    var touch: TouchDisplay = .{};
+    tw.shell.touch = &touch;
+    tw.status.board_model = .pi_3_b_plus;
+    tw.status.hdmi_connected = false;
+    tw.status.dsi_connected = true;
+    tw.status.display_active = true;
+    tw.frame();
+    const dr = tw.shell.display_rect;
+    const area = tw.find(DisplayArea).?.position();
+    const at: Point = .{ area[0] + dr.x + dr.w / 4, area[1] + dr.y + dr.h / 2 };
+    tw.ui.pointerMotion(at);
+    tw.ui.pointerButton(at, .left, true);
+    try testing.expect(touch.touching);
+    try testing.expectEqual(@as(u16, 200), touch.touch_x);
+    try testing.expectEqual(@as(u16, 240), touch.touch_y);
+    tw.ui.pointerButton(at, .left, false);
+    try testing.expect(!touch.touching);
+    try testing.expect(touch.lift_pending);
 }

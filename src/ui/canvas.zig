@@ -119,6 +119,7 @@ pub const Icon = enum {
     mouse,
     priority_high,
     thermostat,
+    touch_app,
     usb,
 
     fn toKete(icon: Icon) kete.IconName {
@@ -213,6 +214,14 @@ pub const Canvas = struct {
 
     pub fn strokeCircle(c: *Canvas, center: Point, radius: f32, width: f32, color: Color) void {
         c.painter.canvas().strokeCircle(center, radius, width, color.toKete());
+    }
+
+    pub fn fillPolygon(c: *Canvas, points: []const Point, color: Color) void {
+        c.painter.canvas().fillPolygon(points, color.toKete());
+    }
+
+    pub fn strokePolyline(c: *Canvas, points: []const Point, closed: bool, width: f32, color: Color) void {
+        c.painter.canvas().strokePolyline(points, closed, width, color.toKete());
     }
 
     pub fn measureText(c: *const Canvas, size: f32, str: []const u8) f32 {

@@ -34,6 +34,7 @@ pub const soc_audio = @import("soc/audio.zig");
 pub const bcm2835 = @import("soc/bcm2835.zig");
 pub const smp = @import("soc/smp.zig");
 pub const smi = @import("soc/smi.zig");
+pub const touch_display = @import("soc/touch_display.zig");
 
 pub const hid = @import("usb/hid.zig");
 pub const usb_net = @import("usb/net.zig");
@@ -52,6 +53,7 @@ pub const profile = @import("profile.zig");
 pub const vc4_hvs = @import("vc4/hvs.zig");
 pub const vc4_pv = @import("vc4/pixelvalve.zig");
 pub const vc4_hdmi = @import("vc4/hdmi.zig");
+pub const vc4_dsi = @import("vc4/dsi.zig");
 
 pub const ui_board = @import("ui/board.zig");
 pub const ui_gpio_model = @import("ui/gpio_model.zig");
@@ -72,6 +74,8 @@ const CliOptions = struct {
     width: u16 = 1280,
     height: u16 = 720,
     power: bool = false,
+    /// Plug the Touch Display into the display connector.
+    touch_display: bool = false,
     headless: bool = false,
     max_steps: u64 = 0,
     sequential_cores: bool = false,
@@ -188,6 +192,7 @@ fn printUsage(sandboxed: bool) void {
         \\  --power             Start with the 5V power supply connected
         \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default)
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720)
+        \\  --touch-display     Plug the Touch Display into the display (DSI) connector
         \\  --wifi-security <s> Security of the emulated Wi-Fi network: wpa2 (default) or open,
         \\                      overriding the board settings
         \\  --wifi-password <p> WPA2 passphrase <p> (8-63 characters) of the emulated Wi-Fi network,
@@ -268,6 +273,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, or 3b+)\n", .{m});
                 return 1;
             }
+        } else if (std.mem.eql(u8, arg, "--touch-display")) {
+            opts.touch_display = true;
         } else if (std.mem.eql(u8, arg, "--hdmi-size")) {
             const s = args.next() orelse {
                 printUsage(sandboxed);
@@ -387,6 +394,7 @@ fn loadGuestBoot(
     soc.is_bcm2837 = board_model.isBcm2837();
     soc.setBoardRam(board_model.ramBytes(), loader.default_gpu_mem_bytes);
     soc.setHdmiConnected(true);
+    soc.placeFirmwareFramebuffer();
     soc.mailbox.board_revision = board_model.boardRevision();
     soc.mailbox.board_serial = board_serial;
     soc.mailbox.mac_address = if (board_model.hasWireless()) wifi_mac_address else mac_address;
@@ -410,14 +418,16 @@ fn loadGuestBoot(
     };
     soc.bt.bd_addr = bluetooth.hciOrder(bluetooth.addressFromWifiMac(wifi_mac_address));
 
+    const dsi_display: ?@TypeOf(soc.touch_display.model) = if (soc.dsi_connected) soc.touch_display.model else null;
+    const fb_size: [2]u32 = .{ soc.mailbox.fb_width, soc.mailbox.fb_height };
     const boot_res = if (sd_qcow2) |disk| blk: {
         soc.sdhost.attachQcow2(disk);
         const boot_vol = try disk.readBootVolumeAlloc(gpa);
         defer gpa.free(boot_vol);
-        break :blk try loader.loadFromSdImageForModel(gpa, soc.ram, boot_vol, board_model);
+        break :blk try loader.loadFromSdImageWithDisplay(gpa, soc.ram, boot_vol, board_model, dsi_display, fb_size);
     } else if (sd_image_buf) |img| blk: {
         soc.sdhost.attachMutableSlice(img);
-        break :blk try loader.loadFromSdImageForModel(gpa, soc.ram, img, board_model);
+        break :blk try loader.loadFromSdImageWithDisplay(gpa, soc.ram, img, board_model, dsi_display, fb_size);
     } else return error.MissingSdImage;
 
     soc.mailbox.setBoardClocks(board_model.clocks());
@@ -496,8 +506,16 @@ fn syncWifiSecurity(soc: *Bcm2835, w: ?*const window.Window, opts: CliOptions) v
     }, password);
 }
 
+fn socOutput(d: ui_board_state.DisplayOutput) Bcm2835.Output {
+    return switch (d) {
+        .hdmi => .hdmi,
+        .dsi => .dsi,
+    };
+}
+
 fn syncWindowPeripheralsToSoc(w: *const window.Window, soc: *Bcm2835) void {
     soc.setHdmiConnected(w.status.hdmi_connected);
+    soc.setDsiConnected(w.status.dsiPluggedIn());
     soc.setAudioConnected(w.status.audio_connected);
     soc.setCpuTemperatureCelsius(w.status.cpu_temperature_c);
     soc.usb.hid.setHubKind(w.status.board_model.hubKind());
@@ -587,7 +605,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     defer if (wl_win) |w| w.destroy();
 
     if (!opts.headless) {
-        wl_win = try window.Window.create(gpa, threaded.io(), environ, opts.width, opts.height, &soc.usb.hid, &soc.gpio);
+        wl_win = try window.Window.create(gpa, threaded.io(), environ, opts.width, opts.height, &soc.usb.hid, &soc.gpio, &soc.touch_display);
         wl_win.?.wifi_net = &soc.sdhci.wifi.net;
         wl_win.?.status.power_connected = opts.power;
         if (opts.sd_path) |sd_path| {
@@ -606,6 +624,10 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         if (opts.board_model) |bm| {
             wl_win.?.setBoardModel(bm);
         }
+        if (opts.touch_display) wl_win.?.status.dsi_connected = true;
+        soc.setDsiConnected(wl_win.?.status.dsiPluggedIn());
+    } else {
+        soc.setDsiConnected(opts.touch_display and (opts.board_model orelse ui_board_state.BoardModel.pi_3_b_plus).hasDisplayConnector());
     }
 
     const initial_sd = if (wl_win) |w|
@@ -751,7 +773,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     const elapsed_ns = now_ns -| last_vblank_ns;
                     if (state_changed or elapsed_ns >= vblank_interval_ns) {
                         last_vblank_ns = now_ns;
-                        w.status.hdmi_active = false;
+                        w.status.display_active = false;
                         w.status.act_led_on = false;
                         w.status.pwr_led_on = w.status.power_connected;
                         idle_rendered_power = w.status.power_connected;
@@ -894,7 +916,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         soc.updateIrqs();
 
         const guest_ready_for_realtime_sleep = (wl_win != null) and
-            (soc.hvs.isActive() or soc.mailbox.fb_allocated) and
+            (soc.hvs.isActive(.hdmi) or soc.hvs.isActive(.dsi) or soc.mailbox.fb_allocated) and
             soc.usb.hid.allConnectedDevicesConfigured();
 
         var all_wfi = true;
@@ -1103,6 +1125,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
 
                 try w.pollEvents();
                 soc.setHdmiConnected(w.status.hdmi_connected);
+                soc.setDsiConnected(w.status.dsiPluggedIn());
                 soc.setAudioConnected(w.status.audio_connected);
                 soc.setCpuTemperatureCelsius(w.status.cpu_temperature_c);
                 soc.usb.hid.net.dhcp_enabled = w.status.dhcp_enabled;
@@ -1117,19 +1140,18 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 w.status.pwr_led_on = leds.pwr_on;
                 const leds_changed = w.boardShown() and ((leds.act_on != prev_act) or (leds.pwr_on != prev_pwr));
 
-                const prev_hdmi_active = w.status.hdmi_active;
+                const prev_display_active = w.status.display_active;
                 const disp_pixels = w.displayPixels();
                 const disp_res = soc.renderDisplayFrameIfChanged(
+                    socOutput(w.status.shownDisplay()),
                     disp_pixels,
-                    opts.width,
-                    opts.height,
-                    !prev_hdmi_active,
+                    !prev_display_active,
                     frame_active_us > 0,
                 );
-                w.status.hdmi_active = disp_res.active;
-                const hdmi_changed = disp_res.changed or (disp_res.active != prev_hdmi_active);
+                w.status.display_active = disp_res.active;
+                const hdmi_changed = disp_res.changed or (disp_res.active != prev_display_active);
                 if (disp_res.changed) {
-                    w.notifyHdmiUpdated();
+                    w.notifyDisplayUpdated();
                 }
 
                 const gpio_ui_dirty = soc.gpio.takeUiDirty() and w.status.gpio_connected;
@@ -1144,7 +1166,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             } else if (offscreen_display) |fb| {
                 const frame_active_us = active_us_accum;
                 active_us_accum = 0;
-                _ = soc.renderDisplayFrameIfChanged(fb, opts.width, opts.height, false, frame_active_us > 0);
+                _ = soc.renderDisplayFrameIfChanged(.hdmi, fb, false, frame_active_us > 0);
             }
         }
     }
@@ -1203,7 +1225,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         }
         const test_fb = try gpa.alloc(u32, @as(usize, opts.width) * @as(usize, opts.height));
         defer gpa.free(test_fb);
-        const active_disp = soc.renderDisplayFrame(test_fb, opts.width, opts.height);
+        const active_disp = soc.renderDisplayFrame(.hdmi, test_fb, opts.width, opts.height);
         var non_black: usize = 0;
         for (test_fb) |px| {
             if ((px & 0x00FF_FFFF) != 0) non_black += 1;
@@ -1219,6 +1241,22 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 test_fb.len,
             },
         );
+        if (soc.dsi_connected) {
+            const size = soc.outputSize(.dsi);
+            const dsi_px = test_fb[0 .. @as(usize, size.width) * size.height];
+            const dsi_active = soc.renderDisplayFrame(.dsi, dsi_px, size.width, size.height);
+            var dsi_non_black: usize = 0;
+            for (dsi_px) |px| {
+                if ((px & 0x00FF_FFFF) != 0) dsi_non_black += 1;
+            }
+            std.debug.print("  dsi enabled={} lit={} active={} non_black_pixels={d}/{d}\n", .{
+                soc.dsi1.enabled(),
+                soc.touch_display.lit(),
+                dsi_active,
+                dsi_non_black,
+                dsi_px.len,
+            });
+        }
     }
     if (strict_stopped) return error.UnsupportedHardwareUsed;
 }

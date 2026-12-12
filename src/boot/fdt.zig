@@ -359,6 +359,8 @@ pub const Tree = struct {
         initrd: ?InitrdRange,
         enable_uart: ?bool,
         kms_framebuffer: bool,
+        /// The firmware's framebuffer's size: the HDMI monitor's, or the Touch Display's.
+        framebuffer_size: [2]u32,
     ) !void {
         // 1. Memory size (the VideoCore's share starts at `arm_ram_size`)
         const mem_node = self.findNode("/memory@0") orelse self.findNode("/memory") orelse try self.findOrCreateNode("/memory@0");
@@ -413,7 +415,7 @@ pub const Tree = struct {
 
         // 3. With the KMS display driver (`dtoverlay=vc4-kms-v3d`), the framebuffer the firmware set up,
         // for an early console (simplefb / simpledrm) until the driver takes the display over
-        if (kms_framebuffer) try self.setSimpleFramebuffer(arm_ram_size + 0x10_0000, 1280, 720);
+        if (kms_framebuffer) try self.setSimpleFramebuffer(arm_ram_size + 0x10_0000, framebuffer_size[0], framebuffer_size[1]);
     }
 
     // Device-tree overlays (`dtoverlay=` / `dtparam=`), following the Raspberry Pi `dtoverlay`
@@ -1075,7 +1077,7 @@ test "FDT roundtrip and firmware patching" {
     try aliases.setStringProp(alloc, "ethernet0", "/soc/usb@7e980000/usb1@1/usb1_1@1");
     try (try tree.findOrCreateNode("/chosen")).setStringProp(alloc, "bootargs", "coherent_pool=1M 8250.nr_uarts=0");
 
-    try tree.patchForPiZero(0x1c00_0000, "console=serial0,115200 root=/dev/mmcblk0p2", .{ .start = 0x02000000, .end = 0x02500000 }, true, true);
+    try tree.patchForPiZero(0x1c00_0000, "console=serial0,115200 root=/dev/mmcblk0p2", .{ .start = 0x02000000, .end = 0x02500000 }, true, true, .{ 1280, 720 });
     try tree.setEthernetMac(.{ 0xb8, 0x27, 0xeb, 0x12, 0x34, 0x56 });
     try tree.setBluetoothAddress(.{ 0x04, 0x61, 0x47, 0xeb, 0x27, 0xb8 });
 
@@ -1104,7 +1106,7 @@ test "FDT roundtrip and firmware patching" {
     // With enable_uart off (the default where the mini UART is primary) the 8250 driver leaves it alone
     var tree2 = try Tree.initEmpty(alloc);
     try (try tree2.findOrCreateNode("/aliases")).setStringProp(alloc, "serial0", "/soc/serial@7e215040");
-    try tree2.patchForPiZero(0x1c00_0000, "console=serial0,115200", null, null, false);
+    try tree2.patchForPiZero(0x1c00_0000, "console=serial0,115200", null, null, false, .{ 1280, 720 });
     try std.testing.expectEqualStrings("8250.nr_uarts=0 console=ttyS0,115200", tree2.findNode("/chosen").?.getStringProp("bootargs").?);
     // and without the KMS driver there is no simple-framebuffer node
     try std.testing.expect(tree2.findNode("/chosen/framebuffer@1c100000") == null);
