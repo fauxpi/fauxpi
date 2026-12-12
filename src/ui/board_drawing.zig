@@ -913,16 +913,13 @@ fn drawRibbonLayer(
         }
     }
 
-    // What it is, on its run down, in line with the bottom edge's plugs' icons
+    // What it is, on its run down: video out to a display, with touch, the touch in line with
+    // the bottom edge's plugs' icons
     const icon_sz = 3.5 * s;
     const icon_cy = rb.bottom - HubLayout.bottom_ext_mm + plug_icon_below_mm;
-    c.drawIcon(
-        .touch_app,
-        tr.x + (rb.fold_x - rb.down_width * 0.5) * s - icon_sz * 0.5,
-        tr.y + icon_cy * s - icon_sz * 0.5,
-        icon_sz,
-        ink,
-    );
+    const icon_x = tr.x + (rb.fold_x - rb.down_width * 0.5) * s - icon_sz * 0.5;
+    c.drawIcon(.monitor, icon_x, tr.y + (icon_cy - 4.1) * s - icon_sz * 0.5, icon_sz, ink);
+    c.drawIcon(.touch_app, icon_x, tr.y + icon_cy * s - icon_sz * 0.5, icon_sz, ink);
 }
 
 /// Where the micro-SD card is on a left-facing SD slot (`slot_r`, on screen): seated in it, or
