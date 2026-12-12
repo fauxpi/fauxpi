@@ -1690,6 +1690,13 @@ const TestWindow = struct {
         for (0..2) |_| tw.ui.frame(tw.width, tw.height, 0, Root{ .shell = &tw.shell });
     }
 
+    /// Draws frames as the window does: one, then more while the UI asks for them.
+    fn settle(tw: *TestWindow) void {
+        tw.ui.frame(tw.width, tw.height, 0, Root{ .shell = &tw.shell });
+        var more: usize = 0;
+        while (tw.ui.needs_frame and more < 8) : (more += 1) tw.ui.frame(tw.width, tw.height, 0, Root{ .shell = &tw.shell });
+    }
+
     /// The window as drawn, `width` by `height` (to free).
     fn pixels(tw: *TestWindow) ![]u32 {
         const px = try testing.allocator.alloc(u32, tw.width * tw.height);
@@ -2137,12 +2144,12 @@ test "the board's connectors say what they are" {
     for (cases) |case| {
         const p = tw.targetPoint(case[0]).?;
         tw.ui.pointerMotion(p);
-        tw.frame();
+        tw.settle();
         const bubble = tw.ui.tooltip_root orelse return error.NoTooltip;
         try testing.expect(TestWindow.findText(bubble, case[1]) != null);
     }
     // Over nothing, none
     tw.ui.pointerMotion(.{ 2, 400 });
-    tw.frame();
+    tw.settle();
     try testing.expect(tw.ui.tooltip_root == null);
 }

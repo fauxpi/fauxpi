@@ -4,8 +4,8 @@
     .version = "0.0.0",
     .dependencies = .{
         .kete = .{
-            .url = "git+https://github.com/robert-ancell/kete#228d591f2dd7908f3bc90a56f4fec7096624dd0e",
-            .hash = "kete-0.1.0-tp3h6h3IVgCJt8Iadhqk6Ck62LMVt7QcNYKq8xVXyQjn",
+            .url = "git+https://github.com/robert-ancell/kete#ef1e5a554ad90c1f8767da95caaf1ebde130cf70",
+            .hash = "kete-0.1.0-tp3h6u_SVgDubh1OijLNNotyCmc2nufibk8Isbiu7OuF",
         },
     },
     .fingerprint = 0xd66fda550e7c5466,
