@@ -184,6 +184,15 @@ pub inline fn addWithCarry(a: u32, b: u32, carry_in: u1) AddSubResult {
     };
 }
 
+/// SMLALD / SMLSLD: `acc` (RdHi:RdLo) plus, or `subtract`ing, the products of `n`'s and `m`'s
+/// halves (`swap`: X, with `m`'s halves swapped).
+pub fn dualMultiplyAccumulateLong(n: u32, m_in: u32, acc: u64, swap: bool, subtract: bool) u64 {
+    const m = if (swap) std.math.rotr(u32, m_in, 16) else m_in;
+    const p1: i64 = @as(i64, @as(i16, @bitCast(@as(u16, @truncate(n))))) * @as(i16, @bitCast(@as(u16, @truncate(m))));
+    const p2: i64 = @as(i64, @as(i16, @bitCast(@as(u16, @truncate(n >> 16))))) * @as(i16, @bitCast(@as(u16, @truncate(m >> 16))));
+    return @bitCast(@as(i64, @bitCast(acc)) +% (if (subtract) p1 - p2 else p1 + p2));
+}
+
 /// ARMv6 media instructions (`(inst & 0x0e00_0010) == 0x0600_0010`).
 pub fn executeMedia(inst: u32, r_rn: u32, r_rm: u32, r_rd: u32, r_ra: u32, cpsr: *u32) ?u32 {
     const op1: u5 = @truncate((inst >> 20) & 0x1f);

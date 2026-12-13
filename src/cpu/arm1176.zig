@@ -5973,11 +5973,8 @@ pub fn Arm1176(comptime Bus: type) type {
                 const r_rm = self.r[rs_idx];
                 if (op1 == 0b10100 and (op2 & 0b100) == 0) {
                     // SMLALD / SMLSLD: RdHi:RdLo += Rn.lo * Rm.lo +/- Rn.hi * Rm.hi (X swaps Rm's halves)
-                    const m = if ((op2 & 1) != 0) std.math.rotr(u32, r_rm, 16) else r_rm;
-                    const p1: i64 = @as(i64, @as(i16, @bitCast(@as(u16, @truncate(r_rn))))) * @as(i16, @bitCast(@as(u16, @truncate(m))));
-                    const p2: i64 = @as(i64, @as(i16, @bitCast(@as(u16, @truncate(r_rn >> 16))))) * @as(i16, @bitCast(@as(u16, @truncate(m >> 16))));
-                    const acc: i64 = @bitCast((@as(u64, self.r[rn_idx]) << 32) | self.r[rd_idx]);
-                    const res: u64 = @bitCast(acc +% (if ((op2 & 0b010) != 0) p1 - p2 else p1 + p2));
+                    const acc: u64 = (@as(u64, self.r[rn_idx]) << 32) | self.r[rd_idx];
+                    const res = dec.dualMultiplyAccumulateLong(r_rn, r_rm, acc, (op2 & 1) != 0, (op2 & 0b010) != 0);
                     self.r[rd_idx] = @truncate(res);
                     self.r[rn_idx] = @truncate(res >> 32);
                     return;
