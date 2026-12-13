@@ -373,6 +373,7 @@ pub fn executeMedia(inst: u32, r_rn: u32, r_rm: u32, r_rd: u32, r_ra: u32, cpsr:
                 const p1: i64 = @as(i64, n_lo) * m_lo;
                 const p2: i64 = @as(i64, n_hi) * m_hi;
                 const sum: i64 = (if (is_sub) (p1 - p2) else (p1 + p2)) + @as(i64, @as(i32, @bitCast(r_ra)));
+                if (sum > std.math.maxInt(i32) or sum < std.math.minInt(i32)) cpsr.* |= PsrFlags.Q;
                 return @truncate(@as(u64, @bitCast(sum)));
             },
             0b001 => {
@@ -546,4 +547,15 @@ test "ARMv6 parallel add/subtract decodes ADD8/SUB8/ADD16/SUB16/ASX/SAX" {
     try std.testing.expectEqual(@as(?u32, 0x0000_0003), executeMedia(enc.inst(0b00011, 0b100), 0x0000_fe04, 0x0000_0202, 0, 0, &cpsr));
     // op2 = 0b101 is unallocated
     try std.testing.expectEqual(@as(?u32, null), executeMedia(enc.inst(0b00101, 0b101), 0, 0, 0, 0, &cpsr));
+}
+
+test "SMUAD and SMLAD set Q when the sum overflows 32 bits" {
+    // SMUAD: 0x8000 * 0x8000 twice is 0x8000_0000, one past the largest i32
+    var cpsr: u32 = 0;
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), executeMedia(0xe700_f010, 0x8000_8000, 0x8000_8000, 0, 0, &cpsr).?);
+    try std.testing.expect(cpsr & PsrFlags.Q != 0);
+    // SMLAD without overflow leaves Q as it was
+    cpsr = 0;
+    try std.testing.expectEqual(@as(u32, 7), executeMedia(0xe700_1010, 0x0001_0002, 0x0002_0001, 0, 3, &cpsr).?);
+    try std.testing.expectEqual(@as(u32, 0), cpsr & PsrFlags.Q);
 }
