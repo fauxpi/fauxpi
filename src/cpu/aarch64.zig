@@ -6968,19 +6968,8 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                 if (op0 == 0) {
                     // Data-processing (2-source): UDIV (2), SDIV (3), LSLV (8), LSRV (9), ASRV (10), RORV (11), CRC32* (16..23)
                     if ((opcode & 0b111000) == 0b010000) {
-                        const poly: u32 = if ((opcode & 0b000100) != 0) 0x82f6_3b78 else 0xedb8_8320;
                         const sz: u2 = @truncate(opcode);
-                        const nbytes: usize = @as(usize, 1) << sz;
-                        var crc: u32 = getW(cpu, rn);
-                        var v: u64 = getX(cpu, rm);
-                        for (0..nbytes) |_| {
-                            crc ^= @as(u8, @truncate(v));
-                            for (0..8) |_| {
-                                crc = (crc >> 1) ^ (if ((crc & 1) != 0) poly else 0);
-                            }
-                            v >>= 8;
-                        }
-                        setW(cpu, rd, crc);
+                        setW(cpu, rd, @import("decoder.zig").crc32(getW(cpu, rn), getX(cpu, rm), @as(u4, 1) << sz, (opcode & 0b000100) != 0));
                         return;
                     }
                     if (sf == 1) {

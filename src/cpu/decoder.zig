@@ -184,6 +184,19 @@ pub inline fn addWithCarry(a: u32, b: u32, carry_in: u1) AddSubResult {
     };
 }
 
+/// CRC32 and CRC32C (`castagnoli`): `crc` updated with the low `bytes` bytes of `value`.
+pub fn crc32(crc_in: u32, value: u64, bytes: u4, castagnoli: bool) u32 {
+    const poly: u32 = if (castagnoli) 0x82f6_3b78 else 0xedb8_8320;
+    var crc = crc_in;
+    var v = value;
+    for (0..bytes) |_| {
+        crc ^= @as(u8, @truncate(v));
+        for (0..8) |_| crc = (crc >> 1) ^ (if ((crc & 1) != 0) poly else 0);
+        v >>= 8;
+    }
+    return crc;
+}
+
 /// SMLALD / SMLSLD: `acc` (RdHi:RdLo) plus, or `subtract`ing, the products of `n`'s and `m`'s
 /// halves (`swap`: X, with `m`'s halves swapped).
 pub fn dualMultiplyAccumulateLong(n: u32, m_in: u32, acc: u64, swap: bool, subtract: bool) u64 {

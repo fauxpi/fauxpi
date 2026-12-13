@@ -5372,15 +5372,7 @@ pub fn Arm1176(comptime Bus: type) type {
                         return;
                     }
                     const rn: u4 = @truncate((inst >> 16) & 0xf);
-                    const poly: u32 = if ((inst & (1 << 9)) != 0) 0x82f6_3b78 else 0xedb8_8320;
-                    var crc = self.r[rn];
-                    var v = self.r[rm];
-                    for (0..@as(usize, 1) << op1) |_| {
-                        crc ^= @as(u8, @truncate(v));
-                        for (0..8) |_| crc = (crc >> 1) ^ (if ((crc & 1) != 0) poly else 0);
-                        v >>= 8;
-                    }
-                    self.r[rd] = crc;
+                    self.r[rd] = dec.crc32(self.r[rn], self.r[rm], @as(u4, 1) << op1, (inst & (1 << 9)) != 0);
                 },
                 0b0101 => {
                     // Saturating add/subtract: QADD (00), QSUB (01), QDADD (10), QDSUB (11)
