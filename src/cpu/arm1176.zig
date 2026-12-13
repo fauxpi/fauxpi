@@ -5036,6 +5036,15 @@ pub fn Arm1176(comptime Bus: type) type {
             // 5. PLI (immediate and register) is a hint
             if ((inst & 0x0d70_0000) == 0x0450_0000) return;
 
+            // Armv8's floating point instructions with no condition: VSEL, VMAXNM, VMINNM,
+            // VRINT{A,N,P,M}, VCVT{A,N,P,M} (`1111 1110 ... 101x ...0 ....`)
+            if (self.mmu.is_cortex_a53 and (inst & 0x0f00_0e10) == 0x0e00_0a00) {
+                if (!self.vfpReady(@intFromBool(self.isPrivileged())) or !vfp_mod.executeArmv8(&self.vfp, inst, self.cpsr)) {
+                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                }
+                return;
+            }
+
             // 6. Advanced SIMD data processing (`1111 001U`) and element/structure load/store (`1111 0100 xxx0`)
             if ((inst & 0x0e00_0000) == 0x0200_0000 or (inst & 0x0f10_0000) == 0x0400_0000) {
                 self.executeAdvancedSimd(bus, inst_pc, inst);
@@ -9309,4 +9318,64 @@ test "ARM32 JIT traces run Advanced SIMD and VFP instructions through the interp
     try std.testing.expectEqualSlices(u32, results[1].r[0..13], results[0].r[0..13]);
     try std.testing.expectEqual(results[1].cpsr, results[0].cpsr);
     try std.testing.expectEqualSlices(u32, &results[1].s, &results[0].s);
+}
+
+test "the Cortex-A53 runs Armv8's VSEL and VRINTA in ARM state; the ARM1176 does not have them" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    // vselge.f32 s2, s0, s1; vrinta.f32 s3, s0; b .
+    const prog = [_]u32{ 0xfe201a20, 0xfef81a40, 0xeafffffe };
+    for ([_]bool{ true, false }) |a53| {
+        const ram = try allocator.alloc(u8, 64 * 1024);
+        defer allocator.free(ram);
+        @memset(ram, 0);
+        for (prog, 0..) |inst, i| std.mem.writeInt(u32, ram[0x1000 + i * 4 ..][0..4], inst, .little);
+        for (0..8) |i| std.mem.writeInt(u32, ram[i * 4 ..][0..4], 0xeafffffe, .little);
+        var bus: TestBus = .{ .ram = ram };
+        const cpu = try allocator.create(Cpu);
+        defer allocator.destroy(cpu);
+        cpu.* = .{};
+        cpu.initReset(0x1000, 0, 0, 0);
+        cpu.mmu.is_cortex_a53 = a53;
+        cpu.vfp.is_vfpv4 = a53;
+        cpu.mmu.cpacr = 0xf << 20;
+        cpu.vfp.fpexc = 1 << 30;
+        cpu.vfp.setS(0, 2.5);
+        cpu.vfp.setS(1, -1.0);
+        cpu.stepOne(&bus);
+        if (!a53) {
+            try std.testing.expectEqual(Mode.und, cpu.mode());
+            continue;
+        }
+        cpu.stepOne(&bus);
+        try std.testing.expectEqual(@as(f32, 2.5), cpu.vfp.getS(2)); // GE holds with the flags clear
+        try std.testing.expectEqual(@as(f32, 3.0), cpu.vfp.getS(3)); // ties away from zero
+    }
 }

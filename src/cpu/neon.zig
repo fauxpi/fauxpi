@@ -160,39 +160,18 @@ fn fpMax(a: f32, b: f32, is_max: bool) u64 {
 
 /// `FPMaxNum` / `FPMinNum`: a quiet NaN operand loses to a number.
 fn fpMaxNum(ab: u32, bb: u32, is_max: bool) u64 {
-    var a = flush32(ab);
-    var b = flush32(bb);
-    const inf: u32 = if (is_max) 0xff80_0000 else 0x7f80_0000;
-    if (isNan32(a) and !isSNan32(a) and !isNan32(b)) a = inf;
-    if (isNan32(b) and !isSNan32(b) and !isNan32(a)) b = inf;
-    return fpMax(@bitCast(a), @bitCast(b), is_max);
+    return fout(vfp_mod.maxNum(f32, @bitCast(flush32(ab)), @bitCast(flush32(bb)), is_max));
 }
 
 /// Converts to an integer, rounding as `mode` says and saturating; NaN converts to 0.
 fn fpToInt(x: f32, signed: bool, mode: RoundMode) u64 {
-    if (std.math.isNan(x)) return 0;
-    const r: f64 = roundF64(x, mode);
-    if (signed) {
-        if (r >= 2147483647.0) return 0x7fff_ffff;
-        if (r <= -2147483648.0) return 0x8000_0000;
-        return @as(u32, @bitCast(@as(i32, @intFromFloat(r))));
-    }
-    if (r <= 0) return 0;
-    if (r >= 4294967295.0) return 0xffff_ffff;
-    return @as(u32, @intFromFloat(r));
+    return vfp_mod.toInt32(f32, x, signed, mode);
 }
 
-const RoundMode = enum { nearest_even, plus_inf, minus_inf, zero, nearest_away };
+const RoundMode = vfp_mod.RoundMode;
 
 fn roundF64(x: f32, mode: RoundMode) f64 {
-    const d: f64 = x;
-    return switch (mode) {
-        .nearest_even => @round(d) - (if (@abs(d - @trunc(d)) == 0.5 and @mod(@round(d), 2) != 0) std.math.sign(d) else 0),
-        .plus_inf => @ceil(d),
-        .minus_inf => @floor(d),
-        .zero => @trunc(d),
-        .nearest_away => @round(d),
-    };
+    return vfp_mod.roundToIntegral(f64, x, mode);
 }
 
 /// `VRINT*`: rounds to an integral value in floating point, keeping the sign of zero.

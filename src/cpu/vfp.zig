@@ -126,7 +126,8 @@ pub const Vfp = struct {
     /// 32 128-bit SIMD/FP registers `V0..V31` (`Q0..Q31` / `D0..D31` / `S0..S31`) for AArch64
     v: [32]u128 = @splat(0),
 
-    /// True when emulating Cortex-A53 VFPv4-D32 instead of ARM1176 VFPv2-D16
+    /// True when emulating Cortex-A53 VFPv4-D32 (with Armv8's additions) instead of ARM1176
+    /// VFPv2-D16
     is_vfpv4: bool = false,
 
     /// Floating-Point System ID Register
@@ -388,6 +389,13 @@ pub const Vfp = struct {
                 const h: u32 = if (!is_double) singleToHalf(self.s[sm], m) else doubleToHalf(self.getDU64(dm), m);
                 self.s[sd] = (self.s[sd] & ~(@as(u32, 0xffff) << shift)) | (h << shift);
             },
+            0b01100, 0b01101, 0b01110 => {
+                // VRINTR (as FPSCR rounds), VRINTZ (towards zero), VRINTX (as FPSCR, inexact):
+                // Armv8's, not the ARM1176's
+                if (!self.is_vfpv4) return;
+                const mode: RoundMode = if (sn == 0b01101) .zero else RoundMode.fromFpscr(self.fpscr);
+                if (!is_double) self.setS(sd, roundToIntegral(f32, self.getS(sm), mode)) else self.setD(dd, roundToIntegral(f64, self.getD(dm), mode));
+            },
             0b01111 => {
                 // VCVT.F64.F32 / VCVT.F32.F64
                 if (!is_double) {
@@ -440,6 +448,157 @@ pub const Vfp = struct {
         }
     }
 };
+
+/// How a value rounds to an integer.
+pub const RoundMode = enum {
+    nearest_even,
+    plus_inf,
+    minus_inf,
+    zero,
+    nearest_away,
+
+    pub fn fromFpscr(fpscr: u32) RoundMode {
+        return switch ((fpscr >> 22) & 3) {
+            0 => .nearest_even,
+            1 => .plus_inf,
+            2 => .minus_inf,
+            else => .zero,
+        };
+    }
+
+    /// The RM field of VRINT{A,N,P,M} and VCVT{A,N,P,M}.
+    fn fromRm(rm: u2) RoundMode {
+        return switch (rm) {
+            0 => .nearest_away,
+            1 => .nearest_even,
+            2 => .plus_inf,
+            3 => .minus_inf,
+        };
+    }
+};
+
+/// `v` rounded to an integral value (still a float) as `mode` says.
+pub fn roundToIntegral(comptime T: type, v: T, mode: RoundMode) T {
+    return switch (mode) {
+        // A tie rounds to the even neighbour
+        .nearest_even => @round(v) - (if (@abs(v - @trunc(v)) == 0.5 and @mod(@round(v), 2) != 0) std.math.sign(v) else 0),
+        .plus_inf => @ceil(v),
+        .minus_inf => @floor(v),
+        .zero => @trunc(v),
+        .nearest_away => @round(v),
+    };
+}
+
+/// `v` converted to a 32-bit integer, rounding as `mode` says and saturating; NaN converts to 0.
+pub fn toInt32(comptime T: type, v: T, signed: bool, mode: RoundMode) u32 {
+    if (std.math.isNan(v)) return 0;
+    const r: f64 = roundToIntegral(f64, v, mode);
+    if (signed) {
+        if (r >= 2147483647.0) return 0x7fff_ffff;
+        if (r <= -2147483648.0) return 0x8000_0000;
+        return @bitCast(@as(i32, @intFromFloat(r)));
+    }
+    if (r <= 0) return 0;
+    if (r >= 4294967295.0) return 0xffff_ffff;
+    return @intFromFloat(r);
+}
+
+/// `FPMaxNum` / `FPMinNum`: the larger (or smaller) of `a` and `b`, where a quiet NaN loses to a
+/// number; any other NaN gives a NaN. +0 is larger than -0.
+pub fn maxNum(comptime T: type, a: T, b: T, is_max: bool) T {
+    const Bits = @Int(.unsigned, @bitSizeOf(T));
+    const quiet_bit: Bits = @as(Bits, 1) << (std.math.floatMantissaBits(T) - 1);
+    const a_nan = std.math.isNan(a);
+    const b_nan = std.math.isNan(b);
+    const a_quiet = a_nan and @as(Bits, @bitCast(a)) & quiet_bit != 0;
+    const b_quiet = b_nan and @as(Bits, @bitCast(b)) & quiet_bit != 0;
+    if (a_quiet and !b_nan) return b;
+    if (b_quiet and !a_nan) return a;
+    if (a_nan or b_nan) return std.math.nan(T);
+    if (a == 0 and b == 0) {
+        const neg = if (is_max) std.math.signbit(a) and std.math.signbit(b) else std.math.signbit(a) or std.math.signbit(b);
+        return if (neg) -@as(T, 0) else 0;
+    }
+    return if (is_max) @max(a, b) else @min(a, b);
+}
+
+/// The Armv8 floating point additions that have no condition (`0xfe......`, the same in A32 and
+/// T32): VSEL (on the flags `apsr`), VMAXNM, VMINNM, VRINT{A,N,P,M} and VCVT{A,N,P,M}. Whether
+/// `inst` was one.
+pub fn executeArmv8(self: *Vfp, inst: u32, apsr: u32) bool {
+    if (inst >> 24 != 0xfe or (inst >> 9) & 7 != 0b101 or inst & (1 << 4) != 0) return false;
+    const is_double = (inst >> 8) & 1 != 0;
+    const vd: u5 = if (is_double) @truncate((((inst >> 22) & 1) << 4) | ((inst >> 12) & 0xf)) else @truncate((((inst >> 12) & 0xf) << 1) | ((inst >> 22) & 1));
+    const vn: u5 = if (is_double) @truncate((((inst >> 7) & 1) << 4) | ((inst >> 16) & 0xf)) else @truncate((((inst >> 16) & 0xf) << 1) | ((inst >> 7) & 1));
+    const vm: u5 = if (is_double) @truncate((((inst >> 5) & 1) << 4) | (inst & 0xf)) else @truncate(((inst & 0xf) << 1) | ((inst >> 5) & 1));
+    const sd_int: u5 = @truncate((((inst >> 12) & 0xf) << 1) | ((inst >> 22) & 1));
+    if (inst & (1 << 23) == 0) {
+        // VSEL: EQ, VS, GE, GT
+        const cond: u4 = switch (@as(u2, @truncate(inst >> 20))) {
+            0 => 0x0,
+            1 => 0x6,
+            2 => 0xa,
+            3 => 0xc,
+        };
+        const take_n = @import("decoder.zig").checkCond(cond, apsr);
+        if (is_double) self.setDU64(vd, self.getDU64(if (take_n) vn else vm)) else self.s[vd] = self.s[if (take_n) vn else vm];
+        return true;
+    }
+    switch ((inst >> 20) & 3) {
+        0 => {
+            // VMAXNM, VMINNM
+            const is_max = inst & (1 << 6) == 0;
+            if (is_double) {
+                self.setD(vd, maxNum(f64, self.getD(vn), self.getD(vm), is_max));
+            } else {
+                self.setS(vd, maxNum(f32, self.getS(vn), self.getS(vm), is_max));
+            }
+            return true;
+        },
+        3 => {
+            const mode = RoundMode.fromRm(@truncate(inst >> 16));
+            if ((inst >> 18) & 3 == 0b10 and inst & (1 << 6) != 0) {
+                // VRINT{A,N,P,M}
+                if (is_double) self.setD(vd, roundToIntegral(f64, self.getD(vm), mode)) else self.setS(vd, roundToIntegral(f32, self.getS(vm), mode));
+                return true;
+            }
+            if ((inst >> 18) & 3 == 0b11 and inst & (1 << 6) != 0) {
+                // VCVT{A,N,P,M} to a 32-bit integer in Sd
+                const signed = inst & (1 << 7) != 0;
+                self.s[sd_int] = if (is_double) toInt32(f64, self.getD(vm), signed, mode) else toInt32(f32, self.getS(vm), signed, mode);
+                return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+test "the Armv8 floating point additions: VSEL, VMAXNM, VRINT and VCVT with their own rounding" {
+    var v: Vfp = .{};
+    v.setS(0, 2.5);
+    v.setS(1, -1.5);
+    // VSEL.F32 GE s2, s0, s1 (vselge: 0xfe201a00 | Vn s0 | Vm s1 (M=1))
+    try std.testing.expect(executeArmv8(&v, 0xfe20_1a20, 0)); // N == V: GE holds
+    try std.testing.expectEqual(@as(f32, 2.5), v.getS(2));
+    try std.testing.expect(executeArmv8(&v, 0xfe20_1a20, 1 << 31)); // N != V
+    try std.testing.expectEqual(@as(f32, -1.5), v.getS(2));
+    // VMINNM.F32 s2, s0, s1, and with a quiet NaN, which loses to the number
+    try std.testing.expect(executeArmv8(&v, 0xfe80_1a60, 0));
+    try std.testing.expectEqual(@as(f32, -1.5), v.getS(2));
+    v.s[0] = 0x7fc0_0000;
+    try std.testing.expect(executeArmv8(&v, 0xfe80_1a60, 0));
+    try std.testing.expectEqual(@as(f32, -1.5), v.getS(2));
+    v.setS(0, 2.5);
+    // VRINTN.F32 s2, s0 (2.5 to even: 2), VRINTA (away: 3)
+    try std.testing.expect(executeArmv8(&v, 0xfeb9_1a40, 0));
+    try std.testing.expectEqual(@as(f32, 2.0), v.getS(2));
+    try std.testing.expect(executeArmv8(&v, 0xfeb8_1a40, 0));
+    try std.testing.expectEqual(@as(f32, 3.0), v.getS(2));
+    // VCVTM.S32.F32 s2, s1 (-1.5 down: -2)
+    try std.testing.expect(executeArmv8(&v, 0xfebf_1ae0, 0));
+    try std.testing.expectEqual(@as(u32, 0xffff_fffe), v.s[2]);
+}
 
 test "VFPv2/VFPv4 single and double precision operations, D16..D31, and VMOV immediate" {
     var vfp: Vfp = .{ .is_vfpv4 = true };
