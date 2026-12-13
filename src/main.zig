@@ -11,6 +11,10 @@ pub const vfp = @import("cpu/vfp.zig");
 pub const cp14 = @import("cpu/cp14.zig");
 pub const neon = @import("cpu/neon.zig");
 pub const decoder = @import("cpu/decoder.zig");
+pub const cortex_m33 = @import("cpu/cortex_m33.zig");
+pub const rp2350 = @import("rp2350/rp2350.zig");
+pub const rp2350_uf2 = @import("rp2350/uf2.zig");
+const rp2350_headless = @import("rp2350/headless.zig");
 pub const arm1176 = @import("cpu/arm1176.zig");
 pub const atomic_ram = @import("cpu/atomic_ram.zig");
 
@@ -77,6 +81,8 @@ const CliOptions = struct {
     /// Plug the Touch Display into the display connector.
     touch_display: bool = false,
     headless: bool = false,
+    /// Run a Pico 2 with this firmware instead of a Raspberry Pi.
+    pico2_uf2: ?[]const u8 = null,
     max_steps: u64 = 0,
     sequential_cores: bool = false,
     strict: bool = false,
@@ -201,6 +207,8 @@ fn printUsage(sandboxed: bool) void {
     );
     if (!sandboxed) host_posix.writeStdout(
         \\  --headless          Run without opening a desktop window (needs --sd)
+        \\  --pico2 <file.uf2>  Run a Raspberry Pi Pico 2 with this firmware, without a window:
+        \\                      UART0 on stdout, GPIO changes on stderr
         \\
     );
     host_posix.writeStdout(
@@ -311,6 +319,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.wifi_password = p;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             opts.headless = true;
+        } else if (std.mem.eql(u8, arg, "--pico2")) {
+            opts.pico2_uf2 = args.next() orelse {
+                printUsage(sandboxed);
+                return 1;
+            };
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
             const s = args.next() orelse return 1;
             opts.max_steps = std.fmt.parseInt(u64, s, 10) catch return 1;
@@ -350,6 +363,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Guest-visible randomness must repeat too for `--clock instructions` runs to be reproducible.
     host_posix.deterministic_random = opts.clock == .instructions;
+
+    if (opts.pico2_uf2) |path| {
+        var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
+        defer threaded.deinit();
+        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps }) catch |err| {
+            std.debug.print("fauxpi error: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
 
     if (opts.headless and opts.sd_path == null) {
         printUsage(sandboxed);
