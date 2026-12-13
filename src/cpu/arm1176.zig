@@ -12,6 +12,7 @@ const std = @import("std");
 const mmu_mod = @import("mmu.zig");
 const vfp_mod = @import("vfp.zig");
 const dec = @import("decoder.zig");
+const thumb2 = @import("thumb2.zig");
 const aarch64_mod = @import("aarch64.zig");
 const atomic_ram = @import("atomic_ram.zig");
 const jit_mod = @import("jit.zig");
@@ -109,6 +110,8 @@ pub const ThumbOp = enum(u8) {
     movt_pair,
     nop,
     jit_trace,
+    /// A Thumb-2 instruction (or IT, CBZ, CBNZ), run by `thumb2.zig` (the Cortex-A53's).
+    t32,
 };
 
 pub const ThumbSlot = struct {
@@ -1246,6 +1249,12 @@ pub noinline fn decodeAndFuseArm32(inst: u32, code_page_ptr: [*]const u8, page_w
     return d;
 }
 
+/// Whether a Cortex-A53 runs `hw1` as Thumb-2 (`thumb2.zig`): a 32-bit instruction, IT, CBZ or
+/// CBNZ. The ARM1176's Thumb (ARMv6) has none of them but BL and BLX.
+pub fn needsThumb2(hw1: u16) bool {
+    return thumb2.is32(hw1) or (hw1 & 0xff00 == 0xbf00 and hw1 & 0xf != 0) or (hw1 & 0xf500 == 0xb100);
+}
+
 pub noinline fn decodeThumb16(inst: u16, next_hw: ?u16) ThumbSlot {
     const top3: u3 = @truncate(inst >> 13);
     switch (top3) {
@@ -1802,6 +1811,35 @@ pub fn Arm1176(comptime Bus: type) type {
             return (self.cpsr & PsrFlags.T) != 0;
         }
 
+        /// CPSR's IT state (bits 26:25 and 15:10): the Thumb-2 IT block being run.
+        const it_mask: u32 = (3 << 25) | (0x3f << 10);
+
+        inline fn itState(self: *const Self) u8 {
+            return @truncate(((self.cpsr >> 25) & 3) | (((self.cpsr >> 10) & 0x3f) << 2));
+        }
+
+        fn setItState(self: *Self, it: u8) void {
+            self.cpsr = (self.cpsr & ~it_mask) | (@as(u32, it & 3) << 25) | (@as(u32, it >> 2) << 10);
+        }
+
+        fn advanceIt(self: *Self) void {
+            const it = self.itState();
+            self.setItState(if (it & 7 == 0) 0 else (it & 0xe0) | ((it << 1) & 0x1f));
+        }
+
+        /// The Undefined Instruction exception for the instruction at `inst_pc`: LR is its address
+        /// plus 4 in ARM state, plus 2 in Thumb.
+        fn undefinedAt(self: *Self, inst_pc: u32) void {
+            self.enterException(.und, 0x04, inst_pc +% @as(u32, if (self.isThumb()) 2 else 4), false);
+        }
+
+        /// A coprocessor (VFP, LDC) instruction's base register: the PC reads as the instruction's
+        /// address plus 8 in ARM state, and word-aligned plus 4 in Thumb.
+        inline fn coprocessorBase(self: *const Self, idx: u4, inst_pc: u32) u32 {
+            if (idx != 15) return self.r[idx];
+            return if (self.isThumb()) (inst_pc +% 4) & ~@as(u32, 3) else inst_pc +% 8;
+        }
+
         fn bankIndex(m: u5) usize {
             return switch (m) {
                 0b10000, 0b11111 => 0, // usr / sys
@@ -1902,8 +1940,9 @@ pub fn Arm1176(comptime Bus: type) type {
             self.setSpsr(saved_cpsr);
             self.r[14] = lr_val;
 
-            // Clear T (enter ARM state), set I (disable IRQ), set A on abort/irq, E from SCTLR.EE
-            self.cpsr &= ~(PsrFlags.T | PsrFlags.E);
+            // Clear T (enter ARM state) and the IT state, set I (disable IRQ), set A on abort/irq,
+            // E from SCTLR.EE
+            self.cpsr &= ~(PsrFlags.T | PsrFlags.E | it_mask);
             if ((self.mmu.sctlr & (1 << 25)) != 0) self.cpsr |= PsrFlags.E;
             self.cpsr |= PsrFlags.I;
             if (disable_fiq) self.cpsr |= PsrFlags.F;
@@ -2466,7 +2505,12 @@ pub fn Arm1176(comptime Bus: type) type {
         ) void {
             const inst16 = std.mem.readInt(u16, thumb_page_ptr[page_hw * 2 ..][0..2], .little);
             const next_hw: ?u16 = if (page_hw < 0x7ff) std.mem.readInt(u16, thumb_page_ptr[(page_hw + 1) * 2 ..][0..2], .little) else null;
-            thumb_icache_ptr[page_hw] = decodeThumb16(inst16, next_hw);
+            var slot = decodeThumb16(inst16, next_hw);
+            if (self.mmu.is_cortex_a53 and needsThumb2(inst16)) switch (slot.op) {
+                .bl_pair, .blx_pair, .b_w_pair, .movw_pair, .movt_pair => {},
+                else => slot = .{ .raw = inst16, .op = .t32 },
+            };
+            thumb_icache_ptr[page_hw] = slot;
             self.markThumbIcacheDirty(thumb_page_idx, page_hw);
         }
 
@@ -4771,6 +4815,10 @@ pub fn Arm1176(comptime Bus: type) type {
                     return;
                 };
                 self.r[15] = pc +% 2;
+                if (self.mmu.is_cortex_a53 and (needsThumb2(inst16) or (self.cpsr & it_mask) != 0)) {
+                    _ = self.executeThumb2(bus, pc, inst16);
+                    return;
+                }
                 var data_r_vbase: [2]u32 = .{ 0xffff_ffff, 0xffff_ffff };
                 var data_w_vbase: [2]u32 = .{ 0xffff_ffff, 0xffff_ffff };
                 var data_r_page_ptr: [2][*]const u8 = .{ bus.ram.ptr, bus.ram.ptr };
@@ -5040,7 +5088,7 @@ pub fn Arm1176(comptime Bus: type) type {
             // VRINT{A,N,P,M}, VCVT{A,N,P,M} (`1111 1110 ... 101x ...0 ....`)
             if (self.mmu.is_cortex_a53 and (inst & 0x0f00_0e10) == 0x0e00_0a00) {
                 if (!self.vfpReady(@intFromBool(self.isPrivileged())) or !vfp_mod.executeArmv8(&self.vfp, inst, self.cpsr)) {
-                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    self.undefinedAt(inst_pc);
                 }
                 return;
             }
@@ -5051,7 +5099,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 return;
             }
 
-            self.enterException(.und, 0x04, inst_pc +% 4, false);
+            self.undefinedAt(inst_pc);
         }
 
         /// Whether Advanced SIMD instructions may execute: only the Cortex-A53 has them, and they
@@ -5070,11 +5118,11 @@ pub fn Arm1176(comptime Bus: type) type {
 
         noinline fn executeAdvancedSimd(self: *Self, bus: *Bus, inst_pc: u32, inst: u32) void {
             if (!self.advancedSimdEnabled()) {
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
                 return;
             }
             if ((inst & 0x0e00_0000) == 0x0200_0000) {
-                if (!neon.executeDataProcessing(&self.vfp, inst)) self.enterException(.und, 0x04, inst_pc +% 4, false);
+                if (!neon.executeDataProcessing(&self.vfp, inst)) self.undefinedAt(inst_pc);
                 return;
             }
             var fault_addr: u32 = 0;
@@ -5368,7 +5416,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 0b0100 => {
                     // CRC32{C}{B,H,W} Rd, Rn, Rm (ARMv8 CRC32; sz in bits 22:21, C in bit 9)
                     if (!self.mmu.is_cortex_a53 or op1 == 0b11) {
-                        self.enterException(.und, 0x04, inst_pc +% 4, false);
+                        self.undefinedAt(inst_pc);
                         return;
                     }
                     const rn: u4 = @truncate((inst >> 16) & 0xf);
@@ -5957,7 +6005,7 @@ pub fn Arm1176(comptime Bus: type) type {
             const op1: u5 = @truncate((inst >> 20) & 0x1f);
             const op2: u3 = @truncate((inst >> 5) & 7);
             if (op1 == 0b11111 and op2 == 0b111) {
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
                 return;
             }
 
@@ -5984,7 +6032,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 if (dec.executeMedia(inst, r_rn, r_rm, self.r[rn_idx], r_ra, &self.cpsr)) |res| {
                     self.r[rn_idx] = res;
                 } else {
-                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    self.undefinedAt(inst_pc);
                 }
                 return;
             }
@@ -5995,7 +6043,7 @@ pub fn Arm1176(comptime Bus: type) type {
             if (dec.executeMedia(inst, r_rn, r_rm, self.r[rd_idx], 0, &self.cpsr)) |res| {
                 self.r[rd_idx] = res;
             } else {
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
             }
         }
 
@@ -6027,7 +6075,7 @@ pub fn Arm1176(comptime Bus: type) type {
                         const allowed_c7 = (crn == 7 and !l and ((crm == 10 and (opc2 == 4 or opc2 == 5)) or (crm == 5 and (opc2 == 4 or opc2 == 6))));
                         const allowed_c14 = (crn == 14 and l);
                         if (!allowed_c13 and !allowed_c7 and !allowed_c14) {
-                            self.enterException(.und, 0x04, inst_pc +% 4, false);
+                            self.undefinedAt(inst_pc);
                             return;
                         }
                     }
@@ -6061,7 +6109,7 @@ pub fn Arm1176(comptime Bus: type) type {
                     const opc1_64: u4 = @truncate((inst >> 4) & 0xf);
                     const crm: u4 = @truncate(inst & 0xf);
                     if (!self.isPrivileged() and !(crm == 14 and l)) {
-                        self.enterException(.und, 0x04, inst_pc +% 4, false);
+                        self.undefinedAt(inst_pc);
                         return;
                     }
                     if (l) {
@@ -6078,7 +6126,7 @@ pub fn Arm1176(comptime Bus: type) type {
                     }
                     return;
                 }
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
                 return;
             }
 
@@ -6096,7 +6144,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 else
                     self.debug.accessible(opc1, crn, crm, opc2, self.isPrivileged(), l);
                 if (!ok) {
-                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    self.undefinedAt(inst_pc);
                     return;
                 }
                 if (l) {
@@ -6121,7 +6169,7 @@ pub fn Arm1176(comptime Bus: type) type {
             }
 
             // Any other coprocessor traps to Undefined Instruction
-            self.enterException(.und, 0x04, inst_pc +% 4, false);
+            self.undefinedAt(inst_pc);
         }
 
         inline fn vfpReady(self: *const Self, priv: u1) bool {
@@ -6133,7 +6181,7 @@ pub fn Arm1176(comptime Bus: type) type {
             // Check CPACR bits [21:20] for CP10 access permission
             const cp10_acc: u2 = @truncate((self.mmu.cpacr >> 20) & 3);
             if (cp10_acc == 0b00 or (cp10_acc == 0b01 and !self.isPrivileged())) {
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
                 return;
             }
 
@@ -6144,11 +6192,11 @@ pub fn Arm1176(comptime Bus: type) type {
                 const rt: u4 = @truncate((inst >> 12) & 0xf);
                 // Accessing FPSCR (spec_reg == 1) when FPEXC.EN == 0 traps to UND!
                 if (!self.vfp.isEnabled() and spec_reg == 1) {
-                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    self.undefinedAt(inst_pc);
                     return;
                 }
                 if (!self.isPrivileged() and spec_reg != 1) {
-                    self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    self.undefinedAt(inst_pc);
                     return;
                 }
                 if (l) {
@@ -6167,7 +6215,7 @@ pub fn Arm1176(comptime Bus: type) type {
 
             // All other VFP instructions trap to UND if FPEXC.EN == 0 (Linux lazy VFP restore!)
             if (!self.vfp.isEnabled()) {
-                self.enterException(.und, 0x04, inst_pc +% 4, false);
+                self.undefinedAt(inst_pc);
                 return;
             }
 
@@ -6210,7 +6258,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 const vd: u5 = @truncate((inst >> 12) & 0xf);
                 const imm8: u32 = inst & 0xff;
                 const offset_bytes = imm8 * 4;
-                const base_val = self.getReg(rn, inst_pc);
+                const base_val = self.coprocessorBase(rn, inst_pc);
 
                 if (p and !w) {
                     // Single register VLDR / VSTR
@@ -6302,7 +6350,7 @@ pub fn Arm1176(comptime Bus: type) type {
             if ((inst & 0x0f00_0010) == 0x0e00_0010) {
                 if (is_double and self.mmu.is_cortex_a53) {
                     // 8, 16 and 32-bit scalars and VDUP (Advanced SIMD)
-                    if (!neon.executeCoreTransfer(&self.vfp, &self.r, inst)) self.enterException(.und, 0x04, inst_pc +% 4, false);
+                    if (!neon.executeCoreTransfer(&self.vfp, &self.r, inst)) self.undefinedAt(inst_pc);
                     return;
                 }
                 const opc1: u3 = @truncate((inst >> 21) & 7);
@@ -6414,7 +6462,11 @@ pub fn Arm1176(comptime Bus: type) type {
                         }
                         self.r[15] = pc +% 2;
                         executed += 1;
-                        if (self.executeThumb(bus, pc, inst16, priv, 0xffff_ffff, 0, &data_r_vbase, &data_w_vbase, &data_r_page_ptr, &data_w_page_ptr, false)) {
+                        const changed = if (self.mmu.is_cortex_a53 and (needsThumb2(inst16) or (self.cpsr & it_mask) != 0))
+                            self.executeThumb2(bus, pc, inst16)
+                        else
+                            self.executeThumb(bus, pc, inst16, priv, 0xffff_ffff, 0, &data_r_vbase, &data_w_vbase, &data_r_page_ptr, &data_w_page_ptr, false);
+                        if (changed) {
                             if (self.mmu.halted_wfi or self.yield_slice) return executed;
                             _ = self.checkInterrupts(bus);
                             priv = @intFromBool(self.isPrivileged());
@@ -6426,6 +6478,22 @@ pub fn Arm1176(comptime Bus: type) type {
                     }
                     const page_hw: usize = (pc >> 1) & 0x7ff;
                     const td = thumb_icache_ptr[page_hw];
+                    if ((self.cpsr & it_mask) != 0) {
+                        // In an IT block: each instruction's condition, and 16-bit instructions'
+                        // flags, are the IT block's
+                        self.r[15] = pc +% 2;
+                        executed += 1;
+                        const hw1 = std.mem.readInt(u16, thumb_page_ptr[page_hw * 2 ..][0..2], .little);
+                        if (self.executeThumb2(bus, pc, hw1)) {
+                            if (self.mmu.halted_wfi or self.yield_slice) return executed;
+                            _ = self.checkInterrupts(bus);
+                            priv = @intFromBool(self.isPrivileged());
+                            thumb_vbase = 0xffff_ffff;
+                            data_r_vbase = .{ 0xffff_ffff, 0xffff_ffff };
+                            data_w_vbase = .{ 0xffff_ffff, 0xffff_ffff };
+                        }
+                        continue;
+                    }
                     if (td.raw == 0xffff) {
                         self.populateThumbIcacheSlot(thumb_page_idx, thumb_icache_ptr, thumb_page_ptr, page_hw);
                         continue;
@@ -6956,7 +7024,7 @@ pub fn Arm1176(comptime Bus: type) type {
                     return false;
                 },
                 .bl_pair => {
-                    if (executed.* < batch_end) {
+                    if (executed.* < batch_end or self.mmu.is_cortex_a53) {
                         const off32: u32 = (@as(u32, td.rn) << 24) | (@as(u32, td.rm) << 16) | td.imm;
                         self.r[14] = (inst_pc +% 4) | 1;
                         self.r[15] = ((inst_pc +% 4) +% off32) & ~@as(u32, 1);
@@ -6968,7 +7036,7 @@ pub fn Arm1176(comptime Bus: type) type {
                     return false;
                 },
                 .blx_pair => {
-                    if (executed.* < batch_end) {
+                    if (executed.* < batch_end or self.mmu.is_cortex_a53) {
                         const off32: u32 = (@as(u32, td.rn) << 24) | (@as(u32, td.rm) << 16) | td.imm;
                         self.r[14] = (inst_pc +% 4) | 1;
                         self.cpsr &= ~PsrFlags.T;
@@ -7062,6 +7130,7 @@ pub fn Arm1176(comptime Bus: type) type {
                     }
                     return self.executeThumb(bus, inst_pc, td.raw, priv, code_vbase, code_pbase, data_r_vbase, data_w_vbase, data_r_page_ptr, data_w_page_ptr, false);
                 },
+                .t32 => return self.executeThumb2(bus, inst_pc, td.raw),
                 .stmia, .ldmia, .slow => {
                     return self.executeThumb(bus, inst_pc, td.raw, priv, code_vbase, code_pbase, data_r_vbase, data_w_vbase, data_r_page_ptr, data_w_page_ptr, false);
                 },
@@ -7070,6 +7139,300 @@ pub fn Arm1176(comptime Bus: type) type {
 
         /// Executes a 16-bit Thumb instruction. Returns `true` if privilege/mode changed,
         /// `WFI`/`YIELD` was executed, or an MMIO store occurred that may have raised an IRQ.
+        /// Runs the Thumb-2 instruction at `inst_pc` (first halfword `hw1`) through the shared
+        /// decoder, in an IT block if there is one. Whether the mode, state or mappings may have
+        /// changed (as `executeThumb`'s result).
+        noinline fn executeThumb2(self: *Self, bus: *Bus, inst_pc: u32, hw1: u16) bool {
+            const wide = thumb2.is32(hw1);
+            const len: u32 = if (wide) 4 else 2;
+            const hw2: u16 = if (wide) self.fetch16(bus, inst_pc +% 2) catch {
+                self.enterException(.abt, 0x0c, inst_pc +% 4, false);
+                return true;
+            } else 0;
+            const it = self.itState();
+            if (it & 0xf != 0 and !dec.checkCond(@truncate(it >> 4), self.cpsr)) {
+                self.advanceIt();
+                self.r[15] = inst_pc +% len;
+                return false;
+            }
+            const before = self.cpsr;
+            self.r[15] = inst_pc +% len;
+            var t32: T32 = .{ .cpu = self, .bus = bus, .inst_pc = inst_pc, .r = &self.r, .psr = &self.cpsr };
+            const next = thumb2.execute(T32, &t32, hw1, hw2, inst_pc) catch return true;
+            // IT sets up its block: the instructions in it advance it
+            if (it != 0 or !(hw1 & 0xff00 == 0xbf00 and hw1 & 0xf != 0)) self.advanceIt();
+            self.r[15] = next;
+            const state_bits = PsrFlags.T | PsrFlags.E | PsrFlags.MODE_MASK;
+            return t32.changed or ((before ^ self.cpsr) & state_bits) != 0;
+        }
+
+        /// What is A-profile's in running Thumb-2 (see `thumb2.zig`): this core, as the shared
+        /// decoder sees it. Where Thumb-2 has an ARM instruction's encoding in other bits, it is
+        /// re-encoded and run by this core's ARM state code.
+        const T32 = struct {
+            pub const profile: thumb2.Profile = .a;
+            const Fault = error{Fault};
+            cpu: *Self,
+            bus: *Bus,
+            inst_pc: u32,
+            r: *[16]u32,
+            psr: *u32,
+            /// The instruction may have changed the mappings, or the core's mode or state.
+            changed: bool = false,
+
+            pub inline fn cycles(_: *T32, _: u32) void {}
+
+            fn abort(self: *T32) Fault {
+                self.cpu.enterException(.abt, 0x10, self.inst_pc +% 8, false);
+                return error.Fault;
+            }
+
+            /// An alignment fault: a Data Abort.
+            fn alignmentFault(self: *T32, addr: u32, is_write: bool) Fault {
+                const cpu = self.cpu;
+                cpu.mmu.recordFault(addr, if (is_write) .write else .read, if (cpu.mmu.isLpae()) 0b100001 else 0b000001, 0);
+                return self.abort();
+            }
+
+            pub fn read(self: *T32, comptime T: type, addr: u32, unprivileged: bool) Fault!T {
+                const cpu = self.cpu;
+                const saved = cpu.cpsr;
+                if (unprivileged) cpu.cpsr = (cpu.cpsr & ~@as(u32, 0x1f)) | @backingInt(Mode.usr);
+                defer cpu.cpsr = saved;
+                return switch (T) {
+                    u8 => cpu.read8(self.bus, addr),
+                    u16 => cpu.read16(self.bus, addr),
+                    u32 => cpu.read32(self.bus, addr),
+                    else => @compileError("unsupported width"),
+                } catch {
+                    cpu.cpsr = saved;
+                    return self.abort();
+                };
+            }
+
+            pub fn write(self: *T32, comptime T: type, addr: u32, v: T, unprivileged: bool) Fault!void {
+                const cpu = self.cpu;
+                const saved = cpu.cpsr;
+                if (unprivileged) cpu.cpsr = (cpu.cpsr & ~@as(u32, 0x1f)) | @backingInt(Mode.usr);
+                defer cpu.cpsr = saved;
+                (switch (T) {
+                    u8 => cpu.write8(self.bus, addr, v),
+                    u16 => cpu.write16(self.bus, addr, v),
+                    u32 => cpu.write32(self.bus, addr, v),
+                    else => @compileError("unsupported width"),
+                }) catch {
+                    cpu.cpsr = saved;
+                    return self.abort();
+                };
+            }
+
+            pub fn readAligned(self: *T32, addr: u32) Fault!u32 {
+                if (addr & 3 != 0) return self.alignmentFault(addr, false);
+                return self.read(u32, addr, false);
+            }
+
+            pub fn writeAligned(self: *T32, addr: u32, v: u32) Fault!void {
+                if (addr & 3 != 0) return self.alignmentFault(addr, true);
+                return self.write(u32, addr, v, false);
+            }
+
+            pub fn loadExclusive(self: *T32, comptime T: type, addr: u32) Fault!T {
+                const cpu = self.cpu;
+                if (addr & (@sizeOf(T) - 1) != 0) return self.alignmentFault(addr, false);
+                const v: T = (switch (T) {
+                    u8 => cpu.read8(self.bus, addr),
+                    u16 => cpu.read16(self.bus, addr),
+                    u32 => cpu.read32(self.bus, addr),
+                    u64 => cpu.read64(self.bus, addr),
+                    else => @compileError("unsupported width"),
+                }) catch return self.abort();
+                cpu.excl_valid = true;
+                cpu.excl_val = v;
+                const slot = cpu.mmu.soft_tlb32[@intFromBool(cpu.isPrivileged())][(addr >> 12) & Mmu.soft_tlb_mask];
+                cpu.excl_paddr = if ((addr & 0xffff_f000) == slot.r_vbase) (slot.pbase | (addr & 0xfff)) else 0;
+                return v;
+            }
+
+            pub fn storeExclusive(self: *T32, comptime T: type, addr: u32, v: T) Fault!bool {
+                const cpu = self.cpu;
+                if (addr & (@sizeOf(T) - 1) != 0) return self.alignmentFault(addr, true);
+                const status = cpu.storeExclusive(self.bus, T, addr, v, cpu.isPrivileged()) catch return self.abort();
+                return status == 0;
+            }
+
+            pub fn clearExclusive(self: *T32) void {
+                self.cpu.excl_valid = false;
+            }
+
+            /// BXWritePC: to ARM state if bit 0 is clear.
+            pub fn branchWritePc(self: *T32, v: u32) Fault!u32 {
+                if (v & 1 != 0) return v & ~@as(u32, 1);
+                self.cpu.cpsr &= ~PsrFlags.T;
+                self.changed = true;
+                return v & ~@as(u32, 3);
+            }
+
+            pub fn inItBlock(self: *T32) bool {
+                return self.cpu.itState() & 0xf != 0;
+            }
+
+            pub fn setItState(self: *T32, it: u8) void {
+                self.cpu.setItState(it);
+            }
+
+            pub fn undefinedInstruction(self: *T32) Fault {
+                self.cpu.undefinedAt(self.inst_pc);
+                return error.Fault;
+            }
+
+            pub fn udf(self: *T32, _: u16) Fault!void {
+                return self.undefinedInstruction();
+            }
+
+            pub fn svc(self: *T32, _: u8) Fault!void {
+                // Taken after the instruction: its IT block moves on, and LR is the next one's
+                self.cpu.advanceIt();
+                self.cpu.enterException(.svc, 0x08, self.inst_pc +% 2, false);
+                return error.Fault;
+            }
+
+            /// BKPT: a debug event, taken as a Prefetch Abort.
+            pub fn bkpt(self: *T32, _: u8) Fault!void {
+                self.cpu.enterException(.abt, 0x0c, self.inst_pc +% 4, false);
+                return error.Fault;
+            }
+
+            /// HLT: with halting debug disabled, undefined.
+            pub fn hlt(self: *T32, _: u6) Fault!void {
+                return self.undefinedInstruction();
+            }
+
+            /// NOP, YIELD, WFE, WFI, SEV, SEVL.
+            pub fn hint(self: *T32, op: u8) void {
+                switch (op) {
+                    3 => {
+                        self.cpu.mmu.halted_wfi = true;
+                        self.changed = true;
+                    },
+                    1, 2 => {
+                        self.cpu.yield_slice = true;
+                        self.changed = true;
+                    },
+                    else => {},
+                }
+            }
+
+            /// DSB (4), DMB (5), ISB (6).
+            pub fn barrier(self: *T32, op: u4) void {
+                if (op == 4 or op == 5) self.cpu.memoryBarrier(self.bus, op == 4);
+            }
+
+            /// Runs `arm`, an ARM state instruction this one is a Thumb-2 encoding of; an error if
+            /// it took an exception or branched (the PC is set).
+            fn runArm(self: *T32, arm: u32) Fault!void {
+                const cpu = self.cpu;
+                const pc_after = cpu.r[15];
+                self.changed = true;
+                if (arm >> 28 == 0xf) {
+                    cpu.executeUnconditional(self.bus, self.inst_pc, arm);
+                } else if ((arm >> 25) & 7 == 0b110 or (arm >> 24) & 0xf == 0b1110) {
+                    cpu.executeCoprocOrSvc(self.bus, self.inst_pc, arm);
+                } else {
+                    cpu.executeArm(self.bus, self.inst_pc, arm);
+                }
+                if (cpu.r[15] != pc_after) return error.Fault;
+            }
+
+            /// CPS, SETEND (16-bit).
+            pub fn misc16(self: *T32, hw: u16) Fault!void {
+                if (hw & 0xffe8 == 0xb660) {
+                    // CPSIE / CPSID
+                    const imod: u32 = if (hw & (1 << 4) != 0) 0b11 else 0b10;
+                    return self.runArm(0xf100_0000 | (imod << 18) | (@as(u32, hw & 7) << 6));
+                }
+                if (hw & 0xfff7 == 0xb650) return self.runArm(0xf101_0000 | (@as(u32, (hw >> 3) & 1) << 9)); // SETEND
+                return self.undefinedInstruction();
+            }
+
+            /// MSR, MRS (and their banked forms), CPS.W, BXJ, SUBS PC, LR, SRS and RFE; HVC and SMC
+            /// are undefined.
+            pub fn system32(self: *T32, hw1: u16, hw2: u16) Fault!?u32 {
+                const cpu = self.cpu;
+                if (hw1 >> 9 == 0b1110100) {
+                    // SRS (Rn = SP, load = 0), RFE: DB (op 00) or IA (op 11)
+                    const ia = hw1 & (1 << 8) != 0;
+                    const pu: u32 = if (ia) 0b01 else 0b10;
+                    const w: u32 = (hw1 >> 5) & 1;
+                    if (hw1 & (1 << 4) == 0) {
+                        try self.runArm(0xf84d_0500 | (pu << 23) | (w << 21) | (hw2 & 0x1f));
+                    } else {
+                        try self.runArm(0xf810_0a00 | (pu << 23) | (w << 21) | (@as(u32, hw1 & 0xf) << 16));
+                    }
+                    return null;
+                }
+                const rn: u32 = hw1 & 0xf;
+                const r: u32 = (hw1 >> 4) & 1;
+                switch ((hw1 >> 4) & 0x7f) {
+                    0b0111000, 0b0111001 => {
+                        // MSR (register), or banked
+                        const arm: u32 = if (hw2 & (1 << 5) != 0)
+                            0xe120_f200 | (r << 22) | (@as(u32, (hw2 >> 8) & 0xf) << 16) | (@as(u32, (hw2 >> 4) & 1) << 8) | rn
+                        else
+                            0xe120_f000 | (r << 22) | (@as(u32, (hw2 >> 8) & 0xf) << 16) | rn;
+                        try self.runArm(arm);
+                    },
+                    0b0111110, 0b0111111 => {
+                        // MRS, or banked
+                        const rd: u32 = (hw2 >> 8) & 0xf;
+                        const arm: u32 = if (hw2 & (1 << 5) != 0)
+                            0xe100_0200 | (r << 22) | (rn << 16) | (rd << 12) | (@as(u32, (hw2 >> 4) & 1) << 8)
+                        else
+                            0xe10f_0000 | (r << 22) | (rd << 12);
+                        try self.runArm(arm);
+                    },
+                    0b0111010 => {
+                        // CPS.W
+                        const imod: u32 = (hw2 >> 9) & 3;
+                        const m: u32 = (hw2 >> 8) & 1;
+                        try self.runArm(0xf100_0000 | (imod << 18) | (m << 17) | (@as(u32, (hw2 >> 5) & 7) << 6) | (hw2 & 0x1f));
+                    },
+                    0b0111100 => return try self.branchWritePc(cpu.r[rn]), // BXJ: no Jazelle, so BX
+                    0b0111101 => {
+                        // SUBS PC, LR, #imm8 (ERET with imm8 = 0): returns to SPSR's state
+                        if (cpu.mode() == .usr or cpu.mode() == .sys) return self.undefinedInstruction();
+                        cpu.exceptionReturn(cpu.r[14] -% (hw2 & 0xff));
+                        self.changed = true;
+                        return error.Fault;
+                    },
+                    else => return self.undefinedInstruction(),
+                }
+                return null;
+            }
+
+            pub fn divideByZero(_: *T32) Fault!void {}
+
+            /// The coprocessors (CP15, the VFP), and Advanced SIMD: Thumb-2 has their ARM encodings
+            /// in other top bits.
+            pub fn coprocessor(self: *T32, hw1: u16, hw2: u16) Fault!void {
+                const inst = (@as(u32, hw1) << 16) | hw2;
+                const arm: u32 = if (hw1 & 0xef00 == 0xef00)
+                    // Advanced SIMD data processing: 111U 1111 is ARM's 1111 001U
+                    0xf200_0000 | (@as(u32, (hw1 >> 12) & 1) << 24) | (inst & 0x00ff_ffff)
+                else if (hw1 & 0xff10 == 0xf900)
+                    // Advanced SIMD element and structure loads and stores: 1111 1001 is 1111 0100
+                    0xf400_0000 | (inst & 0x00ff_ffff)
+                else if (hw1 & 0x1000 != 0)
+                    0xf000_0000 | (inst & 0x0fff_ffff)
+                else
+                    0xe000_0000 | (inst & 0x0fff_ffff);
+                const cpu = self.cpu;
+                const pc_after = cpu.r[15];
+                self.changed = true;
+                if (arm >> 28 == 0xf) cpu.executeUnconditional(self.bus, self.inst_pc, arm) else cpu.executeCoprocOrSvc(self.bus, self.inst_pc, arm);
+                if (cpu.r[15] != pc_after) return error.Fault;
+            }
+        };
+
         noinline fn executeThumb(
             self: *Self,
             bus: *Bus,
@@ -9310,6 +9673,79 @@ test "ARM32 JIT traces run Advanced SIMD and VFP instructions through the interp
     try std.testing.expectEqualSlices(u32, results[1].r[0..13], results[0].r[0..13]);
     try std.testing.expectEqual(results[1].cpsr, results[0].cpsr);
     try std.testing.expectEqualSlices(u32, &results[1].s, &results[0].s);
+}
+
+test "the Cortex-A53 runs Thumb-2: wide instructions, IT blocks, CBNZ, BL and CRC32" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    // movw/movt r0; mov.w r1, #3; cmp r1, #3; ite eq; addeq r2, r1, #1; movne r2, #9;
+    // udiv r4, r0, r1; mov.w r5, #0; crc32b r5, r5, r1; ubfx r6, r0, #8, #8; ldr.w r7, lit;
+    // mov.w r3, #0; bl func; cbnz r3, done; movs r9, #1; done: b .; func: mov.w r3, #7; bx lr
+    const prog = [_]u16{
+        0xf245, 0x6078, 0xf2c1, 0x2034, 0xf04f, 0x0103, 0x2903, 0xbf0c, 0x1c4a, 0x2209,
+        0xfbb0, 0xf4f1, 0xf04f, 0x0500, 0xfac5, 0xf581, 0xf3c0, 0x2607, 0xf8df, 0x7018,
+        0xf04f, 0x0300, 0xf000, 0xf804, 0xb90b, 0xf05f, 0x0901, 0xe7fe, 0xf04f, 0x0307,
+        0x4770, 0xbf00, 0xf00d, 0xcafe,
+    };
+    for ([_]bool{ false, true }) |batched| {
+        const ram = try allocator.alloc(u8, 64 * 1024);
+        defer allocator.free(ram);
+        @memset(ram, 0);
+        for (prog, 0..) |hw, i| std.mem.writeInt(u16, ram[0x1000 + i * 2 ..][0..2], hw, .little);
+        for (0..8) |i| std.mem.writeInt(u32, ram[i * 4 ..][0..4], 0xeafffffe, .little);
+        var bus: TestBus = .{ .ram = ram };
+        const cpu = try allocator.create(Cpu);
+        defer allocator.destroy(cpu);
+        cpu.* = .{};
+        cpu.initReset(0x1000, 0, 0, 0);
+        cpu.mmu.is_cortex_a53 = true;
+        cpu.cpsr |= PsrFlags.T;
+        if (batched) {
+            _ = cpu.runSteps(&bus, 200);
+        } else {
+            for (0..40) |_| cpu.stepOne(&bus);
+        }
+        try std.testing.expectEqual(Mode.svc, cpu.mode());
+        try std.testing.expect(cpu.isThumb());
+        try std.testing.expectEqual(@as(u32, 0x1036), cpu.r[15]);
+        try std.testing.expectEqual(@as(u32, 0x1234_5678), cpu.r[0]);
+        try std.testing.expectEqual(@as(u32, 4), cpu.r[2]); // the IT block's "then"
+        try std.testing.expectEqual(@as(u32, 0x1234_5678 / 3), cpu.r[4]);
+        try std.testing.expectEqual(dec.crc32(0, 3, 1, false), cpu.r[5]);
+        try std.testing.expectEqual(@as(u32, 0x56), cpu.r[6]);
+        try std.testing.expectEqual(@as(u32, 0xcafe_f00d), cpu.r[7]);
+        try std.testing.expectEqual(@as(u32, 7), cpu.r[3]);
+        try std.testing.expectEqual(@as(u32, 0), cpu.r[9]); // CBNZ branched over it
+        try std.testing.expectEqual(@as(u32, 0x1031), cpu.r[14]);
+        try std.testing.expectEqual(@as(u32, 0), cpu.cpsr & Cpu.it_mask);
+    }
 }
 
 test "the Cortex-A53 runs Armv8's VSEL and VRINTA in ARM state; the ARM1176 does not have them" {
