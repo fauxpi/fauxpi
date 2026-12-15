@@ -580,6 +580,8 @@ const PicoRun = struct {
     shown_power: ?bool = null,
     shown_led: bool = false,
     shown_serial: u32 = 0,
+    /// The chip's time the timeline was last drawn at.
+    shown_us: u64 = 0,
 
     /// The LED's pin (GP25).
     const led_pin = 25;
@@ -600,7 +602,9 @@ const PicoRun = struct {
                 const chip = try rp2350.Rp2350.init(gpa, rp2350.pico2_flash_size);
                 chip.log_pins = false; // the LED shows GP25
                 chip.captureConsole(); // the window shows it
+                try chip.startTrace(); // and what its pins do
                 w.shell.serial.clear();
+                w.shell.timeline_view = .{};
                 w.board.readPicoFlash(chip.flash);
                 chip.boot();
                 self.chip = chip;
@@ -627,6 +631,14 @@ const PicoRun = struct {
             }
         }
 
+        // What its pins did
+        const trace = if (self.chip) |chip| chip.trace else null;
+        if (trace) |t| t.now_us = self.chip.?.nowUs();
+        const trace_changed = w.shell.trace != trace;
+        w.shell.trace = trace;
+        // The timeline moves on while it follows the latest (30 times a second)
+        const timeline_moved = if (trace) |t| w.shell.timeline_view.live() and t.now_us -% self.shown_us >= 33_000 else false;
+
         // Its serial console: what it printed, and what was typed to it
         if (self.chip) |chip| {
             const out = chip.console.take(gpa);
@@ -637,8 +649,9 @@ const PicoRun = struct {
         }
 
         const led = if (self.chip) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
-        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen) {
+        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen or trace_changed or timeline_moved) {
             self.shown_serial = w.shell.serial.gen;
+            if (trace) |t| self.shown_us = t.now_us;
             w.status.display_active = false;
             w.status.act_led_on = led;
             w.status.pwr_led_on = powered;

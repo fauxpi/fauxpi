@@ -11,6 +11,7 @@ const uart = @import("../soc/uart.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
 const host_posix = @import("../host/posix.zig");
+const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
 /// The Pico 2's flash: 4 MB.
 pub const pico2_flash_size = 4 * 1024 * 1024;
@@ -82,6 +83,8 @@ pub const Rp2350 = struct {
     /// When the USB host is next polled (core 0's cycles).
     usb_next_poll: u64 = 0,
     console: Console = .{},
+    /// What the pins did, and what was printed, over time (once `startTrace` is called).
+    trace: ?*SignalTrace = null,
     uart0: uart.Pl011Uart = .{},
     uart1: uart.Pl011Uart = .{},
     timers: [2]Timer = .{ .{}, .{} },
@@ -133,6 +136,7 @@ pub const Rp2350 = struct {
     }
 
     pub fn deinit(self: *Rp2350) void {
+        if (self.trace) |t| self.gpa.destroy(t);
         self.console.out.deinit(self.gpa);
         var it = self.plain.valueIterator();
         while (it.next()) |b| self.gpa.destroy(b.*);
@@ -148,6 +152,15 @@ pub const Rp2350 = struct {
         self.console.to_stdout = false;
     }
 
+    /// Starts recording what the pins do, and what is printed, in `trace`.
+    pub fn startTrace(self: *Rp2350) !void {
+        if (self.trace != null) return;
+        const t = try self.gpa.create(SignalTrace);
+        t.* = .{};
+        self.trace = t;
+        self.pins_dirty = true;
+    }
+
     /// What is typed: to the USB serial port if it is open, else to UART0.
     pub fn typeInput(self: *Rp2350, bytes: []const u8) void {
         if (self.usb.serialOpen()) return self.usb.queueInput(bytes);
@@ -156,7 +169,12 @@ pub const Rp2350 = struct {
 
     /// From the USB host: what the device sent on its serial port.
     pub fn serialOut(self: *Rp2350, bytes: []const u8) void {
+        self.consoleWrite(bytes);
+    }
+
+    fn consoleWrite(self: *Rp2350, bytes: []const u8) void {
         self.console.write(self.gpa, bytes);
+        if (self.trace) |t| t.print(self.nowUs(), bytes);
     }
 
     /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
@@ -228,6 +246,7 @@ pub const Rp2350 = struct {
         if (self.pins_dirty) {
             self.pins_dirty = false;
             if (self.log_pins) self.reportPins(now);
+            if (self.trace) |t| t.record(now, self.pinLevels(), self.drivenPins());
         }
     }
 
@@ -250,11 +269,17 @@ pub const Rp2350 = struct {
         return levels;
     }
 
-    fn reportPins(self: *Rp2350, now: u64) void {
+    /// The pins the chip drives (as outputs of the SIO).
+    fn drivenPins(self: *Rp2350) u64 {
         var driven: u64 = 0;
         for (0..num_gpios) |pin| {
             if (self.function(pin) == .sio and self.gpio_oe & (@as(u64, 1) << @intCast(pin)) != 0) driven |= @as(u64, 1) << @intCast(pin);
         }
+        return driven;
+    }
+
+    fn reportPins(self: *Rp2350, now: u64) void {
+        const driven = self.drivenPins();
         const levels = self.gpio_out & driven;
         const changed = ((levels ^ self.pins_reported) & driven) | (driven & ~self.pins_known);
         if (changed == 0) return;
@@ -445,7 +470,7 @@ pub const Rp2350 = struct {
     fn writeUart(self: *Rp2350, u: *uart.Pl011Uart, off: u32, v: u32, alias: u2) void {
         // What it prints on its UARTs goes to the console, unless its USB serial port is open (where
         // the SDK prints the same)
-        if (off == 0 and !self.usb.serialOpen()) self.console.write(self.gpa, &.{@truncate(v)});
+        if (off == 0 and !self.usb.serialOpen()) self.consoleWrite(&.{@truncate(v)});
         // DR and ICR act on what is written; the others take the alias's result
         if (alias == 0 or off == 0x00 or off == 0x44) {
             u.write32(off, v);

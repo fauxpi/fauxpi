@@ -18,6 +18,8 @@ const board_state = @import("board_state.zig");
 const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const SerialConsole = @import("serial_console.zig").SerialConsole;
+const timeline = @import("timeline.zig");
+const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 const Gpio = @import("../soc/gpio.zig").Gpio;
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
 const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
@@ -113,6 +115,9 @@ pub const Shell = struct {
     events: Events = .{},
     /// A microcontroller's serial console, which its display area shows.
     serial: SerialConsole = .{},
+    /// A microcontroller's pins over time (while it runs), and what of them is shown.
+    trace: ?*const SignalTrace = null,
+    timeline_view: timeline.View = .{},
     /// What each card's buttons in the SD card menu and dialog act on.
     card_actions: [max_cards]CardAction = undefined,
 
@@ -587,7 +592,8 @@ const TitleBar = struct {
 fn bodyChildren(cx: *BuildContext, sh: *Shell) []const Widget {
     var out: [3]Widget = undefined;
     var n: usize = 0;
-    out[n] = cx.make(DisplayArea{ .shell = sh });
+    // A microcontroller has its pins and serial console where a display would be
+    out[n] = if (sh.status.board_model.isMicrocontroller()) cx.make(PicoArea{ .shell = sh }) else cx.make(DisplayArea{ .shell = sh });
     n += 1;
     if (sh.sheet_docked or sh.sheet_open) {
         if (!sh.sheet_docked) {
@@ -636,7 +642,7 @@ const Body = struct {
         }
         for (n.children.items) |ch| {
             if (ch.widget.is(Sheet)) continue;
-            if (ch.widget.is(DisplayArea) and docked) {
+            if ((ch.widget.is(DisplayArea) or ch.widget.is(PicoArea)) and docked) {
                 _ = ch.layout(.tight(.{ .w = size.w, .h = size.h - sheet_h }));
                 ch.place(0, sheet_h);
             } else {
@@ -685,8 +691,6 @@ const DisplayArea = struct {
         const theme = Theme.fromKete(n.theme());
         var c: Canvas = .{ .painter = p, .font = &sh.font };
         const dr = rectOf(sh.display_rect);
-        // A microcontroller board has no display: its serial console is there instead
-        if (st.board_model.isMicrocontroller()) return paintSerialConsole(&c, sh, n, theme);
 
         // The surround, and a line round the display, where there is room.
         if (dr.w < n.size.w or dr.h < n.size.h) {
@@ -745,25 +749,11 @@ const DisplayArea = struct {
 
     pub fn cursor(self: *const DisplayArea, _: *WidgetNode, pos: Point) ?kete.PointerCursor {
         // A cross over the display: the guest draws its own pointer.
-        if (self.shell.status.board_model.isMicrocontroller()) return .default;
         return if (rectOf(self.shell.display_rect).contains(pos)) .crosshair else .default;
     }
 
     pub fn event(self: *const DisplayArea, n: *WidgetNode, e: kete.Event) bool {
         const sh = self.shell;
-        if (sh.status.board_model.isMicrocontroller()) {
-            // Its wheel scrolls back through the serial console
-            const sc = switch (e) {
-                .scroll => |sc| sc,
-                else => return false,
-            };
-            const lines: isize = @intFromFloat(@round(sc.dy / serial_line_h));
-            const max = sh.serial.lineCount() -| 1;
-            const up: isize = @as(isize, @intCast(sh.serial.scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
-            sh.serial.scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
-            n.ui.needs_frame = true;
-            return true;
-        }
         if (sh.status.shownDisplay() == .dsi) return self.touchEvent(n, e);
         const hid = sh.hid orelse return false;
         switch (e) {
@@ -830,6 +820,73 @@ const DisplayArea = struct {
         const max_x: f32 = @floatFromInt(@max(sh.screen().width, 1) - 1);
         const max_y: f32 = @floatFromInt(@max(sh.screen().height, 1) - 1);
         return .{ @intFromFloat(std.math.clamp(@floor(fx), 0, max_x)), @intFromFloat(std.math.clamp(@floor(fy), 0, max_y)) };
+    }
+};
+
+/// A microcontroller's area, where a computer's display would be: its pins on a timeline (with
+/// a bar to zoom it, and to go back to following the latest), and its serial console under.
+const PicoArea = struct {
+    shell: *Shell,
+
+    pub fn build(self: *const PicoArea, cx: *BuildContext) Widget {
+        const sh = self.shell;
+        const t = cx.theme();
+        const v = &sh.timeline_view;
+        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .font = &sh.font, .label = picoPinLabel }) else cx.make(kete.Align.center(cx.make(kete.Text{
+            .text = "Power on the board to see what its pins do",
+            .style = .{ .size = 14, .color = t.on_surface_variant },
+        })));
+        const bar = cx.make(kete.Padding{ .padding = .{ .left = 12, .right = 8, .top = 4 }, .child = cx.make(kete.Row{ .spacing = 4, .children = cx.makeAll(.{
+            kete.Expanded{ .child = cx.make(kete.Text{ .text = "Pins", .style = .{ .size = 14, .color = t.on_surface } }) },
+            kete.Tooltip{ .text = "Zoom out", .child = cx.make(kete.IconButton{ .icon = .zoom_out, .on_press = .of(v, timeline.View.zoomOut) }) },
+            kete.Tooltip{ .text = "Zoom in", .child = cx.make(kete.IconButton{ .icon = .zoom_in, .on_press = .of(v, timeline.View.zoomIn) }) },
+            kete.Tooltip{ .text = "Latest", .child = cx.make(kete.IconButton{ .icon = .last_page, .on_press = if (v.live()) null else .of(v, timeline.View.goLive) }) },
+        }) }) });
+        return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
+            bar,
+            kete.Expanded{ .flex = 3, .child = plot },
+            kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) },
+        }) }) });
+    }
+};
+
+/// The Pico 2's pins: GP0 to GP29, and the LED on GP25.
+fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
+    return .{
+        .name = std.fmt.bufPrint(buf, "GP{d}", .{pin}) catch "",
+        .role = if (pin == 25) "LED" else "",
+    };
+}
+
+/// A microcontroller's serial console; the wheel scrolls back through it.
+const ConsoleArea = struct {
+    shell: *Shell,
+
+    pub fn layout(_: *const ConsoleArea, _: *WidgetNode, c: Constraints) Size {
+        return c.biggest();
+    }
+
+    pub fn minSize(_: *const ConsoleArea, _: *WidgetNode, c: Constraints) Size {
+        return c.smallest();
+    }
+
+    pub fn paint(self: *const ConsoleArea, n: *WidgetNode, p: *kete.Painter) void {
+        var c: Canvas = .{ .painter = p, .font = &self.shell.font };
+        paintSerialConsole(&c, self.shell, n, Theme.fromKete(n.theme()));
+    }
+
+    pub fn event(self: *const ConsoleArea, n: *WidgetNode, e: kete.Event) bool {
+        const sh = self.shell;
+        const sc = switch (e) {
+            .scroll => |sc| sc,
+            else => return false,
+        };
+        const lines: isize = @intFromFloat(@round(sc.dy / serial_line_h));
+        const max = sh.serial.lineCount() -| 1;
+        const up: isize = @as(isize, @intCast(sh.serial.scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
+        sh.serial.scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
+        n.ui.needs_frame = true;
+        return true;
     }
 };
 
@@ -2301,4 +2358,54 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
 
 test {
     _ = @import("serial_console.zig");
+    _ = @import("timeline.zig");
+    _ = @import("../soc/signal_trace.zig");
+}
+
+test "a Pico 2's pins are drawn on a timeline that follows the latest until dragged back" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.shell.sheet_open = false;
+    const trace = try testing.allocator.create(SignalTrace);
+    defer testing.allocator.destroy(trace);
+    trace.* = .{};
+    // GP25 blinking every 250 ms, GP2 faster, and what was printed
+    var at: u64 = 0;
+    while (at < 3_000_000) : (at += 50_000) {
+        const led: u64 = if ((at / 250_000) % 2 == 1) 1 << 25 else 0;
+        const fast: u64 = if ((at / 50_000) % 2 == 1) 1 << 2 else 0;
+        trace.record(at, led | fast, (1 << 25) | (1 << 2));
+        if (at % 1_000_000 == 0) trace.print(at, "Hello, world!\r\n");
+    }
+    trace.now_us = 3_000_000;
+    tw.shell.trace = trace;
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Pins") != null);
+    try testing.expect(tw.shell.timeline_view.live());
+
+    // Dragging right goes back in time
+    const p0: Point = .{ 700, 300 };
+    tw.ui.pointerMotion(p0);
+    tw.ui.pointerButton(p0, .left, true);
+    tw.ui.pointerMotion(.{ 900, 300 });
+    tw.ui.pointerButton(.{ 900, 300 }, .left, false);
+    tw.frame();
+    try testing.expect(!tw.shell.timeline_view.live());
+
+    // Its buttons zoom, and go back to the latest; what is typed still goes to the console
+    const span = tw.shell.timeline_view.span_us;
+    tw.click(TestWindow.centre(TestWindow.findIn(tw.ui.root.?, kete.IconButton).?));
+    try testing.expectEqual(span * 2, tw.shell.timeline_view.span_us);
+    var buttons: std.ArrayList(*WidgetNode) = .empty;
+    defer buttons.deinit(testing.allocator);
+    try findAll(tw.ui.root.?, kete.IconButton, &buttons);
+    const latest = for (buttons.items) |b| {
+        if (b.widget.as(kete.IconButton).?.icon == .last_page) break b;
+    } else return error.NoLatestButton;
+    tw.click(TestWindow.centre(latest));
+    try testing.expect(tw.shell.timeline_view.live());
+    typeText(tw, "x");
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("x", tw.shell.serial.takeInput(&buf));
 }
