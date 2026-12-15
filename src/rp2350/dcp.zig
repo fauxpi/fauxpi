@@ -165,10 +165,7 @@ pub const Dcp = struct {
                 ends = false;
                 break :blk self.x;
             },
-            9 => blk: { // RYMD
-                ends = false;
-                break :blk self.y;
-            },
+            9 => self.y, // RYMD: the last of the state saved, so it ends the calculation
             10 => blk: { // REFD: the state, to save
                 ends = false;
                 break :blk self.efd();
@@ -390,6 +387,17 @@ test "a multiplication's product is rounded as the software leaves it" {
     try std.testing.expectEqual(@as(u64, 0x3ff0_0000_0000_0000), round53(false, 1 << 60, false, -60));
     try std.testing.expectEqual(@as(u64, 0x3ff0_0000_0000_0001), round53(false, (1 << 60) | (1 << 7), true, -60));
     try std.testing.expectEqual(@as(u64, 0x3ff0_0000_0000_0000), round53(false, (1 << 60) | (1 << 7), false, -60));
+}
+
+test "saving the state with R reads ends the calculation; with P reads it does not" {
+    var d: Dcp = .{};
+    _ = try d.write(1, 0, @bitCast(@as(f64, 3)));
+    _ = try d.read64(.{ .kind = .mrrc, .cp = 4, .opc1 = 0, .crm = 9, .two = true }); // PYMD
+    try std.testing.expect(d.engaged);
+    _ = try d.read64(.{ .kind = .mrrc, .cp = 4, .opc1 = 0, .crm = 8 }); // RXMD, the same as PXMD
+    try std.testing.expect(d.engaged);
+    _ = try d.read64(.{ .kind = .mrrc, .cp = 4, .opc1 = 0, .crm = 9 }); // RYMD
+    try std.testing.expect(!d.engaged);
 }
 
 test "conversions to integers truncate or round, and saturate" {
