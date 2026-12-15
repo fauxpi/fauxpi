@@ -41,6 +41,8 @@ pub const CoprocessorOp = struct {
     value: u64 = 0,
     /// `mrc` with Rt = 15: the result's top four bits go to the APSR flags.
     to_flags: bool = false,
+    /// The second form (MCR2, MRC2, MCRR2, MRRC2, CDP2).
+    two: bool = false,
 };
 
 /// The exception numbers of the system exceptions.
@@ -471,6 +473,7 @@ pub fn CortexM33(comptime Bus: type) type {
                 }
                 if (!cpu.coprocessorEnabled(cp)) return cpu.raise(.nocp);
                 const op1: u6 = @truncate(hw1 >> 4);
+                const two = hw1 & 0x1000 != 0;
                 const rt: u4 = @truncate(hw2 >> 12);
                 const crm: u4 = @truncate(hw2);
                 if (op1 & 0b111110 == 0b000100) {
@@ -479,13 +482,14 @@ pub fn CortexM33(comptime Bus: type) type {
                     if (op1 & 1 == 0) {
                         _ = self.bus.coprocessor(cpu.core_id, .{
                             .kind = .mcrr,
+                            .two = two,
                             .cp = cp,
                             .opc1 = opc1,
                             .crm = crm,
                             .value = (@as(u64, cpu.r[rt2]) << 32) | cpu.r[rt],
                         }) catch return cpu.raise(.undefinstr);
                     } else {
-                        const v = self.bus.coprocessor(cpu.core_id, .{ .kind = .mrrc, .cp = cp, .opc1 = opc1, .crm = crm }) catch return cpu.raise(.undefinstr);
+                        const v = self.bus.coprocessor(cpu.core_id, .{ .kind = .mrrc, .cp = cp, .opc1 = opc1, .crm = crm, .two = two }) catch return cpu.raise(.undefinstr);
                         cpu.r[rt] = @truncate(v);
                         cpu.r[rt2] = @truncate(v >> 32);
                     }
@@ -497,6 +501,7 @@ pub fn CortexM33(comptime Bus: type) type {
                     if (hw2 & (1 << 4) == 0) {
                         _ = self.bus.coprocessor(cpu.core_id, .{
                             .kind = .cdp,
+                            .two = two,
                             .cp = cp,
                             .opc1 = @truncate(hw1 >> 4),
                             .opc2 = opc2,
@@ -510,6 +515,7 @@ pub fn CortexM33(comptime Bus: type) type {
                     if (op1 & 1 == 0) {
                         _ = self.bus.coprocessor(cpu.core_id, .{
                             .kind = .mcr,
+                            .two = two,
                             .cp = cp,
                             .opc1 = opc1,
                             .opc2 = opc2,
@@ -520,6 +526,7 @@ pub fn CortexM33(comptime Bus: type) type {
                     } else {
                         const v: u32 = @truncate(self.bus.coprocessor(cpu.core_id, .{
                             .kind = .mrc,
+                            .two = two,
                             .cp = cp,
                             .opc1 = opc1,
                             .opc2 = opc2,

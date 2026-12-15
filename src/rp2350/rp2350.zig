@@ -11,6 +11,7 @@ const uart = @import("../soc/uart.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
 const io_bank0 = @import("io_bank0.zig");
+const Dcp = @import("dcp.zig").Dcp;
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -125,7 +126,8 @@ pub const Rp2350 = struct {
     pins_reported: u64 = 0,
     pins_known: u64 = 0,
 
-    dcp_reported: bool = false,
+    /// Each core's double-precision coprocessor.
+    dcp: [2]Dcp = .{ .{}, .{} },
     rom_codes: [64]u16 = @splat(0),
     rom_code_count: usize = 0,
 
@@ -633,17 +635,9 @@ pub const Rp2350 = struct {
     // ---- Coprocessors -------------------------------------------------------------------------
 
     pub fn coprocessor(self: *Rp2350, core: u1, op: m33.CoprocessorOp) error{Undefined}!u64 {
-        _ = core;
         switch (op.cp) {
             0 => return self.gpioCoprocessor(op),
-            4 => {
-                // The double precision coprocessor (DCP). Reading its status clears its engaged
-                // flag, which the SDK does as it starts; the arithmetic is not simulated yet
-                if (op.kind == .mrc and op.opc1 == 0 and op.crn == 0 and op.crm == 0 and op.opc2 == 1) return 0;
-                if (!self.dcp_reported) self.print("rp2350: the double precision coprocessor is not simulated\n", .{});
-                self.dcp_reported = true;
-                return error.Undefined;
-            },
+            4 => return self.dcp[core].execute(op), // the double-precision coprocessor
             else => return error.Undefined,
         }
     }
