@@ -227,7 +227,8 @@ pub const Window = struct {
         if (ev.sd_in) self.sd_reconnected = true;
         if (ev.sd_out) self.sd_disconnected = true;
         if (ev.sd_chosen) self.sd_image_chosen = true;
-        if (ev.pick_image) self.picker.open(self.environ);
+        if (ev.pick_image) self.picker.open(self.environ, .sd_image);
+        if (ev.pick_firmware) self.picker.open(self.environ, .firmware);
         if (ev.gpio_toggled) self.fitGpioPanel();
         if (ev.board_changed) self.kwin.setTitle(self.status.board_model.windowTitle());
         if (ev.save) self.board.saveSettings(self.status) catch {};
@@ -238,6 +239,20 @@ pub const Window = struct {
         if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
         const fsize = board_state.Qcow2Disk.getFileSizeLinux(path) catch 0;
         self.board.setPendingSdImageFile(path, fsize);
+        self.compositeUi();
+    }
+
+    /// The UF2 file picked (in the file chooser) to write into the Pico's flash.
+    pub fn setChosenFirmwarePath(self: *Window, path: []const u8) void {
+        if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
+        self.board.loadFirmware(path) catch |err| {
+            self.board.showSnackbar(switch (err) {
+                error.NoFirmware => "That UF2 file has no firmware for the Pico 2",
+                error.FileTooBig => "That file is too big to be a Pico 2's firmware",
+                else => "Couldn't load that UF2 file",
+            });
+        };
+        self.board.saveSettings(self.status) catch {};
         self.compositeUi();
     }
 

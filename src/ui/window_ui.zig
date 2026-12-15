@@ -68,6 +68,8 @@ pub const Events = struct {
     sd_chosen: bool = false,
     /// An image file is to be picked, to make an SD card from.
     pick_image: bool = false,
+    /// A UF2 file is to be picked, to write into the Pico's flash.
+    pick_firmware: bool = false,
     /// The GPIO panel came or went: the window grows or shrinks for it.
     gpio_toggled: bool = false,
     /// Another board was chosen: the window's title changes.
@@ -274,6 +276,10 @@ pub const Shell = struct {
 
     pub fn chooseImage(sh: *Shell) void {
         sh.events.pick_image = true;
+    }
+
+    pub fn chooseFirmware(sh: *Shell) void {
+        sh.events.pick_firmware = true;
     }
 
     pub fn setNewCardName(sh: *Shell, text: []const u8) void {
@@ -655,6 +661,8 @@ const DisplayArea = struct {
         const theme = Theme.fromKete(n.theme());
         var c: Canvas = .{ .painter = p, .font = &sh.font };
         const dr = rectOf(sh.display_rect);
+        // A microcontroller board has no display
+        if (st.board_model.isMicrocontroller()) return c.fillRect(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, theme.surface);
 
         // The surround, and a line round the display, where there is room.
         if (dr.w < n.size.w or dr.h < n.size.h) {
@@ -713,6 +721,7 @@ const DisplayArea = struct {
 
     pub fn cursor(self: *const DisplayArea, _: *WidgetNode, pos: Point) ?kete.PointerCursor {
         // A cross over the display: the guest draws its own pointer.
+        if (self.shell.status.board_model.isMicrocontroller()) return .default;
         return if (rectOf(self.shell.display_rect).contains(pos)) .crosshair else .default;
     }
 
@@ -1133,7 +1142,10 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     var n: usize = 0;
 
     rows[n] = cx.make(kete.Text{
-        .text = "Power down the board to set its model, serial number and MAC addresses",
+        .text = if (model.isMicrocontroller())
+            "Power down the board to set its model and load its firmware"
+        else
+            "Power down the board to set its model, serial number and MAC addresses",
         .style = .{ .size = 12.5, .color = t.on_surface_variant },
     });
     n += 1;
@@ -1153,6 +1165,20 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
         .width = field_width,
     }));
     n += 1;
+
+    if (model.isMicrocontroller()) {
+        // Its firmware, written into its flash as the boot ROM does from its USB drive
+        rows[n] = settingRow(cx, "Firmware", b.firmwareName() orelse "Flash is empty", powered, cx.make(kete.SizedBox{
+            .width = field_width,
+            .child = cx.make(kete.OutlinedButton{
+                .label = "Load UF2…",
+                .icon = .upload_file,
+                .on_press = if (powered) null else .of(sh, Shell.chooseFirmware),
+            }),
+        }));
+        n += 1;
+        return settingsBox(cx, rows[0..n]);
+    }
 
     rows[n] = settingRow(cx, "Serial Number", "64-bit hex board ID", powered, cx.make(kete.TextField{
         .initial = b.serialText(),
@@ -1240,7 +1266,15 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     );
     n += 1;
 
-    // Which FauxPi this is
+    return settingsBox(cx, rows[0..n]);
+}
+
+/// The settings' box: `rows`, then which FauxPi this is.
+fn settingsBox(cx: *BuildContext, rows_in: []Widget) Widget {
+    const t = cx.theme();
+    var rows: [10]Widget = undefined;
+    @memcpy(rows[0..rows_in.len], rows_in);
+    var n = rows_in.len;
     rows[n] = cx.make(kete.Text{
         .text = cx.fmt("FauxPi {s} \u{00b7} {s}", .{ build_info.version, build_info.commit }),
         .style = .{ .size = 11, .color = t.on_surface_variant.withAlpha(0.7) },
@@ -2152,4 +2186,24 @@ test "the board's connectors say what they are" {
     tw.ui.pointerMotion(.{ 2, 400 });
     tw.settle();
     try testing.expect(tw.ui.tooltip_root == null);
+}
+
+test "a Pico 2 is drawn, with its firmware in the settings and no Raspberry Pi identity" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.shell.settings_open = true;
+    tw.status.board_model = .pico_2;
+    tw.frame();
+    const root = tw.ui.root.?;
+    try testing.expect(TestWindow.findText(root, "Firmware") != null);
+    try testing.expect(TestWindow.findText(root, "Flash is empty") != null);
+    try testing.expect(TestWindow.findText(root, "Serial Number") == null);
+    try testing.expect(TestWindow.findText(root, "DHCP Server") == null);
+    // Its USB socket is where its power goes in
+    try testing.expect(tw.targetPoint(.power) != null);
+    try testing.expect(tw.targetPoint(.sd_card) == null);
+
+    tw.board.setFirmwareName("blink.uf2");
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
 }

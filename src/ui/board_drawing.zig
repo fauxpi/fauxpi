@@ -76,9 +76,11 @@ pub const HubLayout = struct {
     pub fn forBoard(drawing: *const board.Board) BoardHubLayout {
         var has_onboard_eth = false;
         var has_right_usb = false;
+        var has_otg = false;
         for (drawing.parts) |p| {
             if (p.kind == .ethernet) has_onboard_eth = true;
             if (p.kind == .usb and p.faces == .right) has_right_usb = true;
+            if (p.kind == .usb_otg) has_otg = true;
         }
         const dx: f32 = if (has_right_usb) 13.0 else 0.0;
         const dy: f32 = if (has_right_usb) 2.55 else 0.0;
@@ -88,7 +90,8 @@ pub const HubLayout = struct {
             }
         }.f;
         return .{
-            .has_external_hub = !has_onboard_eth,
+            // A board with a USB host port, but no Ethernet (a microcontroller has neither)
+            .has_external_hub = !has_onboard_eth and (has_right_usb or has_otg),
             .right_usb_plug = has_right_usb,
             .hub_rect = shift(hub_rect, dx, dy),
             .kbd_port_rect = shift(kbd_port_rect, dx, dy),
@@ -117,17 +120,49 @@ pub const Look = struct {
 pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
     var r = drawing.bounds();
     const hl = HubLayout.forBoard(drawing);
-    const x0 = @min(r.x, -HubLayout.sd_ext_left_mm);
-    const y0 = @min(r.y, HubLayout.gpio_cable_min_y);
+    var has_sd = false;
+    var has_gpio = false;
+    var has_right = false;
+    var has_bottom = false;
+    for (drawing.parts) |p| {
+        if (p.faces == .bottom) has_bottom = true;
+    }
+    for (drawing.parts) |p| switch (p.kind) {
+        .micro_sd => has_sd = true,
+        .gpio, .gpio_holes => has_gpio = true,
+        .usb_double, .ethernet => has_right = true,
+        .power => if (p.faces == .right) {
+            has_right = true;
+        },
+        else => {},
+    };
+    // Room for the SD card pulled out, the GPIO ribbon cable and the plugs on the right
+    const x0 = if (has_sd) @min(r.x, -HubLayout.sd_ext_left_mm) else r.x - 2.0;
+    const y0 = if (has_gpio) @min(r.y, HubLayout.gpio_cable_min_y) else r.y - 2.0;
     const x1 = if (hl.has_external_hub)
         @max(r.x + r.w, hl.hub_rect.x + hl.hub_rect.w + 1.0)
+    else if (has_right)
+        @max(r.x + r.w, hl.right_cable_max_x)
     else
-        @max(r.x + r.w, hl.right_cable_max_x);
-    const y1 = @max(r.y + r.h, hl.bottom_cable_max_y);
+        r.x + r.w + 2.0;
+    const y1 = if (has_bottom) @max(r.y + r.h, hl.bottom_cable_max_y) else r.y + r.h + 2.0;
     r.x = x0;
     r.y = y0;
     r.w = x1 - x0;
     r.h = y1 - y0;
+    if (!has_sd) {
+        // A board with no SD card (a microcontroller's) is framed as the Zero is, so that it is
+        // drawn to the same scale as the Raspberry Pis, in the middle
+        const zero = boardBoundsWithPeripherals(&board.pi_zero);
+        if (r.w < zero.w) {
+            r.x -= (zero.w - r.w) / 2;
+            r.w = zero.w;
+        }
+        if (r.h < zero.h) {
+            r.y -= (zero.h - r.h) / 2;
+            r.h = zero.h;
+        }
+    }
     return r;
 }
 
@@ -236,7 +271,13 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
                 if (rectContainsMm(hdmi_hit, pt)) return .{ .target = .hdmi, .rect = hdmi_hit };
             },
             .power => {
-                const pwr_hit: board.Rect = .{
+                // Its cable runs off the right, or the bottom
+                const pwr_hit: board.Rect = if (p.faces == .right) .{
+                    .x = p.rect.x,
+                    .y = p.rect.y,
+                    .w = hl.right_cable_max_x - p.rect.x,
+                    .h = p.rect.h,
+                } else .{
                     .x = p.rect.x,
                     .y = p.rect.y,
                     .w = p.rect.w,
@@ -425,9 +466,20 @@ pub fn paintBoard(
                 const temp_c = look.cpu_temperature_c;
                 var temp_buf: [16]u8 = undefined;
                 const temp_str = std.fmt.bufPrint(&temp_buf, "{d}°C", .{temp_c}) catch "42°C";
-                const icon_sz = 4.2 * s;
+                var icon_sz = 4.2 * s;
                 var font_sz = 2.5 * s;
-                const max_tw = @max(4.0 * s, pr.w - (if (part.lidded) 3.2 * s else 2.0 * s));
+                var gap = 0.6 * s;
+                const inset = if (part.lidded) 3.2 * s else 2.0 * s;
+                // Smaller on a small chip (the Pico's), to fit inside it
+                const max_h = pr.h - inset;
+                const natural_h = icon_sz + gap + (canvas_mod.Style{ .font = look.font, .size = font_sz }).ascent();
+                if (natural_h > max_h and max_h > 0) {
+                    const k = max_h / natural_h;
+                    icon_sz *= k;
+                    font_sz *= k;
+                    gap *= k;
+                }
+                const max_tw = @max(@min(4.0 * s, pr.w * 0.6), pr.w - inset);
                 var tw = c.measureText(font_sz, temp_str);
                 if (tw > max_tw and tw > 0) {
                     font_sz *= max_tw / tw;
@@ -435,7 +487,6 @@ pub fn paintBoard(
                 }
                 const style: canvas_mod.Style = .{ .font = look.font, .size = font_sz };
                 const text_h = style.ascent();
-                const gap = 0.6 * s;
                 const group_h = icon_sz + gap + text_h;
                 const top_y = pr.y + (pr.h - group_h) * 0.5;
                 c.drawIcon(
@@ -589,6 +640,11 @@ pub fn paintBoard(
     // 4. HDMI, Power, and 3.5 mm Audio cables & plugs on the bottom edge
     for (b.parts) |part| {
         const is_hdmi = (part.kind == .mini_hdmi or part.kind == .hdmi);
+        if (part.kind == .power and part.faces == .right) {
+            const hovered = look.hovered == .power;
+            drawRightPlugAndCable(c, map(tr, part.rect), max_x, s, if (hovered) t.primary else ink, t.primary, t.surface, .bolt, status.power_connected, hovered);
+            continue;
+        }
         const is_power = (part.kind == .power);
         const is_audio = (part.kind == .audio);
         if (is_hdmi or is_power or is_audio) {
@@ -646,7 +702,7 @@ fn fillOverhangingPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, sur
 pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color) void {
     const radius: Radii = .all(0.6 * s);
     switch (part.kind) {
-        .soc, .soc_with_ram, .ram, .usb_ethernet, .wireless, .pmic => {
+        .soc, .soc_with_ram, .ram, .usb_ethernet, .wireless, .pmic, .flash => {
             c.strokeRoundedRect(r, radius, heavy_w, ink);
             if (part.lidded) {
                 c.strokeRoundedRect(r.outset(-1.2 * s), radius, line_w, ink);
@@ -719,6 +775,23 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             else
                 .{ .x = r.x + r.w * 0.35, .y = r.y + 1.2 * s, .w = r.w * 0.3, .h = r.h - 2.4 * s };
             c.fillRect(slot, ink);
+        },
+        .castellated => {
+            // Half holes along the board's edge, each in a pad
+            const pitch = 2.54 * s;
+            for (0..part.pins[1]) |row| for (0..part.pins[0]) |col| {
+                const center: Point = .{
+                    r.x + (@as(f32, @floatFromInt(col)) + 0.5) * pitch,
+                    r.y + (@as(f32, @floatFromInt(row)) + 0.5) * pitch,
+                };
+                const pad = 0.8 * s;
+                c.strokeRoundedRect(.{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.3 * s), line_w, ink);
+                c.fillCircle(center, @max(0.75, 0.45 * s), ink);
+            };
+        },
+        .button => {
+            c.strokeRoundedRect(r, .all(0.4 * s), line_w, ink);
+            c.strokeCircle(.{ r.x + r.w * 0.5, r.y + r.h * 0.5 }, @min(r.w, r.h) * 0.3, line_w, ink);
         },
         .act_led, .pwr_led => {
             c.strokeRoundedRect(r, .all(0.25 * s), line_w, ink);
@@ -1861,6 +1934,14 @@ test "every board offers its connectors, and what is plugged into them" {
                 if (targetAt(b, .{ x, y }, false)) |t| found.insert(t);
             }
         }
+        if (model.isMicrocontroller()) {
+            // Its USB socket, for power, and its chip: none of a computer's connectors
+            var expected: std.EnumSet(InteractiveTarget) = .empty;
+            expected.insert(.power);
+            expected.insert(.cpu);
+            try std.testing.expect(found.eql(expected));
+            continue;
+        }
         for ([_]InteractiveTarget{ .sd_connector, .sd_card, .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet, .cpu }) |t| {
             if (!found.contains(t)) {
                 std.debug.print("{s} has no {s}\n", .{ @tagName(model), @tagName(t) });
@@ -1892,4 +1973,11 @@ test "the ribbon runs from the display connector, folds, and runs down off the d
     try std.testing.expect(!rb.contains(.{ rb.fold_x - rb.down_width + 0.5, rb.top + 0.5 }));
     // Pulled out, its end is clear of the connector
     try std.testing.expect(Ribbon.forConnector(conn, false, hl.bottom_cable_max_y).end_x < conn.x);
+}
+
+test "a Pico 2 is drawn to the same scale as a Pi Zero" {
+    const box: Rect = .{ .x = 0, .y = 0, .w = 900, .h = 300 };
+    const zero = boardTransform(board.BoardModel.pi_zero.drawing(), box);
+    const pico = boardTransform(board.BoardModel.pico_2.drawing(), box);
+    try std.testing.expectEqual(zero.scale, pico.scale);
 }

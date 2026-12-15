@@ -7,6 +7,7 @@
 const std = @import("std");
 const host_posix = @import("../host/posix.zig");
 const board = @import("board.zig");
+const rp2350 = @import("../rp2350/rp2350.zig");
 const qcow2_mod = @import("../soc/qcow2.zig");
 
 pub const SdCardSize = qcow2_mod.SdCardSize;
@@ -184,6 +185,10 @@ pub fn isValidWifiPassword(p: []const u8) bool {
 pub const BoardState = struct {
     gpa: std.mem.Allocator,
 
+    /// The name of the firmware last written to the Pico's flash (its UF2 file's).
+    firmware_name_buf: [128]u8 = undefined,
+    firmware_name_len: usize = 0,
+
     serial_hex: [16]u8 = "00000000fa000001".*,
     serial_len: usize = 16,
     mac_hex: [12]u8 = "B827EB123456".*,
@@ -308,6 +313,57 @@ pub const BoardState = struct {
 
     pub fn settingsPath(self: *const BoardState) []const u8 {
         return self.settings_path_buf[0..self.settings_path_len];
+    }
+
+    /// The name of the firmware in the Pico's flash, if there is any.
+    pub fn firmwareName(self: *const BoardState) ?[]const u8 {
+        return if (self.firmware_name_len == 0) null else self.firmware_name_buf[0..self.firmware_name_len];
+    }
+
+    pub fn setFirmwareName(self: *BoardState, name: []const u8) void {
+        const n = @min(name.len, self.firmware_name_buf.len);
+        @memcpy(self.firmware_name_buf[0..n], name[0..n]);
+        self.firmware_name_len = n;
+    }
+
+    /// Where the Pico's flash is kept: `$XDG_DATA_HOME/fauxpi/pico2-flash.bin`.
+    pub fn picoFlashPath(self: *const BoardState, buf: []u8) ?[]const u8 {
+        if (self.data_dir_len == 0) return null;
+        return std.fmt.bufPrint(buf, "{s}/pico2-flash.bin", .{self.dataDir()}) catch null;
+    }
+
+    /// Fills `flash` with what the Pico's flash holds; erased (all ones) where nothing was kept.
+    pub fn readPicoFlash(self: *const BoardState, flash: []u8) void {
+        @memset(flash, 0xff);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.picoFlashPath(&path_buf) orelse return;
+        const fd = host_posix.openRead(path) catch return;
+        defer host_posix.close(fd);
+        var total: usize = 0;
+        while (total < flash.len) {
+            const n = host_posix.read(fd, flash[total..]) catch return;
+            if (n == 0) break;
+            total += n;
+        }
+    }
+
+    /// Writes the UF2 file at `uf2_path` into the Pico's flash, as copying it to the Pico's USB
+    /// drive (with BOOTSEL held) does.
+    pub fn loadFirmware(self: *BoardState, uf2_path: []const u8) !void {
+        const file = try readWholeFile(self.gpa, uf2_path, 16 * 1024 * 1024);
+        defer self.gpa.free(file);
+        const flash = try self.gpa.alloc(u8, rp2350.pico2_flash_size);
+        defer self.gpa.free(flash);
+        self.readPicoFlash(flash);
+        if (try rp2350.writeUf2(flash, file) == 0) return error.NoFirmware;
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.picoFlashPath(&path_buf) orelse return error.NoDataDir;
+        ensureDirPathLinux(self.dataDir());
+        const fd = try host_posix.openCreateTruncWrite(path, false);
+        defer host_posix.close(fd);
+        try host_posix.writeAll(fd, flash);
+        self.setFirmwareName(std.fs.path.basename(uf2_path));
     }
 
     pub fn newCardName(self: *const BoardState) []const u8 {
@@ -495,6 +551,7 @@ pub const BoardState = struct {
         usb_mouse_connected: ?bool = null,
         ethernet_connected: ?bool = null,
         cpu_temperature_c: ?u8 = null,
+        pico_firmware: ?[]const u8 = null,
     };
 
     /// Writes the current board settings to `$XDG_DATA_HOME/fauxpi/settings.json`.
@@ -533,6 +590,18 @@ pub const BoardState = struct {
             esc_password_len += 1;
         }
 
+        var esc_firmware_buf: [2 * 128]u8 = undefined;
+        var esc_firmware_len: usize = 0;
+        for (self.firmwareName() orelse "") |ch| {
+            if (ch < 0x20) continue;
+            if (ch == '"' or ch == '\\') {
+                esc_firmware_buf[esc_firmware_len] = '\\';
+                esc_firmware_len += 1;
+            }
+            esc_firmware_buf[esc_firmware_len] = ch;
+            esc_firmware_len += 1;
+        }
+
         var json_buf: [2048]u8 = undefined;
         const json_str = try std.fmt.bufPrint(
             &json_buf,
@@ -555,7 +624,8 @@ pub const BoardState = struct {
             \\  "usb_keyboard_connected": {},
             \\  "usb_mouse_connected": {},
             \\  "ethernet_connected": {},
-            \\  "cpu_temperature_c": {d}
+            \\  "cpu_temperature_c": {d},
+            \\  "pico_firmware": "{s}"
             \\}}
             \\
         ,
@@ -579,6 +649,7 @@ pub const BoardState = struct {
                 status.usb_mouse_connected,
                 status.ethernet_connected,
                 self.effectiveCpuTemperature(status),
+                esc_firmware_buf[0..esc_firmware_len],
             },
         );
 
@@ -658,6 +729,7 @@ pub const BoardState = struct {
         if (!status.board_model.usesExternalUsbHub()) {
             status.usb_hub_connected = true;
         }
+        if (cfg.pico_firmware) |name| self.setFirmwareName(name);
 
         if (cfg.selected_sd_card) |sel_name| {
             if (sel_name.len > 0) {
@@ -1348,6 +1420,24 @@ pub const BoardState = struct {
         self.identity_gen +%= 1;
     }
 };
+
+/// The whole of the file at `path` (no more than `max` bytes of it).
+fn readWholeFile(gpa: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
+    const fd = try host_posix.openRead(path);
+    defer host_posix.close(fd);
+    const size = try host_posix.lseekEnd(fd);
+    if (size > max) return error.FileTooBig;
+    host_posix.lseekSet(fd, 0);
+    const buf = try gpa.alloc(u8, @intCast(size));
+    errdefer gpa.free(buf);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try host_posix.read(fd, buf[total..]);
+        if (n == 0) return error.TruncatedImage;
+        total += n;
+    }
+    return buf;
+}
 
 pub fn ensureDirPathLinux(path: []const u8) void {
     host_posix.ensureDirPath(path);

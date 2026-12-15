@@ -196,7 +196,7 @@ fn printUsage(sandboxed: bool) void {
     );
     host_posix.writeStdout(
         \\  --power             Start with the 5V power supply connected
-        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default)
+        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), pico-2
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
         \\  --wifi-security <s> Security of the emulated Wi-Fi network: wpa2 (default) or open,
@@ -277,8 +277,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 opts.board_model = .pi_3_a_plus;
             } else if (std.mem.eql(u8, m, "3b+") or std.mem.eql(u8, m, "pi_3_b_plus")) {
                 opts.board_model = .pi_3_b_plus;
+            } else if (std.mem.eql(u8, m, "pico-2") or std.mem.eql(u8, m, "pico_2")) {
+                opts.board_model = .pico_2;
             } else {
-                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, or 3b+)\n", .{m});
+                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ or pico-2)\n", .{m});
                 return 1;
             }
         } else if (std.mem.eql(u8, arg, "--touch-display")) {
@@ -380,6 +382,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (opts.wifi_security == .open and opts.wifi_password != null) {
         std.debug.print("--wifi-password needs WPA2, not --wifi-security open\n", .{});
+        return 1;
+    }
+
+    if (opts.headless and opts.board_model != null and opts.board_model.?.isMicrocontroller()) {
+        std.debug.print("A Pico 2 runs headless with --pico2 <file.uf2>\n", .{});
         return 1;
     }
 
@@ -565,6 +572,84 @@ fn stopOnSignals() void {
     std.posix.sigaction(.TERM, &act, null);
 }
 
+/// A Pico 2 in the window: its RP2350 runs, in step with the host's clock, while it has power.
+const PicoRun = struct {
+    chip: ?*rp2350.Rp2350 = null,
+    /// When it was powered (host time), and whether the drawing shows what it is doing now.
+    start_ns: u64 = 0,
+    shown_power: ?bool = null,
+    shown_led: bool = false,
+
+    /// The LED's pin (GP25).
+    const led_pin = 25;
+    /// How much the chip runs before the window is drawn and its events taken.
+    const frame_ns: u64 = 16_666_667;
+
+    fn stop(self: *PicoRun) void {
+        if (self.chip) |c| c.deinit();
+        self.chip = null;
+    }
+
+    fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
+        const powered = w.status.power_connected;
+        if (!powered or w.power_reconnected) self.stop();
+        if (powered and self.chip == null) {
+            w.power_reconnected = false;
+            if (w.board.firmwareName() != null) {
+                const chip = try rp2350.Rp2350.init(gpa, rp2350.pico2_flash_size);
+                chip.log_pins = false; // the LED shows GP25
+                w.board.readPicoFlash(chip.flash);
+                chip.boot();
+                self.chip = chip;
+                self.start_ns = monotonicNs();
+            }
+        }
+
+        // Run the chip up to the host's time (or to where it stops)
+        if (self.chip) |chip| {
+            const target_us = (monotonicNs() - self.start_ns) / 1000;
+            const core = &chip.cores[0];
+            const deadline_ns = monotonicNs() + frame_ns;
+            var n: u32 = 0;
+            while (core.halted == null and chip.nowUs() < target_us) {
+                if (core.sleep != .awake and !core.wakePending() and chip.nextAlarmUs() == null) {
+                    // Asleep with nothing to wake it: time passes
+                    core.tick(@intCast(@min(target_us - chip.nowUs(), 1_000_000) * rp2350.cycles_per_us));
+                    break;
+                }
+                chip.step();
+                n +%= 1;
+                // Too slow to keep up: let the window have its turn
+                if (n % 65536 == 0 and monotonicNs() > deadline_ns) break;
+            }
+        }
+
+        const led = if (self.chip) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
+        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led) {
+            w.status.display_active = false;
+            w.status.act_led_on = led;
+            w.status.pwr_led_on = powered;
+            self.shown_power = powered;
+            self.shown_led = led;
+            w.compositeUi();
+            try w.present();
+        }
+        if (self.chip) |chip| {
+            if (chip.cores[0].halted == null) {
+                // Until the chip's next alarm (if soon), or the next frame
+                var wait_us: u64 = frame_ns / 1000;
+                if (chip.nextAlarmUs()) |at| {
+                    const now_us = (monotonicNs() - self.start_ns) / 1000;
+                    wait_us = @min(wait_us, at -| now_us);
+                }
+                try w.waitEventsUs(wait_us);
+                return;
+            }
+        }
+        try w.waitEvents(-1);
+    }
+};
+
 fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliOptions) !void {
     // Pages are committed as the guest touches them; each boot clears the board's RAM.
     const ram = try gpa.alloc(u8, Bcm2835.BUS_RAM_SIZE);
@@ -658,8 +743,9 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     else
         (sd_image_buf != null or headless_qcow2 != null);
 
-    if (initial_power and initial_sd) {
-        const bm = if (wl_win) |w| w.status.board_model else (opts.board_model orelse .pi_3_b_plus);
+    const initial_bm = if (wl_win) |w| w.status.board_model else (opts.board_model orelse .pi_3_b_plus);
+    if (initial_power and initial_sd and !initial_bm.isMicrocontroller()) {
+        const bm = initial_bm;
         const serial = if (wl_win) |w| w.status.serial_u64 else 0x00000000fa000001;
         const mac = if (wl_win) |w| w.status.mac_address else [6]u8{ 0xb8, 0x27, 0xeb, 0x12, 0x34, 0x56 };
         const wifi_mac = if (wl_win) |w| w.status.wifi_mac_address else [6]u8{ 0xb8, 0x27, 0xeb, 0x47, 0x61, 0x03 };
@@ -713,9 +799,20 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     // Host time since every core went idle with no timer armed (`--clock realtime`).
     var rt_idle_no_deadline_since_ns: ?u64 = null;
 
+    var pico: PicoRun = .{};
+    defer pico.stop();
+
     while (true) {
         if (wl_win) |w| {
             if (w.closed) break;
+
+            // A microcontroller board: its chip runs instead of the Raspberry Pi's
+            if (w.status.board_model.isMicrocontroller()) {
+                guest_booted = false;
+                try pico.frame(gpa, w);
+                continue;
+            }
+            pico.stop();
 
             if (w.sd_disconnected) {
                 w.sd_disconnected = false;

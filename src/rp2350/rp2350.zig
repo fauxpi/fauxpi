@@ -10,6 +10,26 @@ const m33 = @import("../cpu/cortex_m33.zig");
 const uart = @import("../soc/uart.zig");
 const uf2 = @import("uf2.zig");
 
+/// The Pico 2's flash: 4 MB.
+pub const pico2_flash_size = 4 * 1024 * 1024;
+
+/// Writes a UF2 file's blocks for an RP2350's Arm cores into `flash` (as the boot ROM does with
+/// a file copied to its USB drive). How many bytes it wrote.
+pub fn writeUf2(flash: []u8, file: []const u8) uf2.Error!usize {
+    var it: uf2.Iterator = .{ .file = file };
+    var written: usize = 0;
+    while (try it.next()) |b| {
+        if (b.family) |f| switch (f) {
+            .rp2350_arm_s, .rp2350_arm_ns, .data => {},
+            else => continue,
+        };
+        if (b.address < flash_base or b.address - flash_base + b.data.len > flash.len) continue;
+        @memcpy(flash[b.address - flash_base ..][0..b.data.len], b.data);
+        written += b.data.len;
+    }
+    return written;
+}
+
 pub const Core = m33.CortexM33(Rp2350);
 
 pub const rom_size = 32 * 1024;
@@ -71,6 +91,8 @@ pub const Rp2350 = struct {
 
     /// Where the chip's GPIO changes and messages go (stderr if unset).
     log: ?*std.Io.Writer = null,
+    /// Whether the pins' changes are logged (a window shows them instead).
+    log_pins: bool = true,
     /// IO_BANK0's registers (the pins' functions).
     io_bank0: *Block = undefined,
     /// Whether the pins may have changed since they were last reported.
@@ -110,18 +132,7 @@ pub const Rp2350 = struct {
 
     /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
     pub fn loadUf2(self: *Rp2350, file: []const u8) !usize {
-        var it: uf2.Iterator = .{ .file = file };
-        var written: usize = 0;
-        while (try it.next()) |b| {
-            if (b.family) |f| switch (f) {
-                .rp2350_arm_s, .rp2350_arm_ns, .data => {},
-                else => continue,
-            };
-            if (b.address < flash_base or b.address - flash_base + b.data.len > self.flash.len) continue;
-            @memcpy(self.flash[b.address - flash_base ..][0..b.data.len], b.data);
-            written += b.data.len;
-        }
-        return written;
+        return writeUf2(self.flash, file);
     }
 
     /// Starts core 0 in the image at the start of flash, as the boot ROM does once it has found
@@ -150,7 +161,7 @@ pub const Rp2350 = struct {
         return self.cores[0].cycles / cycles_per_us;
     }
 
-    fn nextAlarmUs(self: *const Rp2350) ?u64 {
+    pub fn nextAlarmUs(self: *const Rp2350) ?u64 {
         var best: ?u64 = null;
         const now = self.nowUs();
         for (self.timers) |t| {
@@ -179,7 +190,7 @@ pub const Rp2350 = struct {
         self.cores[0].setIrqLevels(levels);
         if (self.pins_dirty) {
             self.pins_dirty = false;
-            self.reportPins(now);
+            if (self.log_pins) self.reportPins(now);
         }
     }
 

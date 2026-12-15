@@ -53,6 +53,8 @@ const match_rule =
 /// Non-blocking XDG Desktop Portal FileChooser session polled by `WaylandWindow`.
 pub const PortalFilePicker = struct {
     fd: host_posix.fd_t = -1,
+    /// What the file is picked for.
+    purpose: Purpose = .sd_image,
     state: State = .idle,
     in_buf: [16384]u8 = undefined,
     in_len: usize = 0,
@@ -72,9 +74,10 @@ pub const PortalFilePicker = struct {
         self.in_len = 0;
     }
 
-    pub fn open(self: *PortalFilePicker, environ: std.process.Environ) void {
+    pub fn open(self: *PortalFilePicker, environ: std.process.Environ, purpose: Purpose) void {
         if (!is_linux) return;
         if (self.fd >= 0) return;
+        self.purpose = purpose;
 
         const fd = connectSessionBus(environ) catch return;
         authenticateExternal(fd, linux.geteuid()) catch {
@@ -183,13 +186,16 @@ pub const PortalFilePicker = struct {
             const match_msg = try buildAddMatchMessage(&out_buf, add_match_serial);
             writeAllBlocking(self.fd, match_msg) catch return error.PortalError;
 
-            const open_msg = try buildOpenFileMessage(&out_buf, open_file_serial);
+            const open_msg = try buildOpenFileMessage(&out_buf, open_file_serial, self.purpose);
             writeAllBlocking(self.fd, open_msg) catch return error.PortalError;
             self.state = .await_response;
         }
 
         if (selected_path) |p| {
-            win.setChosenSdPath(p);
+            switch (self.purpose) {
+                .sd_image => win.setChosenSdPath(p),
+                .firmware => win.setChosenFirmwarePath(p),
+            }
         }
 
         if (should_close) {
@@ -507,7 +513,34 @@ pub fn buildAddMatchMessage(buf: []u8, serial: u32) Error![]const u8 {
     return b.finish();
 }
 
-pub fn buildOpenFileMessage(buf: []u8, serial: u32) Error![]const u8 {
+/// What a file is picked for: an image to make an SD card from, or a microcontroller's firmware.
+pub const Purpose = enum {
+    sd_image,
+    firmware,
+
+    fn title(self: Purpose) []const u8 {
+        return switch (self) {
+            .sd_image => "Select SD Card Image",
+            .firmware => "Select Firmware",
+        };
+    }
+
+    fn filterLabel(self: Purpose) []const u8 {
+        return switch (self) {
+            .sd_image => "Disk Images (*.img, *.img.xz, *.iso, *.bin, *.raw)",
+            .firmware => "UF2 Firmware (*.uf2)",
+        };
+    }
+
+    fn globs(self: Purpose) []const []const u8 {
+        return switch (self) {
+            .sd_image => &.{ "*.img", "*.img.xz", "*.xz", "*.iso", "*.bin", "*.raw" },
+            .firmware => &.{"*.uf2"},
+        };
+    }
+};
+
+pub fn buildOpenFileMessage(buf: []u8, serial: u32, purpose: Purpose) Error![]const u8 {
     var b = try MessageBuilder.begin(buf, .method_call, 0, serial);
     try b.writeHeaderFieldString(.path, 'o', "/org/freedesktop/portal/desktop");
     try b.writeHeaderFieldString(.destination, 's', "org.freedesktop.portal.Desktop");
@@ -518,7 +551,7 @@ pub fn buildOpenFileMessage(buf: []u8, serial: u32) Error![]const u8 {
 
     // IN s parent_window, IN s title
     try b.writeString("");
-    try b.writeString("Select SD Card Image");
+    try b.writeString(purpose.title());
 
     // IN a{sv} options
     const opts_arr = try b.beginArray(8);
@@ -541,12 +574,8 @@ pub fn buildOpenFileMessage(buf: []u8, serial: u32) Error![]const u8 {
     try b.writeSignature("a(sa(us))");
     const filters_arr = try b.beginArray(8);
 
-    // Filter 0: Disk Images
-    try writeFileFilter(
-        &b,
-        "Disk Images (*.img, *.img.xz, *.iso, *.bin, *.raw)",
-        &.{ "*.img", "*.img.xz", "*.xz", "*.iso", "*.bin", "*.raw" },
-    );
+    // Filter 0: the files it is for
+    try writeFileFilter(&b, purpose.filterLabel(), purpose.globs());
     // Filter 1: All Files
     try writeFileFilter(&b, "All Files", &.{"*"});
 
@@ -556,11 +585,7 @@ pub fn buildOpenFileMessage(buf: []u8, serial: u32) Error![]const u8 {
     try b.padTo(8);
     try b.writeString("current_filter");
     try b.writeSignature("(sa(us))");
-    try writeFileFilter(
-        &b,
-        "Disk Images (*.img, *.img.xz, *.iso, *.bin, *.raw)",
-        &.{ "*.img", "*.img.xz", "*.xz", "*.iso", "*.bin", "*.raw" },
-    );
+    try writeFileFilter(&b, purpose.filterLabel(), purpose.globs());
 
     b.endArray(opts_arr);
     return b.finish();
@@ -833,7 +858,7 @@ test "decodeFileUri decodes percent-encoded file URIs" {
 
 test "D-Bus OpenFile request and Response signal round-trip" {
     var req_buf: [2048]u8 = undefined;
-    const open_msg = try buildOpenFileMessage(&req_buf, open_file_serial);
+    const open_msg = try buildOpenFileMessage(&req_buf, open_file_serial, .sd_image);
     const parsed_req = (try parseMessage(open_msg)).?;
     try std.testing.expectEqual(MessageType.method_call, parsed_req.msg_type);
     try std.testing.expectEqual(open_file_serial, parsed_req.serial);
