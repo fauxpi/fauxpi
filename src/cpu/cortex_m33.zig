@@ -1237,3 +1237,26 @@ test "the M33 runs Thumb-2 integer, DSP and floating point instructions" {
     try std.testing.expectEqual(@as(u32, 1), core.r[9]);
     try std.testing.expectEqual(@as(u32, 0x2000_1000), core.r[13]);
 }
+
+test "WFE and WFI sleep, and an event keeps WFE awake once" {
+    // wfe; wfe
+    const code = [_]u8{ 0x20, 0xbf, 0x20, 0xbf };
+    var bus: TestBus = .{};
+    var core: CortexM33(TestBus) = .{};
+    std.mem.writeInt(u32, bus.mem[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, bus.mem[4..8], 0x2000_0101, .little);
+    @memcpy(bus.mem[0x100..][0..code.len], &code);
+    core.reset(&bus, 0x2000_0000);
+    core.event = true;
+    core.step(&bus);
+    try std.testing.expectEqual(.awake, core.sleep);
+    try std.testing.expect(!core.event);
+    core.step(&bus);
+    try std.testing.expectEqual(.wfe, core.sleep);
+
+    // wfi
+    std.mem.writeInt(u16, bus.mem[0x100..][0..2], 0xbf30, .little);
+    core.reset(&bus, 0x2000_0000);
+    core.step(&bus);
+    try std.testing.expectEqual(.wfi, core.sleep);
+}

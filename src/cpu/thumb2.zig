@@ -478,7 +478,7 @@ fn Exec(comptime Core: type) type {
                         return;
                     }
                     // NOP, YIELD, WFE, WFI, SEV, SEVL
-                    cpu.hint(@truncate(hw >> 4));
+                    cpu.hint(@as(u4, @truncate(hw >> 4)));
                 },
                 else => return self.undefined_(),
             }
