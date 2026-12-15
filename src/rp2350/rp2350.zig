@@ -44,6 +44,7 @@ pub const sram_size = 520 * 1024;
 pub const flash_base = 0x1000_0000;
 pub const xip_sram_base = 0x13ff_c000;
 pub const num_gpios = 48;
+const pin_mask: u64 = (1 << num_gpios) - 1;
 /// clk_sys as the SDK sets it up: 150 MHz.
 pub const cycles_per_us = 150;
 /// A pin's pad as it starts: isolated, its input disabled, pulled down.
@@ -138,6 +139,11 @@ pub const Rp2350 = struct {
     pulled_up: u64 = 0,
     pulled_down: u64 = 0,
     inputs_enabled: u64 = 0,
+    /// GPIO_CTRL's overrides of the output (OUTOVER), its enable (OEOVER), and the input
+    /// (INOVER): the pins each inverts, forces low, or forces high.
+    out_over: Overrides = .{},
+    oe_over: Overrides = .{},
+    in_over: Overrides = .{},
     /// Each core's double-precision coprocessor.
     dcp: [2]Dcp = .{ .{}, .{} },
     rom_codes: [64]u16 = @splat(0),
@@ -311,6 +317,25 @@ pub const Rp2350 = struct {
         return @fromBackingInt(@intCast(@as(u5, @truncate(ctrl))));
     }
 
+    const Overrides = struct {
+        invert: u64 = 0,
+        low: u64 = 0,
+        high: u64 = 0,
+
+        fn add(self: *Overrides, field: u32, bit: u64) void {
+            switch (@as(u2, @truncate(field))) {
+                0 => {},
+                1 => self.invert |= bit,
+                2 => self.low |= bit,
+                3 => self.high |= bit,
+            }
+        }
+
+        fn apply(self: Overrides, v: u64) u64 {
+            return ((v ^ self.invert) & ~self.low) | self.high;
+        }
+    };
+
     /// Works out the pins' masks again, if their set up has changed.
     fn pinMasks(self: *Rp2350) void {
         if (!self.pin_masks_stale) return;
@@ -320,8 +345,15 @@ pub const Rp2350 = struct {
         self.pulled_up = 0;
         self.pulled_down = 0;
         self.inputs_enabled = 0;
+        self.out_over = .{};
+        self.oe_over = .{};
+        self.in_over = .{};
         for (0..num_gpios) |pin| {
             const bit = @as(u64, 1) << @intCast(pin);
+            const ctrl = self.io_bank0[pin * 2 + 1];
+            self.out_over.add(ctrl >> 12, bit);
+            self.oe_over.add(ctrl >> 14, bit);
+            self.in_over.add(ctrl >> 16, bit);
             switch (self.function(pin)) {
                 .sio => self.sio_pins |= bit,
                 .pio0 => self.pio_pins[0] |= bit,
@@ -347,7 +379,7 @@ pub const Rp2350 = struct {
         self.pinMasks();
         var levels = self.gpio_out & self.sio_pins;
         for (0..pio_mod.num_blocks) |n| levels |= self.pioOutputs(n, false);
-        return levels;
+        return self.out_over.apply(levels) & pin_mask;
     }
 
     /// The level on each pin: what the chip drives, else what is driven on it from outside,
@@ -371,9 +403,10 @@ pub const Rp2350 = struct {
         return inputs;
     }
 
-    /// What the chip sees on its pins: their levels, where their pads' inputs are enabled.
+    /// What the chip sees on its pins: their levels, where their pads' inputs are enabled (and
+    /// as INOVER has them).
     fn chipInputs(self: *Rp2350) u64 {
-        return self.pinLevels() & self.inputs_enabled;
+        return self.in_over.apply(self.pinLevels() & self.inputs_enabled) & pin_mask;
     }
 
     /// The pins the chip drives (as outputs of the SIO, or a PIO block).
@@ -381,7 +414,7 @@ pub const Rp2350 = struct {
         self.pinMasks();
         var driven = self.sio_pins & self.gpio_oe;
         for (0..pio_mod.num_blocks) |n| driven |= self.pioOutputs(n, true);
-        return driven;
+        return self.oe_over.apply(driven) & pin_mask;
     }
 
     /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
