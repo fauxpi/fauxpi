@@ -9,6 +9,8 @@ const std = @import("std");
 const m33 = @import("../cpu/cortex_m33.zig");
 const uart = @import("../soc/uart.zig");
 const uf2 = @import("uf2.zig");
+const usb_mod = @import("usb.zig");
+const host_posix = @import("../host/posix.zig");
 
 /// The Pico 2's flash: 4 MB.
 pub const pico2_flash_size = 4 * 1024 * 1024;
@@ -40,6 +42,9 @@ pub const xip_sram_base = 0x13ff_c000;
 pub const num_gpios = 48;
 /// clk_sys as the SDK sets it up: 150 MHz.
 pub const cycles_per_us = 150;
+/// The chip's unique ID (its USB serial number, and the board's ID, are made from it).
+const chip_id_lo: u32 = 0x4b5e_e1c7;
+const chip_id_hi: u32 = 0xfa0c_0001;
 
 /// What a GPIO pin is connected to inside the chip (IO_BANK0 `GPIO_CTRL.FUNCSEL`).
 pub const Function = enum(u5) {
@@ -73,6 +78,10 @@ pub const Rp2350 = struct {
     plain: std.AutoHashMapUnmanaged(u32, *Block) = .empty,
     reported: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
+    usb: usb_mod.Usb = .{},
+    /// When the USB host is next polled (core 0's cycles).
+    usb_next_poll: u64 = 0,
+    console: Console = .{},
     uart0: uart.Pl011Uart = .{},
     uart1: uart.Pl011Uart = .{},
     timers: [2]Timer = .{ .{}, .{} },
@@ -114,6 +123,9 @@ pub const Rp2350 = struct {
         @memset(sram, 0);
         @memset(flash, 0xff);
         self.* = .{ .gpa = gpa, .sram = sram, .flash = flash };
+        // What the UARTs send goes to the console (as USB serial does)
+        self.uart0.stdout_enabled = false;
+        self.uart1.stdout_enabled = false;
         self.buildRom();
         self.io_bank0 = self.plainBlock(0x4002_8000);
         for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @intFromEnum(Function.null);
@@ -121,6 +133,7 @@ pub const Rp2350 = struct {
     }
 
     pub fn deinit(self: *Rp2350) void {
+        self.console.out.deinit(self.gpa);
         var it = self.plain.valueIterator();
         while (it.next()) |b| self.gpa.destroy(b.*);
         self.plain.deinit(self.gpa);
@@ -128,6 +141,22 @@ pub const Rp2350 = struct {
         self.gpa.free(self.sram);
         self.gpa.free(self.flash);
         self.gpa.destroy(self);
+    }
+
+    /// Keeps what the Pico prints for a window to show (`console.take`), rather than printing it.
+    pub fn captureConsole(self: *Rp2350) void {
+        self.console.to_stdout = false;
+    }
+
+    /// What is typed: to the USB serial port if it is open, else to UART0.
+    pub fn typeInput(self: *Rp2350, bytes: []const u8) void {
+        if (self.usb.serialOpen()) return self.usb.queueInput(bytes);
+        for (bytes) |b| if (self.uart0.rxSpace() > 0) self.uart0.pushRx(b);
+    }
+
+    /// From the USB host: what the device sent on its serial port.
+    pub fn serialOut(self: *Rp2350, bytes: []const u8) void {
+        self.console.write(self.gpa, bytes);
     }
 
     /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
@@ -164,6 +193,8 @@ pub const Rp2350 = struct {
     pub fn nextAlarmUs(self: *const Rp2350) ?u64 {
         var best: ?u64 = null;
         const now = self.nowUs();
+        // The USB host has something to do
+        if (self.usb.busy()) return now;
         for (self.timers) |t| {
             for (0..4) |i| {
                 if (t.armed & (@as(u32, 1) << @intCast(i)) == 0) continue;
@@ -184,6 +215,12 @@ pub const Rp2350 = struct {
             const ints = (t.intr | t.intf) & t.inte;
             levels |= @as(u64, ints & 0xf) << @intCast(n * 4);
         }
+        if (self.cores[0].cycles >= self.usb_next_poll) {
+            // The USB host looks at the bus every 4 us or so
+            self.usb_next_poll = self.cores[0].cycles + 4 * cycles_per_us;
+            self.usb.poll(now, self);
+        }
+        if (self.usb.irqPending()) levels |= 1 << usb_mod.irq;
         if (self.uart0.irqPending()) levels |= 1 << 33;
         if (self.uart1.irqPending()) levels |= 1 << 34;
         if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
@@ -296,6 +333,7 @@ pub const Rp2350 = struct {
     }
 
     fn writableMemory(self: *Rp2350, addr: u32, n: u32) ?[]u8 {
+        if (addr >= usb_mod.dpram_base and addr - usb_mod.dpram_base + n <= usb_mod.dpram_size) return self.usb.dpram[addr - usb_mod.dpram_base ..][0..n];
         if (addr >= sram_base and addr - sram_base + n <= self.sram.len) return self.sram[addr - sram_base ..][0..n];
         if (addr >= xip_sram_base and addr - xip_sram_base + n <= self.xip_sram.len) return self.xip_sram[addr - xip_sram_base ..][0..n];
         return null;
@@ -348,6 +386,7 @@ pub const Rp2350 = struct {
             },
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
+            usb_mod.regs_base => self.usb.read32(off),
             0x400b_0000 => self.timers[0].read(off, self.nowUs()),
             0x400b_8000 => self.timers[1].read(off, self.nowUs()),
             else => blk: {
@@ -358,6 +397,9 @@ pub const Rp2350 = struct {
     }
 
     fn writeReg(self: *Rp2350, core: u1, addr: u32, v: u32) error{BusFault}!void {
+        // Writes to the ROM are ignored (TinyUSB writes EP0's endpoint control, which it has as
+        // a null pointer)
+        if (addr < rom_size) return;
         if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.writeSio(core, addr & 0x1ff, v);
         if (!isPeripheral(addr)) return error.BusFault;
         const base = addr & ~@as(u32, 0x3fff);
@@ -380,6 +422,7 @@ pub const Rp2350 = struct {
             },
             0x4007_0000 => self.writeUart(&self.uart0, off, v, alias),
             0x4007_8000 => self.writeUart(&self.uart1, off, v, alias),
+            usb_mod.regs_base => self.usb.write32(off, val, v, alias),
             0x400b_0000 => self.timers[0].write(off, val, v, alias, self.nowUs()),
             0x400b_8000 => self.timers[1].write(off, val, v, alias, self.nowUs()),
             0x4000_0000 => {},
@@ -400,7 +443,9 @@ pub const Rp2350 = struct {
     }
 
     fn writeUart(self: *Rp2350, u: *uart.Pl011Uart, off: u32, v: u32, alias: u2) void {
-        _ = self;
+        // What it prints on its UARTs goes to the console, unless its USB serial port is open (where
+        // the SDK prints the same)
+        if (off == 0 and !self.usb.serialOpen()) self.console.write(self.gpa, &.{@truncate(v)});
         // DR and ICR act on what is written; the others take the alias's result
         if (alias == 0 or off == 0x00 or off == 0x44) {
             u.write32(off, v);
@@ -420,7 +465,6 @@ pub const Rp2350 = struct {
             0x4000_8000, 0x4001_8000, 0x4002_8000, 0x4003_0000, 0x4003_8000, 0x4004_0000, 0x4006_0000, 0x4006_8000,
             0x400c_8000, 0x400d_0000, 0x400d_8000, 0x400e_0000, 0x4010_0000, 0x4010_8000, 0x4012_0000, 0x4013_0000,
             0x4004_8000, 0x4005_0000, 0x4005_8000, 0x400e_8000,
-            0x5011_0000, // USBCTRL_REGS: the SDK powers the USB controller down as it starts
         };
         for (known) |k| if (k == base) return;
         if (self.reported.contains(base)) return;
@@ -650,17 +694,45 @@ pub const Rp2350 = struct {
     }
 
     fn romFunction(self: *Rp2350, core: *Core, code: u16) u32 {
-        _ = core;
         const c1: u8 = @truncate(code);
         const c2: u8 = @truncate(code >> 8);
         switch (code) {
             'S' | 'R' << 8 => return 0, // bootrom_state_reset
             'F' | 'C' << 8, 'I' | 'F' << 8, 'E' | 'X' << 8, 'C' | 'X' << 8 => return 0, // flash XIP set up
+            'G' | 'S' << 8 => {
+                // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
+                const out = core.r[0];
+                if (core.r[2] & 1 == 0 or core.r[1] < 4) return 0;
+                const words = [4]u32{ 1, 1, chip_id_lo, chip_id_hi }; // what it gives, the package, the chip's ID
+                for (words, 0..) |w, i| self.write32(0, out + @as(u32, @intCast(i)) * 4, w) catch return @bitCast(@as(i32, -4));
+                return 4;
+            },
             else => {
                 self.print("rp2350: ROM function '{c}{c}' is not simulated\n", .{ c1, c2 });
                 return @bitCast(@as(i32, -4)); // BOOTROM_ERROR_NOT_PERMITTED
             },
         }
+    }
+};
+
+/// What the Pico prints, on its UARTs and its USB serial port: on stdout, or kept for a window
+/// to show (`captureConsole`).
+pub const Console = struct {
+    to_stdout: bool = true,
+    out: std.ArrayListUnmanaged(u8) = .empty,
+
+    /// The most kept, before the oldest goes.
+    const max_kept = 1024 * 1024;
+
+    pub fn write(self: *Console, gpa: std.mem.Allocator, bytes: []const u8) void {
+        if (self.to_stdout) return host_posix.writeStdout(bytes);
+        if (self.out.items.len + bytes.len > max_kept) self.out.clearRetainingCapacity();
+        self.out.appendSlice(gpa, bytes) catch {};
+    }
+
+    /// Takes what has been printed since it was last taken (to free, with `gpa`).
+    pub fn take(self: *Console, gpa: std.mem.Allocator) []u8 {
+        return self.out.toOwnedSlice(gpa) catch &.{};
     }
 };
 

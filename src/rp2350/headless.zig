@@ -1,5 +1,5 @@
-//! Runs a Pico 2 without a window: firmware from a UF2 file, UART0's output on stdout and the
-//! GPIO pins' changes on stderr.
+//! Runs a Pico 2 without a window: firmware from a UF2 file, what it prints (on its UARTs or USB
+//! serial port) on stdout and the GPIO pins' changes on stderr.
 
 const std = @import("std");
 const rp = @import("rp2350.zig");
@@ -34,6 +34,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
         const core = &chip.cores[0];
         if (core.halted) |h| {
             std.debug.print("rp2350: core 0 stopped ({s}) at 0x{x:0>8}\n", .{ @tagName(h), core.r[15] });
+            if (core.ipsr == 3) {
+                // In the HardFault handler: where the fault was, from the exception's frame
+                const sp = core.r[13];
+                const pc = chip.read32(0, sp +% 24) catch 0;
+                const lr = chip.read32(0, sp +% 20) catch 0;
+                std.debug.print("rp2350: a HardFault at 0x{x:0>8} (LR 0x{x:0>8}), CFSR 0x{x:0>8}\n", .{ pc, lr, core.cfsr });
+            }
             return;
         }
         if (opts.max_us != 0 and chip.nowUs() >= opts.max_us) return;
