@@ -12,7 +12,11 @@ const Color = canvas_mod.Color;
 const Rect = canvas_mod.Rect;
 const Theme = canvas_mod.Theme;
 
-const header_w: f32 = 96;
+const header_w: f32 = 128;
+/// An input's buttons, which drive it low or high: their size, and where the first is.
+const drive_w: f32 = 24;
+const drive_h: f32 = 20;
+const drive_x: f32 = header_w - 2 * drive_w - 12;
 const ruler_h: f32 = 24;
 const row_h: f32 = 34;
 const text_size: f32 = 13;
@@ -51,7 +55,33 @@ pub const View = struct {
 
     /// Ends it at `e` (following the latest once it gets there).
     fn setEnd(v: *View, e: f64, now_us: u64) void {
-        v.end_us = if (e >= @as(f64, @floatFromInt(now_us))) null else @max(e, v.span_us * 0.1);
+        // Not back before the board started (once it has run that long)
+        const now: f64 = @floatFromInt(now_us);
+        v.end_us = if (e >= now) null else @max(e, @min(v.span_us, now));
+    }
+};
+
+/// The levels driven on the board's inputs from outside, as switches on them would: `mask`'s
+/// pins, at `levels`.
+pub const Drive = struct {
+    mask: u64 = 0,
+    levels: u64 = 0,
+
+    /// Whether `pin` is driven to `high`.
+    pub fn drives(d: *const Drive, pin: u6, high: bool) bool {
+        const bit = @as(u64, 1) << pin;
+        return d.mask & bit != 0 and (d.levels & bit != 0) == high;
+    }
+
+    /// Drives `pin` to `high`; or, if it is already, lets it go.
+    pub fn toggle(d: *Drive, pin: u6, high: bool) void {
+        const bit = @as(u64, 1) << pin;
+        if (d.drives(pin, high)) {
+            d.mask &= ~bit;
+            return;
+        }
+        d.mask |= bit;
+        d.levels = if (high) d.levels | bit else d.levels & ~bit;
     }
 };
 
@@ -64,6 +94,8 @@ pub const PinLabel = struct {
 pub const Timeline = struct {
     trace: *const SignalTrace,
     view: *View,
+    /// What the inputs' buttons drive them to.
+    drive: *Drive,
     font: *const canvas_mod.Font,
     /// What each pin is called.
     label: *const fn (pin: u6, buf: []u8) PinLabel,
@@ -98,7 +130,7 @@ pub const Timeline = struct {
 
         // The ruler: the board's time, in steps of 1, 2 or 5 of a power of ten
         const step = markStep(span, plot.w);
-        var mark = @ceil(t0 / step) * step;
+        var mark = @max(@ceil(t0 / step) * step, 0);
         while (mark <= t1) : (mark += step) {
             const x = xOf(plot, t0, span, mark);
             c.fillRect(.{ .x = x, .y = ruler_h - 6, .w = 1, .h = n.size.h - ruler_h + 6 }, theme.outline_variant.withAlpha(0.5));
@@ -112,7 +144,7 @@ pub const Timeline = struct {
         var pins = t.used;
         const latest = t.latest();
         if (pins == 0) {
-            _ = c.drawText(text_size, 16, y + 24, "The pins the firmware drives show here", theme.on_surface_variant);
+            _ = c.drawText(text_size, 16, y + 24, "The pins the firmware uses show here", theme.on_surface_variant);
         }
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
@@ -127,8 +159,19 @@ pub const Timeline = struct {
             const l = self.label(pin, &name_buf);
             const end_name = c.drawText(text_size, 12, row.y + 21, l.name, theme.on_surface);
             if (l.role.len != 0) _ = c.drawText(11, end_name + 6, row.y + 21, l.role, theme.on_surface_variant);
-            const now_text: []const u8 = if (latest.driven & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
-            _ = c.drawText(text_size, header_w - 18, row.y + 21, now_text, theme.primary);
+            if (latest.inputs & bit != 0) {
+                // An input: buttons to drive it low or high (or, pressed again, let it go)
+                for ([_]bool{ false, true }, 0..) |high, k| {
+                    const r = driveRect(row.y, k);
+                    const on = self.drive.drives(pin, high);
+                    c.fillRoundedRect(r, .all(4), if (on) theme.primary else theme.surface_container_highest);
+                    const label: []const u8 = if (high) "1" else "0";
+                    _ = c.drawText(text_size, r.x + (r.w - c.measureText(text_size, label)) / 2, row.y + 21, label, if (on) theme.on_primary else theme.on_surface);
+                }
+            } else {
+                const now_text: []const u8 = if (latest.defined & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
+                _ = c.drawText(text_size, header_w - 18, row.y + 21, now_text, theme.primary);
+            }
 
             // High and low over time
             const old = c.clipTo(plot);
@@ -145,7 +188,7 @@ pub const Timeline = struct {
                 const at = if (next) |ch| @as(f64, @floatFromInt(ch.at_us)) else @as(f64, @floatFromInt(t.now_us));
                 if (next) |ch| {
                     // Only where it changes
-                    if ((ch.levels ^ state.levels) & bit == 0 and (ch.driven ^ state.driven) & bit == 0) continue;
+                    if ((ch.levels ^ state.levels) & bit == 0 and (ch.defined ^ state.defined) & bit == 0) continue;
                 }
                 const x_end = @min(xOf(plot, t0, span, @min(at, t1)), plot.x + plot.w);
                 drawLevel(&c, state, bit, x, x_end, hi_y, lo_y, colour);
@@ -185,8 +228,33 @@ pub const Timeline = struct {
             c.fillRect(.{ .x = now_x, .y = ruler_h, .w = 1, .h = n.size.h - ruler_h }, theme.on_surface_variant.withAlpha(0.6));
     }
 
+    /// The button that drives the input in the row at `row_y` low (0) or high (1).
+    fn driveRect(row_y: f32, k: usize) Rect {
+        return .{ .x = drive_x + @as(f32, @floatFromInt(k)) * (drive_w + 4), .y = row_y + (row_h - drive_h) / 2, .w = drive_w, .h = drive_h };
+    }
+
+    /// Where the button is that drives input `pin` low or `high`, if it is an input.
+    pub fn driveButton(self: *const Timeline, pin: u6, high: bool) ?Rect {
+        if (self.trace.latest().inputs & (@as(u64, 1) << pin) == 0) return null;
+        const above = self.trace.used & ((@as(u64, 1) << pin) - 1);
+        return driveRect(ruler_h + @as(f32, @floatFromInt(@popCount(above))) * row_h, @intFromBool(high));
+    }
+
+    /// The input, and the level, whose button is at `pos`.
+    fn driveAt(self: *const Timeline, pos: kete.Point) ?struct { pin: u6, high: bool } {
+        var pins = self.trace.latest().inputs & self.trace.used;
+        while (pins != 0) : (pins &= pins - 1) {
+            const pin: u6 = @intCast(@ctz(pins));
+            for ([_]bool{ false, true }) |high| {
+                if (self.driveButton(pin, high).?.contains(pos)) return .{ .pin = pin, .high = high };
+            }
+        }
+        return null;
+    }
+
     pub fn cursor(self: *const Timeline, n: *kete.WidgetNode, pos: kete.Point) ?kete.PointerCursor {
         if (self.view.drag_x != null) return .grabbing;
+        if (self.driveAt(pos) != null) return .pointer;
         return if (plotRect(n).contains(pos)) .grab else .default;
     }
 
@@ -196,7 +264,13 @@ pub const Timeline = struct {
         const plot = plotRect(n);
         switch (e) {
             .press => |pr| {
-                if (pr.button != .left or !plot.contains(pr.pos)) return false;
+                if (pr.button != .left) return false;
+                if (self.driveAt(pr.pos)) |d| {
+                    self.drive.toggle(d.pin, d.high);
+                    n.ui.needs_frame = true;
+                    return true;
+                }
+                if (!plot.contains(pr.pos)) return false;
                 v.drag_x = pr.pos[0];
                 v.drag_end_us = v.end(now);
             },
@@ -235,7 +309,7 @@ pub const Timeline = struct {
 /// driven, a faint line between.
 fn drawLevel(c: *Canvas, state: SignalTrace.Change, bit: u64, x0: f32, x1: f32, hi_y: f32, lo_y: f32, colour: Color) void {
     if (x1 <= x0) return;
-    if (state.driven & bit == 0) {
+    if (state.defined & bit == 0) {
         c.fillRect(.{ .x = x0, .y = (hi_y + lo_y) / 2, .w = x1 - x0, .h = 1 }, colour.withAlpha(0.35));
     } else if (state.levels & bit != 0) {
         c.fillRect(.{ .x = x0, .y = hi_y, .w = x1 - x0, .h = lo_y - hi_y }, colour.withAlpha(0.15));
@@ -275,10 +349,24 @@ test "the ruler's marks are 1, 2 or 5 of a power of ten, and far enough apart" {
     try std.testing.expectEqualStrings("12.50 ms", formatTime(&buf, 12_500, 50));
 }
 
+test "an input's buttons drive it, and pressed again let it go" {
+    var d: Drive = .{};
+    d.toggle(15, false);
+    try std.testing.expect(d.drives(15, false));
+    d.toggle(15, true);
+    try std.testing.expect(d.drives(15, true));
+    d.toggle(15, true);
+    try std.testing.expectEqual(@as(u64, 0), d.mask);
+}
+
 test "dragging goes back in time, and back to the latest follows it again" {
     var v: View = .{};
-    v.setEnd(1e6, 3_000_000);
+    v.setEnd(2.5e6, 3_000_000);
     try std.testing.expect(!v.live());
+    try std.testing.expectEqual(@as(?f64, 2.5e6), v.end_us);
+    // Not before it started
+    v.setEnd(1e6, 3_000_000);
+    try std.testing.expectEqual(@as(?f64, 2e6), v.end_us);
     v.setEnd(4e6, 3_000_000);
     try std.testing.expect(v.live());
     v.zoomIn();

@@ -639,8 +639,10 @@ const PicoRun = struct {
         // The timeline moves on while it follows the latest (30 times a second)
         const timeline_moved = if (trace) |t| w.shell.timeline_view.live() and t.now_us -% self.shown_us >= 33_000 else false;
 
-        // Its serial console: what it printed, and what was typed to it
+        // Its serial console: what it printed, and what was typed to it; and its inputs, as the
+        // timeline's buttons drive them
         if (self.chip) |chip| {
+            chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             const out = chip.console.take(gpa);
             defer gpa.free(out);
             w.shell.serial.append(out);

@@ -7,10 +7,10 @@ const std = @import("std");
 pub const SignalTrace = struct {
     changes: Ring(Change, 1 << 16) = .{},
     lines: Ring(Line, 1024) = .{},
-    /// The pins that have ever been driven: the timeline's rows.
+    /// The pins that have ever been outputs or inputs: the timeline's rows.
     used: u64 = 0,
-    /// The levels before the first change kept.
-    initial: Change = .{ .at_us = 0, .levels = 0, .driven = 0 },
+    /// The pins as they were before the first change kept.
+    initial: Change = .{ .at_us = 0 },
     /// The line being printed.
     partial: Line = .{ .at_us = 0 },
     /// The board's time now.
@@ -18,8 +18,17 @@ pub const SignalTrace = struct {
 
     pub const Change = struct {
         at_us: u64,
-        levels: u64,
-        driven: u64,
+        /// The pins' levels, where they are `defined` (driven, or pulled).
+        levels: u64 = 0,
+        defined: u64 = 0,
+        /// The pins the board drives, and the inputs it reads (that may be driven from outside).
+        outputs: u64 = 0,
+        inputs: u64 = 0,
+
+        fn same(a: Change, b: Change) bool {
+            return a.levels & a.defined == b.levels & b.defined and a.defined == b.defined and
+                a.outputs == b.outputs and a.inputs == b.inputs;
+        }
     };
 
     pub const max_line = 60;
@@ -38,14 +47,12 @@ pub const SignalTrace = struct {
         self.* = .{};
     }
 
-    /// Records the pins' levels at `at_us`, if they changed.
-    pub fn record(self: *SignalTrace, at_us: u64, levels: u64, driven: u64) void {
-        const last = self.latest();
-        const seen = levels & driven;
-        if (seen == last.levels & last.driven and driven == last.driven) return;
-        self.used |= driven;
+    /// Records the pins as they are (at `c.at_us`), if they changed.
+    pub fn record(self: *SignalTrace, c: Change) void {
+        if (c.same(self.latest())) return;
+        self.used |= c.outputs | c.inputs;
         if (self.changes.full()) self.initial = self.changes.get(0).*;
-        self.changes.push(.{ .at_us = at_us, .levels = levels, .driven = driven });
+        self.changes.push(c);
     }
 
     /// The pins as they are now.
@@ -121,20 +128,21 @@ test "a trace keeps the pins' changes, and finds their levels at a time" {
     const t = try std.testing.allocator.create(SignalTrace);
     defer std.testing.allocator.destroy(t);
     t.* = .{};
-    t.record(10, 0, 1 << 25);
-    t.record(20, 1 << 25, 1 << 25);
-    t.record(25, 1 << 25, 1 << 25); // no change
-    t.record(30, 0, 1 << 25);
+    const led: u64 = 1 << 25;
+    t.record(.{ .at_us = 10, .levels = 0, .defined = led, .outputs = led });
+    t.record(.{ .at_us = 20, .levels = led, .defined = led, .outputs = led });
+    t.record(.{ .at_us = 25, .levels = led, .defined = led, .outputs = led }); // no change
+    t.record(.{ .at_us = 30, .levels = 0, .defined = led, .outputs = led });
     try std.testing.expectEqual(@as(usize, 3), t.changes.len);
     try std.testing.expectEqual(@as(u64, 1 << 25), t.used);
-    try std.testing.expectEqual(@as(u64, 0), t.at(5).driven);
+    try std.testing.expectEqual(@as(u64, 0), t.at(5).defined);
     try std.testing.expectEqual(@as(u64, 1 << 25), t.at(20).levels);
     try std.testing.expectEqual(@as(u64, 1 << 25), t.at(29).levels);
     try std.testing.expectEqual(@as(u64, 0), t.at(30).levels);
     try std.testing.expectEqual(@as(usize, 2), t.firstAfter(20));
 
-    // A pin's level from outside counts only while it is driven
-    t.record(40, 1 << 3, 1 << 25);
+    // A pin's level counts only while it is defined
+    t.record(.{ .at_us = 40, .levels = 1 << 3, .defined = led, .outputs = led });
     try std.testing.expectEqual(@as(usize, 3), t.changes.len);
 }
 

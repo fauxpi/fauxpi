@@ -10,6 +10,7 @@ const m33 = @import("../cpu/cortex_m33.zig");
 const uart = @import("../soc/uart.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
+const io_bank0 = @import("io_bank0.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -43,6 +44,12 @@ pub const xip_sram_base = 0x13ff_c000;
 pub const num_gpios = 48;
 /// clk_sys as the SDK sets it up: 150 MHz.
 pub const cycles_per_us = 150;
+/// A pin's pad as it starts: isolated, its input disabled, pulled down.
+const pad_reset: u32 = 0x116;
+const pad_iso: u32 = 0x100;
+const pad_ie: u32 = 0x40;
+const pad_pue: u32 = 0x8;
+const pad_pde: u32 = 0x4;
 /// The chip's unique ID (its USB serial number, and the board's ID, are made from it).
 const chip_id_lo: u32 = 0x4b5e_e1c7;
 const chip_id_hi: u32 = 0xfa0c_0001;
@@ -94,8 +101,13 @@ pub const Rp2350 = struct {
     /// SIO: the GPIO outputs, output enables, spinlocks and the inter-core FIFOs.
     gpio_out: u64 = 0,
     gpio_oe: u64 = 0,
-    /// Levels driven on the pins from outside.
+    /// Levels driven on the pins from outside (`gpio_ext_mask`'s pins), as `driveInputs` sets.
     gpio_ext: u64 = 0,
+    gpio_ext_mask: u64 = 0,
+    /// IO_BANK0's interrupts, from the pins' levels and edges.
+    io_irqs: io_bank0.IoBank0Irqs = .{},
+    /// PADS_BANK0's registers (the pins' pulls, and whether their inputs are enabled).
+    pads: *Block = undefined,
     spinlocks: u32 = 0,
     /// BOOTRAM's boot locks: spinlocks for the boot ROM's own state.
     bootlocks: u8 = 0,
@@ -132,6 +144,8 @@ pub const Rp2350 = struct {
         self.buildRom();
         self.io_bank0 = self.plainBlock(0x4002_8000);
         for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
+        self.pads = self.plainBlock(0x4003_8000);
+        for (0..num_gpios) |pin| self.pads[1 + pin] = pad_reset;
         return self;
     }
 
@@ -242,12 +256,14 @@ pub const Rp2350 = struct {
         if (self.uart0.irqPending()) levels |= 1 << 33;
         if (self.uart1.irqPending()) levels |= 1 << 34;
         if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
-        self.cores[0].setIrqLevels(levels);
         if (self.pins_dirty) {
             self.pins_dirty = false;
+            self.io_irqs.sample(self.chipInputs());
             if (self.log_pins) self.reportPins(now);
-            if (self.trace) |t| t.record(now, self.pinLevels(), self.drivenPins());
+            if (self.trace) |t| t.record(.{ .at_us = now, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
         }
+        if (self.io_irqs.pending(0)) levels |= 1 << io_bank0.irq;
+        self.cores[0].setIrqLevels(levels);
     }
 
     // ---- Pins ---------------------------------------------------------------------------------
@@ -257,16 +273,50 @@ pub const Rp2350 = struct {
         return @fromBackingInt(@intCast(@as(u5, @truncate(ctrl))));
     }
 
-    /// The level on each pin: what the chip drives, or what is driven on it from outside.
+    /// The level on each pin: what the chip drives, else what is driven on it from outside,
+    /// else its pull (up, or down).
     pub fn pinLevels(self: *Rp2350) u64 {
-        var levels = self.gpio_ext;
+        const driven = self.drivenPins();
+        return (self.gpio_out & driven) | (self.gpio_ext & self.gpio_ext_mask & ~driven) |
+            (self.padsWith(pad_pue) & ~self.gpio_ext_mask & ~driven);
+    }
+
+    /// The pins whose level is known: driven, by the chip or from outside, or pulled.
+    pub fn definedPins(self: *Rp2350) u64 {
+        return self.drivenPins() | self.gpio_ext_mask | self.padsWith(pad_pue | pad_pde);
+    }
+
+    /// The pins that are the SIO's inputs (that something outside may drive).
+    pub fn inputPins(self: *Rp2350) u64 {
+        var inputs: u64 = 0;
         for (0..num_gpios) |pin| {
-            const bit = @as(u64, 1) << @intCast(pin);
-            if (self.function(pin) == .sio and self.gpio_oe & bit != 0) {
-                levels = (levels & ~bit) | (self.gpio_out & bit);
-            }
+            if (self.function(pin) == .sio and self.gpio_oe & (@as(u64, 1) << @intCast(pin)) == 0) inputs |= @as(u64, 1) << @intCast(pin);
         }
-        return levels;
+        return inputs;
+    }
+
+    /// What the chip sees on its pins: their levels, where their pads' inputs are enabled.
+    fn chipInputs(self: *Rp2350) u64 {
+        return self.pinLevels() & self.padsWith(pad_ie) & ~self.padsWith(pad_iso);
+    }
+
+    /// The pins whose pads have any of `bits`.
+    fn padsWith(self: *const Rp2350, bits: u32) u64 {
+        var m: u64 = 0;
+        for (0..num_gpios) |pin| {
+            if (self.pads[1 + pin] & bits != 0) m |= @as(u64, 1) << @intCast(pin);
+        }
+        return m;
+    }
+
+    /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
+    /// lets go of the others.
+    pub fn driveInputs(self: *Rp2350, mask: u64, levels: u64) void {
+        if (mask == self.gpio_ext_mask and levels & mask == self.gpio_ext & self.gpio_ext_mask) return;
+        self.gpio_ext_mask = mask;
+        self.gpio_ext = levels & mask;
+        self.pins_dirty = true;
+        self.update();
     }
 
     /// The pins the chip drives (as outputs of the SIO).
@@ -409,6 +459,7 @@ pub const Rp2350 = struct {
                 },
                 else => self.plainBlock(base)[off / 4],
             },
+            0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
             usb_mod.regs_base => self.usb.read32(off),
@@ -452,7 +503,11 @@ pub const Rp2350 = struct {
             0x400b_8000 => self.timers[1].write(off, val, v, alias, self.nowUs()),
             0x4000_0000 => {},
             0x4002_8000 => {
-                self.io_bank0[off / 4] = val;
+                if (!self.io_irqs.write(off, val, v, alias)) self.io_bank0[off / 4] = val;
+                self.pins_dirty = true;
+            },
+            0x4003_8000 => {
+                self.pads[off / 4] = val;
                 self.pins_dirty = true;
             },
             0x400e_0000 => switch (off) {
@@ -527,8 +582,8 @@ pub const Rp2350 = struct {
     fn readSio(self: *Rp2350, core: u1, off: u32) u32 {
         return switch (off) {
             0x000 => core, // CPUID
-            0x004 => @truncate(self.pinLevels()),
-            0x008 => @truncate(self.pinLevels() >> 32),
+            0x004 => @truncate(self.chipInputs()), // GPIO_IN
+            0x008 => @truncate(self.chipInputs() >> 32),
             0x010 => @truncate(self.gpio_out),
             0x014 => @truncate(self.gpio_out >> 32),
             0x030 => @truncate(self.gpio_oe),
@@ -603,7 +658,7 @@ pub const Rp2350 = struct {
                 const v: u64 = switch (op.crm & 0b1100) {
                     0 => self.gpio_out,
                     4 => self.gpio_oe,
-                    8 => self.pinLevels(),
+                    8 => self.chipInputs(), // the inputs
                     else => return error.Undefined,
                 };
                 return if (op.kind == .mrrc) v else if (op.crm & 1 != 0) v >> 32 else v & 0xffff_ffff;
@@ -878,6 +933,7 @@ test "firmware in flash drives a pin through SIO, and reads it back" {
     var log: std.Io.Writer = .fixed(&log_buf);
     chip.log = &log;
     @memcpy(chip.flash[0..image.len], &image);
+    chip.pads[1 + 25] = pad_ie; // its input enabled, as gpio_init does
     chip.boot();
     for (0..100) |_| {
         chip.step();

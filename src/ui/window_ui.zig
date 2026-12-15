@@ -118,6 +118,8 @@ pub const Shell = struct {
     /// A microcontroller's pins over time (while it runs), and what of them is shown.
     trace: ?*const SignalTrace = null,
     timeline_view: timeline.View = .{},
+    /// What its inputs are driven to from outside (by the timeline's buttons).
+    pin_drive: timeline.Drive = .{},
     /// What each card's buttons in the SD card menu and dialog act on.
     card_actions: [max_cards]CardAction = undefined,
 
@@ -832,7 +834,7 @@ const PicoArea = struct {
         const sh = self.shell;
         const t = cx.theme();
         const v = &sh.timeline_view;
-        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .font = &sh.font, .label = picoPinLabel }) else cx.make(kete.Align.center(cx.make(kete.Text{
+        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel }) else cx.make(kete.Align.center(cx.make(kete.Text{
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
@@ -2375,7 +2377,8 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     while (at < 3_000_000) : (at += 50_000) {
         const led: u64 = if ((at / 250_000) % 2 == 1) 1 << 25 else 0;
         const fast: u64 = if ((at / 50_000) % 2 == 1) 1 << 2 else 0;
-        trace.record(at, led | fast, (1 << 25) | (1 << 2));
+        // GP15: an input, pulled up
+        trace.record(.{ .at_us = at, .levels = led | fast | (1 << 15), .defined = (1 << 25) | (1 << 2) | (1 << 15), .outputs = (1 << 25) | (1 << 2), .inputs = 1 << 15 });
         if (at % 1_000_000 == 0) trace.print(at, "Hello, world!\r\n");
     }
     trace.now_us = 3_000_000;
@@ -2408,4 +2411,15 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     typeText(tw, "x");
     var buf: [4]u8 = undefined;
     try testing.expectEqualStrings("x", tw.shell.serial.takeInput(&buf));
+
+    // GP15 is an input: its 0 button drives it low, and pressed again lets it go
+    const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
+    const zero = tl.widget.as(timeline.Timeline).?.driveButton(15, false).?;
+    const tl_at = tl.position();
+    const press: Point = .{ tl_at[0] + zero.x + zero.w / 2, tl_at[1] + zero.y + zero.h / 2 };
+    tw.click(press);
+    try testing.expect(tw.shell.pin_drive.drives(15, false));
+    try testing.expect(tw.shell.timeline_view.live()); // not dragged
+    tw.click(press);
+    try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
 }
