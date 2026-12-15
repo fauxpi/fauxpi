@@ -10,6 +10,8 @@ pub const Options = struct {
     max_steps: u64 = 0,
     /// Stop when the chip's clock passes this many microseconds (0: no limit).
     max_us: u64 = 0,
+    /// Pins wired together, as "2-3".
+    wires: []const []const u8 = &.{},
 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
@@ -25,6 +27,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     if (written == 0) {
         std.debug.print("{s}: nothing in it for an RP2350's Arm cores\n", .{opts.uf2_path});
         return error.NoFirmware;
+    }
+    for (opts.wires) |w| {
+        var it = std.mem.splitScalar(u8, w, '-');
+        const a = std.fmt.parseInt(u6, it.next() orelse "", 10) catch return error.BadWire;
+        const b = std.fmt.parseInt(u6, it.next() orelse "", 10) catch return error.BadWire;
+        try chip.addWire(a, b);
     }
     chip.boot();
 

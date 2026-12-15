@@ -83,6 +83,8 @@ const CliOptions = struct {
     headless: bool = false,
     /// Run a Pico 2 with this firmware instead of a Raspberry Pi.
     pico2_uf2: ?[]const u8 = null,
+    pico_wires: [8][]const u8 = undefined,
+    pico_wire_count: usize = 0,
     max_steps: u64 = 0,
     sequential_cores: bool = false,
     strict: bool = false,
@@ -209,6 +211,7 @@ fn printUsage(sandboxed: bool) void {
         \\  --headless          Run without opening a desktop window (needs --sd)
         \\  --pico2 <file.uf2>  Run a Raspberry Pi Pico 2 with this firmware, without a window:
         \\                      UART0 on stdout, GPIO changes on stderr
+        \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\
     );
     host_posix.writeStdout(
@@ -326,6 +329,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 printUsage(sandboxed);
                 return 1;
             };
+        } else if (std.mem.eql(u8, arg, "--pico-wire")) {
+            if (opts.pico_wire_count == opts.pico_wires.len) return 1;
+            opts.pico_wires[opts.pico_wire_count] = args.next() orelse return 1;
+            opts.pico_wire_count += 1;
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
             const s = args.next() orelse return 1;
             opts.max_steps = std.fmt.parseInt(u64, s, 10) catch return 1;
@@ -369,7 +376,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (opts.pico2_uf2) |path| {
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
         defer threaded.deinit();
-        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps }) catch |err| {
+        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count] }) catch |err| {
             std.debug.print("fauxpi error: {s}\n", .{@errorName(err)});
             return 1;
         };

@@ -129,6 +129,10 @@ pub const Rp2350 = struct {
     pins_known: u64 = 0,
     /// Whether the firmware has erased or programmed its flash (which then wants saving).
     flash_written: bool = false,
+    /// Pins wired together outside the chip (as a jumper wire would): each follows the other
+    /// when the other is driven and it is not.
+    wires: [8][2]u6 = undefined,
+    wire_count: usize = 0,
     /// The three PIO blocks.
     pios: pio_mod.Pios = .{},
     /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
@@ -382,17 +386,45 @@ pub const Rp2350 = struct {
         return self.out_over.apply(levels) & pin_mask;
     }
 
+    /// Wires pins `a` and `b` together, outside the chip.
+    pub fn addWire(self: *Rp2350, a: u6, b: u6) !void {
+        if (self.wire_count == self.wires.len or a >= num_gpios or b >= num_gpios) return error.TooManyWires;
+        self.wires[self.wire_count] = .{ a, b };
+        self.wire_count += 1;
+        self.pins_dirty = true;
+    }
+
+    const Outside = struct { mask: u64, levels: u64 };
+
+    /// What drives the pins from outside the chip: `driveInputs`, and wires from pins the chip
+    /// drives (`driven`, at `levels`).
+    fn outside(self: *Rp2350, driven: u64, levels: u64) Outside {
+        var o: Outside = .{ .mask = self.gpio_ext_mask, .levels = self.gpio_ext & self.gpio_ext_mask };
+        for (self.wires[0..self.wire_count]) |w| {
+            for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
+                const from = @as(u64, 1) << ends[0];
+                const to = @as(u64, 1) << ends[1];
+                if (driven & from == 0 or driven & to != 0) continue;
+                o.mask |= to;
+                o.levels = if (levels & from != 0) o.levels | to else o.levels & ~to;
+            }
+        }
+        return o;
+    }
+
     /// The level on each pin: what the chip drives, else what is driven on it from outside,
     /// else its pull (up, or down).
     pub fn pinLevels(self: *Rp2350) u64 {
         const driven = self.drivenPins();
-        return (self.outputLevels() & driven) | (self.gpio_ext & self.gpio_ext_mask & ~driven) |
-            (self.pulled_up & ~self.gpio_ext_mask & ~driven);
+        const out = self.outputLevels() & driven;
+        const o = self.outside(driven, out);
+        return out | (o.levels & ~driven) | (self.pulled_up & ~o.mask & ~driven);
     }
 
     /// The pins whose level is known: driven, by the chip or from outside, or pulled.
     pub fn definedPins(self: *Rp2350) u64 {
-        return self.drivenPins() | self.gpio_ext_mask | self.pulled_up | self.pulled_down;
+        const driven = self.drivenPins();
+        return driven | self.outside(driven, self.outputLevels() & driven).mask | self.pulled_up | self.pulled_down;
     }
 
     /// The pins that are inputs of the SIO or a PIO block (that something outside may drive).
