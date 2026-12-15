@@ -1099,6 +1099,5 @@ fn Exec(comptime Core: type) type {
         fn coprocessor(self: *Self, hw1: u16, hw2: u16) Fault!void {
             return self.core.coprocessor(hw1, hw2);
         }
-
     };
 }

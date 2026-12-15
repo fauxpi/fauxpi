@@ -53,7 +53,7 @@ pub const Iterator = struct {
             return .{
                 .address = word(b, 3),
                 .data = b[32..][0..size],
-                .family = if (flags & flag_family_id != 0) @enumFromInt(word(b, 7)) else null,
+                .family = if (flags & flag_family_id != 0) @fromBackingInt(@intCast(word(b, 7))) else null,
             };
         }
         if (self.offset != self.file.len) return error.NotUf2;
@@ -70,7 +70,7 @@ test "UF2 blocks give their address and data" {
         std.mem.writeInt(u32, b[8..12], flag_family_id, .little);
         std.mem.writeInt(u32, b[12..16], 0x1000_0000 + @as(u32, @intCast(i)) * 256, .little);
         std.mem.writeInt(u32, b[16..20], 256, .little);
-        std.mem.writeInt(u32, b[28..32], @intFromEnum(Family.rp2350_arm_s), .little);
+        std.mem.writeInt(u32, b[28..32], @backingInt(Family.rp2350_arm_s), .little);
         b[32] = @intCast(0xa0 + i);
         std.mem.writeInt(u32, b[508..512], magic_end, .little);
     }

@@ -610,7 +610,7 @@ pub fn CortexM33(comptime Bus: type) type {
 
         /// Records a fault's cause and pends it, to be taken in place of the instruction.
         pub fn raise(self: *Self, cause: FaultCause) error{Fault} {
-            self.cfsr |= @intFromEnum(cause);
+            self.cfsr |= @backingInt(cause);
             const exc: u4 = switch (cause) {
                 .ibuserr, .preciserr => Exception.bus_fault,
                 else => Exception.usage_fault,
@@ -640,14 +640,14 @@ pub fn CortexM33(comptime Bus: type) type {
             }
             const pc = self.r[15];
             const hw1 = self.read(bus, u16, pc) catch {
-                self.cfsr |= @intFromEnum(FaultCause.ibuserr);
+                self.cfsr |= @backingInt(FaultCause.ibuserr);
                 self.hfsr |= 1 << 30;
                 self.sys_pending |= 1 << Exception.hard_fault;
                 return;
             };
             const wide = hw1 >> 11 >= 0b11101;
             const hw2: u16 = if (wide) self.read(bus, u16, pc +% 2) catch {
-                self.cfsr |= @intFromEnum(FaultCause.ibuserr);
+                self.cfsr |= @backingInt(FaultCause.ibuserr);
                 self.hfsr |= 1 << 30;
                 self.sys_pending |= 1 << Exception.hard_fault;
                 return;

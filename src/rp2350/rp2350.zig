@@ -128,7 +128,7 @@ pub const Rp2350 = struct {
         self.uart1.stdout_enabled = false;
         self.buildRom();
         self.io_bank0 = self.plainBlock(0x4002_8000);
-        for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @intFromEnum(Function.null);
+        for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
         return self;
     }
 
@@ -235,7 +235,7 @@ pub const Rp2350 = struct {
 
     fn function(self: *Rp2350, pin: usize) Function {
         const ctrl = self.io_bank0[pin * 2 + 1];
-        return @enumFromInt(@as(u5, @truncate(ctrl)));
+        return @fromBackingInt(@intCast(@as(u5, @truncate(ctrl))));
     }
 
     /// The level on each pin: what the chip drives, or what is driven on it from outside.
