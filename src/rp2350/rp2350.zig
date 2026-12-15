@@ -12,6 +12,7 @@ const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
 const io_bank0 = @import("io_bank0.zig");
 const Dcp = @import("dcp.zig").Dcp;
+const pio_mod = @import("pio.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -127,6 +128,16 @@ pub const Rp2350 = struct {
     pins_known: u64 = 0,
     /// Whether the firmware has erased or programmed its flash (which then wants saving).
     flash_written: bool = false,
+    /// The three PIO blocks.
+    pios: pio_mod.Pios = .{},
+    /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
+    /// pins each function has, and the pads' pulls and inputs.
+    pin_masks_stale: bool = true,
+    sio_pins: u64 = 0,
+    pio_pins: [pio_mod.num_blocks]u64 = @splat(0),
+    pulled_up: u64 = 0,
+    pulled_down: u64 = 0,
+    inputs_enabled: u64 = 0,
     /// Each core's double-precision coprocessor.
     dcp: [2]Dcp = .{ .{}, .{} },
     rom_codes: [64]u16 = @splat(0),
@@ -216,9 +227,16 @@ pub const Rp2350 = struct {
     pub fn step(self: *Rp2350) void {
         const core = &self.cores[0];
         if (core.sleep != .awake and !core.wakePending()) {
-            // Asleep: skip ahead to the next thing that could wake it
+            // Asleep: skip ahead to the next thing that could wake it (a little at a time while
+            // a PIO state machine runs, as it may raise an interrupt)
             const now = self.nowUs();
-            if (self.nextAlarmUs()) |at| {
+            if (self.pios.busy()) {
+                // PIO runs on until it does something that could wake the core
+                var until = core.cycles + pio_sleep_most;
+                if (self.nextTimerAlarmUs()) |at| until = @min(until, @max(at, now) * cycles_per_us);
+                const reached = self.pios.runUntilEvent(self, until);
+                if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
+            } else if (self.nextAlarmUs()) |at| {
                 if (at > now) core.tick(@intCast(@min(at - now, 1_000_000) * cycles_per_us));
             }
         }
@@ -226,11 +244,21 @@ pub const Rp2350 = struct {
         self.update();
     }
 
+    /// The furthest a sleeping core moves on at a time while PIO runs (system clock cycles).
+    const pio_sleep_most = 150_000;
+
     pub fn nowUs(self: *const Rp2350) u64 {
         return self.cores[0].cycles / cycles_per_us;
     }
 
     pub fn nextAlarmUs(self: *const Rp2350) ?u64 {
+        // A PIO state machine is running
+        if (self.pios.busy()) return self.nowUs();
+        return self.nextTimerAlarmUs();
+    }
+
+    /// When the timers' next alarm is due (or now, if the USB host has something to do).
+    fn nextTimerAlarmUs(self: *const Rp2350) ?u64 {
         var best: ?u64 = null;
         const now = self.nowUs();
         // The USB host has something to do
@@ -249,7 +277,10 @@ pub const Rp2350 = struct {
     /// Fires the alarms that are due, and sets the cores' interrupt lines.
     fn update(self: *Rp2350) void {
         const now = self.nowUs();
-        var levels: u64 = 0;
+        // PIO catches up (its stalled state machines look again if the pins changed)
+        if (self.pins_dirty) self.pios.wake();
+        self.pios.run(self, self.cores[0].cycles);
+        var levels: u64 = self.pios.irqLevels();
         for (&self.timers, 0..) |*t, n| {
             t.fire(now);
             const ints = (t.intr | t.intf) & t.inte;
@@ -266,9 +297,8 @@ pub const Rp2350 = struct {
         if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
         if (self.pins_dirty) {
             self.pins_dirty = false;
-            self.io_irqs.sample(self.chipInputs());
+            self.samplePins(now);
             if (self.log_pins) self.reportPins(now);
-            if (self.trace) |t| t.record(.{ .at_us = now, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
         }
         if (self.io_irqs.pending(0)) levels |= 1 << io_bank0.irq;
         self.cores[0].setIrqLevels(levels);
@@ -281,40 +311,93 @@ pub const Rp2350 = struct {
         return @fromBackingInt(@intCast(@as(u5, @truncate(ctrl))));
     }
 
+    /// Works out the pins' masks again, if their set up has changed.
+    fn pinMasks(self: *Rp2350) void {
+        if (!self.pin_masks_stale) return;
+        self.pin_masks_stale = false;
+        self.sio_pins = 0;
+        self.pio_pins = @splat(0);
+        self.pulled_up = 0;
+        self.pulled_down = 0;
+        self.inputs_enabled = 0;
+        for (0..num_gpios) |pin| {
+            const bit = @as(u64, 1) << @intCast(pin);
+            switch (self.function(pin)) {
+                .sio => self.sio_pins |= bit,
+                .pio0 => self.pio_pins[0] |= bit,
+                .pio1 => self.pio_pins[1] |= bit,
+                .pio2 => self.pio_pins[2] |= bit,
+                else => {},
+            }
+            const pad = self.pads[1 + pin];
+            if (pad & pad_pue != 0) self.pulled_up |= bit;
+            if (pad & pad_pde != 0) self.pulled_down |= bit;
+            if (pad & pad_ie != 0 and pad & pad_iso == 0) self.inputs_enabled |= bit;
+        }
+    }
+
+    /// A PIO block's pins' output levels or enables (`oe`), as GPIOs.
+    fn pioOutputs(self: *Rp2350, block: usize, oe: bool) u64 {
+        const b = &self.pios.blocks[block];
+        return (@as(u64, if (oe) b.pad_oe else b.pad_out) << b.gpiobase) & self.pio_pins[block];
+    }
+
+    /// The level each pin's function drives it to (where it does).
+    fn outputLevels(self: *Rp2350) u64 {
+        self.pinMasks();
+        var levels = self.gpio_out & self.sio_pins;
+        for (0..pio_mod.num_blocks) |n| levels |= self.pioOutputs(n, false);
+        return levels;
+    }
+
     /// The level on each pin: what the chip drives, else what is driven on it from outside,
     /// else its pull (up, or down).
     pub fn pinLevels(self: *Rp2350) u64 {
         const driven = self.drivenPins();
-        return (self.gpio_out & driven) | (self.gpio_ext & self.gpio_ext_mask & ~driven) |
-            (self.padsWith(pad_pue) & ~self.gpio_ext_mask & ~driven);
+        return (self.outputLevels() & driven) | (self.gpio_ext & self.gpio_ext_mask & ~driven) |
+            (self.pulled_up & ~self.gpio_ext_mask & ~driven);
     }
 
     /// The pins whose level is known: driven, by the chip or from outside, or pulled.
     pub fn definedPins(self: *Rp2350) u64 {
-        return self.drivenPins() | self.gpio_ext_mask | self.padsWith(pad_pue | pad_pde);
+        return self.drivenPins() | self.gpio_ext_mask | self.pulled_up | self.pulled_down;
     }
 
-    /// The pins that are the SIO's inputs (that something outside may drive).
+    /// The pins that are inputs of the SIO or a PIO block (that something outside may drive).
     pub fn inputPins(self: *Rp2350) u64 {
-        var inputs: u64 = 0;
-        for (0..num_gpios) |pin| {
-            if (self.function(pin) == .sio and self.gpio_oe & (@as(u64, 1) << @intCast(pin)) == 0) inputs |= @as(u64, 1) << @intCast(pin);
-        }
+        self.pinMasks();
+        var inputs = self.sio_pins & ~self.gpio_oe;
+        for (0..pio_mod.num_blocks) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
         return inputs;
     }
 
     /// What the chip sees on its pins: their levels, where their pads' inputs are enabled.
     fn chipInputs(self: *Rp2350) u64 {
-        return self.pinLevels() & self.padsWith(pad_ie) & ~self.padsWith(pad_iso);
+        return self.pinLevels() & self.inputs_enabled;
     }
 
-    /// The pins whose pads have any of `bits`.
-    fn padsWith(self: *const Rp2350, bits: u32) u64 {
-        var m: u64 = 0;
-        for (0..num_gpios) |pin| {
-            if (self.pads[1 + pin] & bits != 0) m |= @as(u64, 1) << @intCast(pin);
-        }
-        return m;
+    /// The pins the chip drives (as outputs of the SIO, or a PIO block).
+    fn drivenPins(self: *Rp2350) u64 {
+        self.pinMasks();
+        var driven = self.sio_pins & self.gpio_oe;
+        for (0..pio_mod.num_blocks) |n| driven |= self.pioOutputs(n, true);
+        return driven;
+    }
+
+    /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
+    fn samplePins(self: *Rp2350, at_us: u64) void {
+        self.io_irqs.sample(self.chipInputs());
+        if (self.trace) |t| t.record(.{ .at_us = at_us, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
+    }
+
+    /// For PIO: the GPIOs a block sees (from its GPIOBASE).
+    pub fn pioInputs(self: *Rp2350, block: usize) u32 {
+        return @truncate(self.chipInputs() >> self.pios.blocks[block].gpiobase);
+    }
+
+    /// For PIO: its pins changed, at system clock `cycle`.
+    pub fn pioPinsChanged(self: *Rp2350, cycle: u64) void {
+        self.samplePins(cycle / cycles_per_us);
     }
 
     /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
@@ -327,17 +410,10 @@ pub const Rp2350 = struct {
         self.update();
     }
 
-    /// The pins the chip drives (as outputs of the SIO).
-    fn drivenPins(self: *Rp2350) u64 {
-        var driven: u64 = 0;
-        for (0..num_gpios) |pin| {
-            if (self.function(pin) == .sio and self.gpio_oe & (@as(u64, 1) << @intCast(pin)) != 0) driven |= @as(u64, 1) << @intCast(pin);
-        }
-        return driven;
-    }
-
+    /// Logs the SIO's outputs' changes (not PIO's, which may change millions of times a second).
     fn reportPins(self: *Rp2350, now: u64) void {
-        const driven = self.drivenPins();
+        self.pinMasks();
+        const driven = self.sio_pins & self.gpio_oe;
         const levels = self.gpio_out & driven;
         const changed = ((levels ^ self.pins_reported) & driven) | (driven & ~self.pins_known);
         if (changed == 0) return;
@@ -468,6 +544,7 @@ pub const Rp2350 = struct {
                 else => self.plainBlock(base)[off / 4],
             },
             0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
+            pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
             usb_mod.regs_base => self.usb.read32(off),
@@ -492,7 +569,12 @@ pub const Rp2350 = struct {
         const off = addr & 0xfff;
         // The atomic aliases: XOR at +0x1000, set at +0x2000, clear at +0x3000
         const alias: u2 = @truncate(addr >> 12);
-        const old = if (alias == 0) 0 else try self.readReg(core, base | off);
+        const old = if (alias == 0)
+            0
+        else if (pioBlockOf(base)) |n|
+            self.pios.peek(n, off) // (without popping a FIFO)
+        else
+            try self.readReg(core, base | off);
         const val = switch (alias) {
             0 => v,
             1 => old ^ v,
@@ -515,9 +597,17 @@ pub const Rp2350 = struct {
             0x4002_8000 => {
                 if (!self.io_irqs.write(off, val, v, alias)) self.io_bank0[off / 4] = val;
                 self.pins_dirty = true;
+                self.pin_masks_stale = true;
             },
             0x4003_8000 => {
                 self.pads[off / 4] = val;
+                self.pins_dirty = true;
+                self.pin_masks_stale = true;
+            },
+            pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => {
+                // Run PIO up to now first, so what is written takes effect from now
+                self.pios.run(self, self.cores[0].cycles);
+                self.pios.write(self, pioBlock(base), off, val, v, alias);
                 self.pins_dirty = true;
             },
             0x400e_0000 => switch (off) {
@@ -548,6 +638,15 @@ pub const Rp2350 = struct {
                 0 => v,
             });
         }
+    }
+
+    fn pioBlockOf(base: u32) ?usize {
+        for (pio_mod.bases, 0..) |b, n| if (b == base) return n;
+        return null;
+    }
+
+    fn pioBlock(base: u32) usize {
+        return pioBlockOf(base).?;
     }
 
     fn reportOnce(self: *Rp2350, base: u32) void {
