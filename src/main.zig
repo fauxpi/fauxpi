@@ -579,6 +579,7 @@ const PicoRun = struct {
     start_ns: u64 = 0,
     shown_power: ?bool = null,
     shown_led: bool = false,
+    shown_serial: u32 = 0,
 
     /// The LED's pin (GP25).
     const led_pin = 25;
@@ -598,6 +599,8 @@ const PicoRun = struct {
             if (w.board.firmwareName() != null) {
                 const chip = try rp2350.Rp2350.init(gpa, rp2350.pico2_flash_size);
                 chip.log_pins = false; // the LED shows GP25
+                chip.captureConsole(); // the window shows it
+                w.shell.serial.clear();
                 w.board.readPicoFlash(chip.flash);
                 chip.boot();
                 self.chip = chip;
@@ -624,8 +627,18 @@ const PicoRun = struct {
             }
         }
 
+        // Its serial console: what it printed, and what was typed to it
+        if (self.chip) |chip| {
+            const out = chip.console.take(gpa);
+            defer gpa.free(out);
+            w.shell.serial.append(out);
+            var in_buf: [256]u8 = undefined;
+            chip.typeInput(w.shell.serial.takeInput(&in_buf));
+        }
+
         const led = if (self.chip) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
-        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led) {
+        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen) {
+            self.shown_serial = w.shell.serial.gen;
             w.status.display_active = false;
             w.status.act_led_on = led;
             w.status.pwr_led_on = powered;

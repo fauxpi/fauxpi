@@ -1,0 +1,133 @@
+//! A microcontroller's serial console: what it prints (on its UART and USB serial port), and
+//! what is typed to it, as a terminal sends it.
+
+const std = @import("std");
+
+pub const SerialConsole = struct {
+    /// What was printed: the latest `max_kept` bytes of it.
+    text: [max_kept]u8 = undefined,
+    len: usize = 0,
+    /// What is typed, for the microcontroller to take.
+    input: [256]u8 = undefined,
+    input_len: usize = 0,
+    /// How many lines up from the latest the view is scrolled.
+    scroll: usize = 0,
+    /// Changes when the text does.
+    gen: u32 = 0,
+
+    const max_kept = 64 * 1024;
+
+    pub fn clear(self: *SerialConsole) void {
+        self.len = 0;
+        self.scroll = 0;
+        self.input_len = 0;
+        self.gen +%= 1;
+    }
+
+    /// Adds what was printed (carriage returns are dropped, a terminal's new lines being enough).
+    pub fn append(self: *SerialConsole, bytes: []const u8) void {
+        for (bytes) |b| {
+            if (b == '\r') continue;
+            if (self.len == self.text.len) {
+                // Full: the oldest half goes
+                const keep = self.text.len / 2;
+                std.mem.copyForwards(u8, self.text[0..keep], self.text[self.text.len - keep ..]);
+                self.len = keep;
+            }
+            self.text[self.len] = b;
+            self.len += 1;
+        }
+        if (bytes.len != 0) self.gen +%= 1;
+    }
+
+    /// Types `bytes`.
+    pub fn send(self: *SerialConsole, bytes: []const u8) void {
+        const n = @min(bytes.len, self.input.len - self.input_len);
+        @memcpy(self.input[self.input_len..][0..n], bytes[0..n]);
+        self.input_len += n;
+    }
+
+    /// Takes what has been typed.
+    pub fn takeInput(self: *SerialConsole, buf: []u8) []const u8 {
+        const n = @min(buf.len, self.input_len);
+        @memcpy(buf[0..n], self.input[0..n]);
+        std.mem.copyForwards(u8, self.input[0 .. self.input_len - n], self.input[n..self.input_len]);
+        self.input_len -= n;
+        return buf[0..n];
+    }
+
+    /// The bytes a terminal sends for a key: its character, or a control character.
+    pub fn keyBytes(buf: *[4]u8, char: ?u21, ctrl_letter: ?u8, special: Special) []const u8 {
+        switch (special) {
+            .enter => return "\r",
+            .backspace => return "\x7f",
+            .tab => return "\t",
+            .escape => return "\x1b",
+            .none => {},
+        }
+        if (ctrl_letter) |l| {
+            buf[0] = l & 0x1f;
+            return buf[0..1];
+        }
+        const c = char orelse return "";
+        const n = std.unicode.utf8Encode(c, buf) catch return "";
+        return buf[0..n];
+    }
+
+    pub const Special = enum { none, enter, backspace, tab, escape };
+
+    /// The lines that end at the latest (less `scroll`), at most `max` of them, oldest first;
+    /// the last is the line being printed.
+    pub fn lastLines(self: *const SerialConsole, out: [][]const u8) [][]const u8 {
+        const text = self.text[0..self.len];
+        var end = text.len;
+        var skipped: usize = 0;
+        var n: usize = 0;
+        var buf_end = out.len;
+        while (buf_end > 0) {
+            const start = if (std.mem.lastIndexOfScalar(u8, text[0..end], '\n')) |i| i + 1 else 0;
+            if (skipped < self.scroll) {
+                skipped += 1;
+            } else {
+                buf_end -= 1;
+                out[buf_end] = text[start..end];
+                n += 1;
+            }
+            if (start == 0) break;
+            end = start - 1;
+        }
+        return out[buf_end..][0..n];
+    }
+
+    /// How many lines there are.
+    pub fn lineCount(self: *const SerialConsole) usize {
+        return std.mem.count(u8, self.text[0..self.len], "\n") + 1;
+    }
+};
+
+test "the console keeps lines, and scrolls back through them" {
+    var c: SerialConsole = .{};
+    c.append("one\r\ntwo\r\nthr");
+    c.append("ee\n");
+    var buf: [8][]const u8 = undefined;
+    const lines = c.lastLines(&buf);
+    try std.testing.expectEqual(@as(usize, 4), lines.len);
+    try std.testing.expectEqualStrings("one", lines[0]);
+    try std.testing.expectEqualStrings("three", lines[2]);
+    try std.testing.expectEqualStrings("", lines[3]);
+    c.scroll = 2;
+    const up = c.lastLines(buf[0..1]);
+    try std.testing.expectEqualStrings("two", up[0]);
+}
+
+test "keys are sent as a terminal sends them" {
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("\r", SerialConsole.keyBytes(&buf, null, null, .enter));
+    try std.testing.expectEqualStrings("\x03", SerialConsole.keyBytes(&buf, null, 'c', .none));
+    try std.testing.expectEqualStrings("é", SerialConsole.keyBytes(&buf, 'é', null, .none));
+    var c: SerialConsole = .{};
+    c.send("hi");
+    var out: [1]u8 = undefined;
+    try std.testing.expectEqualStrings("h", c.takeInput(&out));
+    try std.testing.expectEqualStrings("i", c.takeInput(&out));
+}

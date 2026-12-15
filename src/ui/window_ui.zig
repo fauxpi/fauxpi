@@ -17,6 +17,7 @@ const board = @import("board.zig");
 const board_state = @import("board_state.zig");
 const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
+const SerialConsole = @import("serial_console.zig").SerialConsole;
 const Gpio = @import("../soc/gpio.zig").Gpio;
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
 const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
@@ -110,6 +111,8 @@ pub const Shell = struct {
     /// What the pointer is over on the board, to say what it is.
     board_tip: ?BoardDiagram.Tip = null,
     events: Events = .{},
+    /// A microcontroller's serial console, which its display area shows.
+    serial: SerialConsole = .{},
     /// What each card's buttons in the SD card menu and dialog act on.
     card_actions: [max_cards]CardAction = undefined,
 
@@ -496,6 +499,21 @@ const Keyboard = struct {
                     }
                     return true;
                 }
+                if (sh.status.board_model.isMicrocontroller()) {
+                    // To its serial console, as a terminal sends keys
+                    if (!k.pressed or k.isModifier()) return true;
+                    var buf: [4]u8 = undefined;
+                    const ctrl_letter: ?u8 = if (k.ctrl) letterOf(k.key) else null;
+                    sh.serial.send(SerialConsole.keyBytes(&buf, k.char, ctrl_letter, switch (k.key) {
+                        .enter, .keypad_enter => .enter,
+                        .backspace => .backspace,
+                        .tab => .tab,
+                        .escape => .escape,
+                        else => .none,
+                    }));
+                    sh.serial.scroll = 0;
+                    return true;
+                }
                 const code = kete.window.evdev.codeOf(k.key) orelse return false;
                 if (sh.hid) |h| h.handleEvdevKey(code, k.pressed);
                 return true;
@@ -506,6 +524,12 @@ const Keyboard = struct {
         return false;
     }
 };
+
+/// The letter a key is (for Control with it), if it is one.
+fn letterOf(key: kete.window.KeyboardKey) ?u8 {
+    const name = @tagName(key);
+    return if (name.len == 1 and name[0] >= 'a' and name[0] <= 'z') name[0] else null;
+}
 
 /// The bar across the top: the board's name, and (while the window is too
 /// small for the sheet to stay above the display) the button that shows it.
@@ -661,8 +685,8 @@ const DisplayArea = struct {
         const theme = Theme.fromKete(n.theme());
         var c: Canvas = .{ .painter = p, .font = &sh.font };
         const dr = rectOf(sh.display_rect);
-        // A microcontroller board has no display
-        if (st.board_model.isMicrocontroller()) return c.fillRect(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, theme.surface);
+        // A microcontroller board has no display: its serial console is there instead
+        if (st.board_model.isMicrocontroller()) return paintSerialConsole(&c, sh, n, theme);
 
         // The surround, and a line round the display, where there is room.
         if (dr.w < n.size.w or dr.h < n.size.h) {
@@ -727,6 +751,19 @@ const DisplayArea = struct {
 
     pub fn event(self: *const DisplayArea, n: *WidgetNode, e: kete.Event) bool {
         const sh = self.shell;
+        if (sh.status.board_model.isMicrocontroller()) {
+            // Its wheel scrolls back through the serial console
+            const sc = switch (e) {
+                .scroll => |sc| sc,
+                else => return false,
+            };
+            const lines: isize = @intFromFloat(@round(sc.dy / serial_line_h));
+            const max = sh.serial.lineCount() -| 1;
+            const up: isize = @as(isize, @intCast(sh.serial.scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
+            sh.serial.scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
+            n.ui.needs_frame = true;
+            return true;
+        }
         if (sh.status.shownDisplay() == .dsi) return self.touchEvent(n, e);
         const hid = sh.hid orelse return false;
         switch (e) {
@@ -795,6 +832,41 @@ const DisplayArea = struct {
         return .{ @intFromFloat(std.math.clamp(@floor(fx), 0, max_x)), @intFromFloat(std.math.clamp(@floor(fy), 0, max_y)) };
     }
 };
+
+const serial_text_size: f32 = 14;
+const serial_line_h: f32 = 20;
+
+/// A microcontroller's serial console: what it printed, the latest at the bottom, on a dark
+/// panel (as a terminal is).
+fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void {
+    const area: Rect = .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h };
+    c.fillRect(area, theme.surface);
+    const pad: f32 = 16;
+    const panel = area.outset(-pad);
+    if (panel.w <= 0 or panel.h <= 0) return;
+    c.fillRect(panel, Color.rgb(0x0c0c0c));
+    c.strokeRect(panel, 1.0, theme.outline_variant);
+    const inner = panel.outset(-10);
+    const old = c.clipTo(panel);
+    defer c.restoreClip(old);
+
+    const text_color = Color.rgb(0xd0d0d0);
+    if (sh.serial.len == 0) {
+        _ = c.drawText(serial_text_size, inner.x, inner.y + serial_text_size, "Serial console: what the Pico prints over its UART or USB shows here, and what is typed goes to it", text_color.withAlpha(0.5));
+        return;
+    }
+    var buf: [256][]const u8 = undefined;
+    const fit: usize = @intFromFloat(@max(@floor(inner.h / serial_line_h), 1));
+    const lines = sh.serial.lastLines(buf[0..@min(fit, buf.len)]);
+    var y = inner.y + inner.h - @as(f32, @floatFromInt(lines.len)) * serial_line_h + serial_text_size;
+    for (lines, 0..) |line, i| {
+        const end = c.drawText(serial_text_size, inner.x, y, line, text_color);
+        // A block cursor after the line being printed, where what is typed goes
+        if (i == lines.len - 1 and sh.serial.scroll == 0)
+            c.fillRect(.{ .x = end + 1, .y = y - serial_text_size + 1, .w = serial_text_size * 0.55, .h = serial_text_size + 2 }, text_color);
+        y += serial_line_h;
+    }
+}
 
 /// What a monitor shows with no picture: its message box, saying whether
 /// the cable is in.
@@ -2206,4 +2278,27 @@ test "a Pico 2 is drawn, with its firmware in the settings and no Raspberry Pi i
     tw.board.setFirmwareName("blink.uf2");
     tw.frame();
     try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
+}
+
+test "a Pico 2's serial console shows what it printed, and what is typed goes to it" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.shell.sheet_open = false;
+    tw.frame();
+    tw.shell.serial.append("Hello, world!\r\n");
+    tw.frame();
+    // The console's dark panel is drawn
+    const px = try tw.pixels();
+    defer testing.allocator.free(px);
+    try testing.expect(std.mem.indexOfScalar(u32, px, 0xff0c0c0c) != null);
+
+    typeText(tw, "hi");
+    pressKey(tw, .enter, 1);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("hi\r", tw.shell.serial.takeInput(&buf));
+}
+
+test {
+    _ = @import("serial_console.zig");
 }
