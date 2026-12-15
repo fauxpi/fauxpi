@@ -356,14 +356,18 @@ pub const BoardState = struct {
         defer self.gpa.free(flash);
         self.readPicoFlash(flash);
         if (try rp2350.writeUf2(flash, file) == 0) return error.NoFirmware;
+        try self.writePicoFlash(flash);
+        self.setFirmwareName(std.fs.path.basename(uf2_path));
+    }
 
+    /// Keeps what the Pico's flash holds (for its next power on).
+    pub fn writePicoFlash(self: *const BoardState, flash: []const u8) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = self.picoFlashPath(&path_buf) orelse return error.NoDataDir;
         ensureDirPathLinux(self.dataDir());
         const fd = try host_posix.openCreateTruncWrite(path, false);
         defer host_posix.close(fd);
         try host_posix.writeAll(fd, flash);
-        self.setFirmwareName(std.fs.path.basename(uf2_path));
     }
 
     pub fn newCardName(self: *const BoardState) []const u8 {

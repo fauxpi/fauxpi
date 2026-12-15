@@ -588,14 +588,20 @@ const PicoRun = struct {
     /// How much the chip runs before the window is drawn and its events taken.
     const frame_ns: u64 = 16_666_667;
 
-    fn stop(self: *PicoRun) void {
-        if (self.chip) |c| c.deinit();
+    /// Powers the chip down; what its firmware wrote to its flash is kept (in `w`'s board), as
+    /// a Pico's flash keeps it.
+    fn stop(self: *PicoRun, w: ?*window.Window) void {
+        const chip = self.chip orelse return;
+        if (chip.flash_written) {
+            if (w) |win| win.board.writePicoFlash(chip.flash) catch |err| std.log.warn("cannot keep the Pico's flash: {s}", .{@errorName(err)});
+        }
+        chip.deinit();
         self.chip = null;
     }
 
     fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
         const powered = w.status.power_connected;
-        if (!powered or w.power_reconnected) self.stop();
+        if (!powered or w.power_reconnected) self.stop(w);
         if (powered and self.chip == null) {
             w.power_reconnected = false;
             if (w.board.firmwareName() != null) {
@@ -828,7 +834,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     var rt_idle_no_deadline_since_ns: ?u64 = null;
 
     var pico: PicoRun = .{};
-    defer pico.stop();
+    defer pico.stop(wl_win);
 
     while (true) {
         if (wl_win) |w| {
@@ -840,7 +846,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 try pico.frame(gpa, w);
                 continue;
             }
-            pico.stop();
+            pico.stop(w);
 
             if (w.sd_disconnected) {
                 w.sd_disconnected = false;

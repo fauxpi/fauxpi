@@ -125,7 +125,8 @@ pub const Rp2350 = struct {
     /// The pins' last reported levels.
     pins_reported: u64 = 0,
     pins_known: u64 = 0,
-
+    /// Whether the firmware has erased or programmed its flash (which then wants saving).
+    flash_written: bool = false,
     /// Each core's double-precision coprocessor.
     dcp: [2]Dcp = .{ .{}, .{} },
     rom_codes: [64]u16 = @splat(0),
@@ -146,6 +147,11 @@ pub const Rp2350 = struct {
         self.buildRom();
         self.io_bank0 = self.plainBlock(0x4002_8000);
         for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
+        // The boot ROM leaves a function to set XIP up again at the start of BOOTRAM, which the
+        // SDK calls after erasing or programming the flash; this flash needs no setting up
+        self.plainBlock(0x400e_0000)[0] = 0x4770; // bx lr
+        // And the flash's FLASH_DEVINFO: 4 MB on chip select 0, none on 1
+        self.plainBlock(0x400e_0000)[flash_devinfo_addr / 4 & 0xff] = 0xa << 8;
         self.pads = self.plainBlock(0x4003_8000);
         for (0..num_gpios) |pin| self.pads[1 + pin] = pad_reset;
         return self;
@@ -478,6 +484,8 @@ pub const Rp2350 = struct {
         // Writes to the ROM are ignored (TinyUSB writes EP0's endpoint control, which it has as
         // a null pointer)
         if (addr < rom_size) return;
+        // The XIP cache's maintenance operations: there is no cache to maintain
+        if (addr >= 0x1800_0000 and addr < 0x1c00_0000) return;
         if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.writeSio(core, addr & 0x1ff, v);
         if (!isPeripheral(addr)) return error.BusFault;
         const base = addr & ~@as(u32, 0x3fff);
@@ -713,6 +721,9 @@ pub const Rp2350 = struct {
 
     const rom_lookup_addr = 0x100;
     const rom_stubs_addr = 0x200;
+    /// Where the ROM keeps a pointer to the flash's FLASH_DEVINFO (in BOOTRAM, at `flash_devinfo_addr`).
+    const rom_devinfo_ptr_addr = 0x180;
+    const flash_devinfo_addr = 0x400e_0100;
 
     fn buildRom(self: *Rp2350) void {
         const rom = &self.rom;
@@ -731,6 +742,7 @@ pub const Rp2350 = struct {
             std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, @intCast(n + 1)), .little);
             std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
         }
+        std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
         // Core 1 waits here (WFE; B .) until it is launched
         std.mem.writeInt(u16, rom[0x80..0x82], 0xbf20, .little);
         std.mem.writeInt(u16, rom[0x82..0x84], 0xe7fd, .little);
@@ -744,6 +756,10 @@ pub const Rp2350 = struct {
             const code: u16 = @truncate(core.r[0]);
             const mask = core.r[1];
             if (mask & 0x40 != 0) {
+                if (code == 'F' | 'D' << 8) {
+                    core.r[0] = rom_devinfo_ptr_addr; // FLASH_DEVINFO16_PTR
+                    return true;
+                }
                 self.print("rp2350: ROM data '{c}{c}' is not simulated\n", .{ @as(u8, @truncate(code)), @as(u8, @truncate(code >> 8)) });
                 core.r[0] = 0;
                 return true;
@@ -767,12 +783,33 @@ pub const Rp2350 = struct {
         return true;
     }
 
+    /// The flash from `offset` for `count` bytes, if it is all there.
+    fn flashRange(self: *Rp2350, offset: u32, count: u32) ?[]u8 {
+        const off = offset & 0x00ff_ffff;
+        if (off > self.flash.len or count > self.flash.len - off) return null;
+        return self.flash[off..][0..count];
+    }
+
     fn romFunction(self: *Rp2350, core: *Core, code: u16) u32 {
         const c1: u8 = @truncate(code);
         const c2: u8 = @truncate(code >> 8);
         switch (code) {
             'S' | 'R' << 8 => return 0, // bootrom_state_reset
             'F' | 'C' << 8, 'I' | 'F' << 8, 'E' | 'X' << 8, 'C' | 'X' << 8 => return 0, // flash XIP set up
+            'R' | 'E' << 8 => {
+                // flash_range_erase(offset, count, block size, command): erased flash is all 1s
+                const range = self.flashRange(core.r[0], core.r[1]) orelse return 0;
+                @memset(range, 0xff);
+                self.flash_written = true;
+                return 0;
+            },
+            'R' | 'P' << 8 => {
+                // flash_range_program(offset, data, count): programming only clears bits
+                const range = self.flashRange(core.r[0], core.r[2]) orelse return 0;
+                for (range, 0..) |*b, i| b.* &= (self.read8(0, core.r[1] +% @as(u32, @intCast(i))) catch 0xff);
+                self.flash_written = true;
+                return 0;
+            },
             'G' | 'S' << 8 => {
                 // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
                 const out = core.r[0];
