@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const rp = @import("rp2350.zig");
+const Bmp280 = @import("../soc/bmp280.zig").Bmp280;
 
 pub const Options = struct {
     uf2_path: []const u8,
@@ -12,7 +13,12 @@ pub const Options = struct {
     max_us: u64 = 0,
     /// Pins wired together, as "2-3".
     wires: []const []const u8 = &.{},
+    devices: []const PinDevice = &.{},
 };
+
+/// A device on the pins: on I2C as "bmp280@4" (its SDA pin), or SPI as "bmp280@18,17" (its SCK
+/// and chip select pins).
+pub const PinDevice = struct { spi: bool, spec: []const u8 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const file = try std.Io.Dir.cwd().readFileAlloc(io, opts.uf2_path, gpa, .limited(16 * 1024 * 1024));
@@ -33,6 +39,25 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
         const a = std.fmt.parseInt(u6, it.next() orelse "", 10) catch return error.BadWire;
         const b = std.fmt.parseInt(u6, it.next() orelse "", 10) catch return error.BadWire;
         try chip.addWire(a, b);
+    }
+    var bmp280s: [8]Bmp280 = undefined;
+    for (opts.devices, 0..) |dev, i| {
+        const spec = dev.spec;
+        const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.BadDevice;
+        const name = spec[0..at];
+        if (!std.mem.eql(u8, name, "bmp280")) {
+            std.debug.print("{s}: unknown device (expected bmp280)\n", .{name});
+            return error.BadDevice;
+        }
+        bmp280s[i] = .{};
+        var pins = std.mem.splitScalar(u8, spec[at + 1 ..], ',');
+        const a = std.fmt.parseInt(u6, pins.next() orelse "", 10) catch return error.BadDevice;
+        if (!dev.spi) {
+            try chip.attachI2c(bmp280s[i].i2cDevice(), a);
+        } else {
+            const cs = std.fmt.parseInt(u6, pins.next() orelse "", 10) catch return error.BadDevice;
+            try chip.attachSpi(bmp280s[i].spiDevice(), a, cs);
+        }
     }
     chip.boot();
 

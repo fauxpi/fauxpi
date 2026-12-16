@@ -1,4 +1,5 @@
 const std = @import("std");
+const i2c_bus = @import("i2c_bus.zig");
 
 /// The Raspberry Pi Touch Display on the DSI connector, as the guest sees it: the chips on its
 /// I2C bus (the display bus `i2c_csi_dsi`, BSC0 muxed onto GPIO 44/45 or 28/29).
@@ -68,6 +69,8 @@ pub const TouchDisplay = struct {
     touch_ptr: u8 = 0,
     /// Whether the next byte written is a register number.
     write_first: bool = true,
+    /// The chip the transfer on the bus is with.
+    addr: u7 = 0,
     /// The touch report being read, taken when a read starts at register 0.
     report: [report_len]u8 = @splat(0xff),
 
@@ -115,6 +118,30 @@ pub const TouchDisplay = struct {
 
     pub fn beginRead(self: *TouchDisplay, addr: u7) void {
         if (addr == touch_addr and self.touch_ptr == 0) self.takeReport();
+    }
+
+    // ---- On an I2C bus ----
+
+    pub fn i2cAcks(self: *TouchDisplay, addr: u7) bool {
+        return self.acks(addr);
+    }
+    pub fn i2cStart(self: *TouchDisplay, addr: u7, is_read: bool) void {
+        self.addr = addr;
+        if (is_read) self.beginRead(addr) else self.beginWrite(addr);
+    }
+    pub fn i2cWrite(self: *TouchDisplay, byte: u8) ?bool {
+        self.writeByte(self.addr, byte);
+        return true;
+    }
+    pub fn i2cRead(self: *TouchDisplay, last: bool) ?u8 {
+        _ = last;
+        return self.readByte(self.addr);
+    }
+    pub fn i2cStop(self: *TouchDisplay) void {
+        _ = self;
+    }
+    pub fn i2cDevice(self: *TouchDisplay) i2c_bus.Device {
+        return i2c_bus.Device.of(TouchDisplay, self);
     }
 
     pub fn readByte(self: *TouchDisplay, addr: u7) u8 {

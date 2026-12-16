@@ -18,6 +18,7 @@ const pv_mod = @import("../vc4/pixelvalve.zig");
 const hdmi_mod = @import("../vc4/hdmi.zig");
 const dsi_mod = @import("../vc4/dsi.zig");
 const touch_display_mod = @import("touch_display.zig");
+const bmp280_mod = @import("bmp280.zig");
 const audio_mod = @import("audio.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
@@ -83,6 +84,8 @@ pub const Bcm2835 = struct {
     dsi1: dsi_mod.Dsi1 = .{},
     /// The Touch Display on the DSI connector (when `dsi_connected`).
     touch_display: touch_display_mod.TouchDisplay = .{},
+    /// A BMP280 sensor on the I2C1 pins (GPIO2 and 3), if one is plugged in.
+    bmp280: ?bmp280_mod.Bmp280 = null,
     dsi_connected: bool = false,
     /// The output the firmware's framebuffer is on: the Touch Display when it is plugged in at
     /// boot (as `display_default_lcd=1`, the firmware's default, has it), else HDMI.
@@ -136,6 +139,7 @@ pub const Bcm2835 = struct {
         self.bsc0 = i2c_mod.BscController.init(false, 1280, 720);
         self.bsc1 = i2c_mod.BscController.init(false, 1280, 720);
         self.bsc2 = i2c_mod.BscController.init(true, display_width, display_height);
+        if (self.bmp280 != null) self.setBmp280(true);
         self.usb = .{};
         self.v3d.resetInPlace();
         self.hvs = .{};
@@ -389,6 +393,13 @@ pub const Bcm2835 = struct {
     }
 
     /// Plugs the Touch Display's ribbon cable into the DSI connector, or pulls it out.
+    /// Plugs a BMP280 sensor into the I2C1 pins (at 0x76), or takes it out.
+    pub fn setBmp280(self: *Bcm2835, on: bool) void {
+        self.bsc1.device_count = 0;
+        self.bmp280 = if (on) .{} else null;
+        if (self.bmp280) |*b| self.bsc1.attach(b.i2cDevice()) catch unreachable;
+    }
+
     pub fn setDsiConnected(self: *Bcm2835, connected: bool) void {
         self.dsi_connected = connected;
         if (!connected) self.touch_display.setTouch(false, 0, 0);

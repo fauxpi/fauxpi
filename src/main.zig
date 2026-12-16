@@ -80,11 +80,16 @@ const CliOptions = struct {
     power: bool = false,
     /// Plug the Touch Display into the display connector.
     touch_display: bool = false,
+    /// Plug a BMP280 sensor into the I2C1 pins.
+    i2c_bmp280: bool = false,
     headless: bool = false,
     /// Run a Pico 2 with this firmware instead of a Raspberry Pi.
     pico2_uf2: ?[]const u8 = null,
     pico_wires: [8][]const u8 = undefined,
     pico_wire_count: usize = 0,
+    /// Devices on the Pico's pins.
+    pico_devices: [8]rp2350_headless.PinDevice = undefined,
+    pico_device_count: usize = 0,
     max_steps: u64 = 0,
     sequential_cores: bool = false,
     strict: bool = false,
@@ -201,6 +206,7 @@ fn printUsage(sandboxed: bool) void {
         \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), pico-2
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
+        \\  --i2c-bmp280        Plug a BMP280 sensor into the I2C1 pins (GPIO2 and 3), at 0x76
         \\  --wifi-security <s> Security of the emulated Wi-Fi network: wpa2 (default) or open,
         \\                      overriding the board settings
         \\  --wifi-password <p> WPA2 passphrase <p> (8-63 characters) of the emulated Wi-Fi network,
@@ -212,6 +218,11 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico2 <file.uf2>  Run a Raspberry Pi Pico 2 with this firmware, without a window:
         \\                      UART0 on stdout, GPIO changes on stderr
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
+        \\  --pico-i2c <dev>@<sda>
+        \\                      Put a device (bmp280) on the Pico's I2C pins, SDA at GPIO <sda>
+        \\  --pico-spi <dev>@<sck>,<cs>
+        \\                      Put a device (bmp280) on the Pico's SPI pins, SCK at GPIO <sck>
+        \\                      and chip select at GPIO <cs>
         \\
     );
     host_posix.writeStdout(
@@ -288,6 +299,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
         } else if (std.mem.eql(u8, arg, "--touch-display")) {
             opts.touch_display = true;
+        } else if (std.mem.eql(u8, arg, "--i2c-bmp280")) {
+            opts.i2c_bmp280 = true;
         } else if (std.mem.eql(u8, arg, "--hdmi-size")) {
             const s = args.next() orelse {
                 printUsage(sandboxed);
@@ -333,6 +346,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (opts.pico_wire_count == opts.pico_wires.len) return 1;
             opts.pico_wires[opts.pico_wire_count] = args.next() orelse return 1;
             opts.pico_wire_count += 1;
+        } else if (std.mem.eql(u8, arg, "--pico-i2c") or std.mem.eql(u8, arg, "--pico-spi")) {
+            if (opts.pico_device_count == opts.pico_devices.len) return 1;
+            const dev = args.next() orelse return 1;
+            opts.pico_devices[opts.pico_device_count] = .{ .spi = std.mem.eql(u8, arg, "--pico-spi"), .spec = dev };
+            opts.pico_device_count += 1;
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
             const s = args.next() orelse return 1;
             opts.max_steps = std.fmt.parseInt(u64, s, 10) catch return 1;
@@ -376,7 +394,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (opts.pico2_uf2) |path| {
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
         defer threaded.deinit();
-        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count] }) catch |err| {
+        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count], .devices = opts.pico_devices[0..opts.pico_device_count] }) catch |err| {
             std.debug.print("fauxpi error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -778,6 +796,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     } else {
         soc.setDsiConnected(opts.touch_display and (opts.board_model orelse ui_board_state.BoardModel.pi_3_b_plus).hasDisplayConnector());
     }
+    if (opts.i2c_bmp280) soc.setBmp280(true);
 
     const initial_sd = if (wl_win) |w|
         (w.status.sd_connected and (w.board.activeSdCard() != null or sd_image_buf != null or headless_qcow2 != null))

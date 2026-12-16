@@ -1,5 +1,6 @@
 const std = @import("std");
 const TouchDisplay = @import("touch_display.zig").TouchDisplay;
+const i2c_bus = @import("i2c_bus.zig");
 
 /// BCM2835 Broadcom Serial Controller (`brcm,bcm2835-i2c`)
 /// Used for BSC0 (`0x20205000`), BSC1 (`0x20804000`), and BSC2 (`0x20805000` HDMI DDC).
@@ -34,6 +35,11 @@ pub const BscController = struct {
     /// The Touch Display's chips, when its bus is wired to this controller (BSC0, through the
     /// display bus pins) and a display is plugged in.
     display: ?*TouchDisplay = null,
+    /// Other devices on its bus.
+    devices: [4]i2c_bus.Device = undefined,
+    device_count: usize = 0,
+    /// The device the transfer under way is with.
+    current: ?i2c_bus.Device = null,
     edid: [256]u8 = buildHdmiEdid(1280, 720),
 
     c: u32 = 0,
@@ -83,10 +89,12 @@ pub const BscController = struct {
             0x08 => self.dlen,
             0x0c => self.slave_addr,
             0x10 => blk: { // FIFO read
-                if (self.rx_remaining > 0 and self.displayAcks()) {
+                if (self.rx_remaining > 0) if (self.current) |d| {
                     self.rx_remaining -= 1;
-                    break :blk self.display.?.readByte(@intCast(self.slave_addr));
-                }
+                    const b = d.read(self.rx_remaining == 0) orelse 0xff;
+                    if (self.rx_remaining == 0) self.endTransfer();
+                    break :blk b;
+                };
                 if (self.rx_remaining > 0) {
                     const b = self.edid[self.edid_offset];
                     self.edid_offset +%= 1;
@@ -108,6 +116,7 @@ pub const BscController = struct {
                 if ((val & C_CLEAR) != 0) {
                     self.tx_remaining = 0;
                     self.rx_remaining = 0;
+                    self.endTransfer();
                 }
                 self.c = val & ~(C_ST | C_CLEAR);
                 if ((val & C_I2CEN) != 0 and (val & C_ST) != 0) {
@@ -121,8 +130,8 @@ pub const BscController = struct {
             0x0c => self.slave_addr = val & 0x7f,
             0x10 => { // FIFO write
                 const byte: u8 = @truncate(val);
-                if (self.tx_remaining > 0 and self.displayAcks()) {
-                    self.display.?.writeByte(@intCast(self.slave_addr), byte);
+                if (self.tx_remaining > 0 and self.current != null) {
+                    _ = self.current.?.write(byte);
                 } else if (self.has_hdmi_edid) {
                     if (self.slave_addr == 0x50) {
                         self.edid_offset = byte;
@@ -134,6 +143,7 @@ pub const BscController = struct {
                     self.tx_remaining -= 1;
                     if (self.tx_remaining == 0) {
                         self.s |= S_DONE;
+                        self.endTransfer();
                     }
                 }
             },
@@ -149,8 +159,11 @@ pub const BscController = struct {
         self.tx_remaining = 0;
         self.rx_remaining = 0;
 
+        self.endTransfer();
+        const addr: u7 = @intCast(self.slave_addr);
+        const device = self.find(addr);
         const valid_slave = (self.has_hdmi_edid and (self.slave_addr == 0x50 or self.slave_addr == 0x30)) or
-            self.displayAcks();
+            device != null;
         if (!valid_slave) {
             self.s |= S_ERR | S_DONE;
             return;
@@ -161,9 +174,9 @@ pub const BscController = struct {
             return;
         }
 
-        if (self.displayAcks()) {
-            const addr: u7 = @intCast(self.slave_addr);
-            if ((self.c & C_READ) != 0) self.display.?.beginRead(addr) else self.display.?.beginWrite(addr);
+        if (device) |d| {
+            d.start(addr, (self.c & C_READ) != 0);
+            self.current = d;
         }
         if ((self.c & C_READ) != 0) {
             self.rx_remaining = self.dlen;
@@ -173,9 +186,28 @@ pub const BscController = struct {
         }
     }
 
-    fn displayAcks(self: *const BscController) bool {
-        const d = self.display orelse return false;
-        return d.acks(@intCast(self.slave_addr));
+    /// Puts a device on its bus.
+    pub fn attach(self: *BscController, device: i2c_bus.Device) !void {
+        if (self.device_count == self.devices.len) return error.TooManyDevices;
+        self.devices[self.device_count] = device;
+        self.device_count += 1;
+    }
+
+    /// The device on its bus that ACKs `addr`.
+    fn find(self: *BscController, addr: u7) ?i2c_bus.Device {
+        if (self.display) |d| {
+            if (d.acks(addr)) return d.i2cDevice();
+        }
+        for (self.devices[0..self.device_count]) |d| {
+            if (d.acks(addr)) return d;
+        }
+        return null;
+    }
+
+    /// The STOP at the end of a transfer.
+    fn endTransfer(self: *BscController) void {
+        if (self.current) |d| d.stop();
+        self.current = null;
     }
 
     /// Generates a 256-byte EDID (Block 0: EDID 1.3 + Detailed Timing Descriptor for `width`x`height`@60Hz,
@@ -321,4 +353,36 @@ test "BSC2 HDMI EDID read via I2C 0x50" {
     }
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 }, buf[0..8]);
     try std.testing.expectEqual(@as(u8, 0), sum);
+}
+
+test "BSC1 reads a BMP280's chip ID and calibration" {
+    var bmp = @import("bmp280.zig").Bmp280{};
+    var bsc1 = BscController.init(false, 1280, 720);
+    try bsc1.attach(bmp.i2cDevice());
+
+    // Nothing at 0x77: an error
+    bsc1.write32(0x0c, 0x77);
+    bsc1.write32(0x08, 1);
+    bsc1.write32(0x00, BscController.C_I2CEN | BscController.C_ST);
+    try std.testing.expect(bsc1.read32(0x04) & BscController.S_ERR != 0);
+    bsc1.write32(0x04, BscController.S_ERR | BscController.S_DONE);
+
+    // Writes the register address, then reads from there
+    bsc1.write32(0x0c, 0x76);
+    bsc1.write32(0x08, 1);
+    bsc1.write32(0x00, BscController.C_I2CEN | BscController.C_ST);
+    bsc1.write32(0x10, 0xd0);
+    try std.testing.expect(bsc1.read32(0x04) & BscController.S_DONE != 0);
+    bsc1.write32(0x08, 3);
+    bsc1.write32(0x00, BscController.C_I2CEN | BscController.C_ST | BscController.C_READ);
+    try std.testing.expectEqual(@as(u32, 0x58), bsc1.read32(0x10));
+
+    bsc1.write32(0x08, 1);
+    bsc1.write32(0x00, BscController.C_I2CEN | BscController.C_ST);
+    bsc1.write32(0x10, 0x88);
+    bsc1.write32(0x08, 2);
+    bsc1.write32(0x00, BscController.C_I2CEN | BscController.C_ST | BscController.C_READ);
+    const lo = bsc1.read32(0x10);
+    const hi = bsc1.read32(0x10);
+    try std.testing.expectEqual(@as(u32, 27504), hi << 8 | lo);
 }
