@@ -1,11 +1,12 @@
 //! A microcontroller's serial console: what it prints (on its UART and USB serial port), and
-//! what is typed to it, as a terminal sends it.
+//! what is typed to it, as a terminal sends it (and shows, marked as typed).
 
 const std = @import("std");
 
 pub const SerialConsole = struct {
-    /// What was printed: the latest `max_kept` bytes of it.
+    /// What was printed, and typed: the latest `max_kept` bytes of it, and which were typed.
     text: [max_kept]u8 = undefined,
+    typed: [max_kept]bool = undefined,
     len: usize = 0,
     /// What is typed, for the microcontroller to take.
     input: [256]u8 = undefined,
@@ -28,23 +29,48 @@ pub const SerialConsole = struct {
     pub fn append(self: *SerialConsole, bytes: []const u8) void {
         for (bytes) |b| {
             if (b == '\r') continue;
-            if (self.len == self.text.len) {
-                // Full: the oldest half goes
-                const keep = self.text.len / 2;
-                std.mem.copyForwards(u8, self.text[0..keep], self.text[self.text.len - keep ..]);
-                self.len = keep;
-            }
-            self.text[self.len] = b;
-            self.len += 1;
+            self.add(b, false);
         }
         if (bytes.len != 0) self.gen +%= 1;
     }
 
-    /// Types `bytes`.
+    fn add(self: *SerialConsole, b: u8, typed: bool) void {
+        if (self.len == self.text.len) {
+            // Full: the oldest half goes
+            const keep = self.text.len / 2;
+            std.mem.copyForwards(u8, self.text[0..keep], self.text[self.text.len - keep ..]);
+            std.mem.copyForwards(bool, self.typed[0..keep], self.typed[self.typed.len - keep ..]);
+            self.len = keep;
+        }
+        self.text[self.len] = b;
+        self.typed[self.len] = typed;
+        self.len += 1;
+    }
+
+    /// Types `bytes`; and shows them, as typed: Enter starts a new line, and Backspace takes back
+    /// what was typed on this one (other control characters show nothing).
     pub fn send(self: *SerialConsole, bytes: []const u8) void {
         const n = @min(bytes.len, self.input.len - self.input_len);
         @memcpy(self.input[self.input_len..][0..n], bytes[0..n]);
         self.input_len += n;
+        for (bytes[0..n]) |b| switch (b) {
+            '\r' => self.add('\n', true),
+            0x7f, 0x08 => if (self.len > 0 and self.typed[self.len - 1] and self.text[self.len - 1] != '\n') {
+                // (A whole character, if it was more than a byte)
+                self.len -= 1;
+                while (self.len > 0 and self.typed[self.len - 1] and self.text[self.len] & 0xc0 == 0x80) self.len -= 1;
+            },
+            else => if (b >= 0x20) self.add(b, true),
+        };
+        if (n != 0) {
+            self.gen +%= 1;
+            self.scroll = 0;
+        }
+    }
+
+    /// Whether the byte at `line[i]` (a line `lastLines` gave) was typed.
+    pub fn wasTyped(self: *const SerialConsole, line: []const u8, i: usize) bool {
+        return self.typed[@intFromPtr(line.ptr) - @intFromPtr(&self.text) + i];
     }
 
     /// Takes what has been typed.
@@ -130,4 +156,21 @@ test "keys are sent as a terminal sends them" {
     var out: [1]u8 = undefined;
     try std.testing.expectEqualStrings("h", c.takeInput(&out));
     try std.testing.expectEqualStrings("i", c.takeInput(&out));
+}
+
+test "what is typed shows, marked as typed, after what was printed" {
+    var c: SerialConsole = .{};
+    c.append("> ");
+    c.send("lsx\x7f\r");
+    c.append("ok\n");
+    var buf: [8][]const u8 = undefined;
+    const lines = c.lastLines(&buf);
+    try std.testing.expectEqualStrings("> ls", lines[0]);
+    try std.testing.expect(!c.wasTyped(lines[0], 1));
+    try std.testing.expect(c.wasTyped(lines[0], 2));
+    try std.testing.expectEqualStrings("ok", lines[1]);
+    try std.testing.expect(!c.wasTyped(lines[1], 0));
+    // Backspace takes back only what was typed
+    c.send("\x7f");
+    try std.testing.expectEqual(@as(usize, 8), c.len);
 }

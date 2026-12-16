@@ -998,8 +998,18 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
     const fit: usize = @intFromFloat(@max(@floor(inner.h / serial_line_h), 1));
     const lines = sh.serial().lastLines(buf[0..@min(fit, buf.len)]);
     var y = inner.y + inner.h - @as(f32, @floatFromInt(lines.len)) * serial_line_h + serial_text_size;
+    const sc = sh.serial();
     for (lines, 0..) |line, i| {
-        const end = c.drawText(serial_text_size, inner.x, y, line, text_color);
+        // What was printed, and (greyed out) what was typed: a run of each at a time
+        var end = inner.x;
+        var at: usize = 0;
+        while (at < line.len) {
+            const typed = sc.wasTyped(line, at);
+            var to = at + 1;
+            while (to < line.len and sc.wasTyped(line, to) == typed) to += 1;
+            end = c.drawText(serial_text_size, end, y, line[at..to], if (typed) text_color.withAlpha(0.45) else text_color);
+            at = to;
+        }
         // A block cursor after the line being printed, where what is typed goes
         if (i == lines.len - 1 and sh.serial().scroll == 0)
             c.fillRect(.{ .x = end + 1, .y = y - serial_text_size + 1, .w = serial_text_size * 0.55, .h = serial_text_size + 2 }, text_color);
