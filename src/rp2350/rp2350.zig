@@ -284,11 +284,22 @@ pub const Rp2350 = struct {
         self.core1_announce = announce;
     }
 
-    /// Whether a core has nothing to do until something wakes it.
+    /// Whether a core has nothing to do until something wakes it: it sleeps, or spins on a
+    /// branch to itself (`while (true) tight_loop_contents();`), with no interrupt to take.
     fn coreIdle(self: *Rp2350, n: u1) bool {
         const core = &self.cores[n];
         if (n == 1 and self.core1_off) return true;
-        return core.halted != null or (core.sleep != .awake and !core.wakePending());
+        if (core.halted != null) return true;
+        if (core.wakePending()) return false;
+        return core.sleep != .awake or self.spinsInPlace(core);
+    }
+
+    /// Whether a core is at a `B .` (outside an IT block), which goes nowhere until an
+    /// interrupt is taken.
+    fn spinsInPlace(self: *Rp2350, core: *const Core) bool {
+        if (core.it != 0) return false;
+        const m = self.memory(core.r[15], 2) orelse return false;
+        return std.mem.readInt(u16, m[0..2], .little) == 0xe7fe;
     }
 
     /// Whether both cores sleep, with nothing yet to wake them.
@@ -1673,6 +1684,22 @@ test "core 1 is launched through the FIFO, as the ROM does" {
     try std.testing.expectEqual(sram_base + 0x1000, c1.r[13]);
     try std.testing.expectEqual(sram_base + 0x200, c1.vtor);
     try std.testing.expectEqual(@as(u32, 1), try chip.read32(1, 0xd000_0000)); // CPUID
+}
+
+test "a core spinning on a branch to itself is idle, until an interrupt is pending" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+    std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
+    const core = &chip.cores[0];
+    core.r[15] = sram_base;
+    for (0..10) |_| chip.step(); // (core 1 goes to sleep in the ROM)
+    try std.testing.expectEqual(sram_base, core.r[15]);
+    try std.testing.expect(chip.idle());
+    core.irq_enabled = 1;
+    core.irq_level = 1;
+    core.irq_pending = 1;
+    try std.testing.expect(!chip.idle());
 }
 
 test "a doorbell rings the other core, and a store breaks its exclusive" {
