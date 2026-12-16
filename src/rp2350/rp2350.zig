@@ -18,6 +18,9 @@ const pwm_mod = @import("pwm.zig");
 const adc_mod = @import("adc.zig");
 const i2c_mod = @import("i2c.zig");
 const spi_mod = @import("spi.zig");
+const Interp = @import("interp.zig").Interp;
+const Rtc = @import("rtc.zig").Rtc;
+const rom_float = @import("rom_float.zig");
 pub const i2c_bus = @import("../soc/i2c_bus.zig");
 pub const spi_bus = @import("../soc/spi_bus.zig");
 const host_posix = @import("../host/posix.zig");
@@ -25,18 +28,19 @@ const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
 /// The Pico 2's flash: 4 MB.
 pub const pico2_flash_size = 4 * 1024 * 1024;
-/// The Pico 2's VSYS on USB power (VBUS, less its Schottky diode's drop), which it divides by 3 on
+/// The Pico's and Pico 2's VSYS on USB power (VBUS, less its Schottky diode's drop), which it divides by 3 on
 /// to GPIO29 (ADC3).
-pub const pico2_vsys_mv = 4700;
+pub const pico_vsys_mv = 4700;
 
 /// Writes a UF2 file's blocks for an RP2350's Arm cores into `flash` (as the boot ROM does with
 /// a file copied to its USB drive). How many bytes it wrote.
-pub fn writeUf2(flash: []u8, file: []const u8) uf2.Error!usize {
+pub fn writeUf2(flash: []u8, file: []const u8, model: Model) uf2.Error!usize {
     var it: uf2.Iterator = .{ .file = file };
     var written: usize = 0;
     while (try it.next()) |b| {
         if (b.family) |f| switch (f) {
-            .rp2350_arm_s, .rp2350_arm_ns, .data => {},
+            .rp2350_arm_s, .rp2350_arm_ns, .data => if (model != .rp2350) continue,
+            .rp2040 => if (model != .rp2040) continue,
             else => continue,
         };
         if (b.address < flash_base or b.address - flash_base + b.data.len > flash.len) continue;
@@ -46,19 +50,9 @@ pub fn writeUf2(flash: []u8, file: []const u8) uf2.Error!usize {
     return written;
 }
 
-pub const Core = m33.CortexM33(Rp2350);
-
-pub const rom_size = 32 * 1024;
 pub const sram_base = 0x2000_0000;
-pub const sram_size = 520 * 1024;
 pub const flash_base = 0x1000_0000;
-pub const xip_sram_base = 0x13ff_c000;
-pub const num_gpios = 48;
-const pin_mask: u64 = (1 << num_gpios) - 1;
-/// clk_sys as the SDK sets it up: 150 MHz.
-pub const cycles_per_us = 150;
-/// A pin's pad as it starts: isolated, its input disabled, pulled down.
-const pad_reset: u32 = 0x116;
+/// A pin's pad's bits: isolated (the RP2350's), its input enabled, pulled up, pulled down.
 const pad_iso: u32 = 0x100;
 const pad_ie: u32 = 0x40;
 const pad_pue: u32 = 0x8;
@@ -66,6 +60,241 @@ const pad_pde: u32 = 0x4;
 /// The chip's unique ID (its USB serial number, and the board's ID, are made from it).
 const chip_id_lo: u32 = 0x4b5e_e1c7;
 const chip_id_hi: u32 = 0xfa0c_0001;
+
+/// The chips: the RP2040 (the Pico's) and the RP2350 (the Pico 2's).
+pub const Model = enum { rp2040, rp2350 };
+
+/// What differs between the chips: their cores, memories and pins, where their peripherals
+/// are, how many of each they have, and their interrupts' numbers. (Where a peripheral's
+/// registers are laid out differently, `Chip` translates them to the RP2350's.)
+pub const Layout = struct {
+    arch: m33.Arch,
+    rom_size: u32,
+    sram_size: u32,
+    xip_sram_base: u32,
+    /// The size of each window onto the flash (cached, uncached, ...), as a mask.
+    flash_window_mask: u32,
+    num_gpios: u6,
+    /// clk_sys as the SDK sets it up.
+    cycles_per_us: u32,
+    num_pio: usize,
+    num_pwm: usize,
+    num_dma: usize,
+    num_dma_irqs: usize,
+    num_timers: usize,
+    sysinfo_chip_id: u32,
+    sysinfo_package: u32,
+    clocks: u32,
+    resets: u32,
+    psm: u32,
+    io_bank0: u32,
+    io_qspi: u32,
+    pads: u32,
+    xosc: u32,
+    pll_sys: u32,
+    pll_usb: u32,
+    rosc: u32,
+    /// BOOTRAM (the RP2350's).
+    bootram: u32,
+    uart: [2]u32,
+    spi: [2]u32,
+    i2c: [2]u32,
+    adc: u32,
+    /// The RP2040's RTC (the RP2350 has none).
+    rtc: u32,
+    pwm: u32,
+    timers: [2]u32,
+    pio: [pio_mod.num_blocks]u32,
+    /// The peripherals' address space: 0x4000_0000 up to this.
+    apb_end: u32,
+    /// The other blocks it has, which are only registers (not reported when used).
+    known: []const u32,
+    irq: struct {
+        timer: u6,
+        pwm: u6,
+        usb: u6,
+        pio: u6,
+        dma: u6,
+        io_bank0: u6,
+        /// SIO's FIFO interrupt: the same number for each core (the RP2350's), or one each
+        /// from this (the RP2040's SIO_IRQ_PROC0 and _PROC1).
+        sio_fifo: u6,
+        sio_fifo_per_core: bool,
+        sio_bell: ?u6,
+        spi: u6,
+        uart: u6,
+        adc: u6,
+        i2c: u6,
+        /// The RP2040's RTC.
+        rtc: u6,
+    },
+    /// RESETS's bits: all of them, and I2C0's and SPI0's (the next is the other instance's).
+    resets_mask: u32,
+    reset_i2c0: u5,
+    reset_spi0: u5,
+    /// PSM's bit for core 1.
+    psm_proc1: u5,
+    /// A pin's pad as it starts.
+    pad_reset: u32,
+    /// Where GPIO_CTRL's OUTOVER and OEOVER are.
+    out_over_shift: u5,
+    oe_over_shift: u5,
+
+    /// The DREQs, which come in the same order on both chips: PIO's, SPI's, UART's, PWM's,
+    /// I2C's and the ADC's.
+    pub fn dreqSpi(self: Layout) u6 {
+        return @intCast(self.num_pio * 8);
+    }
+    pub fn dreqUart(self: Layout) u6 {
+        return self.dreqSpi() + 4;
+    }
+    pub fn dreqPwm(self: Layout) u6 {
+        return self.dreqUart() + 4;
+    }
+    pub fn dreqI2c(self: Layout) u6 {
+        return self.dreqPwm() + @as(u6, @intCast(self.num_pwm));
+    }
+    pub fn dreqAdc(self: Layout) u6 {
+        return self.dreqI2c() + 4;
+    }
+};
+
+pub const layouts = struct {
+    pub const rp2350: Layout = .{
+        .arch = .v8m_main,
+        .rom_size = 32 * 1024,
+        .sram_size = 520 * 1024,
+        .xip_sram_base = 0x13ff_c000,
+        .flash_window_mask = 0x03ff_ffff,
+        .num_gpios = 48,
+        .cycles_per_us = 150,
+        .num_pio = 3,
+        .num_pwm = 12,
+        .num_dma = 16,
+        .num_dma_irqs = 4,
+        .num_timers = 2,
+        .sysinfo_chip_id = 0x2000_4927, // RP2350, revision A2
+        .sysinfo_package = 1, // QFN60: the RP2350A
+        .clocks = 0x4001_0000,
+        .resets = 0x4002_0000,
+        .psm = 0x4001_8000,
+        .io_bank0 = 0x4002_8000,
+        .io_qspi = 0x4003_0000,
+        .pads = 0x4003_8000,
+        .xosc = 0x4004_8000,
+        .pll_sys = 0x4005_0000,
+        .pll_usb = 0x4005_8000,
+        .rosc = 0x400e_8000,
+        .bootram = 0x400e_0000,
+        .uart = .{ 0x4007_0000, 0x4007_8000 },
+        .spi = spi_mod.bases,
+        .i2c = i2c_mod.bases,
+        .adc = adc_mod.base,
+        .rtc = 0xffff_c000,
+        .pwm = pwm_mod.base,
+        .timers = .{ 0x400b_0000, 0x400b_8000 },
+        .pio = pio_mod.bases,
+        .apb_end = 0x4018_0000,
+        .known = &.{
+            0x4000_8000, 0x4001_8000, 0x4002_8000, 0x4003_0000, 0x4003_8000, 0x4004_0000, 0x4006_0000, 0x4006_8000,
+            0x400c_8000, 0x400d_0000, 0x400d_8000, 0x400e_0000, 0x4010_0000, 0x4010_8000, 0x4012_0000, 0x4013_0000,
+            0x4004_8000, 0x4005_0000, 0x4005_8000, 0x400e_8000,
+        },
+        .irq = .{
+            .timer = 0,
+            .pwm = pwm_mod.first_irq,
+            .usb = usb_mod.irq,
+            .pio = pio_mod.first_irq,
+            .dma = dma_mod.first_irq,
+            .io_bank0 = io_bank0.irq,
+            .sio_fifo = 25,
+            .sio_fifo_per_core = false,
+            .sio_bell = 26,
+            .spi = spi_mod.first_irq,
+            .uart = 33,
+            .adc = adc_mod.irq,
+            .i2c = i2c_mod.first_irq,
+            .rtc = 0,
+        },
+        .resets_mask = 0x1fff_ffff,
+        .reset_i2c0 = 4,
+        .reset_spi0 = 18,
+        .psm_proc1 = 24,
+        .pad_reset = 0x116, // isolated, its input disabled, pulled down
+        .out_over_shift = 12,
+        .oe_over_shift = 14,
+    };
+
+    pub const rp2040: Layout = .{
+        .arch = .v6m,
+        .rom_size = 16 * 1024,
+        .sram_size = 264 * 1024,
+        .xip_sram_base = 0x1500_0000,
+        .flash_window_mask = 0x00ff_ffff,
+        .num_gpios = 30,
+        .cycles_per_us = 125,
+        .num_pio = 2,
+        .num_pwm = 8,
+        .num_dma = 12,
+        .num_dma_irqs = 2,
+        .num_timers = 1,
+        .sysinfo_chip_id = 0x2000_2927, // RP2040, revision B2
+        .sysinfo_package = 2, // PLATFORM: an ASIC
+        .clocks = 0x4000_8000,
+        .resets = 0x4000_c000,
+        .psm = 0x4001_0000,
+        .io_bank0 = 0x4001_4000,
+        .io_qspi = 0x4001_8000,
+        .pads = 0x4001_c000,
+        .xosc = 0x4002_4000,
+        .pll_sys = 0x4002_8000,
+        .pll_usb = 0x4002_c000,
+        .rosc = 0x4006_0000,
+        .bootram = 0xffff_0000, // (none)
+        .uart = .{ 0x4003_4000, 0x4003_8000 },
+        .spi = .{ 0x4003_c000, 0x4004_0000 },
+        .i2c = .{ 0x4004_4000, 0x4004_8000 },
+        .adc = 0x4004_c000,
+        .rtc = 0x4005_c000,
+        .pwm = 0x4005_0000,
+        .timers = .{ 0x4005_4000, 0xffff_4000 }, // (one)
+        .pio = .{ 0x5020_0000, 0x5030_0000, 0xffff_8000 }, // (two)
+        .apb_end = 0x4007_0000,
+        .known = &.{
+            0x4000_4000, 0x4001_0000, 0x4001_4000, 0x4001_8000, 0x4001_c000, 0x4002_0000, 0x4002_4000, 0x4002_8000,
+            0x4002_c000, 0x4003_0000, 0x4005_8000, 0x4005_c000, 0x4006_0000, 0x4006_4000, 0x4006_c000, 0x1400_0000,
+            0x1800_0000,
+        },
+        .irq = .{
+            .timer = 0,
+            .pwm = 4,
+            .usb = 5,
+            .pio = 7,
+            .dma = 11,
+            .io_bank0 = 13,
+            .sio_fifo = 15,
+            .sio_fifo_per_core = true,
+            .sio_bell = null,
+            .spi = 18,
+            .uart = 20,
+            .adc = 22,
+            .i2c = 23,
+            .rtc = 25,
+        },
+        .resets_mask = 0x01ff_ffff,
+        .reset_i2c0 = 3,
+        .reset_spi0 = 16,
+        .psm_proc1 = 16,
+        .pad_reset = 0x56, // its input enabled, pulled down, with a Schmitt trigger
+        .out_over_shift = 8,
+        .oe_over_shift = 12,
+    };
+};
+
+pub const Rp2350 = Chip(.rp2350);
+pub const Rp2040 = Chip(.rp2040);
+/// The Pico 2's clk_sys (cycles a microsecond).
+pub const cycles_per_us = layouts.rp2350.cycles_per_us;
 
 /// What a GPIO pin is connected to inside the chip (IO_BANK0 `GPIO_CTRL.FUNCSEL`).
 pub const Function = enum(u5) {
@@ -87,1422 +316,1649 @@ pub const Function = enum(u5) {
 
 const Block = [1024]u32;
 
-pub const Rp2350 = struct {
-    gpa: std.mem.Allocator,
-    cores: [2]Core = .{ .{ .core_id = 0, .cycles_per_us = cycles_per_us }, .{ .core_id = 1, .cycles_per_us = cycles_per_us } },
-    rom: [rom_size]u8 = @splat(0),
-    sram: []u8,
-    xip_sram: [16 * 1024]u8 = @splat(0),
-    flash: []u8,
+/// An RP2040 or RP2350: its cores, its memories and its peripherals.
+pub fn Chip(comptime model: Model) type {
+    return struct {
+        const Self = @This();
+        pub const cfg = @field(layouts, @tagName(model));
+        pub const Core = m33.CortexM(Self, cfg.arch);
+        const pin_mask: u64 = (@as(u64, 1) << cfg.num_gpios) - 1;
 
-    /// The peripherals that are only registers, a 4K block each, made as they are first used.
-    plain: std.AutoHashMapUnmanaged(u32, *Block) = .empty,
-    reported: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        gpa: std.mem.Allocator,
+        cores: [2]Core = .{ .{ .core_id = 0, .cycles_per_us = cfg.cycles_per_us }, .{ .core_id = 1, .cycles_per_us = cfg.cycles_per_us } },
+        rom: [cfg.rom_size]u8 = @splat(0),
+        sram: []u8,
+        xip_sram: [16 * 1024]u8 = @splat(0),
+        flash: []u8,
 
-    usb: usb_mod.Usb = .{},
-    /// When the USB host is next polled (core 0's cycles).
-    usb_next_poll: u64 = 0,
-    console: Console = .{},
-    /// What the pins did, and what was printed, over time (once `startTrace` is called).
-    trace: ?*SignalTrace = null,
-    uart0: uart.Pl011Uart = .{},
-    uart1: uart.Pl011Uart = .{},
-    timers: [2]Timer = .{ .{}, .{} },
-    resets: u32 = 0x1fff_ffff,
-    clk_ctrl: [10]u32 = @splat(0),
+        /// The peripherals that are only registers, a 4K block each, made as they are first used.
+        plain: std.AutoHashMapUnmanaged(u32, *Block) = .empty,
+        reported: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
-    /// SIO: the GPIO outputs, output enables, spinlocks and the inter-core FIFOs.
-    gpio_out: u64 = 0,
-    gpio_oe: u64 = 0,
-    /// Levels driven on the pins from outside (`gpio_ext_mask`'s pins), as `driveInputs` sets.
-    gpio_ext: u64 = 0,
-    gpio_ext_mask: u64 = 0,
-    /// IO_BANK0's interrupts, from the pins' levels and edges.
-    io_irqs: io_bank0.IoBank0Irqs = .{},
-    /// PADS_BANK0's registers (the pins' pulls, and whether their inputs are enabled).
-    pads: *Block = undefined,
-    spinlocks: u32 = 0,
-    /// BOOTRAM's boot locks: spinlocks for the boot ROM's own state.
-    bootlocks: u8 = 0,
-    fifo: [2]Fifo = .{ .{}, .{} },
-    /// Each core's doorbells (DOORBELL_IN), as the other core rings them.
-    doorbells: [2]u8 = @splat(0),
-    /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
-    core1_off: bool = false,
-    /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
-    /// and what it has been sent.
-    core1_seq: u3 = 0,
-    core1_launch: [3]u32 = @splat(0),
-    /// Core 1's ROM is to tell core 0 it has drained its FIFO (once it is out of reset).
-    core1_announce: bool = false,
+        usb: usb_mod.Usb = .{},
+        /// When the USB host is next polled (core 0's cycles).
+        usb_next_poll: u64 = 0,
+        console: Console = .{},
+        /// What the pins did, and what was printed, over time (once `startTrace` is called).
+        trace: ?*SignalTrace = null,
+        uart0: uart.Pl011Uart = .{},
+        uart1: uart.Pl011Uart = .{},
+        timers: [2]Timer = .{ .{}, .{} },
+        resets: u32 = cfg.resets_mask,
+        clk_ctrl: [10]u32 = @splat(0),
 
-    /// Where the chip's GPIO changes and messages go (stderr if unset).
-    log: ?*std.Io.Writer = null,
-    /// Whether the pins' changes are logged (a window shows them instead).
-    log_pins: bool = true,
-    /// IO_BANK0's registers (the pins' functions).
-    io_bank0: *Block = undefined,
-    /// Whether the pins may have changed since they were last reported.
-    pins_dirty: bool = true,
-    /// The pins' last reported levels.
-    pins_reported: u64 = 0,
-    pins_known: u64 = 0,
-    /// Whether the firmware has erased or programmed its flash (which then wants saving).
-    flash_written: bool = false,
-    /// Pins wired together outside the chip (as a jumper wire would): each follows the other
-    /// when the other is driven and it is not.
-    wires: [8][2]u6 = undefined,
-    wire_count: usize = 0,
-    /// The three PIO blocks.
-    pios: pio_mod.Pios = .{},
-    dma: dma_mod.Dma = .{},
-    pwm: pwm_mod.Pwm = .{},
-    adc: adc_mod.Adc = .{},
-    i2c: [2]i2c_mod.I2c = .{ .{ .instance = 0 }, .{ .instance = 1 } },
-    spi: [2]spi_mod.Spi = .{ .{ .instance = 0 }, .{ .instance = 1 } },
-    /// Devices on the pins: I2C ones by their SDA pin, SPI ones by their SCK and chip select pins.
-    i2c_devices: [8]AttachedI2c = undefined,
-    i2c_device_count: usize = 0,
-    spi_devices: [8]AttachedSpi = undefined,
-    spi_device_count: usize = 0,
-    /// What the board connects to the ADC's inputs (GPIOs 26 to 29), in millivolts, where the
-    /// pin is not driven: the Pico 2 has VSYS / 3 on GPIO29.
-    analog_mv: [4]?u32 = .{ null, null, null, pico2_vsys_mv / 3 },
-    /// The pins the board drives: the Pico 2's VBUS sense, GPIO24, high (it is on USB power).
-    board_mask: u64 = 1 << 24,
-    board_levels: u64 = 1 << 24,
-    /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
-    /// pins each function has, and the pads' pulls and inputs.
-    pin_masks_stale: bool = true,
-    sio_pins: u64 = 0,
-    pio_pins: [pio_mod.num_blocks]u64 = @splat(0),
-    pwm_pins: u64 = 0,
-    /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
-    i2c_sda: [2]u64 = @splat(0),
-    spi_lines: [2][4]u64 = @splat(@splat(0)),
-    pulled_up: u64 = 0,
-    pulled_down: u64 = 0,
-    inputs_enabled: u64 = 0,
-    /// GPIO_CTRL's overrides of the output (OUTOVER), its enable (OEOVER), and the input
-    /// (INOVER): the pins each inverts, forces low, or forces high.
-    out_over: Overrides = .{},
-    oe_over: Overrides = .{},
-    in_over: Overrides = .{},
-    /// Each core's double-precision coprocessor.
-    dcp: [2]Dcp = .{ .{}, .{} },
-    rom_codes: [64]u16 = @splat(0),
-    rom_code_count: usize = 0,
+        /// SIO: the GPIO outputs, output enables, spinlocks and the inter-core FIFOs.
+        gpio_out: u64 = 0,
+        gpio_oe: u64 = 0,
+        /// Levels driven on the pins from outside (`gpio_ext_mask`'s pins), as `driveInputs` sets.
+        gpio_ext: u64 = 0,
+        gpio_ext_mask: u64 = 0,
+        /// IO_BANK0's interrupts, from the pins' levels and edges.
+        io_irqs: io_bank0.IoBank0Irqs = .{},
+        /// PADS_BANK0's registers (the pins' pulls, and whether their inputs are enabled).
+        pads: *Block = undefined,
+        spinlocks: u32 = 0,
+        /// BOOTRAM's boot locks: spinlocks for the boot ROM's own state.
+        bootlocks: u8 = 0,
+        fifo: [2]Fifo = .{ .{}, .{} },
+        /// Each core's doorbells (DOORBELL_IN), as the other core rings them.
+        doorbells: [2]u8 = @splat(0),
+        /// Each core's interpolators, and (on the RP2040) divider.
+        interps: [2][2]Interp = @splat(.{ .{ .index = 0 }, .{ .index = 1 } }),
+        dividers: [2]Divider = @splat(.{}),
+        /// The RP2040's flash interface (which the SDK drives itself, to read the flash's ID).
+        ssi: Ssi = .{},
+        rtc: Rtc = .{},
+        /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
+        core1_off: bool = false,
+        /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
+        /// and what it has been sent.
+        core1_seq: u3 = 0,
+        core1_launch: [3]u32 = @splat(0),
+        /// Core 1's ROM is to tell core 0 it has drained its FIFO (once it is out of reset).
+        core1_announce: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, flash_bytes: usize) !*Rp2350 {
-        const self = try gpa.create(Rp2350);
-        errdefer gpa.destroy(self);
-        const sram = try gpa.alloc(u8, sram_size);
-        errdefer gpa.free(sram);
-        const flash = try gpa.alloc(u8, flash_bytes);
-        @memset(sram, 0);
-        @memset(flash, 0xff);
-        self.* = .{ .gpa = gpa, .sram = sram, .flash = flash };
-        // What the UARTs send goes to the console (as USB serial does)
-        self.uart0.stdout_enabled = false;
-        self.uart1.stdout_enabled = false;
-        self.buildRom();
-        self.io_bank0 = self.plainBlock(0x4002_8000);
-        for (0..num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
-        // The boot ROM leaves a function to set XIP up again at the start of BOOTRAM, which the
-        // SDK calls after erasing or programming the flash; this flash needs no setting up
-        self.plainBlock(0x400e_0000)[0] = 0x4770; // bx lr
-        // And the flash's FLASH_DEVINFO: 4 MB on chip select 0, none on 1
-        self.plainBlock(0x400e_0000)[flash_devinfo_addr / 4 & 0xff] = 0xa << 8;
-        self.pads = self.plainBlock(0x4003_8000);
-        for (0..num_gpios) |pin| self.pads[1 + pin] = pad_reset;
-        return self;
-    }
+        /// Where the chip's GPIO changes and messages go (stderr if unset).
+        log: ?*std.Io.Writer = null,
+        /// Whether the pins' changes are logged (a window shows them instead).
+        log_pins: bool = true,
+        /// IO_BANK0's registers (the pins' functions).
+        io_bank0: *Block = undefined,
+        /// Whether the pins may have changed since they were last reported.
+        pins_dirty: bool = true,
+        /// The pins' last reported levels.
+        pins_reported: u64 = 0,
+        pins_known: u64 = 0,
+        /// Whether the firmware has erased or programmed its flash (which then wants saving).
+        flash_written: bool = false,
+        /// Pins wired together outside the chip (as a jumper wire would): each follows the other
+        /// when the other is driven and it is not.
+        wires: [8][2]u6 = undefined,
+        wire_count: usize = 0,
+        /// The three PIO blocks.
+        pios: pio_mod.Pios = .{},
+        dma: dma_mod.Dma = .{},
+        pwm: pwm_mod.Pwm = .{},
+        adc: adc_mod.Adc = .{},
+        i2c: [2]i2c_mod.I2c = .{ .{ .instance = 0 }, .{ .instance = 1 } },
+        spi: [2]spi_mod.Spi = .{ .{ .instance = 0 }, .{ .instance = 1 } },
+        /// Devices on the pins: I2C ones by their SDA pin, SPI ones by their SCK and chip select pins.
+        i2c_devices: [8]AttachedI2c = undefined,
+        i2c_device_count: usize = 0,
+        spi_devices: [8]AttachedSpi = undefined,
+        spi_device_count: usize = 0,
+        /// What the board connects to the ADC's inputs (GPIOs 26 to 29), in millivolts, where the
+        /// pin is not driven: the Pico 2 has VSYS / 3 on GPIO29.
+        analog_mv: [4]?u32 = .{ null, null, null, pico_vsys_mv / 3 },
+        /// The pins the board drives: the Pico 2's VBUS sense, GPIO24, high (it is on USB power).
+        board_mask: u64 = 1 << 24,
+        board_levels: u64 = 1 << 24,
+        /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
+        /// pins each function has, and the pads' pulls and inputs.
+        pin_masks_stale: bool = true,
+        sio_pins: u64 = 0,
+        pio_pins: [pio_mod.num_blocks]u64 = @splat(0),
+        pwm_pins: u64 = 0,
+        /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
+        i2c_sda: [2]u64 = @splat(0),
+        spi_lines: [2][4]u64 = @splat(@splat(0)),
+        pulled_up: u64 = 0,
+        pulled_down: u64 = 0,
+        inputs_enabled: u64 = 0,
+        /// GPIO_CTRL's overrides of the output (OUTOVER), its enable (OEOVER), and the input
+        /// (INOVER): the pins each inverts, forces low, or forces high.
+        out_over: Overrides = .{},
+        oe_over: Overrides = .{},
+        in_over: Overrides = .{},
+        /// Each core's double-precision coprocessor.
+        dcp: [2]Dcp = .{ .{}, .{} },
+        rom_codes: [64]u16 = @splat(0),
+        rom_code_count: usize = 0,
 
-    pub fn deinit(self: *Rp2350) void {
-        if (self.trace) |t| self.gpa.destroy(t);
-        self.console.out.deinit(self.gpa);
-        var it = self.plain.valueIterator();
-        while (it.next()) |b| self.gpa.destroy(b.*);
-        self.plain.deinit(self.gpa);
-        self.reported.deinit(self.gpa);
-        self.gpa.free(self.sram);
-        self.gpa.free(self.flash);
-        self.gpa.destroy(self);
-    }
-
-    /// Keeps what the Pico prints for a window to show (`console.take`), rather than printing it.
-    pub fn captureConsole(self: *Rp2350) void {
-        self.console.to_stdout = false;
-    }
-
-    /// Starts recording what the pins do, and what is printed, in `trace`.
-    pub fn startTrace(self: *Rp2350) !void {
-        if (self.trace != null) return;
-        const t = try self.gpa.create(SignalTrace);
-        t.* = .{};
-        self.trace = t;
-        self.pins_dirty = true;
-    }
-
-    /// What is typed: to the USB serial port if it is open, else to UART0.
-    pub fn typeInput(self: *Rp2350, bytes: []const u8) void {
-        if (self.usb.serialOpen()) return self.usb.queueInput(bytes);
-        for (bytes) |b| if (self.uart0.rxSpace() > 0) self.uart0.pushRx(b);
-    }
-
-    /// From the USB host: what the device sent on its serial port.
-    pub fn serialOut(self: *Rp2350, bytes: []const u8) void {
-        self.consoleWrite(bytes);
-    }
-
-    fn consoleWrite(self: *Rp2350, bytes: []const u8) void {
-        self.console.write(self.gpa, bytes);
-        if (self.trace) |t| t.print(self.nowUs(), bytes);
-    }
-
-    /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
-    pub fn loadUf2(self: *Rp2350, file: []const u8) !usize {
-        return writeUf2(self.flash, file);
-    }
-
-    /// Starts core 0 in the image at the start of flash, as the boot ROM does once it has found
-    /// it there; core 1 waits in the ROM.
-    pub fn boot(self: *Rp2350) void {
-        self.cores[0].reset(self, flash_base);
-        self.resetCore1(false);
-    }
-
-    /// Puts core 1 in the ROM, waiting to be launched (and, if `announce`, to push a 0 to core 0
-    /// first, as it does when it comes out of reset).
-    fn resetCore1(self: *Rp2350, announce: bool) void {
-        const c1 = &self.cores[1];
-        const cycles = self.cores[0].cycles;
-        c1.reset(self, 0);
-        c1.cycles = cycles;
-        c1.r[15] = core1_wait_addr;
-        self.core1_seq = 0;
-        self.core1_announce = announce;
-    }
-
-    /// Whether a core has nothing to do until something wakes it: it sleeps, or spins on a
-    /// branch to itself (`while (true) tight_loop_contents();`), with no interrupt to take.
-    fn coreIdle(self: *Rp2350, n: u1) bool {
-        const core = &self.cores[n];
-        if (n == 1 and self.core1_off) return true;
-        if (core.halted != null) return true;
-        if (core.wakePending()) return false;
-        return core.sleep != .awake or self.spinsInPlace(core);
-    }
-
-    /// Whether a core is at a `B .` (outside an IT block), which goes nowhere until an
-    /// interrupt is taken.
-    fn spinsInPlace(self: *Rp2350, core: *const Core) bool {
-        if (core.it != 0) return false;
-        const m = self.memory(core.r[15], 2) orelse return false;
-        return std.mem.readInt(u16, m[0..2], .little) == 0xe7fe;
-    }
-
-    /// Whether both cores have stopped (core 1 may run on after core 0 stops, as on the chip).
-    pub fn stopped(self: *const Rp2350) bool {
-        return self.cores[0].halted != null and (self.core1_off or self.cores[1].halted != null);
-    }
-
-    /// Whether both cores sleep, with nothing yet to wake them.
-    pub fn idle(self: *Rp2350) bool {
-        return self.coreIdle(0) and self.coreIdle(1);
-    }
-
-    /// Runs a core for an instruction (the one that is behind, of those awake), and the
-    /// peripherals alongside it. A core that sleeps keeps up with the other.
-    pub fn step(self: *Rp2350) void {
-        const c0 = &self.cores[0];
-        const c1 = &self.cores[1];
-        const idle0 = self.coreIdle(0);
-        const idle1 = self.coreIdle(1);
-        if (idle0 and idle1) self.sleepAhead();
-        if (!idle1 and (idle0 or c1.cycles < c0.cycles)) c1.step(self) else c0.step(self);
-        if (idle1 and c1.cycles < c0.cycles) c1.tick(@intCast(c0.cycles - c1.cycles));
-        if (idle0 and c0.cycles < c1.cycles) c0.tick(@intCast(c1.cycles - c0.cycles));
-        self.update();
-    }
-
-    /// Both cores sleep: core 0 skips ahead to the next thing that could wake one.
-    fn sleepAhead(self: *Rp2350) void {
-        const core = &self.cores[0];
-        // To the next thing that could wake a core (a little at a time while a PIO state
-        // machine runs, as it may raise an interrupt)
-        const now = self.nowUs();
-        var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
-        if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
-        if (self.pwmWake()) |c| until = @min(until orelse c, c);
-        if (self.adcWake()) |c| until = @min(until orelse c, c);
-        if (self.busWake()) |c| until = @min(until orelse c, c);
-        if (self.pios.busy()) {
-            // PIO runs on until it does something that could wake the core
-            const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
-            if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
-        } else if (until) |u| {
-            if (u > core.cycles) core.tick(@intCast(@min(u - core.cycles, 1_000_000 * cycles_per_us)));
-        }
-    }
-
-    /// The furthest a sleeping core moves on at a time while PIO runs (system clock cycles).
-    const pio_sleep_most = 150_000;
-
-    pub fn nowUs(self: *const Rp2350) u64 {
-        return self.cores[0].cycles / cycles_per_us;
-    }
-
-    pub fn nextAlarmUs(self: *const Rp2350) ?u64 {
-        // A PIO state machine is running
-        if (self.pios.busy()) return self.nowUs();
-        const timer = self.nextTimerAlarmUs();
-        var at = timer;
-        // A DMA channel can make a transfer, or a PWM slice wraps
-        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake(), self.adcWake(), self.busWake() }) |c| {
-            if (c) |cycle| at = @min(at orelse cycle / cycles_per_us, cycle / cycles_per_us);
-        }
-        return at;
-    }
-
-    /// When a sleeping core must look at PWM again: as a slice wraps that raises an interrupt or
-    /// paces DMA, or (if a PIO state machine or a GPIO interrupt could see its pins) at any of
-    /// its events.
-    fn pwmWake(self: *const Rp2350) ?u64 {
-        var see_pins = self.pios.busy();
-        for (self.io_irqs.inte[0]) |e| see_pins = see_pins or e != 0;
-        return self.pwm.nextEventOf(if (see_pins) 0xfff else self.pwm.wrapsWanted());
-    }
-
-    /// When a sleeping core must look at the ADC again: as it next converts, if that may raise
-    /// its interrupt or let DMA go on.
-    fn adcWake(self: *const Rp2350) ?u64 {
-        if (!self.adc.inte and self.dma.dreqsWanted(adc_mod.dreq, 1) == 0) return null;
-        return self.adc.nextEvent();
-    }
-
-    /// When the I2C and SPI controllers next finish something on their buses.
-    fn busWake(self: *const Rp2350) ?u64 {
-        var at: ?u64 = null;
-        for (self.i2c) |c| {
-            if (c.nextEvent()) |t| at = @min(at orelse t, t);
-        }
-        for (self.spi) |c| {
-            if (c.nextEvent()) |t| at = @min(at orelse t, t);
-        }
-        return at;
-    }
-
-    /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
-    /// outside) reads as 0 or 3.3 V; else what the board connects to it, else its pull.
-    pub fn adcInput(self: *Rp2350, ch: u4) u16 {
-        if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(706) else 0; // 27°C
-        const bit = @as(u64, 1) << (26 + @as(u6, ch));
-        const driven = self.drivenPins();
-        const o = self.outside(driven, self.outputLevels() & driven);
-        if ((driven | o.mask) & bit == 0) {
-            if (self.analog_mv[ch]) |mv| return adc_mod.fromMillivolts(mv);
-        }
-        return if (self.pinLevels() & bit != 0) 4095 else 0;
-    }
-
-    /// When the timers' next alarm is due (or now, if the USB host has something to do).
-    fn nextTimerAlarmUs(self: *const Rp2350) ?u64 {
-        var best: ?u64 = null;
-        const now = self.nowUs();
-        // The USB host has something to do
-        if (self.usb.busy()) return now;
-        for (self.timers) |t| {
-            for (0..4) |i| {
-                if (t.armed & (@as(u32, 1) << @intCast(i)) == 0) continue;
-                const delta: u32 = t.alarm[i] -% @as(u32, @truncate(now));
-                const at = now + delta;
-                if (best == null or at < best.?) best = at;
+        pub fn init(gpa: std.mem.Allocator, flash_bytes: usize) !*Self {
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            const sram = try gpa.alloc(u8, cfg.sram_size);
+            errdefer gpa.free(sram);
+            const flash = try gpa.alloc(u8, flash_bytes);
+            @memset(sram, 0);
+            @memset(flash, 0xff);
+            self.* = .{ .gpa = gpa, .sram = sram, .flash = flash };
+            // What the UARTs send goes to the console (as USB serial does)
+            self.uart0.stdout_enabled = false;
+            self.uart1.stdout_enabled = false;
+            self.buildRom();
+            self.io_bank0 = self.plainBlock(cfg.io_bank0);
+            for (0..cfg.num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
+            // The boot ROM leaves a function to set XIP up again at the start of BOOTRAM, which the
+            // SDK calls after erasing or programming the flash; this flash needs no setting up
+            if (model == .rp2040) {
+                // BUSCTRL's performance counters count nothing (PERFSEL 31) until set
+                const busctrl = self.plainBlock(0x4003_0000);
+                for ([_]usize{ 3, 5, 7, 9 }) |i| busctrl[i] = 0x1f;
             }
+            if (model == .rp2350) self.plainBlock(cfg.bootram)[0] = 0x4770; // bx lr
+            // And the flash's FLASH_DEVINFO: 4 MB on chip select 0, none on 1
+            if (model == .rp2350) self.plainBlock(cfg.bootram)[flash_devinfo_addr / 4 & 0xff] = 0xa << 8;
+            self.pads = self.plainBlock(cfg.pads);
+            for (0..cfg.num_gpios) |pin| self.pads[1 + pin] = cfg.pad_reset;
+            return self;
         }
-        return best;
-    }
 
-    /// Fires the alarms that are due, and sets the cores' interrupt lines.
-    fn update(self: *Rp2350) void {
-        const now = self.nowUs();
-        // PIO catches up (its stalled state machines look again if the pins changed)
-        if (self.pins_dirty) self.pios.wake();
-        if (self.pins_dirty) self.pwm.inputsChanged(self, self.pwm.cycle);
-        self.pwm.setDreqWanted(self.dma.dreqsWanted(pwm_mod.first_dreq, pwm_mod.num_slices));
-        self.catchUp(self.cores[0].cycles);
-        self.dma.run(self, self.cores[0].cycles);
-        self.adc.run(self, self.cores[0].cycles);
-        if (self.pins_dirty) self.spiSelects();
-        for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
-        for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
-        var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels() | self.pwm.irqLevels();
-        for (&self.timers, 0..) |*t, n| {
-            t.fire(now);
-            const ints = (t.intr | t.intf) & t.inte;
-            levels |= @as(u64, ints & 0xf) << @intCast(n * 4);
+        pub fn deinit(self: *Self) void {
+            if (self.trace) |t| self.gpa.destroy(t);
+            self.console.out.deinit(self.gpa);
+            var it = self.plain.valueIterator();
+            while (it.next()) |b| self.gpa.destroy(b.*);
+            self.plain.deinit(self.gpa);
+            self.reported.deinit(self.gpa);
+            self.gpa.free(self.sram);
+            self.gpa.free(self.flash);
+            self.gpa.destroy(self);
         }
-        if (self.cores[0].cycles >= self.usb_next_poll) {
-            // The USB host looks at the bus every 4 us or so
-            self.usb_next_poll = self.cores[0].cycles + 4 * cycles_per_us;
-            self.usb.poll(now, self);
-        }
-        if (self.usb.irqPending()) levels |= 1 << usb_mod.irq;
-        if (self.uart0.irqPending()) levels |= 1 << 33;
-        if (self.uart1.irqPending()) levels |= 1 << 34;
-        if (self.adc.irqPending()) levels |= 1 << adc_mod.irq;
-        for (self.i2c, 0..) |c, i| {
-            if (c.irqPending()) levels |= @as(u64, 1) << @intCast(i2c_mod.first_irq + i);
-        }
-        for (self.spi, 0..) |c, i| {
-            if (c.irqPending()) levels |= @as(u64, 1) << @intCast(spi_mod.first_irq + i);
-        }
-        if (self.pins_dirty) {
-            self.pins_dirty = false;
-            self.samplePins(now);
-            if (self.log_pins) self.reportPins(now);
-        }
-        // Each core has its own SIO interrupts (its FIFO's, and its doorbells), and its own
-        // GPIO interrupt
-        for (&self.cores, 0..) |*core, n| {
-            var own = levels;
-            const f = &self.fifo[n];
-            if (f.count != 0 or f.underflow or self.fifo[n ^ 1].overflow) own |= 1 << sio_irq_fifo;
-            if (self.doorbells[n] != 0) own |= 1 << sio_irq_bell;
-            if (self.io_irqs.pending(n)) own |= 1 << io_bank0.irq;
-            core.setIrqLevels(own);
-        }
-    }
 
-    const sio_irq_fifo = 25;
-    const sio_irq_bell = 26;
-
-    /// Runs PIO and PWM up to system clock cycle `until`, in step: PIO up to each of PWM's events
-    /// (so it sees PWM's outputs change when they do), then the event.
-    fn catchUp(self: *Rp2350, until: u64) void {
-        while (self.pwm.nextEvent()) |t| {
-            if (t > until) break;
-            self.pios.run(self, t);
-            self.pwm.run(self, t);
+        /// Keeps what the Pico prints for a window to show (`console.take`), rather than printing it.
+        pub fn captureConsole(self: *Self) void {
+            self.console.to_stdout = false;
         }
-        self.pios.run(self, until);
-        self.pwm.run(self, until);
-    }
 
-    // ---- Pins ---------------------------------------------------------------------------------
+        /// Starts recording what the pins do, and what is printed, in `trace`.
+        pub fn startTrace(self: *Self) !void {
+            if (self.trace != null) return;
+            const t = try self.gpa.create(SignalTrace);
+            t.* = .{};
+            self.trace = t;
+            self.pins_dirty = true;
+        }
 
-    fn function(self: *Rp2350, pin: usize) Function {
-        const ctrl = self.io_bank0[pin * 2 + 1];
-        return @fromBackingInt(@intCast(@as(u5, @truncate(ctrl))));
-    }
+        /// What is typed: to the USB serial port if it is open, else to UART0.
+        pub fn typeInput(self: *Self, bytes: []const u8) void {
+            if (self.usb.serialOpen()) return self.usb.queueInput(bytes);
+            for (bytes) |b| if (self.uart0.rxSpace() > 0) self.uart0.pushRx(b);
+        }
 
-    const Overrides = struct {
-        invert: u64 = 0,
-        low: u64 = 0,
-        high: u64 = 0,
+        /// From the USB host: what the device sent on its serial port.
+        pub fn serialOut(self: *Self, bytes: []const u8) void {
+            self.consoleWrite(bytes);
+        }
 
-        fn add(self: *Overrides, field: u32, bit: u64) void {
-            switch (@as(u2, @truncate(field))) {
-                0 => {},
-                1 => self.invert |= bit,
-                2 => self.low |= bit,
-                3 => self.high |= bit,
+        fn consoleWrite(self: *Self, bytes: []const u8) void {
+            self.console.write(self.gpa, bytes);
+            if (self.trace) |t| t.print(self.nowUs(), bytes);
+        }
+
+        /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
+        pub fn loadUf2(self: *Self, file: []const u8) !usize {
+            return writeUf2(self.flash, file, model);
+        }
+
+        /// Starts core 0 in the image at the start of flash, as the boot ROM does once it has found
+        /// it there; core 1 waits in the ROM.
+        pub fn boot(self: *Self) void {
+            // (The RP2040's has its second stage boot loader first, which sets up the flash; it
+            // is not run)
+            self.cores[0].reset(self, if (model == .rp2040) flash_base + 0x100 else flash_base);
+            self.resetCore1(false);
+        }
+
+        /// Puts core 1 in the ROM, waiting to be launched (and, if `announce`, to push a 0 to core 0
+        /// first, as it does when it comes out of reset).
+        fn resetCore1(self: *Self, announce: bool) void {
+            const c1 = &self.cores[1];
+            const cycles = self.cores[0].cycles;
+            c1.reset(self, 0);
+            c1.cycles = cycles;
+            c1.r[15] = core1_wait_addr;
+            self.core1_seq = 0;
+            self.core1_announce = announce;
+        }
+
+        /// Whether a core has nothing to do until something wakes it: it sleeps, or spins on a
+        /// branch to itself (`while (true) tight_loop_contents();`), with no interrupt to take.
+        fn coreIdle(self: *Self, n: u1) bool {
+            const core = &self.cores[n];
+            if (n == 1 and self.core1_off) return true;
+            if (core.halted != null) return true;
+            if (core.wakePending()) return false;
+            return core.sleep != .awake or self.spinsInPlace(core);
+        }
+
+        /// Whether a core is at a `B .` (outside an IT block), which goes nowhere until an
+        /// interrupt is taken.
+        fn spinsInPlace(self: *Self, core: *const Core) bool {
+            if (core.it != 0) return false;
+            const m = self.memory(core.r[15], 2) orelse return false;
+            return std.mem.readInt(u16, m[0..2], .little) == 0xe7fe;
+        }
+
+        /// Whether both cores have stopped (core 1 may run on after core 0 stops, as on the chip).
+        pub fn stopped(self: *const Self) bool {
+            return self.cores[0].halted != null and (self.core1_off or self.cores[1].halted != null);
+        }
+
+        /// Whether both cores sleep, with nothing yet to wake them.
+        pub fn idle(self: *Self) bool {
+            return self.coreIdle(0) and self.coreIdle(1);
+        }
+
+        /// Runs a core for an instruction (the one that is behind, of those awake), and the
+        /// peripherals alongside it. A core that sleeps keeps up with the other.
+        pub fn step(self: *Self) void {
+            const c0 = &self.cores[0];
+            const c1 = &self.cores[1];
+            const idle0 = self.coreIdle(0);
+            const idle1 = self.coreIdle(1);
+            if (idle0 and idle1) self.sleepAhead();
+            if (!idle1 and (idle0 or c1.cycles < c0.cycles)) c1.step(self) else c0.step(self);
+            if (idle1 and c1.cycles < c0.cycles) c1.tick(@intCast(c0.cycles - c1.cycles));
+            if (idle0 and c0.cycles < c1.cycles) c0.tick(@intCast(c1.cycles - c0.cycles));
+            self.update();
+        }
+
+        /// Both cores sleep: core 0 skips ahead to the next thing that could wake one.
+        fn sleepAhead(self: *Self) void {
+            const core = &self.cores[0];
+            // To the next thing that could wake a core (a little at a time while a PIO state
+            // machine runs, as it may raise an interrupt)
+            const now = self.nowUs();
+            var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cfg.cycles_per_us else null;
+            if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
+            if (self.pwmWake()) |c| until = @min(until orelse c, c);
+            if (self.adcWake()) |c| until = @min(until orelse c, c);
+            if (self.busWake()) |c| until = @min(until orelse c, c);
+            if (model == .rp2040) if (self.rtc.nextTickUs(now)) |us| {
+                const c = us * cfg.cycles_per_us;
+                until = @min(until orelse c, c);
+            };
+            if (self.pios.busy()) {
+                // PIO runs on until it does something that could wake the core
+                const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
+                if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
+            } else if (until) |u| {
+                if (u > core.cycles) core.tick(@intCast(@min(u - core.cycles, 1_000_000 * cfg.cycles_per_us)));
             }
         }
 
-        fn apply(self: Overrides, v: u64) u64 {
-            return ((v ^ self.invert) & ~self.low) | self.high;
-        }
-    };
+        /// The furthest a sleeping core moves on at a time while PIO runs (system clock cycles).
+        const pio_sleep_most = 150_000;
 
-    /// Works out the pins' masks again, if their set up has changed.
-    fn pinMasks(self: *Rp2350) void {
-        if (!self.pin_masks_stale) return;
-        self.pin_masks_stale = false;
-        self.sio_pins = 0;
-        self.pio_pins = @splat(0);
-        self.pwm_pins = 0;
-        self.i2c_sda = @splat(0);
-        self.spi_lines = @splat(@splat(0));
-        self.pulled_up = 0;
-        self.pulled_down = 0;
-        self.inputs_enabled = 0;
-        self.out_over = .{};
-        self.oe_over = .{};
-        self.in_over = .{};
-        for (0..num_gpios) |pin| {
-            const bit = @as(u64, 1) << @intCast(pin);
+        pub fn nowUs(self: *const Self) u64 {
+            return self.cores[0].cycles / cfg.cycles_per_us;
+        }
+
+        pub fn nextAlarmUs(self: *const Self) ?u64 {
+            // A PIO state machine is running
+            if (self.pios.busy()) return self.nowUs();
+            const timer = self.nextTimerAlarmUs();
+            var at = timer;
+            // A DMA channel can make a transfer, or a PWM slice wraps
+            for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake(), self.adcWake(), self.busWake() }) |c| {
+                if (c) |cycle| at = @min(at orelse cycle / cfg.cycles_per_us, cycle / cfg.cycles_per_us);
+            }
+            if (model == .rp2040) if (self.rtc.nextTickUs(self.nowUs())) |us| {
+                at = @min(at orelse us, us);
+            };
+            return at;
+        }
+
+        /// When a sleeping core must look at PWM again: as a slice wraps that raises an interrupt or
+        /// paces DMA, or (if a PIO state machine or a GPIO interrupt could see its pins) at any of
+        /// its events.
+        fn pwmWake(self: *const Self) ?u64 {
+            var see_pins = self.pios.busy();
+            for (self.io_irqs.inte[0]) |e| see_pins = see_pins or e != 0;
+            return self.pwm.nextEventOf(if (see_pins) 0xfff else self.pwm.wrapsWanted());
+        }
+
+        /// When a sleeping core must look at the ADC again: as it next converts, if that may raise
+        /// its interrupt or let DMA go on.
+        fn adcWake(self: *const Self) ?u64 {
+            if (!self.adc.inte and self.dma.dreqsWanted(dreq_adc, 1) == 0) return null;
+            return self.adc.nextEvent();
+        }
+
+        /// When the I2C and SPI controllers next finish something on their buses.
+        fn busWake(self: *const Self) ?u64 {
+            var at: ?u64 = null;
+            for (self.i2c) |c| {
+                if (c.nextEvent()) |t| at = @min(at orelse t, t);
+            }
+            for (self.spi) |c| {
+                if (c.nextEvent()) |t| at = @min(at orelse t, t);
+            }
+            return at;
+        }
+
+        /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
+        /// outside) reads as 0 or 3.3 V; else what the board connects to it, else its pull.
+        pub fn adcInput(self: *Self, ch: u4) u16 {
+            if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(706) else 0; // 27°C
+            const bit = @as(u64, 1) << (26 + @as(u6, ch));
+            const driven = self.drivenPins();
+            const o = self.outside(driven, self.outputLevels() & driven);
+            if ((driven | o.mask) & bit == 0) {
+                if (self.analog_mv[ch]) |mv| return adc_mod.fromMillivolts(mv);
+            }
+            return if (self.pinLevels() & bit != 0) 4095 else 0;
+        }
+
+        /// When the timers' next alarm is due (or now, if the USB host has something to do).
+        fn nextTimerAlarmUs(self: *const Self) ?u64 {
+            var best: ?u64 = null;
+            const now = self.nowUs();
+            // The USB host has something to do
+            if (self.usb.busy()) return now;
+            for (self.timers) |t| {
+                for (0..4) |i| {
+                    if (t.armed & (@as(u32, 1) << @intCast(i)) == 0) continue;
+                    const delta: u32 = t.alarm[i] -% @as(u32, @truncate(now));
+                    const at = now + delta;
+                    if (best == null or at < best.?) best = at;
+                }
+            }
+            return best;
+        }
+
+        /// Fires the alarms that are due, and sets the cores' interrupt lines.
+        fn update(self: *Self) void {
+            const now = self.nowUs();
+            // PIO catches up (its stalled state machines look again if the pins changed)
+            if (self.pins_dirty) self.pios.wake();
+            if (self.pins_dirty) self.pwm.inputsChanged(self, self.pwm.cycle);
+            self.pwm.setDreqWanted(self.dma.dreqsWanted(dreq_pwm, cfg.num_pwm));
+            self.catchUp(self.cores[0].cycles);
+            self.dma.run(self, self.cores[0].cycles);
+            self.adc.run(self, self.cores[0].cycles);
+            if (self.pins_dirty) self.spiSelects();
+            for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
+            for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
+            // (The peripherals give their lines as the RP2350 numbers them: they go where this
+            // chip has them)
+            var levels: u64 = lines(self.pios.irqLevels() >> pio_mod.first_irq, cfg.num_pio * 2, cfg.irq.pio);
+            levels |= lines(self.dma.irqLevels() >> dma_mod.first_irq, cfg.num_dma_irqs, cfg.irq.dma);
+            levels |= lines(self.pwm.irqLevels() >> pwm_mod.first_irq, if (model == .rp2040) 1 else 2, cfg.irq.pwm);
+            for (self.timers[0..cfg.num_timers], 0..) |*t, n| {
+                t.fire(now);
+                const ints = (t.intr | t.intf) & t.inte;
+                levels |= @as(u64, ints & 0xf) << @intCast(cfg.irq.timer + n * 4);
+            }
+            if (self.cores[0].cycles >= self.usb_next_poll) {
+                // The USB host looks at the bus every 4 us or so
+                self.usb_next_poll = self.cores[0].cycles + 4 * cfg.cycles_per_us;
+                self.usb.poll(now, self);
+            }
+            if (self.usb.irqPending()) levels |= 1 << cfg.irq.usb;
+            if (self.uart0.irqPending()) levels |= 1 << cfg.irq.uart;
+            if (self.uart1.irqPending()) levels |= 1 << (cfg.irq.uart + 1);
+            if (self.adc.irqPending()) levels |= 1 << cfg.irq.adc;
+            if (model == .rp2040 and self.rtc.irqPending(now)) levels |= 1 << cfg.irq.rtc;
+            for (self.i2c, 0..) |c, i| {
+                if (c.irqPending()) levels |= @as(u64, 1) << @intCast(cfg.irq.i2c + i);
+            }
+            for (self.spi, 0..) |c, i| {
+                if (c.irqPending()) levels |= @as(u64, 1) << @intCast(cfg.irq.spi + i);
+            }
+            if (self.pins_dirty) {
+                self.pins_dirty = false;
+                self.samplePins(now);
+                if (self.log_pins) self.reportPins(now);
+            }
+            // Each core has its own SIO interrupts (its FIFO's, and its doorbells), and its own
+            // GPIO interrupt
+            for (&self.cores, 0..) |*core, n| {
+                var own = levels;
+                const f = &self.fifo[n];
+                if (f.count != 0 or f.underflow or self.fifo[n ^ 1].overflow) own |= @as(u64, 1) << (sio_irq_fifo + if (cfg.irq.sio_fifo_per_core) @as(u6, @intCast(n)) else 0);
+                if (cfg.irq.sio_bell) |b| {
+                    if (self.doorbells[n] != 0) own |= @as(u64, 1) << b;
+                }
+                if (self.io_irqs.pending(n)) own |= @as(u64, 1) << cfg.irq.io_bank0;
+                core.setIrqLevels(own);
+            }
+        }
+
+        const sio_irq_fifo = cfg.irq.sio_fifo;
+        const sio_irq_bell = cfg.irq.sio_bell orelse 0;
+
+        /// A peripheral's `count` interrupt lines (from bit 0 of `v`), at `first`.
+        fn lines(v: u64, count: usize, first: u6) u64 {
+            return (v & ((@as(u64, 1) << @intCast(count)) - 1)) << first;
+        }
+
+        /// The DREQs' numbers.
+        const dreq_spi = cfg.dreqSpi();
+        const dreq_uart = cfg.dreqUart();
+        const dreq_pwm = cfg.dreqPwm();
+        const dreq_i2c = cfg.dreqI2c();
+        const dreq_adc = cfg.dreqAdc();
+
+        /// Runs PIO and PWM up to system clock cycle `until`, in step: PIO up to each of PWM's events
+        /// (so it sees PWM's outputs change when they do), then the event.
+        fn catchUp(self: *Self, until: u64) void {
+            while (self.pwm.nextEvent()) |t| {
+                if (t > until) break;
+                self.pios.run(self, t);
+                self.pwm.run(self, t);
+            }
+            self.pios.run(self, until);
+            self.pwm.run(self, until);
+        }
+
+        // ---- Pins ---------------------------------------------------------------------------------
+
+        fn function(self: *Self, pin: usize) Function {
             const ctrl = self.io_bank0[pin * 2 + 1];
-            self.out_over.add(ctrl >> 12, bit);
-            self.oe_over.add(ctrl >> 14, bit);
-            self.in_over.add(ctrl >> 16, bit);
-            switch (self.function(pin)) {
-                .sio => self.sio_pins |= bit,
-                .pio0 => self.pio_pins[0] |= bit,
-                .pio1 => self.pio_pins[1] |= bit,
-                .pio2 => self.pio_pins[2] |= bit,
-                .pwm => self.pwm_pins |= bit,
-                .i2c => {
-                    const l = i2c_mod.lineOf(pin);
-                    if (!l.scl) self.i2c_sda[l.instance] |= bit;
-                },
-                .spi => {
-                    const l = spi_mod.lineOf(pin);
-                    self.spi_lines[l.instance][@backingInt(l.line)] |= bit;
-                },
-                else => {},
+            const sel: u5 = @truncate(ctrl);
+            // The RP2040's has no HSTX, UART_AUX or PIO2: its clocks are at 8, and USB at 9
+            if (model == .rp2040) return switch (sel) {
+                8 => .gpck,
+                9 => .usb,
+                0, 10, 11 => .null,
+                else => @fromBackingInt(sel),
+            };
+            return @fromBackingInt(sel);
+        }
+
+        const Overrides = struct {
+            invert: u64 = 0,
+            low: u64 = 0,
+            high: u64 = 0,
+
+            fn add(self: *Overrides, field: u32, bit: u64) void {
+                switch (@as(u2, @truncate(field))) {
+                    0 => {},
+                    1 => self.invert |= bit,
+                    2 => self.low |= bit,
+                    3 => self.high |= bit,
+                }
             }
-            const pad = self.pads[1 + pin];
-            if (pad & pad_pue != 0) self.pulled_up |= bit;
-            if (pad & pad_pde != 0) self.pulled_down |= bit;
-            if (pad & pad_ie != 0 and pad & pad_iso == 0) self.inputs_enabled |= bit;
-        }
-    }
 
-    /// A PIO block's pins' output levels or enables (`oe`), as GPIOs.
-    fn pioOutputs(self: *Rp2350, block: usize, oe: bool) u64 {
-        const b = &self.pios.blocks[block];
-        return (@as(u64, if (oe) b.pad_oe else b.pad_out) << b.gpiobase) & self.pio_pins[block];
-    }
-
-    /// The PWM's pins: their output levels, or (`oe`) the ones it drives (B pins are inputs
-    /// unless their slice runs freely).
-    fn pwmOutputs(self: *Rp2350, oe: bool) u64 {
-        if (self.pwm_pins == 0) return 0;
-        const outs = self.pwm.outputs();
-        const b_out = self.pwm.bOutputs();
-        var v: u64 = 0;
-        var pins = self.pwm_pins;
-        while (pins != 0) {
-            const pin = @ctz(pins);
-            pins &= pins - 1;
-            const ch = pwm_mod.channelOf(pin);
-            const on = if (oe)
-                !ch.b or b_out & (@as(u16, 1) << ch.slice) != 0
-            else
-                outs >> (@as(u5, ch.slice) * 2 + @intFromBool(ch.b)) & 1 != 0;
-            if (on) v |= @as(u64, 1) << @intCast(pin);
-        }
-        return v;
-    }
-
-    /// The SPI masters' pins: their levels, or (`oe`) the ones they drive (SCK at its idle level,
-    /// TX low, CSn low while a transfer goes on).
-    fn spiOutputs(self: *Rp2350, oe: bool) u64 {
-        var v: u64 = 0;
-        for (&self.spi, self.spi_lines) |*c, l| {
-            if (c.cr1 & 6 != 2) continue; // enabled, as a master
-            const sck = l[@backingInt(spi_mod.Line.sck)];
-            const csn = l[@backingInt(spi_mod.Line.csn)];
-            const tx = l[@backingInt(spi_mod.Line.tx)];
-            if (oe) {
-                v |= sck | csn | tx;
-            } else {
-                if (c.clockIdle()) v |= sck;
-                if (!c.busy()) v |= csn;
+            fn apply(self: Overrides, v: u64) u64 {
+                return ((v ^ self.invert) & ~self.low) | self.high;
             }
-        }
-        return v;
-    }
-
-    /// The level each pin's function drives it to (where it does).
-    fn outputLevels(self: *Rp2350) u64 {
-        self.pinMasks();
-        var levels = self.gpio_out & self.sio_pins;
-        for (0..pio_mod.num_blocks) |n| levels |= self.pioOutputs(n, false);
-        levels |= self.pwmOutputs(false);
-        levels |= self.spiOutputs(false);
-        return self.out_over.apply(levels) & pin_mask;
-    }
-
-    /// Wires pins `a` and `b` together, outside the chip.
-    pub fn addWire(self: *Rp2350, a: u6, b: u6) !void {
-        if (self.wire_count == self.wires.len or a >= num_gpios or b >= num_gpios) return error.TooManyWires;
-        self.wires[self.wire_count] = .{ a, b };
-        self.wire_count += 1;
-        self.pins_dirty = true;
-    }
-
-    const Outside = struct { mask: u64, levels: u64 };
-
-    /// What drives the pins from outside the chip: the board, `driveInputs`, and wires from pins
-    /// the chip drives (`driven`, at `levels`).
-    fn outside(self: *Rp2350, driven: u64, levels: u64) Outside {
-        var o: Outside = .{
-            .mask = self.gpio_ext_mask | self.board_mask,
-            .levels = (self.gpio_ext & self.gpio_ext_mask) | (self.board_levels & self.board_mask & ~self.gpio_ext_mask),
         };
-        for (self.wires[0..self.wire_count]) |w| {
-            for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
-                const from = @as(u64, 1) << ends[0];
-                const to = @as(u64, 1) << ends[1];
-                if (driven & from == 0 or driven & to != 0) continue;
-                o.mask |= to;
-                o.levels = if (levels & from != 0) o.levels | to else o.levels & ~to;
+
+        /// Works out the pins' masks again, if their set up has changed.
+        fn pinMasks(self: *Self) void {
+            if (!self.pin_masks_stale) return;
+            self.pin_masks_stale = false;
+            self.sio_pins = 0;
+            self.pio_pins = @splat(0);
+            self.pwm_pins = 0;
+            self.i2c_sda = @splat(0);
+            self.spi_lines = @splat(@splat(0));
+            self.pulled_up = 0;
+            self.pulled_down = 0;
+            self.inputs_enabled = 0;
+            self.out_over = .{};
+            self.oe_over = .{};
+            self.in_over = .{};
+            for (0..cfg.num_gpios) |pin| {
+                const bit = @as(u64, 1) << @intCast(pin);
+                const ctrl = self.io_bank0[pin * 2 + 1];
+                self.out_over.add(ctrl >> cfg.out_over_shift, bit);
+                self.oe_over.add(ctrl >> cfg.oe_over_shift, bit);
+                self.in_over.add(ctrl >> 16, bit);
+                switch (self.function(pin)) {
+                    .sio => self.sio_pins |= bit,
+                    .pio0 => self.pio_pins[0] |= bit,
+                    .pio1 => self.pio_pins[1] |= bit,
+                    .pio2 => self.pio_pins[2] |= bit,
+                    .pwm => self.pwm_pins |= bit,
+                    .i2c => {
+                        const l = i2c_mod.lineOf(pin);
+                        if (!l.scl) self.i2c_sda[l.instance] |= bit;
+                    },
+                    .spi => {
+                        const l = spi_mod.lineOf(pin);
+                        self.spi_lines[l.instance][@backingInt(l.line)] |= bit;
+                    },
+                    else => {},
+                }
+                const pad = self.pads[1 + pin];
+                if (pad & pad_pue != 0) self.pulled_up |= bit;
+                if (pad & pad_pde != 0) self.pulled_down |= bit;
+                if (pad & pad_ie != 0 and pad & pad_iso == 0) self.inputs_enabled |= bit;
             }
         }
-        return o;
-    }
 
-    /// The level on each pin: what the chip drives, else what is driven on it from outside,
-    /// else its pull (up, or down).
-    pub fn pinLevels(self: *Rp2350) u64 {
-        const driven = self.drivenPins();
-        const out = self.outputLevels() & driven;
-        const o = self.outside(driven, out);
-        return out | (o.levels & ~driven) | (self.pulled_up & ~o.mask & ~driven);
-    }
-
-    /// The pins whose level is known: driven, by the chip or from outside, or pulled.
-    pub fn definedPins(self: *Rp2350) u64 {
-        const driven = self.drivenPins();
-        return driven | self.outside(driven, self.outputLevels() & driven).mask | self.pulled_up | self.pulled_down;
-    }
-
-    /// The pins that are inputs of the SIO or a PIO block (that something outside may drive).
-    pub fn inputPins(self: *Rp2350) u64 {
-        self.pinMasks();
-        var inputs = self.sio_pins & ~self.gpio_oe;
-        for (0..pio_mod.num_blocks) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
-        inputs |= self.pwm_pins & ~self.pwmOutputs(true);
-        for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
-        return inputs;
-    }
-
-    /// What the chip sees on its pins: their levels, where their pads' inputs are enabled (and
-    /// as INOVER has them).
-    fn chipInputs(self: *Rp2350) u64 {
-        return self.in_over.apply(self.pinLevels() & self.inputs_enabled) & pin_mask;
-    }
-
-    /// The pins the chip drives (as outputs of the SIO, or a PIO block).
-    fn drivenPins(self: *Rp2350) u64 {
-        self.pinMasks();
-        var driven = self.sio_pins & self.gpio_oe;
-        for (0..pio_mod.num_blocks) |n| driven |= self.pioOutputs(n, true);
-        driven |= self.pwmOutputs(true);
-        driven |= self.spiOutputs(true);
-        return self.oe_over.apply(driven) & pin_mask;
-    }
-
-    /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
-    fn samplePins(self: *Rp2350, at_us: u64) void {
-        self.io_irqs.sample(self.chipInputs());
-        if (self.trace) |t| t.record(.{ .at_us = at_us, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
-    }
-
-    /// For PIO: the GPIOs a block sees (from its GPIOBASE).
-    pub fn pioInputs(self: *Rp2350, block: usize) u32 {
-        return @truncate(self.chipInputs() >> self.pios.blocks[block].gpiobase);
-    }
-
-    /// For PIO: its pins changed, at system clock `cycle`.
-    pub fn pioPinsChanged(self: *Rp2350, cycle: u64) void {
-        self.samplePins(cycle / cycles_per_us);
-        // (They may be a PWM slice's B input)
-        self.pwm.inputsChanged(self, cycle);
-    }
-
-    /// For PWM: each slice's B input (the OR of the GPIOs it has).
-    pub fn pwmInputs(self: *Rp2350) u16 {
-        const ins = self.chipInputs() & self.pwm_pins;
-        var v: u16 = 0;
-        var pins = ins;
-        while (pins != 0) {
-            const pin = @ctz(pins);
-            pins &= pins - 1;
-            const ch = pwm_mod.channelOf(pin);
-            if (ch.b) v |= @as(u16, 1) << ch.slice;
+        /// A PIO block's pins' output levels or enables (`oe`), as GPIOs.
+        fn pioOutputs(self: *Self, block: usize, oe: bool) u64 {
+            const b = &self.pios.blocks[block];
+            return (@as(u64, if (oe) b.pad_oe else b.pad_out) << b.gpiobase) & self.pio_pins[block];
         }
-        return v;
-    }
 
-    /// For PWM: its outputs changed, at system clock `cycle`.
-    pub fn pwmPinsChanged(self: *Rp2350, cycle: u64) void {
-        self.samplePins(cycle / cycles_per_us);
-        // (PIO's state machines waiting on a pin look again)
-        self.pios.wake();
-    }
-
-    /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
-    /// lets go of the others.
-    pub fn driveInputs(self: *Rp2350, mask: u64, levels: u64) void {
-        if (mask == self.gpio_ext_mask and levels & mask == self.gpio_ext & self.gpio_ext_mask) return;
-        self.gpio_ext_mask = mask;
-        self.gpio_ext = levels & mask;
-        self.pins_dirty = true;
-        self.update();
-    }
-
-    /// Logs the SIO's outputs' changes (not PIO's, which may change millions of times a second).
-    fn reportPins(self: *Rp2350, now: u64) void {
-        self.pinMasks();
-        const driven = self.sio_pins & self.gpio_oe;
-        const levels = self.gpio_out & driven;
-        const changed = ((levels ^ self.pins_reported) & driven) | (driven & ~self.pins_known);
-        if (changed == 0) return;
-        for (0..num_gpios) |pin| {
-            const bit = @as(u64, 1) << @intCast(pin);
-            if (changed & bit == 0) continue;
-            self.print("[{d}.{d:0>3} ms] GP{d} = {d}\n", .{ now / 1000, now % 1000, pin, @intFromBool(levels & bit != 0) });
+        /// The PWM's pins: their output levels, or (`oe`) the ones it drives (B pins are inputs
+        /// unless their slice runs freely).
+        fn pwmOutputs(self: *Self, oe: bool) u64 {
+            if (self.pwm_pins == 0) return 0;
+            const outs = self.pwm.outputs();
+            const b_out = self.pwm.bOutputs();
+            var v: u64 = 0;
+            var pins = self.pwm_pins;
+            while (pins != 0) {
+                const pin = @ctz(pins);
+                pins &= pins - 1;
+                const ch = pwm_mod.channelOf(pin);
+                const on = if (oe)
+                    !ch.b or b_out & (@as(u16, 1) << ch.slice) != 0
+                else
+                    outs >> (@as(u5, ch.slice) * 2 + @intFromBool(ch.b)) & 1 != 0;
+                if (on) v |= @as(u64, 1) << @intCast(pin);
+            }
+            return v;
         }
-        self.pins_reported = levels;
-        self.pins_known = driven;
-    }
 
-    fn print(self: *Rp2350, comptime fmt: []const u8, args: anytype) void {
-        if (self.log) |w| {
-            w.print(fmt, args) catch {};
-            w.flush() catch {};
-        } else std.debug.print(fmt, args);
-    }
-
-    // ---- I2C and SPI devices ------------------------------------------------------------------
-
-    pub const AttachedI2c = struct { device: i2c_bus.Device, sda: u6 };
-    pub const AttachedSpi = struct { device: spi_bus.Device, sck: u6, cs: u6, selected: bool = false };
-
-    /// Puts an I2C device on the bus at pin `sda` (with SCL on the next pin).
-    pub fn attachI2c(self: *Rp2350, device: i2c_bus.Device, sda: u6) !void {
-        if (self.i2c_device_count == self.i2c_devices.len) return error.TooManyDevices;
-        self.i2c_devices[self.i2c_device_count] = .{ .device = device, .sda = sda };
-        self.i2c_device_count += 1;
-    }
-
-    /// Puts an SPI device on the bus at pin `sck`, selected by pin `cs` (low).
-    pub fn attachSpi(self: *Rp2350, device: spi_bus.Device, sck: u6, cs: u6) !void {
-        if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
-        self.spi_devices[self.spi_device_count] = .{ .device = device, .sck = sck, .cs = cs };
-        self.spi_device_count += 1;
-    }
-
-    /// Whether pins `a` and `b` are joined: the same pin, or wired together.
-    fn joined(self: *const Rp2350, a: u6, b: u6) bool {
-        if (a == b) return true;
-        for (self.wires[0..self.wire_count]) |w| {
-            if ((w[0] == a and w[1] == b) or (w[0] == b and w[1] == a)) return true;
+        /// The SPI masters' pins: their levels, or (`oe`) the ones they drive (SCK at its idle level,
+        /// TX low, CSn low while a transfer goes on).
+        fn spiOutputs(self: *Self, oe: bool) u64 {
+            var v: u64 = 0;
+            for (&self.spi, self.spi_lines) |*c, l| {
+                if (c.cr1 & 6 != 2) continue; // enabled, as a master
+                const sck = l[@backingInt(spi_mod.Line.sck)];
+                const csn = l[@backingInt(spi_mod.Line.csn)];
+                const tx = l[@backingInt(spi_mod.Line.tx)];
+                if (oe) {
+                    v |= sck | csn | tx;
+                } else {
+                    if (c.clockIdle()) v |= sck;
+                    if (!c.busy()) v |= csn;
+                }
+            }
+            return v;
         }
-        return false;
-    }
 
-    /// Whether pin `pin` is joined to one of `pins`.
-    fn joinedAny(self: *const Rp2350, pin: u6, pins: u64) bool {
-        var m = pins;
-        while (m != 0) {
-            const p: u6 = @intCast(@ctz(m));
-            m &= m - 1;
-            if (self.joined(pin, p)) return true;
+        /// The level each pin's function drives it to (where it does).
+        fn outputLevels(self: *Self) u64 {
+            self.pinMasks();
+            var levels = self.gpio_out & self.sio_pins;
+            for (0..cfg.num_pio) |n| levels |= self.pioOutputs(n, false);
+            levels |= self.pwmOutputs(false);
+            levels |= self.spiOutputs(false);
+            return self.out_over.apply(levels) & pin_mask;
         }
-        return false;
-    }
 
-    /// For I2C: the device on instance `instance`'s bus that ACKs `addr` (an attached device, or
-    /// the other controller as a slave, wired to it).
-    pub fn i2cFind(self: *Rp2350, instance: u1, addr: u7) ?i2c_bus.Device {
-        self.pinMasks();
-        const sda = self.i2c_sda[instance];
-        if (sda == 0) return null;
-        for (self.i2c_devices[0..self.i2c_device_count]) |d| {
-            if (self.joinedAny(d.sda, sda) and d.device.acks(addr)) return d.device;
+        /// Wires pins `a` and `b` together, outside the chip.
+        pub fn addWire(self: *Self, a: u6, b: u6) !void {
+            if (self.wire_count == self.wires.len or a >= cfg.num_gpios or b >= cfg.num_gpios) return error.TooManyWires;
+            self.wires[self.wire_count] = .{ a, b };
+            self.wire_count += 1;
+            self.pins_dirty = true;
         }
-        const other = &self.i2c[instance ^ 1];
-        var m = self.i2c_sda[instance ^ 1];
-        while (m != 0) {
-            const p: u6 = @intCast(@ctz(m));
-            m &= m - 1;
-            if (self.joinedAny(p, sda) and other.i2cAcks(addr)) return i2c_bus.Device.of(i2c_mod.I2c, other);
+
+        const Outside = struct { mask: u64, levels: u64 };
+
+        /// What drives the pins from outside the chip: the board, `driveInputs`, and wires from pins
+        /// the chip drives (`driven`, at `levels`).
+        fn outside(self: *Self, driven: u64, levels: u64) Outside {
+            var o: Outside = .{
+                .mask = self.gpio_ext_mask | self.board_mask,
+                .levels = (self.gpio_ext & self.gpio_ext_mask) | (self.board_levels & self.board_mask & ~self.gpio_ext_mask),
+            };
+            for (self.wires[0..self.wire_count]) |w| {
+                for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
+                    const from = @as(u64, 1) << ends[0];
+                    const to = @as(u64, 1) << ends[1];
+                    if (driven & from == 0 or driven & to != 0) continue;
+                    o.mask |= to;
+                    o.levels = if (levels & from != 0) o.levels | to else o.levels & ~to;
+                }
+            }
+            return o;
         }
-        return null;
-    }
 
-    /// Tells SPI devices their chip selects' levels, where they changed.
-    fn spiSelects(self: *Rp2350) void {
-        if (self.spi_device_count == 0) return;
-        const levels = self.pinLevels();
-        for (self.spi_devices[0..self.spi_device_count]) |*d| {
-            const sel = levels & (@as(u64, 1) << d.cs) == 0;
-            if (sel == d.selected) continue;
-            d.selected = sel;
-            d.device.select(sel);
+        /// The level on each pin: what the chip drives, else what is driven on it from outside,
+        /// else its pull (up, or down).
+        pub fn pinLevels(self: *Self) u64 {
+            const driven = self.drivenPins();
+            const out = self.outputLevels() & driven;
+            const o = self.outside(driven, out);
+            return out | (o.levels & ~driven) | (self.pulled_up & ~o.mask & ~driven);
         }
-    }
 
-    /// For SPI: a frame sent by instance `instance`: what comes back, from a selected device on
-    /// its bus, else the RX pin (where a wire joins it to TX, what went out).
-    pub fn spiTransfer(self: *Rp2350, instance: u1, out: u16, n: u5) u16 {
-        self.pinMasks();
-        self.spiSelects();
-        const l = self.spi_lines[instance];
-        for (self.spi_devices[0..self.spi_device_count]) |d| {
-            if (d.selected and self.joinedAny(d.sck, l[@backingInt(spi_mod.Line.sck)])) return d.device.transfer(out, n);
+        /// The pins whose level is known: driven, by the chip or from outside, or pulled.
+        pub fn definedPins(self: *Self) u64 {
+            const driven = self.drivenPins();
+            return driven | self.outside(driven, self.outputLevels() & driven).mask | self.pulled_up | self.pulled_down;
         }
-        var rx = l[@backingInt(spi_mod.Line.rx)];
-        while (rx != 0) {
-            const p: u6 = @intCast(@ctz(rx));
-            rx &= rx - 1;
-            if (self.joinedAny(p, l[@backingInt(spi_mod.Line.tx)])) return out;
-            return if (self.pinLevels() & (@as(u64, 1) << p) != 0) 0xffff else 0;
+
+        /// The pins that are inputs of the SIO or a PIO block (that something outside may drive).
+        pub fn inputPins(self: *Self) u64 {
+            self.pinMasks();
+            var inputs = self.sio_pins & ~self.gpio_oe;
+            for (0..cfg.num_pio) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
+            inputs |= self.pwm_pins & ~self.pwmOutputs(true);
+            for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
+            return inputs;
         }
-        return 0;
-    }
 
-    // ---- DMA ----------------------------------------------------------------------------------
-
-    /// The DMA's reads and writes (`size`: log2 of the bytes). It is not connected to SIO.
-    pub fn dmaRead(self: *Rp2350, addr: u32, size: u2) error{BusFault}!u32 {
-        if (addr >= 0xd000_0000) return error.BusFault;
-        return switch (size) {
-            0 => try self.read8(0, addr),
-            1 => try self.read16(0, addr),
-            else => try self.read32(0, addr),
-        };
-    }
-
-    pub fn dmaWrite(self: *Rp2350, addr: u32, size: u2, v: u32) error{BusFault}!void {
-        if (addr >= 0xd000_0000) return error.BusFault;
-        switch (size) {
-            0 => try self.write8(0, addr, @truncate(v)),
-            1 => try self.write16(0, addr, @truncate(v)),
-            else => try self.write32(0, addr, v),
+        /// What the chip sees on its pins: their levels, where their pads' inputs are enabled (and
+        /// as INOVER has them).
+        fn chipInputs(self: *Self) u64 {
+            return self.in_over.apply(self.pinLevels() & self.inputs_enabled) & pin_mask;
         }
-    }
 
-    /// DMA made a transfer that DREQ `n` paced.
-    pub fn dmaTransferred(self: *Rp2350, n: u6) void {
-        if (n >= pwm_mod.first_dreq and n < pwm_mod.first_dreq + pwm_mod.num_slices) self.pwm.dreqTaken(n - pwm_mod.first_dreq);
-    }
-
-    /// Whether DREQ `n`'s peripheral can take another transfer (or has data for one) now.
-    pub fn dmaDreq(self: *const Rp2350, n: u6) bool {
-        return switch (n) {
-            0...23 => {
-                const sm = &self.pios.blocks[n / 8].sms[n % 4];
-                return if (n % 8 < 4) !sm.tx.full() else !sm.rx.empty();
-            },
-            28, 30 => true, // a UART's TX (which sends at once)
-            pwm_mod.first_dreq...pwm_mod.first_dreq + pwm_mod.num_slices - 1 => self.pwm.dreq(n - pwm_mod.first_dreq),
-            adc_mod.dreq => self.adc.dreqReady(),
-            spi_mod.first_dreq...spi_mod.first_dreq + 3 => blk: {
-                const c = &self.spi[(n - spi_mod.first_dreq) / 2];
-                break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
-            },
-            i2c_mod.first_dreq...i2c_mod.first_dreq + 3 => blk: {
-                const c = &self.i2c[(n - i2c_mod.first_dreq) / 2];
-                break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
-            },
-            29 => self.uart0.rxSpace() < 64,
-            31 => self.uart1.rxSpace() < 64,
-            else => false,
-        };
-    }
-
-    // ---- The bus ------------------------------------------------------------------------------
-
-    pub fn read8(self: *Rp2350, core: u1, addr: u32) error{BusFault}!u8 {
-        if (self.memory(addr, 1)) |m| return m[0];
-        const w = try self.readReg(core, addr & ~@as(u32, 3));
-        return @truncate(w >> @intCast((addr & 3) * 8));
-    }
-
-    pub fn read16(self: *Rp2350, core: u1, addr: u32) error{BusFault}!u16 {
-        if (self.memory(addr, 2)) |m| return std.mem.readInt(u16, m[0..2], .little);
-        const w = try self.readReg(core, addr & ~@as(u32, 3));
-        return @truncate(w >> @intCast((addr & 2) * 8));
-    }
-
-    pub fn read32(self: *Rp2350, core: u1, addr: u32) error{BusFault}!u32 {
-        if (self.memory(addr, 4)) |m| return std.mem.readInt(u32, m[0..4], .little);
-        return self.readReg(core, addr);
-    }
-
-    /// A write by one core clears the other's exclusive monitor, if it marks the same place (as
-    /// the bus's global monitor would, so that its store exclusive fails).
-    inline fn breakExclusive(self: *Rp2350, core: u1, addr: u32) void {
-        const other = &self.cores[core ^ 1];
-        if (other.exclusive) |a| {
-            if ((a ^ addr) & ~@as(u32, 3) == 0) other.exclusive = null;
+        /// The pins the chip drives (as outputs of the SIO, or a PIO block).
+        fn drivenPins(self: *Self) u64 {
+            self.pinMasks();
+            var driven = self.sio_pins & self.gpio_oe;
+            for (0..cfg.num_pio) |n| driven |= self.pioOutputs(n, true);
+            driven |= self.pwmOutputs(true);
+            driven |= self.spiOutputs(true);
+            return self.oe_over.apply(driven) & pin_mask;
         }
-    }
 
-    pub fn write8(self: *Rp2350, core: u1, addr: u32, v: u8) error{BusFault}!void {
-        self.breakExclusive(core, addr);
-        if (self.writableMemory(addr, 1)) |m| {
-            m[0] = v;
-            return;
+        /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
+        fn samplePins(self: *Self, at_us: u64) void {
+            self.io_irqs.sample(self.chipInputs());
+            if (self.trace) |t| t.record(.{ .at_us = at_us, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
         }
-        // Narrow writes to registers are replicated across the word
-        return self.writeReg(core, addr & ~@as(u32, 3), @as(u32, v) * 0x0101_0101);
-    }
 
-    pub fn write16(self: *Rp2350, core: u1, addr: u32, v: u16) error{BusFault}!void {
-        self.breakExclusive(core, addr);
-        if (self.writableMemory(addr, 2)) |m| {
-            std.mem.writeInt(u16, m[0..2], v, .little);
-            return;
+        /// For PIO: the GPIOs a block sees (from its GPIOBASE).
+        pub fn pioInputs(self: *Self, block: usize) u32 {
+            return @truncate(self.chipInputs() >> self.pios.blocks[block].gpiobase);
         }
-        return self.writeReg(core, addr & ~@as(u32, 3), @as(u32, v) * 0x0001_0001);
-    }
 
-    pub fn write32(self: *Rp2350, core: u1, addr: u32, v: u32) error{BusFault}!void {
-        self.breakExclusive(core, addr);
-        if (self.writableMemory(addr, 4)) |m| {
-            std.mem.writeInt(u32, m[0..4], v, .little);
-            return;
+        /// For PIO: its pins changed, at system clock `cycle`.
+        pub fn pioPinsChanged(self: *Self, cycle: u64) void {
+            self.samplePins(cycle / cfg.cycles_per_us);
+            // (They may be a PWM slice's B input)
+            self.pwm.inputsChanged(self, cycle);
         }
-        return self.writeReg(core, addr, v);
-    }
 
-    /// The bytes at `addr` if it is memory (ROM, flash, SRAM).
-    fn memory(self: *Rp2350, addr: u32, n: u32) ?[]u8 {
-        if (addr < rom_size) return self.rom[addr..][0..n];
-        if (addr >= 0x1000_0000 and addr < 0x2000_0000) {
-            if (addr >= xip_sram_base and addr < xip_sram_base + self.xip_sram.len) return self.xip_sram[addr - xip_sram_base ..][0..n];
-            // The cached and uncached windows onto flash
-            const off = addr & 0x03ff_ffff;
-            if (addr >> 26 != 0x10 >> 2 and addr >> 26 != 0x14 >> 2 and addr >> 26 != 0x1c >> 2) return null;
-            if (off + n <= self.flash.len) return self.flash[off..][0..n];
+        /// For PWM: each slice's B input (the OR of the GPIOs it has).
+        pub fn pwmInputs(self: *Self) u16 {
+            const ins = self.chipInputs() & self.pwm_pins;
+            var v: u16 = 0;
+            var pins = ins;
+            while (pins != 0) {
+                const pin = @ctz(pins);
+                pins &= pins - 1;
+                const ch = pwm_mod.channelOf(pin);
+                if (ch.b) v |= @as(u16, 1) << ch.slice;
+            }
+            return v;
+        }
+
+        /// For PWM: its outputs changed, at system clock `cycle`.
+        pub fn pwmPinsChanged(self: *Self, cycle: u64) void {
+            self.samplePins(cycle / cfg.cycles_per_us);
+            // (PIO's state machines waiting on a pin look again)
+            self.pios.wake();
+        }
+
+        /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
+        /// lets go of the others.
+        pub fn driveInputs(self: *Self, mask: u64, levels: u64) void {
+            if (mask == self.gpio_ext_mask and levels & mask == self.gpio_ext & self.gpio_ext_mask) return;
+            self.gpio_ext_mask = mask;
+            self.gpio_ext = levels & mask;
+            self.pins_dirty = true;
+            self.update();
+        }
+
+        /// Logs the SIO's outputs' changes (not PIO's, which may change millions of times a second).
+        fn reportPins(self: *Self, now: u64) void {
+            self.pinMasks();
+            const driven = self.sio_pins & self.gpio_oe;
+            const levels = self.gpio_out & driven;
+            const changed = ((levels ^ self.pins_reported) & driven) | (driven & ~self.pins_known);
+            if (changed == 0) return;
+            for (0..cfg.num_gpios) |pin| {
+                const bit = @as(u64, 1) << @intCast(pin);
+                if (changed & bit == 0) continue;
+                self.print("[{d}.{d:0>3} ms] GP{d} = {d}\n", .{ now / 1000, now % 1000, pin, @intFromBool(levels & bit != 0) });
+            }
+            self.pins_reported = levels;
+            self.pins_known = driven;
+        }
+
+        fn print(self: *Self, comptime fmt: []const u8, args: anytype) void {
+            if (self.log) |w| {
+                w.print(fmt, args) catch {};
+                w.flush() catch {};
+            } else std.debug.print(fmt, args);
+        }
+
+        // ---- I2C and SPI devices ------------------------------------------------------------------
+
+        pub const AttachedI2c = struct { device: i2c_bus.Device, sda: u6 };
+        pub const AttachedSpi = struct { device: spi_bus.Device, sck: u6, cs: u6, selected: bool = false };
+
+        /// Puts an I2C device on the bus at pin `sda` (with SCL on the next pin).
+        pub fn attachI2c(self: *Self, device: i2c_bus.Device, sda: u6) !void {
+            if (self.i2c_device_count == self.i2c_devices.len) return error.TooManyDevices;
+            self.i2c_devices[self.i2c_device_count] = .{ .device = device, .sda = sda };
+            self.i2c_device_count += 1;
+        }
+
+        /// Puts an SPI device on the bus at pin `sck`, selected by pin `cs` (low).
+        pub fn attachSpi(self: *Self, device: spi_bus.Device, sck: u6, cs: u6) !void {
+            if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
+            self.spi_devices[self.spi_device_count] = .{ .device = device, .sck = sck, .cs = cs };
+            self.spi_device_count += 1;
+        }
+
+        /// Whether pins `a` and `b` are joined: the same pin, or wired together.
+        fn joined(self: *const Self, a: u6, b: u6) bool {
+            if (a == b) return true;
+            for (self.wires[0..self.wire_count]) |w| {
+                if ((w[0] == a and w[1] == b) or (w[0] == b and w[1] == a)) return true;
+            }
+            return false;
+        }
+
+        /// Whether pin `pin` is joined to one of `pins`.
+        fn joinedAny(self: *const Self, pin: u6, pins: u64) bool {
+            var m = pins;
+            while (m != 0) {
+                const p: u6 = @intCast(@ctz(m));
+                m &= m - 1;
+                if (self.joined(pin, p)) return true;
+            }
+            return false;
+        }
+
+        /// For I2C: the device on instance `instance`'s bus that ACKs `addr` (an attached device, or
+        /// the other controller as a slave, wired to it).
+        pub fn i2cFind(self: *Self, instance: u1, addr: u7) ?i2c_bus.Device {
+            self.pinMasks();
+            const sda = self.i2c_sda[instance];
+            if (sda == 0) return null;
+            for (self.i2c_devices[0..self.i2c_device_count]) |d| {
+                if (self.joinedAny(d.sda, sda) and d.device.acks(addr)) return d.device;
+            }
+            const other = &self.i2c[instance ^ 1];
+            var m = self.i2c_sda[instance ^ 1];
+            while (m != 0) {
+                const p: u6 = @intCast(@ctz(m));
+                m &= m - 1;
+                if (self.joinedAny(p, sda) and other.i2cAcks(addr)) return i2c_bus.Device.of(i2c_mod.I2c, other);
+            }
             return null;
         }
-        return self.writableMemory(addr, n);
-    }
 
-    fn writableMemory(self: *Rp2350, addr: u32, n: u32) ?[]u8 {
-        if (addr >= usb_mod.dpram_base and addr - usb_mod.dpram_base + n <= usb_mod.dpram_size) return self.usb.dpram[addr - usb_mod.dpram_base ..][0..n];
-        if (addr >= sram_base and addr - sram_base + n <= self.sram.len) return self.sram[addr - sram_base ..][0..n];
-        if (addr >= xip_sram_base and addr - xip_sram_base + n <= self.xip_sram.len) return self.xip_sram[addr - xip_sram_base ..][0..n];
-        return null;
-    }
-
-    fn isPeripheral(addr: u32) bool {
-        return (addr >= 0x4000_0000 and addr < 0x4018_0000) or (addr >= 0x5000_0000 and addr < 0x5100_0000);
-    }
-
-    fn plainBlock(self: *Rp2350, base: u32) *Block {
-        const key = base >> 14;
-        if (self.plain.get(key)) |b| return b;
-        const b = self.gpa.create(Block) catch @panic("out of memory");
-        b.* = @splat(0);
-        self.plain.put(self.gpa, key, b) catch @panic("out of memory");
-        return b;
-    }
-
-    fn readReg(self: *Rp2350, core: u1, addr: u32) error{BusFault}!u32 {
-        if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.readSio(core, addr & 0x1ff);
-        if (!isPeripheral(addr)) return error.BusFault;
-        const base = addr & ~@as(u32, 0x3fff);
-        const off = addr & 0xfff;
-        return switch (base) {
-            0x4000_0000 => switch (off) { // SYSINFO
-                0x0 => 0x2000_4927, // RP2350, revision A2
-                0x4 => 1, // QFN60: the RP2350A
-                0x8 => 2, // an ASIC
-                else => 0,
-            },
-            0x4001_0000 => self.readClocks(off),
-            0x4002_0000 => switch (off) { // RESETS
-                0x0 => self.resets,
-                0x8 => ~self.resets & 0x1fff_ffff, // RESET_DONE
-                else => self.plainBlock(base)[off / 4],
-            },
-            0x4004_8000 => if (off == 0x4) (1 << 31) | (1 << 12) | self.plainBlock(base)[1] else self.plainBlock(base)[off / 4], // XOSC STATUS: stable
-            0x4005_0000, 0x4005_8000 => if (off == 0) self.plainBlock(base)[0] | (1 << 31) else self.plainBlock(base)[off / 4], // PLL CS: locked
-            0x400e_8000 => if (off == 0x18) (1 << 31) | (1 << 12) else self.plainBlock(base)[off / 4], // ROSC STATUS: stable
-            0x400e_0000 => switch (off) {
-                0x808 => self.bootlocks,
-                0x80c...0x828 => blk: {
-                    // Reading a boot lock claims it, as a spinlock does
-                    const bit = @as(u8, 1) << @intCast((off - 0x80c) / 4);
-                    if (self.bootlocks & bit != 0) break :blk 0;
-                    self.bootlocks |= bit;
-                    break :blk bit;
-                },
-                else => self.plainBlock(base)[off / 4],
-            },
-            0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
-            pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
-            dma_mod.base => self.dma.read(off),
-            adc_mod.base => self.adc.read(off),
-            i2c_mod.bases[0] => self.i2c[0].read(off),
-            i2c_mod.bases[1] => self.i2c[1].read(off),
-            spi_mod.bases[0] => self.spi[0].read(off),
-            spi_mod.bases[1] => self.spi[1].read(off),
-            pwm_mod.base => self.pwm.read(self.cores[0].cycles, off),
-            0x4007_0000 => self.uart0.read32(off),
-            0x4007_8000 => self.uart1.read32(off),
-            usb_mod.regs_base => self.usb.read32(off),
-            0x400b_0000 => self.timers[0].read(off, self.nowUs()),
-            0x400b_8000 => self.timers[1].read(off, self.nowUs()),
-            else => blk: {
-                self.reportOnce(base);
-                break :blk self.plainBlock(base)[off / 4];
-            },
-        };
-    }
-
-    fn writeReg(self: *Rp2350, core: u1, addr: u32, v: u32) error{BusFault}!void {
-        // Writes to the ROM are ignored (TinyUSB writes EP0's endpoint control, which it has as
-        // a null pointer)
-        if (addr < rom_size) return;
-        // The XIP cache's maintenance operations: there is no cache to maintain
-        if (addr >= 0x1800_0000 and addr < 0x1c00_0000) return;
-        if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.writeSio(core, addr & 0x1ff, v);
-        if (!isPeripheral(addr)) return error.BusFault;
-        const base = addr & ~@as(u32, 0x3fff);
-        const off = addr & 0xfff;
-        // The atomic aliases: XOR at +0x1000, set at +0x2000, clear at +0x3000
-        const alias: u2 = @truncate(addr >> 12);
-        const old = if (alias == 0)
-            0
-        else if (pioBlockOf(base)) |n|
-            self.pios.peek(n, off) // (without popping a FIFO)
-        else if (base == adc_mod.base)
-            self.adc.peek(off)
-        else if (base == i2c_mod.bases[0] or base == i2c_mod.bases[1])
-            self.i2c[@intFromBool(base == i2c_mod.bases[1])].peek(off)
-        else if (base == spi_mod.bases[0] or base == spi_mod.bases[1])
-            self.spi[@intFromBool(base == spi_mod.bases[1])].peek(off)
-        else
-            try self.readReg(core, base | off);
-        const val = switch (alias) {
-            0 => v,
-            1 => old ^ v,
-            2 => old | v,
-            3 => old & ~v,
-        };
-        switch (base) {
-            0x4001_0000 => self.writeClocks(off, val),
-            0x4002_0000 => if (off == 0) {
-                self.resets = val & 0x1fff_ffff;
-                // Held in reset: I2C0, I2C1, SPI0 and SPI1 are cleared
-                for (0..2) |i| {
-                    if (self.resets & (@as(u32, 1) << @intCast(4 + i)) != 0) self.i2c[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
-                    if (self.resets & (@as(u32, 1) << @intCast(18 + i)) != 0) self.spi[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
-                }
-            } else {
-                self.plainBlock(base)[off / 4] = val;
-            },
-            0x4007_0000 => self.writeUart(&self.uart0, off, v, alias),
-            0x4007_8000 => self.writeUart(&self.uart1, off, v, alias),
-            usb_mod.regs_base => self.usb.write32(off, val, v, alias),
-            0x400b_0000 => self.timers[0].write(off, val, v, alias, self.nowUs()),
-            0x400b_8000 => self.timers[1].write(off, val, v, alias, self.nowUs()),
-            0x4000_0000 => {},
-            0x4001_8000 => {
-                self.plainBlock(base)[off / 4] = val;
-                // FRCE_OFF.PROC1: core 1 is held off, then comes out of reset into the ROM
-                if (off == 0x4) {
-                    const off1 = val & (1 << 24) != 0;
-                    if (self.core1_off and !off1) self.resetCore1(true);
-                    self.core1_off = off1;
-                }
-            },
-            0x4002_8000 => {
-                if (!self.io_irqs.write(off, val, v, alias)) self.io_bank0[off / 4] = val;
-                self.pins_dirty = true;
-                self.pin_masks_stale = true;
-            },
-            0x4003_8000 => {
-                self.pads[off / 4] = val;
-                self.pins_dirty = true;
-                self.pin_masks_stale = true;
-            },
-            pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => {
-                // Run PIO up to now first, so what is written takes effect from now
-                self.catchUp(self.cores[0].cycles);
-                self.pios.write(self, pioBlock(base), off, val, v, alias);
-                self.pins_dirty = true;
-            },
-            dma_mod.base => self.dma.write(off, val, v, alias),
-            adc_mod.base => self.adc.write(self, self.cores[0].cycles, off, val, v),
-            i2c_mod.bases[0], i2c_mod.bases[1] => self.i2c[@intFromBool(base == i2c_mod.bases[1])].write(self, self.cores[0].cycles, off, val),
-            spi_mod.bases[0], spi_mod.bases[1] => {
-                self.spi[@intFromBool(base == spi_mod.bases[1])].write(self, self.cores[0].cycles, off, val);
-                self.pins_dirty = true;
-            },
-            pwm_mod.base => {
-                self.pwm.write(self, self.cores[0].cycles, off, val, v);
-                self.pins_dirty = true;
-            },
-            0x400e_0000 => switch (off) {
-                0x80c...0x828 => self.bootlocks &= ~(@as(u8, 1) << @intCast((off - 0x80c) / 4)),
-                0x808 => {},
-                else => self.plainBlock(base)[off / 4] = val,
-            },
-            else => {
-                self.reportOnce(base);
-                self.plainBlock(base)[off / 4] = val;
-            },
+        /// Tells SPI devices their chip selects' levels, where they changed.
+        fn spiSelects(self: *Self) void {
+            if (self.spi_device_count == 0) return;
+            const levels = self.pinLevels();
+            for (self.spi_devices[0..self.spi_device_count]) |*d| {
+                const sel = levels & (@as(u64, 1) << d.cs) == 0;
+                if (sel == d.selected) continue;
+                d.selected = sel;
+                d.device.select(sel);
+            }
         }
-    }
 
-    fn writeUart(self: *Rp2350, u: *uart.Pl011Uart, off: u32, v: u32, alias: u2) void {
-        // What it prints on its UARTs goes to the console, unless its USB serial port is open (where
-        // the SDK prints the same)
-        if (off == 0 and !self.usb.serialOpen()) self.consoleWrite(&.{@truncate(v)});
-        // DR and ICR act on what is written; the others take the alias's result
-        if (alias == 0 or off == 0x00 or off == 0x44) {
-            u.write32(off, v);
-        } else {
-            const old = u.read32(off);
-            u.write32(off, switch (alias) {
+        /// For SPI: a frame sent by instance `instance`: what comes back, from a selected device on
+        /// its bus, else the RX pin (where a wire joins it to TX, what went out).
+        pub fn spiTransfer(self: *Self, instance: u1, out: u16, n: u5) u16 {
+            self.pinMasks();
+            self.spiSelects();
+            const l = self.spi_lines[instance];
+            for (self.spi_devices[0..self.spi_device_count]) |d| {
+                if (d.selected and self.joinedAny(d.sck, l[@backingInt(spi_mod.Line.sck)])) return d.device.transfer(out, n);
+            }
+            var rx = l[@backingInt(spi_mod.Line.rx)];
+            while (rx != 0) {
+                const p: u6 = @intCast(@ctz(rx));
+                rx &= rx - 1;
+                if (self.joinedAny(p, l[@backingInt(spi_mod.Line.tx)])) return out;
+                return if (self.pinLevels() & (@as(u64, 1) << p) != 0) 0xffff else 0;
+            }
+            return 0;
+        }
+
+        // ---- DMA ----------------------------------------------------------------------------------
+
+        /// The DMA's reads and writes (`size`: log2 of the bytes). It is not connected to SIO.
+        pub fn dmaRead(self: *Self, addr: u32, size: u2) error{BusFault}!u32 {
+            if (addr >= 0xd000_0000) return error.BusFault;
+            return switch (size) {
+                0 => try self.read8(0, addr),
+                1 => try self.read16(0, addr),
+                else => try self.read32(0, addr),
+            };
+        }
+
+        pub fn dmaWrite(self: *Self, addr: u32, size: u2, v: u32) error{BusFault}!void {
+            if (addr >= 0xd000_0000) return error.BusFault;
+            switch (size) {
+                0 => try self.write8(0, addr, @truncate(v)),
+                1 => try self.write16(0, addr, @truncate(v)),
+                else => try self.write32(0, addr, v),
+            }
+        }
+
+        /// DMA made a transfer that DREQ `n` paced.
+        pub fn dmaTransferred(self: *Self, n: u6) void {
+            if (n >= dreq_pwm and n < dreq_pwm + cfg.num_pwm) self.pwm.dreqTaken(n - dreq_pwm);
+        }
+
+        /// Whether DREQ `n`'s peripheral can take another transfer (or has data for one) now.
+        pub fn dmaDreq(self: *const Self, n: u6) bool {
+            return switch (n) {
+                0...dreq_spi - 1 => {
+                    const sm = &self.pios.blocks[n / 8].sms[n % 4];
+                    return if (n % 8 < 4) !sm.tx.full() else !sm.rx.empty();
+                },
+                dreq_uart, dreq_uart + 2 => true, // a UART's TX (which sends at once)
+                dreq_pwm...dreq_pwm + cfg.num_pwm - 1 => self.pwm.dreq(n - dreq_pwm),
+                dreq_adc => self.adc.dreqReady(),
+                dreq_spi...dreq_spi + 3 => blk: {
+                    const c = &self.spi[(n - dreq_spi) / 2];
+                    break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
+                },
+                dreq_i2c...dreq_i2c + 3 => blk: {
+                    const c = &self.i2c[(n - dreq_i2c) / 2];
+                    break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
+                },
+                dreq_uart + 1 => self.uart0.rxSpace() < 64,
+                dreq_uart + 3 => self.uart1.rxSpace() < 64,
+                else => false,
+            };
+        }
+
+        // ---- The bus ------------------------------------------------------------------------------
+
+        pub fn read8(self: *Self, core: u1, addr: u32) error{BusFault}!u8 {
+            if (self.memory(addr, 1)) |m| return m[0];
+            const w = try self.readReg(core, addr & ~@as(u32, 3));
+            return @truncate(w >> @intCast((addr & 3) * 8));
+        }
+
+        pub fn read16(self: *Self, core: u1, addr: u32) error{BusFault}!u16 {
+            if (self.memory(addr, 2)) |m| return std.mem.readInt(u16, m[0..2], .little);
+            const w = try self.readReg(core, addr & ~@as(u32, 3));
+            return @truncate(w >> @intCast((addr & 2) * 8));
+        }
+
+        pub fn read32(self: *Self, core: u1, addr: u32) error{BusFault}!u32 {
+            if (self.memory(addr, 4)) |m| return std.mem.readInt(u32, m[0..4], .little);
+            return self.readReg(core, addr);
+        }
+
+        /// A write by one core clears the other's exclusive monitor, if it marks the same place (as
+        /// the bus's global monitor would, so that its store exclusive fails).
+        inline fn breakExclusive(self: *Self, core: u1, addr: u32) void {
+            const other = &self.cores[core ^ 1];
+            if (other.exclusive) |a| {
+                if ((a ^ addr) & ~@as(u32, 3) == 0) other.exclusive = null;
+            }
+        }
+
+        pub fn write8(self: *Self, core: u1, addr: u32, v: u8) error{BusFault}!void {
+            self.breakExclusive(core, addr);
+            if (self.writableMemory(addr, 1)) |m| {
+                m[0] = v;
+                return;
+            }
+            // Narrow writes to registers are replicated across the word
+            return self.writeReg(core, addr & ~@as(u32, 3), @as(u32, v) * 0x0101_0101);
+        }
+
+        pub fn write16(self: *Self, core: u1, addr: u32, v: u16) error{BusFault}!void {
+            self.breakExclusive(core, addr);
+            if (self.writableMemory(addr, 2)) |m| {
+                std.mem.writeInt(u16, m[0..2], v, .little);
+                return;
+            }
+            return self.writeReg(core, addr & ~@as(u32, 3), @as(u32, v) * 0x0001_0001);
+        }
+
+        pub fn write32(self: *Self, core: u1, addr: u32, v: u32) error{BusFault}!void {
+            self.breakExclusive(core, addr);
+            if (self.writableMemory(addr, 4)) |m| {
+                std.mem.writeInt(u32, m[0..4], v, .little);
+                return;
+            }
+            return self.writeReg(core, addr, v);
+        }
+
+        /// The bytes at `addr` if it is memory (ROM, flash, SRAM).
+        fn memory(self: *Self, addr: u32, n: u32) ?[]u8 {
+            if (addr < cfg.rom_size) return if (n <= cfg.rom_size - addr) self.rom[addr..][0..n] else null;
+            if (addr >= 0x1000_0000 and addr < 0x2000_0000) {
+                if (addr >= cfg.xip_sram_base and addr < cfg.xip_sram_base + self.xip_sram.len) return self.xip_sram[addr - cfg.xip_sram_base ..][0..n];
+                // The cached and uncached windows onto flash
+                const off = addr & cfg.flash_window_mask;
+                if (model == .rp2040) {
+                    if (addr >= 0x1400_0000) return null;
+                } else if (addr >> 26 != 0x10 >> 2 and addr >> 26 != 0x14 >> 2 and addr >> 26 != 0x1c >> 2) return null;
+                if (off + n <= self.flash.len) return self.flash[off..][0..n];
+                return null;
+            }
+            return self.writableMemory(addr, n);
+        }
+
+        fn writableMemory(self: *Self, addr: u32, n: u32) ?[]u8 {
+            if (addr >= usb_mod.dpram_base and addr - usb_mod.dpram_base + n <= usb_mod.dpram_size) return self.usb.dpram[addr - usb_mod.dpram_base ..][0..n];
+            if (addr >= sram_base and addr - sram_base + n <= self.sram.len) return self.sram[addr - sram_base ..][0..n];
+            if (addr >= cfg.xip_sram_base and addr - cfg.xip_sram_base + n <= self.xip_sram.len) return self.xip_sram[addr - cfg.xip_sram_base ..][0..n];
+            return null;
+        }
+
+        fn isPeripheral(addr: u32) bool {
+            if (model == .rp2040 and (addr >> 14 == 0x1400_0000 >> 14 or addr >> 14 == 0x1800_0000 >> 14)) return true; // XIP_CTRL, XIP_SSI
+            return (addr >= 0x4000_0000 and addr < cfg.apb_end) or (addr >= 0x5000_0000 and addr < 0x5100_0000);
+        }
+
+        fn plainBlock(self: *Self, base: u32) *Block {
+            const key = base >> 14;
+            if (self.plain.get(key)) |b| return b;
+            const b = self.gpa.create(Block) catch @panic("out of memory");
+            b.* = @splat(0);
+            self.plain.put(self.gpa, key, b) catch @panic("out of memory");
+            return b;
+        }
+
+        fn readReg(self: *Self, core: u1, addr: u32) error{BusFault}!u32 {
+            if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.readSio(core, addr & 0x1ff);
+            if (!isPeripheral(addr)) return error.BusFault;
+            const base = addr & ~@as(u32, 0x3fff);
+            const off = regOffset(base, addr & 0xfff);
+            return switch (base) {
+                0x4000_0000 => switch (off) { // SYSINFO
+                    0x0 => cfg.sysinfo_chip_id,
+                    0x4 => cfg.sysinfo_package,
+                    0x8 => if (model == .rp2350) 2 else 0, // an ASIC
+                    else => 0,
+                },
+                cfg.clocks => self.readClocks(off),
+                cfg.resets => switch (off) {
+                    0x0 => self.resets,
+                    0x8 => ~self.resets & cfg.resets_mask, // RESET_DONE
+                    else => self.plainBlock(base)[off / 4],
+                },
+                cfg.xosc => if (off == 0x4) (1 << 31) | (1 << 12) | self.plainBlock(base)[1] else self.plainBlock(base)[off / 4], // XOSC STATUS: stable
+                cfg.pll_sys, cfg.pll_usb => if (off == 0) self.plainBlock(base)[0] | (1 << 31) else self.plainBlock(base)[off / 4], // PLL CS: locked
+                cfg.rosc => if (off == 0x18) (1 << 31) | (1 << 12) else self.plainBlock(base)[off / 4], // ROSC STATUS: stable
+                cfg.bootram => switch (off) {
+                    0x808 => self.bootlocks,
+                    0x80c...0x828 => blk: {
+                        // Reading a boot lock claims it, as a spinlock does
+                        const bit = @as(u8, 1) << @intCast((off - 0x80c) / 4);
+                        if (self.bootlocks & bit != 0) break :blk 0;
+                        self.bootlocks |= bit;
+                        break :blk bit;
+                    },
+                    else => self.plainBlock(base)[off / 4],
+                },
+                cfg.io_bank0 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
+                cfg.pio[0], cfg.pio[1], cfg.pio[2] => self.pios.read(pioBlock(base), off),
+                dma_mod.base => self.readDma(off),
+                cfg.adc => self.adc.read(off),
+                cfg.i2c[0] => self.i2c[0].read(off),
+                cfg.i2c[1] => self.i2c[1].read(off),
+                cfg.spi[0] => self.spi[0].read(off),
+                cfg.spi[1] => self.spi[1].read(off),
+                cfg.pwm => self.pwm.read(self.cores[0].cycles, off),
+                cfg.uart[0] => self.uart0.read32(off),
+                cfg.uart[1] => self.uart1.read32(off),
+                usb_mod.regs_base => self.usb.read32(off),
+                cfg.timers[0] => self.timers[0].read(off, self.nowUs()),
+                cfg.timers[1] => self.timers[1].read(off, self.nowUs()),
+                0x1800_0000 => self.ssi.read(off),
+                cfg.rtc => self.rtc.read(off, self.nowUs()),
+                else => blk: {
+                    self.reportOnce(base);
+                    break :blk self.plainBlock(base)[off / 4];
+                },
+            };
+        }
+
+        fn writeReg(self: *Self, core: u1, addr: u32, v: u32) error{BusFault}!void {
+            // Writes to the ROM are ignored (TinyUSB writes EP0's endpoint control, which it has as
+            // a null pointer)
+            if (addr < cfg.rom_size) return;
+            // The XIP cache's maintenance operations: there is no cache to maintain
+            if (model == .rp2350 and addr >= 0x1800_0000 and addr < 0x1c00_0000) return;
+            if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.writeSio(core, addr & 0x1ff, v);
+            if (!isPeripheral(addr)) return error.BusFault;
+            const base = addr & ~@as(u32, 0x3fff);
+            const off = regOffset(base, addr & 0xfff);
+            // The atomic aliases: XOR at +0x1000, set at +0x2000, clear at +0x3000
+            const alias: u2 = @truncate(addr >> 12);
+            const old = if (alias == 0)
+                0
+            else if (pioBlockOf(base)) |n|
+                self.pios.peek(n, off) // (without popping a FIFO)
+            else if (base == cfg.adc)
+                self.adc.peek(off)
+            else if (base == cfg.i2c[0] or base == cfg.i2c[1])
+                self.i2c[@intFromBool(base == cfg.i2c[1])].peek(off)
+            else if (base == cfg.spi[0] or base == cfg.spi[1])
+                self.spi[@intFromBool(base == cfg.spi[1])].peek(off)
+            else
+                try self.readReg(core, base | (addr & 0xfff));
+            const val = switch (alias) {
+                0 => v,
                 1 => old ^ v,
                 2 => old | v,
                 3 => old & ~v,
-                0 => v,
-            });
-        }
-    }
-
-    fn pioBlockOf(base: u32) ?usize {
-        for (pio_mod.bases, 0..) |b, n| if (b == base) return n;
-        return null;
-    }
-
-    fn pioBlock(base: u32) usize {
-        return pioBlockOf(base).?;
-    }
-
-    fn reportOnce(self: *Rp2350, base: u32) void {
-        const known = [_]u32{
-            0x4000_8000, 0x4001_8000, 0x4002_8000, 0x4003_0000, 0x4003_8000, 0x4004_0000, 0x4006_0000, 0x4006_8000,
-            0x400c_8000, 0x400d_0000, 0x400d_8000, 0x400e_0000, 0x4010_0000, 0x4010_8000, 0x4012_0000, 0x4013_0000,
-            0x4004_8000, 0x4005_0000, 0x4005_8000, 0x400e_8000,
-        };
-        for (known) |k| if (k == base) return;
-        if (self.reported.contains(base)) return;
-        self.reported.put(self.gpa, base, {}) catch {};
-        self.print("rp2350: the peripheral at 0x{x:0>8} is not simulated; it keeps what is written\n", .{base});
-    }
-
-    fn readClocks(self: *Rp2350, off: u32) u32 {
-        if (off < 0x78) {
-            const clk = off / 12;
-            return switch (off % 12) {
-                0 => self.clk_ctrl[clk],
-                // SELECTED: the glitchless muxes (clk_ref, clk_sys) say which source they are on
-                8 => switch (clk) {
-                    4 => @as(u32, 1) << @as(u5, @truncate(self.clk_ctrl[4] & 3)),
-                    5 => @as(u32, 1) << @as(u5, @truncate(self.clk_ctrl[5] & 1)),
-                    else => 1,
-                },
-                else => self.plainBlock(0x4001_0000)[off / 4],
             };
-        }
-        return switch (off) {
-            0xa4 => 1 << 4, // FC0_STATUS: DONE
-            0xa8 => 12_000 << 5, // FC0_RESULT: 12 MHz, in kHz
-            else => self.plainBlock(0x4001_0000)[off / 4],
-        };
-    }
-
-    fn writeClocks(self: *Rp2350, off: u32, v: u32) void {
-        if (off < 0x78 and off % 12 == 0) self.clk_ctrl[off / 12] = v else self.plainBlock(0x4001_0000)[off / 4] = v;
-    }
-
-    // ---- SIO ----------------------------------------------------------------------------------
-
-    fn readSio(self: *Rp2350, core: u1, off: u32) u32 {
-        return switch (off) {
-            0x000 => core, // CPUID
-            0x004 => @truncate(self.chipInputs()), // GPIO_IN
-            0x008 => @truncate(self.chipInputs() >> 32),
-            0x010 => @truncate(self.gpio_out),
-            0x014 => @truncate(self.gpio_out >> 32),
-            0x030 => @truncate(self.gpio_oe),
-            0x034 => @truncate(self.gpio_oe >> 32),
-            0x050 => self.fifo[core].status(&self.fifo[core ^ 1]),
-            0x058 => self.fifo[core].pop(),
-            0x05c => self.spinlocks,
-            0x180, 0x184 => self.doorbells[core ^ 1], // DOORBELL_OUT_SET, _CLR
-            0x188, 0x18c => self.doorbells[core], // DOORBELL_IN_SET, _CLR
-            0x100...0x17c => blk: {
-                // Reading a spinlock claims it: its bit if it was free, 0 if not
-                const bit = @as(u32, 1) << @intCast((off - 0x100) / 4);
-                if (self.spinlocks & bit != 0) break :blk 0;
-                self.spinlocks |= bit;
-                break :blk bit;
-            },
-            else => 0,
-        };
-    }
-
-    fn writeSio(self: *Rp2350, core: u1, off: u32, v: u32) void {
-        self.pins_dirty = true;
-        const lo = @as(u64, v);
-        const hi = @as(u64, v) << 32;
-        switch (off) {
-            0x010 => self.gpio_out = (self.gpio_out & ~@as(u64, 0xffff_ffff)) | lo,
-            0x014 => self.gpio_out = (self.gpio_out & 0xffff_ffff) | hi,
-            0x018 => self.gpio_out |= lo,
-            0x01c => self.gpio_out |= hi,
-            0x020 => self.gpio_out &= ~lo,
-            0x024 => self.gpio_out &= ~hi,
-            0x028 => self.gpio_out ^= lo,
-            0x02c => self.gpio_out ^= hi,
-            0x030 => self.gpio_oe = (self.gpio_oe & ~@as(u64, 0xffff_ffff)) | lo,
-            0x034 => self.gpio_oe = (self.gpio_oe & 0xffff_ffff) | hi,
-            0x038 => self.gpio_oe |= lo,
-            0x03c => self.gpio_oe |= hi,
-            0x040 => self.gpio_oe &= ~lo,
-            0x044 => self.gpio_oe &= ~hi,
-            0x048 => self.gpio_oe ^= lo,
-            0x04c => self.gpio_oe ^= hi,
-            0x050 => self.fifo[core].clearErrors(),
-            0x054 => self.fifo[core ^ 1].push(v),
-            0x100...0x17c => self.spinlocks &= ~(@as(u32, 1) << @intCast((off - 0x100) / 4)),
-            0x180 => self.doorbells[core ^ 1] |= @truncate(v),
-            0x184 => self.doorbells[core ^ 1] &= ~@as(u8, @truncate(v)),
-            0x188 => self.doorbells[core] |= @truncate(v),
-            0x18c => self.doorbells[core] &= ~@as(u8, @truncate(v)),
-            else => {},
-        }
-    }
-
-    // ---- Coprocessors -------------------------------------------------------------------------
-
-    pub fn coprocessor(self: *Rp2350, core: u1, op: m33.CoprocessorOp) error{Undefined}!u64 {
-        switch (op.cp) {
-            0 => return self.gpioCoprocessor(op),
-            4 => return self.dcp[core].execute(op), // the double-precision coprocessor
-            else => return error.Undefined,
-        }
-    }
-
-    /// The GPIO coprocessor: SIO's GPIO registers, without the bus.
-    fn gpioCoprocessor(self: *Rp2350, op: m33.CoprocessorOp) error{Undefined}!u64 {
-        if (op.kind != .mrc and op.kind != .mrrc) self.pins_dirty = true;
-        const oe = op.crm & 4 != 0;
-        const reg = if (oe) &self.gpio_oe else &self.gpio_out;
-        switch (op.kind) {
-            .mrc, .mrrc => {
-                const v: u64 = switch (op.crm & 0b1100) {
-                    0 => self.gpio_out,
-                    4 => self.gpio_oe,
-                    8 => self.chipInputs(), // the inputs
-                    else => return error.Undefined,
-                };
-                return if (op.kind == .mrrc) v else if (op.crm & 1 != 0) v >> 32 else v & 0xffff_ffff;
-            },
-            .mcr => {
-                if (op.opc1 < 4) {
-                    // A whole word: put, XOR, set, clear
-                    const shift: u6 = if (op.crm & 1 != 0) 32 else 0;
-                    const mask = @as(u64, 0xffff_ffff) << shift;
-                    const v = (op.value & 0xffff_ffff) << shift;
-                    apply(reg, op.opc1, mask, v);
-                } else {
-                    // A pin: XOR, set, clear
-                    const bit = @as(u64, 1) << @intCast(op.value & 63);
-                    apply(reg, op.opc1 - 4, bit, bit);
-                }
-            },
-            .mcrr => {
-                const lo: u32 = @truncate(op.value);
-                const hi: u32 = @truncate(op.value >> 32);
-                if (op.opc1 < 4) {
-                    apply(reg, op.opc1, ~@as(u64, 0), op.value);
-                } else if (op.opc1 < 8) {
-                    // A pin, by a value: put it, or XOR, set or clear it if the value is set
-                    const bit = @as(u64, 1) << @intCast(lo & 63);
-                    if (op.opc1 == 4) {
-                        apply(reg, 0, bit, if (hi != 0) bit else 0);
-                    } else if (hi != 0) {
-                        apply(reg, op.opc1 - 4, bit, bit);
+            switch (base) {
+                cfg.clocks => self.writeClocks(off, val),
+                cfg.resets => if (off == 0) {
+                    self.resets = val & cfg.resets_mask;
+                    // Held in reset: I2C0, I2C1, SPI0 and SPI1 are cleared
+                    for (0..2) |i| {
+                        if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_i2c0 + i)) != 0) self.i2c[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
+                        if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_spi0 + i)) != 0) self.spi[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
                     }
                 } else {
-                    // An indexed word (a 32-pin bank): put, XOR, set, clear
-                    const shift: u6 = if (hi & 1 != 0) 32 else 0;
-                    apply(reg, op.opc1 - 8, @as(u64, 0xffff_ffff) << shift, @as(u64, lo) << shift);
-                }
-            },
-            .cdp => return error.Undefined,
-        }
-        return 0;
-    }
-
-    fn apply(reg: *u64, how: u4, mask: u64, v: u64) void {
-        reg.* = switch (how) {
-            0 => (reg.* & ~mask) | (v & mask),
-            1 => reg.* ^ (v & mask),
-            2 => reg.* | (v & mask),
-            else => reg.* & ~(v & mask),
-        };
-    }
-
-    pub fn sendEvent(self: *Rp2350, core: u1) void {
-        const other = &self.cores[core ^ 1];
-        other.event = true;
-        if (other.sleep == .wfe) other.sleep = .awake;
-    }
-
-    // ---- The boot ROM -------------------------------------------------------------------------
-
-    const rom_lookup_addr = 0x100;
-    const rom_stubs_addr = 0x200;
-    /// Where the ROM keeps a pointer to the flash's FLASH_DEVINFO (in BOOTRAM, at `flash_devinfo_addr`).
-    const rom_devinfo_ptr_addr = 0x180;
-    const flash_devinfo_addr = 0x400e_0100;
-
-    fn buildRom(self: *Rp2350) void {
-        const rom = &self.rom;
-        std.mem.writeInt(u32, rom[0..4], sram_base + sram_size, .little);
-        rom[0x10] = 'M';
-        rom[0x11] = 'u';
-        rom[0x12] = 2; // RP2350
-        rom[0x13] = 2; // ROM version (A2)
-        std.mem.writeInt(u16, rom[0x16..0x18], rom_lookup_addr | 1, .little);
-        // rom_table_lookup: UDF #0; BX LR
-        std.mem.writeInt(u16, rom[rom_lookup_addr..][0..2], 0xde00, .little);
-        std.mem.writeInt(u16, rom[rom_lookup_addr + 2 ..][0..2], 0x4770, .little);
-        // A stub a function: UDF #(1 + n); BX LR
-        for (0..self.rom_codes.len) |n| {
-            const at = rom_stubs_addr + n * 4;
-            std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, @intCast(n + 1)), .little);
-            std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
-        }
-        std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
-        // Core 1 waits here until it is launched: UDF #core1_wait_call (r0 is 0 until it is,
-        // then its entry); CMP r0, #0; BEQ back; BX r0
-        const wait = rom[core1_wait_addr..];
-        std.mem.writeInt(u16, wait[0..2], 0xde00 | @as(u16, core1_wait_call), .little);
-        std.mem.writeInt(u16, wait[2..4], 0x2800, .little);
-        std.mem.writeInt(u16, wait[4..6], 0xd0fc, .little);
-        std.mem.writeInt(u16, wait[6..8], 0x4700, .little);
-    }
-
-    const core1_wait_addr = 0x80;
-    const core1_wait_call = 0xc1;
-
-    /// Core 1's ROM, waiting to be launched: it echoes what core 0 sends it through the FIFO,
-    /// until it has had 0, 0, 1, then the vector table, stack pointer and entry point. It
-    /// leaves r0 with the entry point once it has them all (or sleeps until an event if it
-    /// has nothing to do, with r0 0).
-    fn core1Wait(self: *Rp2350, core: *Core) void {
-        core.r[0] = 0;
-        const in = &self.fifo[1];
-        const out = &self.fifo[0];
-        if (self.core1_announce) {
-            // Out of reset: it drains its FIFO, and tells core 0 with a 0
-            while (in.count != 0) _ = in.pop();
-            if (out.count == 4) return self.core1Sleep(core);
-            out.push(0);
-            self.sendEvent(1);
-            self.core1_announce = false;
-            return;
-        }
-        if (in.count == 0 or out.count == 4) return self.core1Sleep(core);
-        const cmd = in.pop();
-        out.push(cmd);
-        self.sendEvent(1);
-        const expected = [3]u32{ 0, 0, 1 };
-        if (self.core1_seq < 3) {
-            if (cmd == expected[self.core1_seq]) {
-                self.core1_seq += 1;
-            } else {
-                self.core1_seq = @intFromBool(cmd == 0);
+                    self.plainBlock(base)[off / 4] = val;
+                },
+                cfg.uart[0] => self.writeUart(&self.uart0, off, v, alias),
+                cfg.uart[1] => self.writeUart(&self.uart1, off, v, alias),
+                usb_mod.regs_base => self.usb.write32(off, val, v, alias),
+                cfg.timers[0] => self.timers[0].write(off, val, v, alias, self.nowUs()),
+                cfg.timers[1] => self.timers[1].write(off, val, v, alias, self.nowUs()),
+                0x4000_0000 => {},
+                0x1800_0000 => self.ssi.write(off, v),
+                cfg.rtc => self.rtc.write(off, val, self.nowUs()),
+                // IO_QSPI: GPIO_QSPI_SS_CTRL's OUTOVER drives the flash's chip select
+                cfg.io_qspi => {
+                    self.plainBlock(base)[off / 4] = val;
+                    if (model == .rp2040 and off == 0x0c) self.ssi.select((val >> 8) & 3 == 2);
+                },
+                cfg.psm => {
+                    self.plainBlock(base)[off / 4] = val;
+                    // FRCE_OFF.PROC1: core 1 is held off, then comes out of reset into the ROM
+                    if (off == 0x4) {
+                        const off1 = val & (@as(u32, 1) << cfg.psm_proc1) != 0;
+                        if (self.core1_off and !off1) self.resetCore1(true);
+                        self.core1_off = off1;
+                    }
+                },
+                cfg.io_bank0 => {
+                    if (!self.io_irqs.write(off, val, v, alias)) self.io_bank0[off / 4] = val;
+                    self.pins_dirty = true;
+                    self.pin_masks_stale = true;
+                },
+                cfg.pads => {
+                    self.pads[off / 4] = val;
+                    self.pins_dirty = true;
+                    self.pin_masks_stale = true;
+                },
+                cfg.pio[0], cfg.pio[1], cfg.pio[2] => {
+                    // Run PIO up to now first, so what is written takes effect from now
+                    self.catchUp(self.cores[0].cycles);
+                    self.pios.write(self, pioBlock(base), off, val, v, alias);
+                    self.pins_dirty = true;
+                },
+                dma_mod.base => self.writeDma(off, val, v, alias),
+                cfg.adc => self.adc.write(self, self.cores[0].cycles, off, val, v),
+                cfg.i2c[0], cfg.i2c[1] => self.i2c[@intFromBool(base == cfg.i2c[1])].write(self, self.cores[0].cycles, off, val),
+                cfg.spi[0], cfg.spi[1] => {
+                    self.spi[@intFromBool(base == cfg.spi[1])].write(self, self.cores[0].cycles, off, val);
+                    self.pins_dirty = true;
+                },
+                cfg.pwm => {
+                    self.pwm.write(self, self.cores[0].cycles, off, val, v);
+                    self.pins_dirty = true;
+                },
+                cfg.bootram => switch (off) {
+                    0x80c...0x828 => self.bootlocks &= ~(@as(u8, 1) << @intCast((off - 0x80c) / 4)),
+                    0x808 => {},
+                    else => self.plainBlock(base)[off / 4] = val,
+                },
+                else => {
+                    self.reportOnce(base);
+                    self.plainBlock(base)[off / 4] = val;
+                },
             }
-            return;
         }
-        self.core1_launch[self.core1_seq - 3] = cmd;
-        self.core1_seq += 1;
-        if (self.core1_seq < 6) return;
-        // Launched: its vector table and stack, and back to waiting if its entry returns
-        self.core1_seq = 0;
-        core.vtor = self.core1_launch[0] & 0xffff_ff80;
-        core.msp = self.core1_launch[1];
-        core.r[13] = core.msp;
-        core.r[14] = core1_wait_addr | 1;
-        core.r[0] = self.core1_launch[2] | 1;
-    }
 
-    /// WFE, for core 1's ROM.
-    fn core1Sleep(_: *Rp2350, core: *Core) void {
-        if (core.event) core.event = false else core.sleep = .wfe;
-    }
-
-    /// Runs a stand-in ROM function, from its `UDF`.
-    pub fn hostCall(self: *Rp2350, core: *Core, imm: u8) bool {
-        if (core.r[15] >= rom_size) return false;
-        if (imm == core1_wait_call) {
-            if (core.core_id != 1) return false;
-            self.core1Wait(core);
-            return true;
+        /// Where a register of the block at `base` is, as the RP2350 has it: the RP2040's
+        /// IO_BANK0, PIO, PWM, timer, clocks and DMA have some of theirs elsewhere.
+        fn regOffset(base: u32, off: u32) u32 {
+            if (model != .rp2040) return off;
+            return switch (base) {
+                // INTR, then PROC0, PROC1 and DORMANT_WAKE's INTE, INTF and INTS: four registers
+                // each (the RP2350's have six)
+                cfg.io_bank0 => if (off >= 0xf0 and off < 0x190) 0x230 + ((off - 0xf0) / 0x10) * 0x18 + (off & 0xf) else off,
+                cfg.pio[0], cfg.pio[1] => if (off >= 0x128 and off < 0x144) off + 0x44 else off, // INTR, IRQn_INTE/F/S
+                cfg.pwm => if (off >= 0xa0 and off < 0xb4) off + 0x50 else off, // EN, INTR, INTE/F/S
+                cfg.timers[0] => if (off >= 0x34 and off < 0x44) off + 8 else off, // INTR, INTE/F/S
+                cfg.clocks => if (off == 0x98 or off == 0x9c) off + 0xc else off, // FC0_STATUS, _RESULT
+                dma_mod.base => if (off >= 0x420 and off < 0x450) off + 0x20 else off, // TIMERn on
+                else => off,
+            };
         }
-        if (imm > self.rom_codes.len) return false;
-        if (imm == 0) {
-            // rom_table_lookup(code, mask): a stub for each function; no data
-            const code: u16 = @truncate(core.r[0]);
-            const mask = core.r[1];
-            if (mask & 0x40 != 0) {
-                if (code == 'F' | 'D' << 8) {
-                    core.r[0] = rom_devinfo_ptr_addr; // FLASH_DEVINFO16_PTR
-                    return true;
+
+        /// A DMA register: on the RP2040, a channel's CTRL has its fields packed closer.
+        fn readDma(self: *Self, off: u32) u32 {
+            if (model == .rp2040) {
+                if (isDmaCtrl(off)) return ctrlFrom2350(self.dma.read(off));
+                if (off == 0x468) return cfg.num_dma; // N_CHANNELS
+            }
+            return self.dma.read(off);
+        }
+
+        fn writeDma(self: *Self, off: u32, val: u32, raw: u32, alias: u2) void {
+            if (model == .rp2040 and isDmaCtrl(off)) return self.dma.write(off, ctrlTo2350(val), ctrlTo2350(raw), alias);
+            self.dma.write(off, val, raw, alias);
+        }
+
+        fn isDmaCtrl(off: u32) bool {
+            return off < 0x400 and switch ((off & 0x3f) / 4) {
+                3, 4, 8, 12 => true,
+                else => false,
+            };
+        }
+
+        /// The RP2040's CTRL as the RP2350 has it: INCR_WRITE (5) to 6, RING_SIZE and RING_SEL
+        /// (10:6) to 12:8, and CHAIN_TO up to BUSY (24:11) to 26:13.
+        fn ctrlTo2350(v: u32) u32 {
+            return (v & 0x1f) | ((v >> 5) & 1) << 6 | ((v >> 6) & 0x1f) << 8 | ((v >> 11) & 0x3fff) << 13 | (v & 0xe000_0000);
+        }
+
+        fn ctrlFrom2350(v: u32) u32 {
+            return (v & 0x1f) | ((v >> 6) & 1) << 5 | ((v >> 8) & 0x1f) << 6 | ((v >> 13) & 0x3fff) << 11 | (v & 0xe000_0000);
+        }
+
+        fn writeUart(self: *Self, u: *uart.Pl011Uart, off: u32, v: u32, alias: u2) void {
+            // What it prints on its UARTs goes to the console, unless its USB serial port is open (where
+            // the SDK prints the same)
+            if (off == 0 and !self.usb.serialOpen()) self.consoleWrite(&.{@truncate(v)});
+            // DR and ICR act on what is written; the others take the alias's result
+            if (alias == 0 or off == 0x00 or off == 0x44) {
+                u.write32(off, v);
+            } else {
+                const old = u.read32(off);
+                u.write32(off, switch (alias) {
+                    1 => old ^ v,
+                    2 => old | v,
+                    3 => old & ~v,
+                    0 => v,
+                });
+            }
+        }
+
+        fn pioBlockOf(base: u32) ?usize {
+            for (cfg.pio[0..cfg.num_pio], 0..) |b, n| if (b == base) return n;
+            return null;
+        }
+
+        fn pioBlock(base: u32) usize {
+            return pioBlockOf(base).?;
+        }
+
+        fn reportOnce(self: *Self, base: u32) void {
+            for (cfg.known) |k| if (k == base) return;
+            if (self.reported.contains(base)) return;
+            self.reported.put(self.gpa, base, {}) catch {};
+            self.print(@tagName(model) ++ ": the peripheral at 0x{x:0>8} is not simulated; it keeps what is written\n", .{base});
+        }
+
+        fn readClocks(self: *Self, off: u32) u32 {
+            if (off < 0x78) {
+                const clk = off / 12;
+                return switch (off % 12) {
+                    0 => self.clk_ctrl[clk],
+                    // SELECTED: the glitchless muxes (clk_ref, clk_sys) say which source they are on
+                    8 => switch (clk) {
+                        4 => @as(u32, 1) << @as(u5, @truncate(self.clk_ctrl[4] & 3)),
+                        5 => @as(u32, 1) << @as(u5, @truncate(self.clk_ctrl[5] & 1)),
+                        else => 1,
+                    },
+                    else => self.plainBlock(cfg.clocks)[off / 4],
+                };
+            }
+            return switch (off) {
+                0xa4 => 1 << 4, // FC0_STATUS: DONE
+                0xa8 => 12_000 << 5, // FC0_RESULT: 12 MHz, in kHz
+                else => self.plainBlock(cfg.clocks)[off / 4],
+            };
+        }
+
+        fn writeClocks(self: *Self, off: u32, v: u32) void {
+            if (off < 0x78 and off % 12 == 0) self.clk_ctrl[off / 12] = v else self.plainBlock(cfg.clocks)[off / 4] = v;
+        }
+
+        // ---- SIO ----------------------------------------------------------------------------------
+
+        /// Where the RP2040's SIO registers are, as the RP2350 has them (GPIO_OUT, OE and their
+        /// SET, CLR and XOR are 4 apart, not 8; there are no high GPIOs but the QSPI pins').
+        fn sioOffset(off: u32) ?u32 {
+            if (model != .rp2040) return off;
+            return switch (off) {
+                0x10...0x2f => 0x10 + (off - 0x10) / 0x10 * 0x20 + (off & 0xc) * 2,
+                0x30...0x4f => null, // the QSPI pins
+                else => off,
+            };
+        }
+
+        fn readSio(self: *Self, core: u1, sio_off: u32) u32 {
+            if (sio_off >= 0x80 and sio_off < 0x100) return self.interps[core][(sio_off - 0x80) / 0x40].read(sio_off & 0x3f);
+            if (model == .rp2040 and sio_off >= 0x60 and sio_off < 0x80) return self.dividers[core].read(sio_off);
+            const off = sioOffset(sio_off) orelse return 0;
+            return switch (off) {
+                0x000 => core, // CPUID
+                0x004 => @truncate(self.chipInputs()), // GPIO_IN
+                0x008 => @truncate(self.chipInputs() >> 32),
+                0x010 => @truncate(self.gpio_out),
+                0x014 => @truncate(self.gpio_out >> 32),
+                0x030 => @truncate(self.gpio_oe),
+                0x034 => @truncate(self.gpio_oe >> 32),
+                0x050 => self.fifo[core].status(&self.fifo[core ^ 1]),
+                0x058 => self.fifo[core].pop(),
+                0x05c => self.spinlocks,
+                0x180, 0x184 => self.doorbells[core ^ 1], // DOORBELL_OUT_SET, _CLR
+                0x188, 0x18c => self.doorbells[core], // DOORBELL_IN_SET, _CLR
+                0x100...0x17c => blk: {
+                    // Reading a spinlock claims it: its bit if it was free, 0 if not
+                    const bit = @as(u32, 1) << @intCast((off - 0x100) / 4);
+                    if (self.spinlocks & bit != 0) break :blk 0;
+                    self.spinlocks |= bit;
+                    break :blk bit;
+                },
+                else => 0,
+            };
+        }
+
+        fn writeSio(self: *Self, core: u1, sio_off: u32, v: u32) void {
+            if (sio_off >= 0x80 and sio_off < 0x100) return self.interps[core][(sio_off - 0x80) / 0x40].write(sio_off & 0x3f, v);
+            if (model == .rp2040 and sio_off >= 0x60 and sio_off < 0x80) return self.dividers[core].write(sio_off, v);
+            const off = sioOffset(sio_off) orelse return;
+            self.pins_dirty = true;
+            const lo = @as(u64, v);
+            const hi = @as(u64, v) << 32;
+            switch (off) {
+                0x010 => self.gpio_out = (self.gpio_out & ~@as(u64, 0xffff_ffff)) | lo,
+                0x014 => self.gpio_out = (self.gpio_out & 0xffff_ffff) | hi,
+                0x018 => self.gpio_out |= lo,
+                0x01c => self.gpio_out |= hi,
+                0x020 => self.gpio_out &= ~lo,
+                0x024 => self.gpio_out &= ~hi,
+                0x028 => self.gpio_out ^= lo,
+                0x02c => self.gpio_out ^= hi,
+                0x030 => self.gpio_oe = (self.gpio_oe & ~@as(u64, 0xffff_ffff)) | lo,
+                0x034 => self.gpio_oe = (self.gpio_oe & 0xffff_ffff) | hi,
+                0x038 => self.gpio_oe |= lo,
+                0x03c => self.gpio_oe |= hi,
+                0x040 => self.gpio_oe &= ~lo,
+                0x044 => self.gpio_oe &= ~hi,
+                0x048 => self.gpio_oe ^= lo,
+                0x04c => self.gpio_oe ^= hi,
+                0x050 => self.fifo[core].clearErrors(),
+                0x054 => self.fifo[core ^ 1].push(v),
+                0x100...0x17c => self.spinlocks &= ~(@as(u32, 1) << @intCast((off - 0x100) / 4)),
+                0x180 => self.doorbells[core ^ 1] |= @truncate(v),
+                0x184 => self.doorbells[core ^ 1] &= ~@as(u8, @truncate(v)),
+                0x188 => self.doorbells[core] |= @truncate(v),
+                0x18c => self.doorbells[core] &= ~@as(u8, @truncate(v)),
+                else => {},
+            }
+        }
+
+        // ---- Coprocessors -------------------------------------------------------------------------
+
+        pub fn coprocessor(self: *Self, core: u1, op: m33.CoprocessorOp) error{Undefined}!u64 {
+            switch (op.cp) {
+                0 => return self.gpioCoprocessor(op),
+                4 => return self.dcp[core].execute(op), // the double-precision coprocessor
+                else => return error.Undefined,
+            }
+        }
+
+        /// The GPIO coprocessor: SIO's GPIO registers, without the bus.
+        fn gpioCoprocessor(self: *Self, op: m33.CoprocessorOp) error{Undefined}!u64 {
+            if (op.kind != .mrc and op.kind != .mrrc) self.pins_dirty = true;
+            const oe = op.crm & 4 != 0;
+            const reg = if (oe) &self.gpio_oe else &self.gpio_out;
+            switch (op.kind) {
+                .mrc, .mrrc => {
+                    const v: u64 = switch (op.crm & 0b1100) {
+                        0 => self.gpio_out,
+                        4 => self.gpio_oe,
+                        8 => self.chipInputs(), // the inputs
+                        else => return error.Undefined,
+                    };
+                    return if (op.kind == .mrrc) v else if (op.crm & 1 != 0) v >> 32 else v & 0xffff_ffff;
+                },
+                .mcr => {
+                    if (op.opc1 < 4) {
+                        // A whole word: put, XOR, set, clear
+                        const shift: u6 = if (op.crm & 1 != 0) 32 else 0;
+                        const mask = @as(u64, 0xffff_ffff) << shift;
+                        const v = (op.value & 0xffff_ffff) << shift;
+                        apply(reg, op.opc1, mask, v);
+                    } else {
+                        // A pin: XOR, set, clear
+                        const bit = @as(u64, 1) << @intCast(op.value & 63);
+                        apply(reg, op.opc1 - 4, bit, bit);
+                    }
+                },
+                .mcrr => {
+                    const lo: u32 = @truncate(op.value);
+                    const hi: u32 = @truncate(op.value >> 32);
+                    if (op.opc1 < 4) {
+                        apply(reg, op.opc1, ~@as(u64, 0), op.value);
+                    } else if (op.opc1 < 8) {
+                        // A pin, by a value: put it, or XOR, set or clear it if the value is set
+                        const bit = @as(u64, 1) << @intCast(lo & 63);
+                        if (op.opc1 == 4) {
+                            apply(reg, 0, bit, if (hi != 0) bit else 0);
+                        } else if (hi != 0) {
+                            apply(reg, op.opc1 - 4, bit, bit);
+                        }
+                    } else {
+                        // An indexed word (a 32-pin bank): put, XOR, set, clear
+                        const shift: u6 = if (hi & 1 != 0) 32 else 0;
+                        apply(reg, op.opc1 - 8, @as(u64, 0xffff_ffff) << shift, @as(u64, lo) << shift);
+                    }
+                },
+                .cdp => return error.Undefined,
+            }
+            return 0;
+        }
+
+        fn apply(reg: *u64, how: u4, mask: u64, v: u64) void {
+            reg.* = switch (how) {
+                0 => (reg.* & ~mask) | (v & mask),
+                1 => reg.* ^ (v & mask),
+                2 => reg.* | (v & mask),
+                else => reg.* & ~(v & mask),
+            };
+        }
+
+        pub fn sendEvent(self: *Self, core: u1) void {
+            const other = &self.cores[core ^ 1];
+            other.event = true;
+            if (other.sleep == .wfe) other.sleep = .awake;
+        }
+
+        // ---- The boot ROM -------------------------------------------------------------------------
+
+        const rom_lookup_addr = 0x100;
+        const rom_stubs_addr = 0x200;
+        /// Where the ROM keeps a pointer to the flash's FLASH_DEVINFO (in BOOTRAM, at `flash_devinfo_addr`).
+        const rom_devinfo_ptr_addr = 0x180;
+        const flash_devinfo_addr = 0x400e_0100;
+
+        fn buildRom(self: *Self) void {
+            const rom = &self.rom;
+            std.mem.writeInt(u32, rom[0..4], sram_base + cfg.sram_size, .little);
+            rom[0x10] = 'M';
+            rom[0x11] = 'u';
+            if (model == .rp2040) {
+                rom[0x12] = 1; // RP2040
+                rom[0x13] = 3; // ROM version (B2)
+                self.buildRp2040Tables();
+            } else {
+                rom[0x12] = 2; // RP2350
+                rom[0x13] = 2; // ROM version (A2)
+            }
+            std.mem.writeInt(u16, rom[if (model == .rp2040) 0x18 else 0x16..][0..2], rom_lookup_addr | 1, .little);
+            // rom_table_lookup: UDF #0; BX LR
+            std.mem.writeInt(u16, rom[rom_lookup_addr..][0..2], 0xde00, .little);
+            std.mem.writeInt(u16, rom[rom_lookup_addr + 2 ..][0..2], 0x4770, .little);
+            // A stub a function: UDF #(1 + n); BX LR
+            for (0..self.rom_codes.len) |n| {
+                const at = rom_stubs_addr + n * 4;
+                std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, @intCast(n + 1)), .little);
+                std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
+            }
+            std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
+            // Core 1 waits here until it is launched: UDF #core1_wait_call (r0 is 0 until it is,
+            // then its entry); CMP r0, #0; BEQ back; BX r0
+            const wait = rom[core1_wait_addr..];
+            std.mem.writeInt(u16, wait[0..2], 0xde00 | @as(u16, core1_wait_call), .little);
+            std.mem.writeInt(u16, wait[2..4], 0x2800, .little);
+            std.mem.writeInt(u16, wait[4..6], 0xd0fc, .little);
+            std.mem.writeInt(u16, wait[6..8], 0x4700, .little);
+        }
+
+        const core1_wait_addr = 0x80;
+        const core1_wait_call = 0xc1;
+
+        /// The RP2040's ROM functions (each with a stub), and its float and double tables'.
+        const rp2040_functions = [_]*const [2]u8{
+            "P3", "R3", "L3", "T3", "MS", "S4", "MC", "C4", "IF", "EX", "RE", "RP", "FC", "CX", "UB",
+        };
+        const rom_float_stubs_addr = 0x300;
+        const rom_float_call = 0x80;
+        const rom_func_table_addr = 0x400;
+        const rom_data_table_addr = 0x480;
+        const rom_sf_table_addr = 0x500;
+        const rom_sd_table_addr = 0x600;
+
+        /// The RP2040's tables, which `rom_table_lookup(table, code)` searches: a code and an
+        /// address each, to a 0. The float tables' sizes (in words) are two bytes before them.
+        fn buildRp2040Tables(self: *Self) void {
+            const rom = &self.rom;
+            std.mem.writeInt(u16, rom[0x14..0x16], rom_func_table_addr, .little);
+            std.mem.writeInt(u16, rom[0x16..0x18], rom_data_table_addr, .little);
+            for (rp2040_functions, 0..) |name, n| {
+                const code = @as(u16, name[0]) | @as(u16, name[1]) << 8;
+                self.rom_codes[n] = code;
+                const at = rom_func_table_addr + n * 4;
+                std.mem.writeInt(u16, rom[at..][0..2], code, .little);
+                std.mem.writeInt(u16, rom[at + 2 ..][0..2], @intCast(rom_stubs_addr + n * 4 + 1), .little);
+            }
+            self.rom_code_count = rp2040_functions.len;
+            const data = [_]struct { u16, u16 }{ .{ 'S' | 'F' << 8, rom_sf_table_addr }, .{ 'S' | 'D' << 8, rom_sd_table_addr } };
+            for (data, 0..) |d, n| {
+                std.mem.writeInt(u16, rom[rom_data_table_addr + n * 4 ..][0..2], d[0], .little);
+                std.mem.writeInt(u16, rom[rom_data_table_addr + n * 4 + 2 ..][0..2], d[1], .little);
+            }
+            // A stub for each float and double function: UDF #(rom_float_call + n); BX LR
+            for (0..2 * rom_float.num_entries) |n| {
+                const at = rom_float_stubs_addr + n * 4;
+                std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, @intCast(rom_float_call + n)), .little);
+                std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
+            }
+            for ([2]u32{ rom_sf_table_addr, rom_sd_table_addr }, 0..) |table, t| {
+                rom[table - 2] = rom_float.num_entries;
+                for (0..rom_float.num_entries) |n| {
+                    const stub: u32 = @intCast(rom_float_stubs_addr + (t * rom_float.num_entries + n) * 4 + 1);
+                    std.mem.writeInt(u32, rom[table + n * 4 ..][0..4], stub, .little);
                 }
-                self.print("rp2350: ROM data '{c}{c}' is not simulated\n", .{ @as(u8, @truncate(code)), @as(u8, @truncate(code >> 8)) });
-                core.r[0] = 0;
+            }
+        }
+
+        /// `rom_table_lookup(table, code)`, on the RP2040: what `table` has for `code`, or 0.
+        fn rp2040Lookup(self: *Self, table: u32, code: u32) u32 {
+            var at = table;
+            while (at + 4 <= cfg.rom_size) : (at += 4) {
+                const c = std.mem.readInt(u16, self.rom[at..][0..2], .little);
+                if (c == 0) return 0;
+                if (c == code) return std.mem.readInt(u16, self.rom[at + 2 ..][0..2], .little);
+            }
+            return 0;
+        }
+
+        /// Core 1's ROM, waiting to be launched: it echoes what core 0 sends it through the FIFO,
+        /// until it has had 0, 0, 1, then the vector table, stack pointer and entry point. It
+        /// leaves r0 with the entry point once it has them all (or sleeps until an event if it
+        /// has nothing to do, with r0 0).
+        fn core1Wait(self: *Self, core: *Core) void {
+            core.r[0] = 0;
+            const in = &self.fifo[1];
+            const out = &self.fifo[0];
+            if (self.core1_announce) {
+                // Out of reset: it drains its FIFO, and tells core 0 with a 0
+                while (in.count != 0) _ = in.pop();
+                if (out.count == 4) return self.core1Sleep(core);
+                out.push(0);
+                self.sendEvent(1);
+                self.core1_announce = false;
+                return;
+            }
+            if (in.count == 0 or out.count == 4) return self.core1Sleep(core);
+            const cmd = in.pop();
+            out.push(cmd);
+            self.sendEvent(1);
+            const expected = [3]u32{ 0, 0, 1 };
+            if (self.core1_seq < 3) {
+                if (cmd == expected[self.core1_seq]) {
+                    self.core1_seq += 1;
+                } else {
+                    self.core1_seq = @intFromBool(cmd == 0);
+                }
+                return;
+            }
+            self.core1_launch[self.core1_seq - 3] = cmd;
+            self.core1_seq += 1;
+            if (self.core1_seq < 6) return;
+            // Launched: its vector table and stack, and back to waiting if its entry returns
+            self.core1_seq = 0;
+            core.vtor = self.core1_launch[0] & 0xffff_ff80;
+            core.msp = self.core1_launch[1];
+            core.r[13] = core.msp;
+            core.r[14] = core1_wait_addr | 1;
+            core.r[0] = self.core1_launch[2] | 1;
+        }
+
+        /// WFE, for core 1's ROM.
+        fn core1Sleep(_: *Self, core: *Core) void {
+            if (core.event) core.event = false else core.sleep = .wfe;
+        }
+
+        /// Runs a stand-in ROM function, from its `UDF`.
+        pub fn hostCall(self: *Self, core: *Core, imm: u8) bool {
+            if (core.r[15] >= cfg.rom_size) return false;
+            if (imm == core1_wait_call) {
+                if (core.core_id != 1) return false;
+                self.core1Wait(core);
                 return true;
             }
-            const n = for (self.rom_codes[0..self.rom_code_count], 0..) |c, i| {
-                if (c == code) break i;
-            } else blk: {
-                if (self.rom_code_count == self.rom_codes.len) {
+            if (model == .rp2040 and imm >= rom_float_call and imm < rom_float_call + 2 * rom_float.num_entries) {
+                const n = imm - rom_float_call;
+                const entry: rom_float.Entry = @fromBackingInt(@intCast(n % rom_float.num_entries));
+                const flags = if (n < rom_float.num_entries) rom_float.call(false, entry, &core.r) else rom_float.call(true, entry, &core.r);
+                if (flags) |f| core.apsr = (core.apsr & 0x0fff_ffff) | f;
+                return true;
+            }
+            if (imm > self.rom_codes.len) return false;
+            if (model == .rp2040 and imm == 0) {
+                core.r[0] = self.rp2040Lookup(core.r[0], core.r[1]);
+                return true;
+            }
+            if (imm == 0) {
+                // rom_table_lookup(code, mask): a stub for each function; no data
+                const code: u16 = @truncate(core.r[0]);
+                const mask = core.r[1];
+                if (mask & 0x40 != 0) {
+                    if (code == 'F' | 'D' << 8) {
+                        core.r[0] = rom_devinfo_ptr_addr; // FLASH_DEVINFO16_PTR
+                        return true;
+                    }
+                    self.print("rp2350: ROM data '{c}{c}' is not simulated\n", .{ @as(u8, @truncate(code)), @as(u8, @truncate(code >> 8)) });
                     core.r[0] = 0;
                     return true;
                 }
-                self.rom_codes[self.rom_code_count] = code;
-                self.rom_code_count += 1;
-                break :blk self.rom_code_count - 1;
-            };
-            core.r[0] = rom_stubs_addr + @as(u32, @intCast(n)) * 4 + 1;
+                const n = for (self.rom_codes[0..self.rom_code_count], 0..) |c, i| {
+                    if (c == code) break i;
+                } else blk: {
+                    if (self.rom_code_count == self.rom_codes.len) {
+                        core.r[0] = 0;
+                        return true;
+                    }
+                    self.rom_codes[self.rom_code_count] = code;
+                    self.rom_code_count += 1;
+                    break :blk self.rom_code_count - 1;
+                };
+                core.r[0] = rom_stubs_addr + @as(u32, @intCast(n)) * 4 + 1;
+                return true;
+            }
+            const code = self.rom_codes[imm - 1];
+            core.r[0] = self.romFunction(core, code);
             return true;
         }
-        const code = self.rom_codes[imm - 1];
-        core.r[0] = self.romFunction(core, code);
-        return true;
-    }
 
-    /// The flash from `offset` for `count` bytes, if it is all there.
-    fn flashRange(self: *Rp2350, offset: u32, count: u32) ?[]u8 {
-        const off = offset & 0x00ff_ffff;
-        if (off > self.flash.len or count > self.flash.len - off) return null;
-        return self.flash[off..][0..count];
-    }
-
-    fn romFunction(self: *Rp2350, core: *Core, code: u16) u32 {
-        const c1: u8 = @truncate(code);
-        const c2: u8 = @truncate(code >> 8);
-        switch (code) {
-            'S' | 'R' << 8 => return 0, // bootrom_state_reset
-            'F' | 'C' << 8, 'I' | 'F' << 8, 'E' | 'X' << 8, 'C' | 'X' << 8 => return 0, // flash XIP set up
-            'R' | 'E' << 8 => {
-                // flash_range_erase(offset, count, block size, command): erased flash is all 1s
-                const range = self.flashRange(core.r[0], core.r[1]) orelse return 0;
-                @memset(range, 0xff);
-                self.flash_written = true;
-                return 0;
-            },
-            'R' | 'P' << 8 => {
-                // flash_range_program(offset, data, count): programming only clears bits
-                const range = self.flashRange(core.r[0], core.r[2]) orelse return 0;
-                for (range, 0..) |*b, i| b.* &= (self.read8(0, core.r[1] +% @as(u32, @intCast(i))) catch 0xff);
-                self.flash_written = true;
-                return 0;
-            },
-            'G' | 'S' << 8 => {
-                // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
-                const out = core.r[0];
-                if (core.r[2] & 1 == 0 or core.r[1] < 4) return 0;
-                const words = [4]u32{ 1, 1, chip_id_lo, chip_id_hi }; // what it gives, the package, the chip's ID
-                for (words, 0..) |w, i| self.write32(0, out + @as(u32, @intCast(i)) * 4, w) catch return @bitCast(@as(i32, -4));
-                return 4;
-            },
-            else => {
-                self.print("rp2350: ROM function '{c}{c}' is not simulated\n", .{ c1, c2 });
-                return @bitCast(@as(i32, -4)); // BOOTROM_ERROR_NOT_PERMITTED
-            },
+        /// The flash from `offset` for `count` bytes, if it is all there.
+        fn flashRange(self: *Self, offset: u32, count: u32) ?[]u8 {
+            const off = offset & 0x00ff_ffff;
+            if (off > self.flash.len or count > self.flash.len - off) return null;
+            return self.flash[off..][0..count];
         }
-    }
-};
+
+        fn romFunction(self: *Self, core: *Core, code: u16) u32 {
+            const c1: u8 = @truncate(code);
+            const c2: u8 = @truncate(code >> 8);
+            switch (code) {
+                'S' | 'R' << 8 => return 0, // bootrom_state_reset
+                'P' | '3' << 8 => return @popCount(core.r[0]),
+                'R' | '3' << 8 => return @bitReverse(core.r[0]),
+                'L' | '3' << 8 => return @clz(core.r[0]),
+                'T' | '3' << 8 => return @ctz(core.r[0]),
+                'M' | 'S' << 8, 'S' | '4' << 8 => {
+                    // memset(ptr, c, n), memset4: returns ptr
+                    const ptr = core.r[0];
+                    if (self.writableMemory(ptr, core.r[2])) |m| {
+                        @memset(m, @truncate(core.r[1]));
+                    } else for (0..core.r[2]) |i| self.write8(0, ptr +% @as(u32, @intCast(i)), @truncate(core.r[1])) catch break;
+                    return ptr;
+                },
+                'M' | 'C' << 8, 'C' | '4' << 8 => {
+                    // memcpy(dest, src, n), memcpy44: returns dest
+                    const dest = core.r[0];
+                    const src = core.r[1];
+                    const n = core.r[2];
+                    if (self.writableMemory(dest, n)) |d| if (self.memory(src, n)) |sm| {
+                        @memmove(d, sm);
+                        return dest;
+                    };
+                    for (0..n) |i| {
+                        const at: u32 = @intCast(i);
+                        self.write8(0, dest +% at, self.read8(0, src +% at) catch 0) catch break;
+                    }
+                    return dest;
+                },
+                'F' | 'C' << 8, 'I' | 'F' << 8, 'E' | 'X' << 8, 'C' | 'X' << 8 => return 0, // flash XIP set up
+                'R' | 'E' << 8 => {
+                    // flash_range_erase(offset, count, block size, command): erased flash is all 1s
+                    const range = self.flashRange(core.r[0], core.r[1]) orelse return 0;
+                    @memset(range, 0xff);
+                    self.flash_written = true;
+                    return 0;
+                },
+                'R' | 'P' << 8 => {
+                    // flash_range_program(offset, data, count): programming only clears bits
+                    const range = self.flashRange(core.r[0], core.r[2]) orelse return 0;
+                    for (range, 0..) |*b, i| b.* &= (self.read8(0, core.r[1] +% @as(u32, @intCast(i))) catch 0xff);
+                    self.flash_written = true;
+                    return 0;
+                },
+                'G' | 'S' << 8 => {
+                    // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
+                    const out = core.r[0];
+                    if (core.r[2] & 1 == 0 or core.r[1] < 4) return 0;
+                    const words = [4]u32{ 1, 1, chip_id_lo, chip_id_hi }; // what it gives, the package, the chip's ID
+                    for (words, 0..) |w, i| self.write32(0, out + @as(u32, @intCast(i)) * 4, w) catch return @bitCast(@as(i32, -4));
+                    return 4;
+                },
+                else => {
+                    self.print("rp2350: ROM function '{c}{c}' is not simulated\n", .{ c1, c2 });
+                    return @bitCast(@as(i32, -4)); // BOOTROM_ERROR_NOT_PERMITTED
+                },
+            }
+        }
+    };
+}
 
 /// What the Pico prints, on its UARTs and its USB serial port: on stdout, or kept for a window
 /// to show (`captureConsole`).
@@ -1587,6 +2043,127 @@ pub const Timer = struct {
     }
 };
 
+/// The RP2040's SSI, with the flash on it: what the SDK sends it directly (not through XIP),
+/// byte by byte. The flash answers its unique ID command (RUID, 0x4b); everything else reads 0
+/// (its status registers: idle, nothing to wait for).
+pub const Ssi = struct {
+    rx: [16]u8 = @splat(0),
+    rx_count: u5 = 0,
+    rx_head: u4 = 0,
+    /// The byte of the command the flash is on, and the command.
+    index: u32 = 0,
+    command: u8 = 0,
+
+    fn read(self: *Ssi, off: u32) u32 {
+        return switch (off) {
+            0x24 => self.rx_count, // RXFLR
+            0x28 => 0x6 | @as(u32, @intFromBool(self.rx_count != 0)) << 3, // SR: TFNF, TFE, RFNE
+            0x60 => blk: {
+                if (self.rx_count == 0) break :blk 0;
+                const v = self.rx[self.rx_head];
+                self.rx_head +%= 1;
+                self.rx_count -= 1;
+                break :blk v;
+            },
+            else => 0,
+        };
+    }
+
+    fn write(self: *Ssi, off: u32, v: u32) void {
+        switch (off) {
+            0x08 => self.index = 0, // SSIENR: (re)configured, between commands
+            0x60 => {
+                const b: u8 = @truncate(v);
+                if (self.index == 0) self.command = b;
+                const reply: u8 = if (self.command == 0x4b and self.index >= 5 and self.index < 13) unique_id[self.index - 5] else 0;
+                self.index += 1;
+                if (self.rx_count == 16) return;
+                self.rx[self.rx_head +% @as(u4, @truncate(self.rx_count))] = reply;
+                self.rx_count += 1;
+            },
+            else => {},
+        }
+    }
+
+    /// Its chip select, forced low (`true`) or released: a new command starts.
+    fn select(self: *Ssi, low: bool) void {
+        _ = low;
+        self.index = 0;
+    }
+
+    const unique_id: [8]u8 = @bitCast(std.mem.nativeToBig(u64, @as(u64, chip_id_hi) << 32 | chip_id_lo));
+};
+
+/// The RP2040's SIO divider (each core has one): its result is ready at once (the SDK waits
+/// the eight cycles it takes before reading it).
+pub const Divider = struct {
+    dividend: u32 = 0,
+    divisor: u32 = 0,
+    quotient: u32 = 0,
+    remainder: u32 = 0,
+    /// Written since the quotient was last read (as an interrupt handler saving it checks).
+    dirty: bool = false,
+
+    fn read(self: *Divider, off: u32) u32 {
+        return switch (off) {
+            0x60, 0x68 => self.dividend,
+            0x64, 0x6c => self.divisor,
+            0x70 => blk: {
+                self.dirty = false;
+                break :blk self.quotient;
+            },
+            0x74 => self.remainder,
+            0x78 => 1 | @as(u32, @intFromBool(self.dirty)) << 1, // CSR: READY, DIRTY
+            else => 0,
+        };
+    }
+
+    fn write(self: *Divider, off: u32, v: u32) void {
+        self.dirty = true;
+        switch (off) {
+            0x60, 0x68 => self.dividend = v,
+            0x64, 0x6c => self.divisor = v,
+            0x70 => {
+                self.quotient = v;
+                return;
+            },
+            0x74 => {
+                self.remainder = v;
+                return;
+            },
+            else => return,
+        }
+        if (off >= 0x68) self.divideSigned() else self.divideUnsigned();
+    }
+
+    fn divideUnsigned(self: *Divider) void {
+        if (self.divisor == 0) {
+            self.quotient = 0xffff_ffff;
+            self.remainder = self.dividend;
+            return;
+        }
+        self.quotient = self.dividend / self.divisor;
+        self.remainder = self.dividend % self.divisor;
+    }
+
+    fn divideSigned(self: *Divider) void {
+        const n: i32 = @bitCast(self.dividend);
+        const d: i32 = @bitCast(self.divisor);
+        if (d == 0) {
+            self.quotient = if (n < 0) 1 else 0xffff_ffff;
+            self.remainder = self.dividend;
+            return;
+        }
+        if (n == std.math.minInt(i32) and d == -1) {
+            self.quotient = self.dividend;
+            self.remainder = 0;
+            return;
+        }
+        self.quotient = @bitCast(@divTrunc(n, d));
+        self.remainder = @bitCast(@rem(n, d));
+    }
+};
+
 /// One direction of SIO's inter-core FIFO: words for a core.
 pub const Fifo = struct {
     words: [4]u32 = @splat(0),
@@ -1648,9 +2225,39 @@ test "firmware in flash drives a pin through SIO, and reads it back" {
         chip.step();
         if (chip.cores[0].halted != null) break;
     }
-    try std.testing.expectEqual(Core.Halt.breakpoint, chip.cores[0].halted.?);
+    try std.testing.expectEqual(Rp2350.Core.Halt.breakpoint, chip.cores[0].halted.?);
     try std.testing.expectEqual(@as(u32, 1 << 25), chip.cores[0].r[1] & (1 << 25));
     try std.testing.expectEqualStrings("[0.000 ms] GP25 = 0\n[0.000 ms] GP25 = 1\n", log.buffered());
+}
+
+test "the RP2040 boots past its boot2, and has its divider, interpolators and ROM" {
+    // At 0x10000100: 100 / 7 on the divider into r0, r1; INTERP0 lane 0 masking 0x123 to
+    // bits 4..7 plus 0x1000 into r2; popcount(0xf0f0) and 1.5 + 2.25 through the ROM's
+    // tables into r4, r5; BKPT
+    const hex = "0020042009010010144f6420b8660720f866386f796f124e124bf362124b3360124bb360326a07b41423188818231b880f49984705460f48a847044607bc07b41623188818231b880b49984703680b480b499847054607bc00be0000000000d0800000d0801c0000230100000010000050330000f0f00000534600000000c03f00001040";
+    var image: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&image, hex);
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    @memcpy(chip.flash[0x100..][0..image.len], &image);
+    chip.boot();
+    for (0..200) |_| {
+        chip.step();
+        if (chip.cores[0].halted != null) break;
+    }
+    const r = &chip.cores[0].r;
+    try std.testing.expectEqual(Rp2040.Core.Halt.breakpoint, chip.cores[0].halted.?);
+    try std.testing.expectEqual(@as(u32, 14), r[0]);
+    try std.testing.expectEqual(@as(u32, 2), r[1]);
+    try std.testing.expectEqual(@as(u32, 0x1020), r[2]);
+    try std.testing.expectEqual(@as(u32, 8), r[4]);
+    try std.testing.expectEqual(@as(f32, 3.75), @as(f32, @bitCast(r[5])));
+}
+
+test {
+    _ = @import("interp.zig");
+    _ = @import("rom_float.zig");
+    _ = @import("rtc.zig");
 }
 
 test "core 1 is launched through the FIFO, as the ROM does" {
@@ -1684,7 +2291,7 @@ test "core 1 is launched through the FIFO, as the ROM does" {
     }
     for (0..20) |_| chip.step();
     const c1 = &chip.cores[1];
-    try std.testing.expectEqual(Core.Halt.breakpoint, c1.halted.?);
+    try std.testing.expectEqual(Rp2350.Core.Halt.breakpoint, c1.halted.?);
     try std.testing.expectEqual(sram_base + 0x100, c1.r[15]);
     try std.testing.expectEqual(sram_base + 0x1000, c1.r[13]);
     try std.testing.expectEqual(sram_base + 0x200, c1.vtor);

@@ -355,7 +355,7 @@ pub const BoardState = struct {
         const flash = try self.gpa.alloc(u8, rp2350.pico2_flash_size);
         defer self.gpa.free(flash);
         self.readPicoFlash(flash);
-        if (try rp2350.writeUf2(flash, file) == 0) return error.NoFirmware;
+        if (try rp2350.writeUf2(flash, file, .rp2350) == 0) return error.NoFirmware;
         try self.writePicoFlash(flash);
         self.setFirmwareName(std.fs.path.basename(uf2_path));
     }
