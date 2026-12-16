@@ -10,6 +10,7 @@
 //! pixels of, with a barrier before each layer (`Layers`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const host_posix = @import("../host/posix.zig");
 const qpu = @import("qpu.zig");
 const qpu_sim = @import("qpu_sim.zig");
@@ -348,7 +349,8 @@ pub const Renderer = struct {
         gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
         gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
         if (gl.GetError() != GL_NO_ERROR) return error.GlFailed;
-        std.debug.print("fauxpi: V3D draws with OpenGL on {s}\n", .{name});
+        // (Not in the tests, whose output the build runner reports)
+        if (!builtin.is_test) std.debug.print("fauxpi: V3D draws with OpenGL on {s}\n", .{name});
         return r;
     }
 

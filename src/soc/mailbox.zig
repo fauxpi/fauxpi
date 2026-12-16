@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const vc_bus = @import("vc_bus.zig");
 const audio_mod = @import("audio.zig");
 
@@ -167,7 +168,7 @@ pub const Mailbox = struct {
             self.unknown_tags[self.unknown_tag_count] = tag_id;
             self.unknown_tag_count += 1;
         }
-        std.debug.print("fauxpi: mailbox: unsupported firmware property tag 0x{x:0>8}\n", .{tag_id});
+        if (!builtin.is_test) std.debug.print("fauxpi: mailbox: unsupported firmware property tag 0x{x:0>8}\n", .{tag_id});
     }
 
     fn pushResponse(self: *Mailbox, val: u32) void {
