@@ -20,12 +20,21 @@
 //!
 //! And optionally `hostCall(bus, core: *CortexM33(Bus), imm8) bool`: whether the chip ran a
 //! 16-bit `UDF #imm8` itself (it returns to the next instruction).
+//!
+//! The same core is the RP2040's Cortex-M0+ (Armv6-M, `CortexM0Plus`), limited to what that
+//! has: Armv6-M's Thumb instructions (the 32-bit ones only BL, MSR, MRS, the barriers and
+//! UDF), PRIMASK but not BASEPRI or FAULTMASK, two bits of priority, every fault a HardFault,
+//! and no unaligned accesses.
 
 const std = @import("std");
 const dec = @import("decoder.zig");
 const vfp = @import("vfp.zig");
 const thumb2 = @import("thumb2.zig");
 const fp = @import("m33_fp.zig");
+
+/// Which architecture a core has: Armv8-M Mainline (the Cortex-M33) or Armv6-M (the
+/// Cortex-M0+).
+pub const Arch = enum { v8m_main, v6m };
 
 /// A coprocessor instruction, for `Bus.coprocessor`.
 pub const CoprocessorOp = struct {
@@ -92,8 +101,37 @@ pub const FaultCause = enum(u32) {
 };
 
 pub fn CortexM33(comptime Bus: type) type {
+    return CortexM(Bus, .v8m_main);
+}
+
+pub fn CortexM0Plus(comptime Bus: type) type {
+    return CortexM(Bus, .v6m);
+}
+
+/// Whether Armv6-M has the 32-bit instruction `hw1`, `hw2`: BL, MSR, MRS, DSB, DMB, ISB, UDF.W.
+fn v6mHas32(hw1: u16, hw2: u16) bool {
+    if (hw1 & 0xf800 == 0xf000 and hw2 & 0xd000 == 0xd000) return true; // BL
+    if (hw1 & 0xfff0 == 0xf380 and hw2 & 0xff00 == 0x8800) return true; // MSR
+    if (hw1 == 0xf3ef and hw2 & 0xf000 == 0x8000) return true; // MRS
+    if (hw1 == 0xf3bf and (hw2 & 0xfff0 == 0x8f40 or hw2 & 0xfff0 == 0x8f50 or hw2 & 0xfff0 == 0x8f60)) return true; // DSB, DMB, ISB
+    if (hw1 & 0xfff0 == 0xf7f0 and hw2 & 0xf000 == 0xa000) return true; // UDF.W
+    return false;
+}
+
+/// Whether Armv6-M has the 16-bit instruction `hw`: all of Thumb's but CBZ, CBNZ and IT.
+fn v6mHas16(hw: u16) bool {
+    if (hw & 0xf500 == 0xb100) return false; // CBZ, CBNZ
+    if (hw & 0xff00 == 0xbf00 and hw & 0xf != 0) return false; // IT
+    return true;
+}
+
+pub fn CortexM(comptime Bus: type, comptime arch: Arch) type {
     return struct {
         const Self = @This();
+
+        pub const architecture = arch;
+        /// The priority bits an exception has (the rest read as zero).
+        const prio_mask: u8 = if (arch == .v6m) 0xc0 else 0xf0;
 
         /// R0 to R15. While an instruction runs, R15 is its own address (reads of the PC as an
         /// operand see it plus 4, through `reg`).
@@ -261,11 +299,13 @@ pub fn CortexM33(comptime Bus: type) type {
 
             pub fn read(self: *T32, comptime T: type, addr: u32, unprivileged: bool) Fault!T {
                 _ = unprivileged; // no MPU: the same either way
+                if (arch == .v6m and addr & (@sizeOf(T) - 1) != 0) return self.cpu.raise(.unaligned);
                 return self.cpu.read(self.bus, T, addr);
             }
 
             pub fn write(self: *T32, comptime T: type, addr: u32, v: T, unprivileged: bool) Fault!void {
                 _ = unprivileged;
+                if (arch == .v6m and addr & (@sizeOf(T) - 1) != 0) return self.cpu.raise(.unaligned);
                 self.noteStore(addr);
                 return self.cpu.write(self.bus, T, addr, v);
             }
@@ -373,7 +413,7 @@ pub fn CortexM33(comptime Bus: type) type {
                 if (cpu.control & 1 != 0 and !cpu.handlerMode()) return;
                 const disable = hw & (1 << 4) != 0;
                 if (hw & 2 != 0) cpu.primask = disable;
-                if (hw & 1 != 0) cpu.faultmask = disable;
+                if (hw & 1 != 0 and arch != .v6m) cpu.faultmask = disable;
             }
 
             /// MSR and MRS, of the M-profile special registers.
@@ -400,6 +440,8 @@ pub fn CortexM33(comptime Bus: type) type {
                     },
                     else => {
                         if (!privileged) return;
+                        // Armv6-M has only the stack pointers, PRIMASK and CONTROL
+                        if (arch == .v6m and sysm != 8 and sysm != 9 and sysm != 16 and sysm != 20) return;
                         switch (sysm) {
                             8 => {
                                 cpu.saveSp();
@@ -424,7 +466,7 @@ pub fn CortexM33(comptime Bus: type) type {
                             },
                             20 => {
                                 cpu.saveSp();
-                                var mask: u32 = 0b1101; // nPRIV, FPCA, SFPA
+                                var mask: u32 = if (arch == .v6m) 0b0001 else 0b1101; // nPRIV, FPCA, SFPA
                                 if (!cpu.handlerMode()) mask |= 2; // SPSEL
                                 cpu.control = (cpu.control & ~mask) | (v & mask);
                                 cpu.loadSp();
@@ -447,11 +489,13 @@ pub fn CortexM33(comptime Bus: type) type {
                     5, 6, 7 => psr & 0x1ff,
                     8 => cpu.msp,
                     9 => cpu.psp,
-                    10 => cpu.msplim,
-                    11 => cpu.psplim,
+                    10, 11, 17, 18, 19 => if (arch == .v6m) 0 else switch (sysm) {
+                        10 => cpu.msplim,
+                        11 => cpu.psplim,
+                        17, 18 => cpu.basepri,
+                        else => @intFromBool(cpu.faultmask),
+                    },
                     16 => @intFromBool(cpu.primask),
-                    17, 18 => cpu.basepri,
-                    19 => @intFromBool(cpu.faultmask),
                     20 => cpu.control,
                     else => 0,
                 };
@@ -660,6 +704,11 @@ pub fn CortexM33(comptime Bus: type) type {
                 return;
             } else 0;
             const len: u32 = if (wide) 4 else 2;
+            if (arch == .v6m and !(if (wide) v6mHas32(hw1, hw2) else v6mHas16(hw1))) {
+                self.raise(.undefinstr) catch {};
+                self.tick(1);
+                return;
+            }
             var cost: u32 = 1;
             // An instruction in an IT block runs only if its condition holds (IT itself, and
             // BKPT, always run)
@@ -972,12 +1021,12 @@ pub fn CortexM33(comptime Bus: type) type {
                 // Narrow writes: byte-addressed registers (priorities) take them as they are
                 if (base >= scs_base + 0x400 and base < scs_base + 0x400 + num_irqs) {
                     if (T == u8) {
-                        self.irq_priority[addr - (scs_base + 0x400)] = val & 0xf0;
+                        self.irq_priority[addr - (scs_base + 0x400)] = val & prio_mask;
                         return;
                     }
                 }
                 if (base >= scs_base + 0xd18 and base < scs_base + 0xd24 and T == u8) {
-                    self.shpr[addr - (scs_base + 0xd18)] = val & 0xf0;
+                    self.shpr[addr - (scs_base + 0xd18)] = val & prio_mask;
                     return;
                 }
                 const old = if (addr >= scs_base and addr < scs_end) self.readScs(base) else 0;
@@ -1120,7 +1169,7 @@ pub fn CortexM33(comptime Bus: type) type {
                 0x400...0x5ec => {
                     const i = off - 0x400;
                     for (0..4) |b| {
-                        if (i + b < num_irqs) self.irq_priority[i + b] = @as(u8, @truncate(val >> @intCast(b * 8))) & 0xf0;
+                        if (i + b < num_irqs) self.irq_priority[i + b] = @as(u8, @truncate(val >> @intCast(b * 8))) & prio_mask;
                     }
                 },
                 0xd04 => {
@@ -1133,17 +1182,18 @@ pub fn CortexM33(comptime Bus: type) type {
                 0xd08 => self.vtor = val & 0xffff_ff80,
                 0xd0c => {
                     if (val >> 16 != 0x05fa) return;
-                    self.prigroup = @truncate(val >> 8);
+                    if (arch != .v6m) self.prigroup = @truncate(val >> 8);
                     if (val & (1 << 2) != 0) self.reset_requested = true;
                 },
                 0xd10 => self.scr = val & 0x1e,
                 0xd14 => self.ccr = (val & 0x0000_031a) | 0x201,
                 0xd18, 0xd1c, 0xd20 => {
                     const i = off - 0xd18;
-                    for (0..4) |b| self.shpr[i + b] = @as(u8, @truncate(val >> @intCast(b * 8))) & 0xf0;
+                    for (0..4) |b| self.shpr[i + b] = @as(u8, @truncate(val >> @intCast(b * 8))) & prio_mask;
                 },
                 0xd24 => {
-                    self.shcsr = val & 0x007f_0000;
+                    // (Armv6-M has no configurable faults to enable: they are all HardFaults)
+                    self.shcsr = val & (if (arch == .v6m) 0 else 0x007f_0000);
                     if (val & (1 << 15) != 0) self.sys_pending |= 1 << Exception.svcall;
                 },
                 0xd28 => self.cfsr &= ~val,
@@ -1206,7 +1256,7 @@ const TestBus = struct {
 };
 
 /// Runs `code` (Thumb, from 0x20000100) until it stops at a BKPT.
-fn runTest(bus: *TestBus, core: *CortexM33(TestBus), code: []const u8) !void {
+fn runTest(bus: *TestBus, core: anytype, code: []const u8) !void {
     std.mem.writeInt(u32, bus.mem[0..4], 0x2000_1000, .little); // SP
     std.mem.writeInt(u32, bus.mem[4..8], 0x2000_0101, .little); // PC
     @memcpy(bus.mem[0x100..][0..code.len], code);
@@ -1243,6 +1293,37 @@ test "the M33 runs Thumb-2 integer, DSP and floating point instructions" {
     try std.testing.expectEqual(@as(f32, 25.0), core.fpu.getS(3));
     try std.testing.expectEqual(@as(u32, 1), core.r[9]);
     try std.testing.expectEqual(@as(u32, 0x2000_1000), core.r[13]);
+}
+
+test "the M0+ runs Armv6-M's instructions, and faults on the rest" {
+    // movs r0, #5; lsls r1, r0, #2; bl (the next); dsb; bkpt #0
+    const ok = [_]u8{ 0x05, 0x20, 0x81, 0x00, 0x00, 0xf0, 0x00, 0xf8, 0xbf, 0xf3, 0x4f, 0x8f, 0x00, 0xbe };
+    var bus: TestBus = .{};
+    var core: CortexM0Plus(TestBus) = .{};
+    // Its HardFault handler: BKPT at 0x180
+    std.mem.writeInt(u32, bus.mem[12..16], 0x2000_0181, .little);
+    std.mem.writeInt(u16, bus.mem[0x180..0x182], 0xbe00, .little);
+    try runTest(&bus, &core, &ok);
+    try std.testing.expectEqual(@as(u32, 20), core.r[1]);
+    try std.testing.expectEqual(@as(u9, 0), core.ipsr);
+
+    // Not Armv6-M's: CBZ, IT, a 32-bit MOVW; and an unaligned LDR (adr r0, .; adds r0, #1; ldr r1, [r0])
+    const bad = [_][]const u8{
+        &.{ 0x00, 0xb1, 0x00, 0xbe },
+        &.{ 0x08, 0xbf, 0x00, 0xbe },
+        &.{ 0x41, 0xf2, 0x34, 0x21, 0x00, 0xbe },
+        &.{ 0x00, 0xa0, 0x01, 0x30, 0x01, 0x68, 0x00, 0xbe },
+    };
+    for (bad) |code| {
+        core = .{};
+        try runTest(&bus, &core, code);
+        try std.testing.expectEqual(@as(u9, 3), core.ipsr);
+        try std.testing.expectEqual(@as(u32, 0x2000_0180), core.r[15]);
+    }
+
+    // Two bits of priority
+    try core.write(&bus, u8, scs_base + 0x400, 0xff);
+    try std.testing.expectEqual(@as(u8, 0xc0), core.irq_priority[0]);
 }
 
 test "WFE and WFI sleep, and an event keeps WFE awake once" {
