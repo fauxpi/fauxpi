@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const m33 = @import("../cpu/cortex_m33.zig");
-const uart = @import("../soc/uart.zig");
+const uart_mod = @import("uart.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
 const io_bank0 = @import("io_bank0.zig");
@@ -195,10 +195,12 @@ pub const Layout = struct {
         /// The RP2350's TRNG.
         trng: u6,
     },
-    /// RESETS's bits: all of them, and I2C0's and SPI0's (the next is the other instance's).
+    /// RESETS's bits: all of them, and I2C0's, SPI0's and UART0's (the next is the other
+    /// instance's).
     resets_mask: u32,
     reset_i2c0: u5,
     reset_spi0: u5,
+    reset_uart0: u5,
     /// PSM's bit for core 1.
     psm_proc1: u5,
     /// A pin's pad as it starts.
@@ -289,6 +291,7 @@ pub const layouts = struct {
         .resets_mask = 0x1fff_ffff,
         .reset_i2c0 = 4,
         .reset_spi0 = 18,
+        .reset_uart0 = 26,
         .psm_proc1 = 24,
         .pad_reset = 0x116, // isolated, its input disabled, pulled down
         .out_over_shift = 12,
@@ -357,6 +360,7 @@ pub const layouts = struct {
         .resets_mask = 0x01ff_ffff,
         .reset_i2c0 = 3,
         .reset_spi0 = 16,
+        .reset_uart0 = 22,
         .psm_proc1 = 16,
         .pad_reset = 0x56, // its input enabled, pulled down, with a Schmitt trigger
         .out_over_shift = 8,
@@ -414,8 +418,7 @@ pub fn Chip(comptime model: Model) type {
         console: Console = .{},
         /// What the pins did, and what was printed, over time (once `startTrace` is called).
         trace: ?*SignalTrace = null,
-        uart0: uart.Pl011Uart = .{},
-        uart1: uart.Pl011Uart = .{},
+        uart: [2]uart_mod.Uart = @splat(.{}),
         timers: [2]Timer = .{ .{}, .{} },
         resets: u32 = cfg.resets_mask,
         clk_ctrl: [10]u32 = @splat(0),
@@ -502,6 +505,8 @@ pub fn Chip(comptime model: Model) type {
         /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
         i2c_sda: [2]u64 = @splat(0),
         spi_lines: [2][4]u64 = @splat(@splat(0)),
+        /// UART's pins: TX and RX, for each instance.
+        uart_lines: [2][2]u64 = @splat(@splat(0)),
         pulled_up: u64 = 0,
         pulled_down: u64 = 0,
         inputs_enabled: u64 = 0,
@@ -524,9 +529,6 @@ pub fn Chip(comptime model: Model) type {
             @memset(sram, 0);
             @memset(flash, 0xff);
             self.* = .{ .gpa = gpa, .sram = sram, .flash = flash };
-            // What the UARTs send goes to the console (as USB serial does)
-            self.uart0.stdout_enabled = false;
-            self.uart1.stdout_enabled = false;
             self.buildRom();
             self.io_bank0 = self.plainBlock(cfg.io_bank0);
             for (0..cfg.num_gpios) |pin| self.io_bank0[pin * 2 + 1] = @backingInt(Function.null);
@@ -573,12 +575,13 @@ pub fn Chip(comptime model: Model) type {
 
         /// What is typed on `port` (the USB serial port's, if it is open).
         pub fn typeInput(self: *Self, port: SerialPort, bytes: []const u8) void {
-            const u = switch (port) {
+            const i: usize = switch (port) {
                 .usb => return self.usb.queueInput(bytes),
-                .uart0 => &self.uart0,
-                .uart1 => &self.uart1,
+                .uart0 => 0,
+                .uart1 => 1,
             };
-            for (bytes) |b| if (u.rxSpace() > 0) u.pushRx(b);
+            _ = self.uart[i].receive(self.cores[0].cycles, bytes);
+            self.pins_dirty = true;
         }
 
         /// From the USB host: what the device sent on its serial port.
@@ -734,7 +737,8 @@ pub fn Chip(comptime model: Model) type {
             return self.adc.nextEvent();
         }
 
-        /// When the I2C and SPI controllers next finish something on their buses.
+        /// When the I2C, SPI and UART controllers next finish something on their buses (or a UART's
+        /// pin changes).
         fn busWake(self: *const Self) ?u64 {
             var at: ?u64 = null;
             for (self.i2c) |c| {
@@ -742,6 +746,11 @@ pub fn Chip(comptime model: Model) type {
             }
             for (self.spi) |c| {
                 if (c.nextEvent()) |t| at = @min(at orelse t, t);
+            }
+            // (Each bit, if the pins are watched)
+            const edges = self.trace != null or self.log_pins;
+            for (self.uart) |u| {
+                if (u.nextEvent(edges)) |t| at = @min(at orelse t, t);
             }
             return at;
         }
@@ -791,6 +800,9 @@ pub fn Chip(comptime model: Model) type {
             if (self.pins_dirty) self.spiSelects();
             for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
             for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
+            for (&self.uart) |*u| if (u.active() and u.run(self.cores[0].cycles)) {
+                self.pins_dirty = true;
+            };
             // (The peripherals give their lines as the RP2350 numbers them: they go where this
             // chip has them)
             var levels: u64 = lines(self.pios.irqLevels() >> pio_mod.first_irq, cfg.num_pio * 2, cfg.irq.pio);
@@ -807,8 +819,8 @@ pub fn Chip(comptime model: Model) type {
                 self.usb.poll(now, self);
             }
             if (self.usb.irqPending()) levels |= 1 << cfg.irq.usb;
-            if (self.uart0.irqPending()) levels |= 1 << cfg.irq.uart;
-            if (self.uart1.irqPending()) levels |= 1 << (cfg.irq.uart + 1);
+            if (self.uart[0].irqPending()) levels |= 1 << cfg.irq.uart;
+            if (self.uart[1].irqPending()) levels |= 1 << (cfg.irq.uart + 1);
             if (self.adc.irqPending()) levels |= 1 << cfg.irq.adc;
             if (model == .rp2040 and self.rtc.irqPending(now)) levels |= 1 << cfg.irq.rtc;
             if (model == .rp2350 and self.trng.irqPending(self.cores[0].cycles)) levels |= 1 << cfg.irq.trng;
@@ -907,6 +919,7 @@ pub fn Chip(comptime model: Model) type {
             self.pwm_pins = 0;
             self.i2c_sda = @splat(0);
             self.spi_lines = @splat(@splat(0));
+            self.uart_lines = @splat(@splat(0));
             self.pulled_up = 0;
             self.pulled_down = 0;
             self.inputs_enabled = 0;
@@ -932,6 +945,9 @@ pub fn Chip(comptime model: Model) type {
                     .spi => {
                         const l = spi_mod.lineOf(pin);
                         self.spi_lines[l.instance][@backingInt(l.line)] |= bit;
+                    },
+                    .uart, .uart_aux => |f| if (uart_mod.lineOf(pin, f == .uart_aux)) |l| {
+                        self.uart_lines[l.instance][@intFromBool(l.rx)] |= bit;
                     },
                     else => {},
                 }
@@ -995,6 +1011,9 @@ pub fn Chip(comptime model: Model) type {
             for (0..cfg.num_pio) |n| levels |= self.pioOutputs(n, false);
             levels |= self.pwmOutputs(false);
             levels |= self.spiOutputs(false);
+            for (self.uart, self.uart_lines) |u, l| if (u.txLevel()) {
+                levels |= l[0];
+            };
             return self.out_over.apply(levels) & pin_mask;
         }
 
@@ -1008,8 +1027,8 @@ pub fn Chip(comptime model: Model) type {
 
         const Outside = struct { mask: u64, levels: u64 };
 
-        /// What drives the pins from outside the chip: the board, `driveInputs`, and wires from pins
-        /// the chip drives (`driven`, at `levels`).
+        /// What drives the pins from outside the chip: the board, `driveInputs`, the serial
+        /// console's terminal, and wires from pins the chip drives (`driven`, at `levels`).
         fn outside(self: *Self, driven: u64, levels: u64) Outside {
             var o: Outside = .{
                 .mask = self.gpio_ext_mask | self.board_mask,
@@ -1018,6 +1037,12 @@ pub fn Chip(comptime model: Model) type {
             if (self.wlan_drive) |d| {
                 o.mask |= 1 << wl_data;
                 o.levels = if (d) o.levels | 1 << wl_data else o.levels & ~@as(u64, 1 << wl_data);
+            }
+            // The serial console's terminal, on the UARTs' RX pins (idle high)
+            for (self.uart, self.uart_lines) |u, l| {
+                const rx = l[1] & ~o.mask & ~driven;
+                o.mask |= rx;
+                if (u.rxLevel()) o.levels |= rx;
             }
             for (self.wires[0..self.wire_count]) |w| {
                 for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
@@ -1053,6 +1078,7 @@ pub fn Chip(comptime model: Model) type {
             for (0..cfg.num_pio) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
             inputs |= self.pwm_pins & ~self.pwmOutputs(true);
             for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
+            for (self.uart_lines) |l| inputs |= l[1];
             return inputs;
         }
 
@@ -1069,6 +1095,7 @@ pub fn Chip(comptime model: Model) type {
             for (0..cfg.num_pio) |n| driven |= self.pioOutputs(n, true);
             driven |= self.pwmOutputs(true);
             driven |= self.spiOutputs(true);
+            for (self.uart_lines) |l| driven |= l[0];
             return self.oe_over.apply(driven) & pin_mask;
         }
 
@@ -1328,7 +1355,7 @@ pub fn Chip(comptime model: Model) type {
                     const sm = &self.pios.blocks[n / 8].sms[n % 4];
                     return if (n % 8 < 4) !sm.tx.full() else !sm.rx.empty();
                 },
-                dreq_uart, dreq_uart + 2 => true, // a UART's TX (which sends at once)
+                dreq_uart, dreq_uart + 2 => self.uart[(n - dreq_uart) / 2].txDreq(),
                 dreq_pwm...dreq_pwm + cfg.num_pwm - 1 => self.pwm.dreq(n - dreq_pwm),
                 dreq_adc => self.adc.dreqReady(),
                 dreq_spi...dreq_spi + 3 => blk: {
@@ -1339,8 +1366,7 @@ pub fn Chip(comptime model: Model) type {
                     const c = &self.i2c[(n - dreq_i2c) / 2];
                     break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
                 },
-                dreq_uart + 1 => self.uart0.rxSpace() < 64,
-                dreq_uart + 3 => self.uart1.rxSpace() < 64,
+                dreq_uart + 1, dreq_uart + 3 => self.uart[(n - dreq_uart) / 2].rxDreq(),
                 else => false,
             };
         }
@@ -1484,8 +1510,8 @@ pub fn Chip(comptime model: Model) type {
                 cfg.spi[0] => self.spi[0].read(off),
                 cfg.spi[1] => self.spi[1].read(off),
                 cfg.pwm => self.pwm.read(self.cores[0].cycles, off),
-                cfg.uart[0] => self.uart0.read32(off),
-                cfg.uart[1] => self.uart1.read32(off),
+                cfg.uart[0] => self.uart[0].read(self.cores[0].cycles, off),
+                cfg.uart[1] => self.uart[1].read(self.cores[0].cycles, off),
                 usb_mod.regs_base => self.usb.read32(off),
                 cfg.timers[0] => self.timers[0].read(off, self.nowUs()),
                 cfg.timers[1] => self.timers[1].read(off, self.nowUs()),
@@ -1536,16 +1562,17 @@ pub fn Chip(comptime model: Model) type {
                     if (cfg.reset_trng) |bit| if (self.resets & (@as(u32, 1) << bit) != 0) {
                         self.trng = .{};
                     };
-                    // Held in reset: I2C0, I2C1, SPI0 and SPI1 are cleared
+                    // Held in reset: I2C0, I2C1, SPI0, SPI1, UART0 and UART1 are cleared
                     for (0..2) |i| {
+                        if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_uart0 + i)) != 0) self.uart[i] = .{ .cycle = self.cores[0].cycles };
                         if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_i2c0 + i)) != 0) self.i2c[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
                         if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_spi0 + i)) != 0) self.spi[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
                     }
                 } else {
                     self.plainBlock(base)[off / 4] = val;
                 },
-                cfg.uart[0] => self.writeUart(.uart0, off, v, alias),
-                cfg.uart[1] => self.writeUart(.uart1, off, v, alias),
+                cfg.uart[0] => self.writeUart(0, off, v, alias),
+                cfg.uart[1] => self.writeUart(1, off, v, alias),
                 usb_mod.regs_base => self.usb.write32(off, val, v, alias),
                 cfg.timers[0] => self.timers[0].write(off, val, v, alias, self.nowUs()),
                 cfg.timers[1] => self.timers[1].write(off, val, v, alias, self.nowUs()),
@@ -1654,22 +1681,19 @@ pub fn Chip(comptime model: Model) type {
             return (v & 0x1f) | ((v >> 6) & 1) << 5 | ((v >> 8) & 0x1f) << 6 | ((v >> 13) & 0x3fff) << 11 | (v & 0xe000_0000);
         }
 
-        fn writeUart(self: *Self, port: SerialPort, off: u32, v: u32, alias: u2) void {
-            const u = if (port == .uart0) &self.uart0 else &self.uart1;
-            // What it sends goes to the console
-            if (off == 0) self.consoleWrite(port, &.{@truncate(v)});
+        fn writeUart(self: *Self, i: u1, off: u32, v: u32, alias: u2) void {
+            const u = &self.uart[i];
+            const now = self.cores[0].cycles;
             // DR and ICR act on what is written; the others take the alias's result
-            if (alias == 0 or off == 0x00 or off == 0x44) {
-                u.write32(off, v);
-            } else {
-                const old = u.read32(off);
-                u.write32(off, switch (alias) {
-                    1 => old ^ v,
-                    2 => old | v,
-                    3 => old & ~v,
-                    0 => v,
-                });
-            }
+            const val = if (alias == 0 or off == 0x00 or off == 0x44) v else switch (alias) {
+                1 => u.peek(off) ^ v,
+                2 => u.peek(off) | v,
+                3 => u.peek(off) & ~v,
+                0 => v,
+            };
+            // What it takes to send goes to the console
+            if (u.write(now, off, val)) self.consoleWrite(if (i == 0) .uart0 else .uart1, &.{@truncate(val)});
+            self.pins_dirty = true;
         }
 
         fn pioBlockOf(base: u32) ?usize {
@@ -2512,6 +2536,52 @@ test "a doorbell rings the other core, and a store breaks its exclusive" {
     try std.testing.expect(chip.cores[1].exclusive != null);
     try chip.write8(0, sram_base + 0x41, 1);
     try std.testing.expect(chip.cores[1].exclusive == null);
+}
+
+test "a UART sends a frame on its TX pin, bit by bit, and what is typed comes in on RX" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.captureConsole();
+    try chip.startTrace();
+    chip.boot();
+    std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
+    chip.cores[0].r[15] = sram_base;
+    const uart0 = Rp2350.cfg.uart[0];
+    try chip.write32(0, Rp2350.cfg.io_bank0 + 0x04, 2); // GPIO0: UART0's TX
+    try chip.write32(0, Rp2350.cfg.io_bank0 + 0x0c, 2); // GPIO1: its RX
+    try chip.write32(0, uart0 + 0x24, 1); // IBRD 1: 16 cycles a bit
+    try chip.write32(0, uart0 + 0x2c, 0x70); // 8N1, its FIFOs on
+    try chip.write32(0, uart0 + 0x30, 0x301); // UARTEN, TXE, RXE
+    chip.update();
+    try std.testing.expect(chip.pinLevels() & 0b11 == 0b11); // both idle high
+    try chip.write32(0, uart0, 'A');
+    const out = chip.console.take(std.testing.allocator, .uart0);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("A", out);
+    try std.testing.expect(try chip.read32(0, uart0 + 0x18) & (1 << 3) != 0); // BUSY
+    for (0..400) |_| chip.step();
+    try std.testing.expect(try chip.read32(0, uart0 + 0x18) & (1 << 3) == 0);
+    // 'A' (0x41): start, 1, 0, 0, 0, 0, 0, 1, 0, stop: six edges on GP0
+    const t = chip.trace.?;
+    var edges: usize = 0;
+    var level = true;
+    for (0..t.changes.len) |i| {
+        const ch = t.changes.get(i);
+        if (ch.defined & 1 == 0) continue;
+        const now = ch.levels & 1 != 0;
+        if (now != level) edges += 1;
+        level = now;
+    }
+    try std.testing.expectEqual(@as(usize, 6), edges);
+    try std.testing.expect(t.at(t.changes.get(t.changes.len - 1).at_us).outputs & 1 != 0);
+
+    // Typed, it comes in on GP1 (its start bit first), and then from DR
+    chip.typeInput(.uart0, "z");
+    chip.update();
+    try std.testing.expect(chip.pinLevels() & 0b10 == 0);
+    for (0..400) |_| chip.step();
+    try std.testing.expect(chip.pinLevels() & 0b10 != 0);
+    try std.testing.expectEqual(@as(u32, 'z'), try chip.read32(0, uart0) & 0xff);
 }
 
 test "a timer alarm fires its interrupt when its time comes" {
