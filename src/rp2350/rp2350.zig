@@ -14,6 +14,7 @@ const io_bank0 = @import("io_bank0.zig");
 const Dcp = @import("dcp.zig").Dcp;
 const pio_mod = @import("pio.zig");
 const dma_mod = @import("dma.zig");
+const pwm_mod = @import("pwm.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -137,11 +138,13 @@ pub const Rp2350 = struct {
     /// The three PIO blocks.
     pios: pio_mod.Pios = .{},
     dma: dma_mod.Dma = .{},
+    pwm: pwm_mod.Pwm = .{},
     /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
     /// pins each function has, and the pads' pulls and inputs.
     pin_masks_stale: bool = true,
     sio_pins: u64 = 0,
     pio_pins: [pio_mod.num_blocks]u64 = @splat(0),
+    pwm_pins: u64 = 0,
     pulled_up: u64 = 0,
     pulled_down: u64 = 0,
     inputs_enabled: u64 = 0,
@@ -244,6 +247,7 @@ pub const Rp2350 = struct {
             const now = self.nowUs();
             var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
             if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
+            if (self.pwmWake()) |c| until = @min(until orelse c, c);
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
                 const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
@@ -267,9 +271,21 @@ pub const Rp2350 = struct {
         // A PIO state machine is running
         if (self.pios.busy()) return self.nowUs();
         const timer = self.nextTimerAlarmUs();
-        // A DMA channel can make a transfer
-        const dma = if (self.dma.nextCycle(self)) |c| c / cycles_per_us else return timer;
-        return @min(timer orelse dma, dma);
+        var at = timer;
+        // A DMA channel can make a transfer, or a PWM slice wraps
+        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake() }) |c| {
+            if (c) |cycle| at = @min(at orelse cycle / cycles_per_us, cycle / cycles_per_us);
+        }
+        return at;
+    }
+
+    /// When a sleeping core must look at PWM again: as a slice wraps that raises an interrupt or
+    /// paces DMA, or (if a PIO state machine or a GPIO interrupt could see its pins) at any of
+    /// its events.
+    fn pwmWake(self: *const Rp2350) ?u64 {
+        var see_pins = self.pios.busy();
+        for (self.io_irqs.inte[0]) |e| see_pins = see_pins or e != 0;
+        return self.pwm.nextEventOf(if (see_pins) 0xfff else self.pwm.wrapsWanted());
     }
 
     /// When the timers' next alarm is due (or now, if the USB host has something to do).
@@ -294,9 +310,11 @@ pub const Rp2350 = struct {
         const now = self.nowUs();
         // PIO catches up (its stalled state machines look again if the pins changed)
         if (self.pins_dirty) self.pios.wake();
-        self.pios.run(self, self.cores[0].cycles);
+        if (self.pins_dirty) self.pwm.inputsChanged(self, self.pwm.cycle);
+        self.pwm.setDreqWanted(self.dma.dreqsWanted(pwm_mod.first_dreq, pwm_mod.num_slices));
+        self.catchUp(self.cores[0].cycles);
         self.dma.run(self, self.cores[0].cycles);
-        var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels();
+        var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels() | self.pwm.irqLevels();
         for (&self.timers, 0..) |*t, n| {
             t.fire(now);
             const ints = (t.intr | t.intf) & t.inte;
@@ -318,6 +336,18 @@ pub const Rp2350 = struct {
         }
         if (self.io_irqs.pending(0)) levels |= 1 << io_bank0.irq;
         self.cores[0].setIrqLevels(levels);
+    }
+
+    /// Runs PIO and PWM up to system clock cycle `until`, in step: PIO up to each of PWM's events
+    /// (so it sees PWM's outputs change when they do), then the event.
+    fn catchUp(self: *Rp2350, until: u64) void {
+        while (self.pwm.nextEvent()) |t| {
+            if (t > until) break;
+            self.pios.run(self, t);
+            self.pwm.run(self, t);
+        }
+        self.pios.run(self, until);
+        self.pwm.run(self, until);
     }
 
     // ---- Pins ---------------------------------------------------------------------------------
@@ -352,6 +382,7 @@ pub const Rp2350 = struct {
         self.pin_masks_stale = false;
         self.sio_pins = 0;
         self.pio_pins = @splat(0);
+        self.pwm_pins = 0;
         self.pulled_up = 0;
         self.pulled_down = 0;
         self.inputs_enabled = 0;
@@ -369,6 +400,7 @@ pub const Rp2350 = struct {
                 .pio0 => self.pio_pins[0] |= bit,
                 .pio1 => self.pio_pins[1] |= bit,
                 .pio2 => self.pio_pins[2] |= bit,
+                .pwm => self.pwm_pins |= bit,
                 else => {},
             }
             const pad = self.pads[1 + pin];
@@ -384,11 +416,33 @@ pub const Rp2350 = struct {
         return (@as(u64, if (oe) b.pad_oe else b.pad_out) << b.gpiobase) & self.pio_pins[block];
     }
 
+    /// The PWM's pins: their output levels, or (`oe`) the ones it drives (B pins are inputs
+    /// unless their slice runs freely).
+    fn pwmOutputs(self: *Rp2350, oe: bool) u64 {
+        if (self.pwm_pins == 0) return 0;
+        const outs = self.pwm.outputs();
+        const b_out = self.pwm.bOutputs();
+        var v: u64 = 0;
+        var pins = self.pwm_pins;
+        while (pins != 0) {
+            const pin = @ctz(pins);
+            pins &= pins - 1;
+            const ch = pwm_mod.channelOf(pin);
+            const on = if (oe)
+                !ch.b or b_out & (@as(u16, 1) << ch.slice) != 0
+            else
+                outs >> (@as(u5, ch.slice) * 2 + @intFromBool(ch.b)) & 1 != 0;
+            if (on) v |= @as(u64, 1) << @intCast(pin);
+        }
+        return v;
+    }
+
     /// The level each pin's function drives it to (where it does).
     fn outputLevels(self: *Rp2350) u64 {
         self.pinMasks();
         var levels = self.gpio_out & self.sio_pins;
         for (0..pio_mod.num_blocks) |n| levels |= self.pioOutputs(n, false);
+        levels |= self.pwmOutputs(false);
         return self.out_over.apply(levels) & pin_mask;
     }
 
@@ -438,6 +492,7 @@ pub const Rp2350 = struct {
         self.pinMasks();
         var inputs = self.sio_pins & ~self.gpio_oe;
         for (0..pio_mod.num_blocks) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
+        inputs |= self.pwm_pins & ~self.pwmOutputs(true);
         return inputs;
     }
 
@@ -452,6 +507,7 @@ pub const Rp2350 = struct {
         self.pinMasks();
         var driven = self.sio_pins & self.gpio_oe;
         for (0..pio_mod.num_blocks) |n| driven |= self.pioOutputs(n, true);
+        driven |= self.pwmOutputs(true);
         return self.oe_over.apply(driven) & pin_mask;
     }
 
@@ -469,6 +525,29 @@ pub const Rp2350 = struct {
     /// For PIO: its pins changed, at system clock `cycle`.
     pub fn pioPinsChanged(self: *Rp2350, cycle: u64) void {
         self.samplePins(cycle / cycles_per_us);
+        // (They may be a PWM slice's B input)
+        self.pwm.inputsChanged(self, cycle);
+    }
+
+    /// For PWM: each slice's B input (the OR of the GPIOs it has).
+    pub fn pwmInputs(self: *Rp2350) u16 {
+        const ins = self.chipInputs() & self.pwm_pins;
+        var v: u16 = 0;
+        var pins = ins;
+        while (pins != 0) {
+            const pin = @ctz(pins);
+            pins &= pins - 1;
+            const ch = pwm_mod.channelOf(pin);
+            if (ch.b) v |= @as(u16, 1) << ch.slice;
+        }
+        return v;
+    }
+
+    /// For PWM: its outputs changed, at system clock `cycle`.
+    pub fn pwmPinsChanged(self: *Rp2350, cycle: u64) void {
+        self.samplePins(cycle / cycles_per_us);
+        // (PIO's state machines waiting on a pin look again)
+        self.pios.wake();
     }
 
     /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
@@ -525,6 +604,11 @@ pub const Rp2350 = struct {
         }
     }
 
+    /// DMA made a transfer that DREQ `n` paced.
+    pub fn dmaTransferred(self: *Rp2350, n: u6) void {
+        if (n >= pwm_mod.first_dreq and n < pwm_mod.first_dreq + pwm_mod.num_slices) self.pwm.dreqTaken(n - pwm_mod.first_dreq);
+    }
+
     /// Whether DREQ `n`'s peripheral can take another transfer (or has data for one) now.
     pub fn dmaDreq(self: *const Rp2350, n: u6) bool {
         return switch (n) {
@@ -533,6 +617,7 @@ pub const Rp2350 = struct {
                 return if (n % 8 < 4) !sm.tx.full() else !sm.rx.empty();
             },
             28, 30 => true, // a UART's TX (which sends at once)
+            pwm_mod.first_dreq...pwm_mod.first_dreq + pwm_mod.num_slices - 1 => self.pwm.dreq(n - pwm_mod.first_dreq),
             29 => self.uart0.rxSpace() < 64,
             31 => self.uart1.rxSpace() < 64,
             else => false,
@@ -652,6 +737,7 @@ pub const Rp2350 = struct {
             0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
             pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
             dma_mod.base => self.dma.read(off),
+            pwm_mod.base => self.pwm.read(self.cores[0].cycles, off),
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
             usb_mod.regs_base => self.usb.read32(off),
@@ -713,11 +799,15 @@ pub const Rp2350 = struct {
             },
             pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => {
                 // Run PIO up to now first, so what is written takes effect from now
-                self.pios.run(self, self.cores[0].cycles);
+                self.catchUp(self.cores[0].cycles);
                 self.pios.write(self, pioBlock(base), off, val, v, alias);
                 self.pins_dirty = true;
             },
             dma_mod.base => self.dma.write(off, val, v, alias),
+            pwm_mod.base => {
+                self.pwm.write(self, self.cores[0].cycles, off, val, v);
+                self.pins_dirty = true;
+            },
             0x400e_0000 => switch (off) {
                 0x80c...0x828 => self.bootlocks &= ~(@as(u8, 1) << @intCast((off - 0x80c) / 4)),
                 0x808 => {},

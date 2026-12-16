@@ -15,8 +15,9 @@ pub const first_irq = 10;
 
 /// What the DMA needs from the chip around it: `host.dmaRead(addr, size)` and
 /// `host.dmaWrite(addr, size, value)` access the bus (`size` is log2 of the bytes, and either may
-/// fail with a bus error), and `host.dmaDreq(n)` says whether DREQ `n`'s peripheral can take (or
-/// has) another transfer now.
+/// fail with a bus error), `host.dmaDreq(n)` says whether DREQ `n`'s peripheral can take (or
+/// has) another transfer now, and `host.dmaTransferred(n)` is told of each transfer DREQ `n`
+/// paced.
 const treq_timer0 = 59;
 const treq_permanent = 63;
 
@@ -111,6 +112,17 @@ pub const Dma = struct {
         return host.dmaDreq(t);
     }
 
+    /// The DREQs from `first` (`count` of them) that running channels wait on, as a mask.
+    pub fn dreqsWanted(self: *const Dma, first: u6, count: u6) u16 {
+        var m: u16 = 0;
+        for (self.channels, 0..) |ch, n| {
+            if (self.busy & bit(@intCast(n)) == 0) continue;
+            const t = ch.treq();
+            if (t >= first and t < first + count) m |= @as(u16, 1) << @intCast(t - first);
+        }
+        return m;
+    }
+
     /// Gives the channels paced by a timer the requests it made in `elapsed` cycles.
     fn pace(self: *Dma, elapsed: u64) void {
         var pulses: [4]u64 = @splat(0);
@@ -173,6 +185,7 @@ pub const Dma = struct {
         var data = host.dmaRead(raddr, size) catch return self.fail(n, read_error);
         if (ch.ctrl & (1 << 24) != 0) data = swapBytes(data, size);
         host.dmaWrite(waddr, size, data) catch return self.fail(n, write_error);
+        if (ch.treq() < treq_timer0) host.dmaTransferred(ch.treq());
         if (self.sniff_ctrl & 1 != 0 and (self.sniff_ctrl >> 1) & 0xf == n and ch.ctrl & (1 << 25) != 0) self.sniff(data, size);
         if (ch.mode() == 0xf) return;
         ch.count -|= 1;
@@ -426,6 +439,10 @@ const TestHost = struct {
     }
     fn dmaDreq(self: *const TestHost, n: u6) bool {
         return n == 0 and self.room > 0;
+    }
+    fn dmaTransferred(self: *TestHost, n: u6) void {
+        _ = self;
+        _ = n;
     }
 };
 
