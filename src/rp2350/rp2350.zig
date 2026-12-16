@@ -16,6 +16,10 @@ const pio_mod = @import("pio.zig");
 const dma_mod = @import("dma.zig");
 const pwm_mod = @import("pwm.zig");
 const adc_mod = @import("adc.zig");
+const i2c_mod = @import("i2c.zig");
+const spi_mod = @import("spi.zig");
+pub const i2c_bus = @import("../soc/i2c_bus.zig");
+pub const spi_bus = @import("../soc/spi_bus.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -144,6 +148,13 @@ pub const Rp2350 = struct {
     dma: dma_mod.Dma = .{},
     pwm: pwm_mod.Pwm = .{},
     adc: adc_mod.Adc = .{},
+    i2c: [2]i2c_mod.I2c = .{ .{ .instance = 0 }, .{ .instance = 1 } },
+    spi: [2]spi_mod.Spi = .{ .{ .instance = 0 }, .{ .instance = 1 } },
+    /// Devices on the pins: I2C ones by their SDA pin, SPI ones by their SCK and chip select pins.
+    i2c_devices: [8]AttachedI2c = undefined,
+    i2c_device_count: usize = 0,
+    spi_devices: [8]AttachedSpi = undefined,
+    spi_device_count: usize = 0,
     /// What the board connects to the ADC's inputs (GPIOs 26 to 29), in millivolts, where the
     /// pin is not driven: the Pico 2 has VSYS / 3 on GPIO29.
     analog_mv: [4]?u32 = .{ null, null, null, pico2_vsys_mv / 3 },
@@ -156,6 +167,9 @@ pub const Rp2350 = struct {
     sio_pins: u64 = 0,
     pio_pins: [pio_mod.num_blocks]u64 = @splat(0),
     pwm_pins: u64 = 0,
+    /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
+    i2c_sda: [2]u64 = @splat(0),
+    spi_lines: [2][4]u64 = @splat(@splat(0)),
     pulled_up: u64 = 0,
     pulled_down: u64 = 0,
     inputs_enabled: u64 = 0,
@@ -260,6 +274,7 @@ pub const Rp2350 = struct {
             if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
             if (self.pwmWake()) |c| until = @min(until orelse c, c);
             if (self.adcWake()) |c| until = @min(until orelse c, c);
+            if (self.busWake()) |c| until = @min(until orelse c, c);
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
                 const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
@@ -285,7 +300,7 @@ pub const Rp2350 = struct {
         const timer = self.nextTimerAlarmUs();
         var at = timer;
         // A DMA channel can make a transfer, or a PWM slice wraps
-        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake(), self.adcWake() }) |c| {
+        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake(), self.adcWake(), self.busWake() }) |c| {
             if (c) |cycle| at = @min(at orelse cycle / cycles_per_us, cycle / cycles_per_us);
         }
         return at;
@@ -305,6 +320,18 @@ pub const Rp2350 = struct {
     fn adcWake(self: *const Rp2350) ?u64 {
         if (!self.adc.inte and self.dma.dreqsWanted(adc_mod.dreq, 1) == 0) return null;
         return self.adc.nextEvent();
+    }
+
+    /// When the I2C and SPI controllers next finish something on their buses.
+    fn busWake(self: *const Rp2350) ?u64 {
+        var at: ?u64 = null;
+        for (self.i2c) |c| {
+            if (c.nextEvent()) |t| at = @min(at orelse t, t);
+        }
+        for (self.spi) |c| {
+            if (c.nextEvent()) |t| at = @min(at orelse t, t);
+        }
+        return at;
     }
 
     /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
@@ -347,6 +374,9 @@ pub const Rp2350 = struct {
         self.catchUp(self.cores[0].cycles);
         self.dma.run(self, self.cores[0].cycles);
         self.adc.run(self, self.cores[0].cycles);
+        if (self.pins_dirty) self.spiSelects();
+        for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
+        for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
         var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels() | self.pwm.irqLevels();
         for (&self.timers, 0..) |*t, n| {
             t.fire(now);
@@ -362,6 +392,12 @@ pub const Rp2350 = struct {
         if (self.uart0.irqPending()) levels |= 1 << 33;
         if (self.uart1.irqPending()) levels |= 1 << 34;
         if (self.adc.irqPending()) levels |= 1 << adc_mod.irq;
+        for (self.i2c, 0..) |c, i| {
+            if (c.irqPending()) levels |= @as(u64, 1) << @intCast(i2c_mod.first_irq + i);
+        }
+        for (self.spi, 0..) |c, i| {
+            if (c.irqPending()) levels |= @as(u64, 1) << @intCast(spi_mod.first_irq + i);
+        }
         if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
         if (self.pins_dirty) {
             self.pins_dirty = false;
@@ -417,6 +453,8 @@ pub const Rp2350 = struct {
         self.sio_pins = 0;
         self.pio_pins = @splat(0);
         self.pwm_pins = 0;
+        self.i2c_sda = @splat(0);
+        self.spi_lines = @splat(@splat(0));
         self.pulled_up = 0;
         self.pulled_down = 0;
         self.inputs_enabled = 0;
@@ -435,6 +473,14 @@ pub const Rp2350 = struct {
                 .pio1 => self.pio_pins[1] |= bit,
                 .pio2 => self.pio_pins[2] |= bit,
                 .pwm => self.pwm_pins |= bit,
+                .i2c => {
+                    const l = i2c_mod.lineOf(pin);
+                    if (!l.scl) self.i2c_sda[l.instance] |= bit;
+                },
+                .spi => {
+                    const l = spi_mod.lineOf(pin);
+                    self.spi_lines[l.instance][@backingInt(l.line)] |= bit;
+                },
                 else => {},
             }
             const pad = self.pads[1 + pin];
@@ -471,12 +517,32 @@ pub const Rp2350 = struct {
         return v;
     }
 
+    /// The SPI masters' pins: their levels, or (`oe`) the ones they drive (SCK at its idle level,
+    /// TX low, CSn low while a transfer goes on).
+    fn spiOutputs(self: *Rp2350, oe: bool) u64 {
+        var v: u64 = 0;
+        for (&self.spi, self.spi_lines) |*c, l| {
+            if (c.cr1 & 6 != 2) continue; // enabled, as a master
+            const sck = l[@backingInt(spi_mod.Line.sck)];
+            const csn = l[@backingInt(spi_mod.Line.csn)];
+            const tx = l[@backingInt(spi_mod.Line.tx)];
+            if (oe) {
+                v |= sck | csn | tx;
+            } else {
+                if (c.clockIdle()) v |= sck;
+                if (!c.busy()) v |= csn;
+            }
+        }
+        return v;
+    }
+
     /// The level each pin's function drives it to (where it does).
     fn outputLevels(self: *Rp2350) u64 {
         self.pinMasks();
         var levels = self.gpio_out & self.sio_pins;
         for (0..pio_mod.num_blocks) |n| levels |= self.pioOutputs(n, false);
         levels |= self.pwmOutputs(false);
+        levels |= self.spiOutputs(false);
         return self.out_over.apply(levels) & pin_mask;
     }
 
@@ -530,6 +596,7 @@ pub const Rp2350 = struct {
         var inputs = self.sio_pins & ~self.gpio_oe;
         for (0..pio_mod.num_blocks) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
         inputs |= self.pwm_pins & ~self.pwmOutputs(true);
+        for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
         return inputs;
     }
 
@@ -545,6 +612,7 @@ pub const Rp2350 = struct {
         var driven = self.sio_pins & self.gpio_oe;
         for (0..pio_mod.num_blocks) |n| driven |= self.pioOutputs(n, true);
         driven |= self.pwmOutputs(true);
+        driven |= self.spiOutputs(true);
         return self.oe_over.apply(driven) & pin_mask;
     }
 
@@ -620,6 +688,95 @@ pub const Rp2350 = struct {
         } else std.debug.print(fmt, args);
     }
 
+    // ---- I2C and SPI devices ------------------------------------------------------------------
+
+    pub const AttachedI2c = struct { device: i2c_bus.Device, sda: u6 };
+    pub const AttachedSpi = struct { device: spi_bus.Device, sck: u6, cs: u6, selected: bool = false };
+
+    /// Puts an I2C device on the bus at pin `sda` (with SCL on the next pin).
+    pub fn attachI2c(self: *Rp2350, device: i2c_bus.Device, sda: u6) !void {
+        if (self.i2c_device_count == self.i2c_devices.len) return error.TooManyDevices;
+        self.i2c_devices[self.i2c_device_count] = .{ .device = device, .sda = sda };
+        self.i2c_device_count += 1;
+    }
+
+    /// Puts an SPI device on the bus at pin `sck`, selected by pin `cs` (low).
+    pub fn attachSpi(self: *Rp2350, device: spi_bus.Device, sck: u6, cs: u6) !void {
+        if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
+        self.spi_devices[self.spi_device_count] = .{ .device = device, .sck = sck, .cs = cs };
+        self.spi_device_count += 1;
+    }
+
+    /// Whether pins `a` and `b` are joined: the same pin, or wired together.
+    fn joined(self: *const Rp2350, a: u6, b: u6) bool {
+        if (a == b) return true;
+        for (self.wires[0..self.wire_count]) |w| {
+            if ((w[0] == a and w[1] == b) or (w[0] == b and w[1] == a)) return true;
+        }
+        return false;
+    }
+
+    /// Whether pin `pin` is joined to one of `pins`.
+    fn joinedAny(self: *const Rp2350, pin: u6, pins: u64) bool {
+        var m = pins;
+        while (m != 0) {
+            const p: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            if (self.joined(pin, p)) return true;
+        }
+        return false;
+    }
+
+    /// For I2C: the device on instance `instance`'s bus that ACKs `addr` (an attached device, or
+    /// the other controller as a slave, wired to it).
+    pub fn i2cFind(self: *Rp2350, instance: u1, addr: u7) ?i2c_bus.Device {
+        self.pinMasks();
+        const sda = self.i2c_sda[instance];
+        if (sda == 0) return null;
+        for (self.i2c_devices[0..self.i2c_device_count]) |d| {
+            if (self.joinedAny(d.sda, sda) and d.device.acks(addr)) return d.device;
+        }
+        const other = &self.i2c[instance ^ 1];
+        var m = self.i2c_sda[instance ^ 1];
+        while (m != 0) {
+            const p: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            if (self.joinedAny(p, sda) and other.i2cAcks(addr)) return i2c_bus.Device.of(i2c_mod.I2c, other);
+        }
+        return null;
+    }
+
+    /// Tells SPI devices their chip selects' levels, where they changed.
+    fn spiSelects(self: *Rp2350) void {
+        if (self.spi_device_count == 0) return;
+        const levels = self.pinLevels();
+        for (self.spi_devices[0..self.spi_device_count]) |*d| {
+            const sel = levels & (@as(u64, 1) << d.cs) == 0;
+            if (sel == d.selected) continue;
+            d.selected = sel;
+            d.device.select(sel);
+        }
+    }
+
+    /// For SPI: a frame sent by instance `instance`: what comes back, from a selected device on
+    /// its bus, else the RX pin (where a wire joins it to TX, what went out).
+    pub fn spiTransfer(self: *Rp2350, instance: u1, out: u16, n: u5) u16 {
+        self.pinMasks();
+        self.spiSelects();
+        const l = self.spi_lines[instance];
+        for (self.spi_devices[0..self.spi_device_count]) |d| {
+            if (d.selected and self.joinedAny(d.sck, l[@backingInt(spi_mod.Line.sck)])) return d.device.transfer(out, n);
+        }
+        var rx = l[@backingInt(spi_mod.Line.rx)];
+        while (rx != 0) {
+            const p: u6 = @intCast(@ctz(rx));
+            rx &= rx - 1;
+            if (self.joinedAny(p, l[@backingInt(spi_mod.Line.tx)])) return out;
+            return if (self.pinLevels() & (@as(u64, 1) << p) != 0) 0xffff else 0;
+        }
+        return 0;
+    }
+
     // ---- DMA ----------------------------------------------------------------------------------
 
     /// The DMA's reads and writes (`size`: log2 of the bytes). It is not connected to SIO.
@@ -656,6 +813,14 @@ pub const Rp2350 = struct {
             28, 30 => true, // a UART's TX (which sends at once)
             pwm_mod.first_dreq...pwm_mod.first_dreq + pwm_mod.num_slices - 1 => self.pwm.dreq(n - pwm_mod.first_dreq),
             adc_mod.dreq => self.adc.dreqReady(),
+            spi_mod.first_dreq...spi_mod.first_dreq + 3 => blk: {
+                const c = &self.spi[(n - spi_mod.first_dreq) / 2];
+                break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
+            },
+            i2c_mod.first_dreq...i2c_mod.first_dreq + 3 => blk: {
+                const c = &self.i2c[(n - i2c_mod.first_dreq) / 2];
+                break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
+            },
             29 => self.uart0.rxSpace() < 64,
             31 => self.uart1.rxSpace() < 64,
             else => false,
@@ -776,6 +941,10 @@ pub const Rp2350 = struct {
             pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
             dma_mod.base => self.dma.read(off),
             adc_mod.base => self.adc.read(off),
+            i2c_mod.bases[0] => self.i2c[0].read(off),
+            i2c_mod.bases[1] => self.i2c[1].read(off),
+            spi_mod.bases[0] => self.spi[0].read(off),
+            spi_mod.bases[1] => self.spi[1].read(off),
             pwm_mod.base => self.pwm.read(self.cores[0].cycles, off),
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
@@ -807,6 +976,10 @@ pub const Rp2350 = struct {
             self.pios.peek(n, off) // (without popping a FIFO)
         else if (base == adc_mod.base)
             self.adc.peek(off)
+        else if (base == i2c_mod.bases[0] or base == i2c_mod.bases[1])
+            self.i2c[@intFromBool(base == i2c_mod.bases[1])].peek(off)
+        else if (base == spi_mod.bases[0] or base == spi_mod.bases[1])
+            self.spi[@intFromBool(base == spi_mod.bases[1])].peek(off)
         else
             try self.readReg(core, base | off);
         const val = switch (alias) {
@@ -819,6 +992,11 @@ pub const Rp2350 = struct {
             0x4001_0000 => self.writeClocks(off, val),
             0x4002_0000 => if (off == 0) {
                 self.resets = val & 0x1fff_ffff;
+                // Held in reset: I2C0, I2C1, SPI0 and SPI1 are cleared
+                for (0..2) |i| {
+                    if (self.resets & (@as(u32, 1) << @intCast(4 + i)) != 0) self.i2c[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
+                    if (self.resets & (@as(u32, 1) << @intCast(18 + i)) != 0) self.spi[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
+                }
             } else {
                 self.plainBlock(base)[off / 4] = val;
             },
@@ -846,6 +1024,11 @@ pub const Rp2350 = struct {
             },
             dma_mod.base => self.dma.write(off, val, v, alias),
             adc_mod.base => self.adc.write(self, self.cores[0].cycles, off, val, v),
+            i2c_mod.bases[0], i2c_mod.bases[1] => self.i2c[@intFromBool(base == i2c_mod.bases[1])].write(self, self.cores[0].cycles, off, val),
+            spi_mod.bases[0], spi_mod.bases[1] => {
+                self.spi[@intFromBool(base == spi_mod.bases[1])].write(self, self.cores[0].cycles, off, val);
+                self.pins_dirty = true;
+            },
             pwm_mod.base => {
                 self.pwm.write(self, self.cores[0].cycles, off, val, v);
                 self.pins_dirty = true;
