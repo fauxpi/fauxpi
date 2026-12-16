@@ -704,7 +704,7 @@ const PicoRun = struct {
                         self.chip = @unionInit(PicoChip, @tagName(m), chip);
                     },
                 }
-                w.shell.serial.clear();
+                for (&w.shell.serials) |*sc| sc.clear();
                 w.shell.timeline_view.rows_y = 0;
                 self.board = board;
                 self.start_ns = monotonicNs();
@@ -758,16 +758,18 @@ const PicoRun = struct {
         // timeline's buttons drive them
         if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
-            const out = chip.console.take(gpa);
-            defer gpa.free(out);
-            w.shell.serial.append(out);
-            var in_buf: [256]u8 = undefined;
-            chip.typeInput(w.shell.serial.takeInput(&in_buf));
+            for (std.enums.values(rp2350.SerialPort)) |port| {
+                const out = chip.console.take(gpa, port);
+                defer gpa.free(out);
+                w.shell.serialPrinted(port, out);
+                var in_buf: [256]u8 = undefined;
+                chip.typeInput(port, w.shell.serials[@intFromEnum(port)].takeInput(&in_buf));
+            }
         }
 
         const led = if (chip_or_null) |chip| chip.ledOn() else false;
-        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen or trace_changed or timeline_moved) {
-            self.shown_serial = w.shell.serial.gen;
+        if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serialGen() or trace_changed or timeline_moved) {
+            self.shown_serial = w.shell.serialGen();
             if (trace) |t| self.shown_us = t.now_us;
             w.status.display_active = false;
             w.status.act_led_on = led;

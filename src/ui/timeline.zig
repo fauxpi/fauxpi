@@ -1,5 +1,5 @@
 //! A board's pins on a timeline, as a logic analyser shows them: a row for each pin, high or
-//! low over time, and a row of the lines it printed, under a ruler of the board's time. It
+//! low over time, under a ruler of the board's time. It
 //! follows the latest; the wheel scrolls through its rows. It shows the pins that are active
 //! (whose level changes in it), or all of them; and any pinned to it.
 
@@ -211,48 +211,26 @@ pub const Timeline = struct {
             }
         }
 
-        // What was printed: a mark at each line, with as much of it as fits before the next
-        if (y < n.size.h) {
-            const row: Rect = .{ .x = 0, .y = y, .w = n.size.w, .h = row_h };
-            _ = c.drawText(text_size, 12, row.y + text_y, "Serial", theme.on_surface);
-            const old = c.clipTo(plot);
-            defer c.restoreClip(old);
-            var i: usize = 0;
-            while (i < t.lines.len) : (i += 1) {
-                const line = t.lines.get(i);
-                const at: f64 = @floatFromInt(line.at_us);
-                if (at < t0 - span_us) continue;
-                if (at > t1) break;
-                const x = xOf(plot, t0, at);
-                const next_x = if (i + 1 < t.lines.len) xOf(plot, t0, @floatFromInt(t.lines.get(i + 1).at_us)) else plot.x + plot.w;
-                c.fillRect(.{ .x = x, .y = row.y + 4, .w = 1.5, .h = row_h - 8 }, theme.on_surface_variant);
-                if (next_x - x > 24) {
-                    const clip = c.clipTo(.{ .x = x, .y = row.y, .w = next_x - x - 4, .h = row_h });
-                    _ = c.drawText(12, x + 5, row.y + text_y, line.text(), theme.on_surface);
-                    c.restoreClip(clip);
-                }
-            }
-        }
-
         // Now
         const now_x = plot.x + plot.w;
         c.fillRect(.{ .x = now_x, .y = ruler_h, .w = 1, .h = n.size.h - ruler_h }, theme.on_surface_variant.withAlpha(0.6));
     }
 
-    /// How far down its rows (`pins`', or the note that none are active; and the serial's) it
-    /// has scrolled: as far as it was, unless they now fit further up.
+    /// How far down its rows (`pins`', or the note that none are active) it has scrolled: as far
+    /// as it was, unless they now fit further up.
     fn scrollY(self: *const Timeline, n: *const kete.WidgetNode, pins: u64) f32 {
-        const rows: f32 = @floatFromInt(@max(@popCount(pins), 1) + 1);
+        const rows: f32 = @floatFromInt(@max(@popCount(pins), 1));
         const most = @max(rows * row_h - (n.size.h - ruler_h), 0);
         return std.math.clamp(self.view.rows_y, 0, most);
     }
 
-    /// The top of `pin`'s row, if it has one and it is not scrolled up under the ruler.
+    /// The top of `pin`'s row, if it has one in view (not scrolled up under the ruler, nor down
+    /// past the bottom).
     fn rowY(self: *const Timeline, n: *const kete.WidgetNode, shown_pins: u64, pin: u6) ?f32 {
         const bit = @as(u64, 1) << pin;
         if (shown_pins & bit == 0) return null;
         const y = ruler_h - self.scrollY(n, shown_pins) + @as(f32, @floatFromInt(@popCount(shown_pins & (bit - 1)))) * row_h;
-        return if (y < ruler_h) null else y;
+        return if (y < ruler_h or y + row_h > n.size.h) null else y;
     }
 
     /// The button that drives the input in the row at `row_y` low (0) or high (1).

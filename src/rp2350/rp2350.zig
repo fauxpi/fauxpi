@@ -547,7 +547,7 @@ pub fn Chip(comptime model: Model) type {
 
         pub fn deinit(self: *Self) void {
             if (self.trace) |t| self.gpa.destroy(t);
-            self.console.out.deinit(self.gpa);
+            for (&self.console.out) |*o| o.deinit(self.gpa);
             var it = self.plain.valueIterator();
             while (it.next()) |b| self.gpa.destroy(b.*);
             self.plain.deinit(self.gpa);
@@ -571,20 +571,30 @@ pub fn Chip(comptime model: Model) type {
             self.pins_dirty = true;
         }
 
-        /// What is typed: to the USB serial port if it is open, else to UART0.
-        pub fn typeInput(self: *Self, bytes: []const u8) void {
-            if (self.usb.serialOpen()) return self.usb.queueInput(bytes);
-            for (bytes) |b| if (self.uart0.rxSpace() > 0) self.uart0.pushRx(b);
+        /// What is typed on `port` (the USB serial port's, if it is open).
+        pub fn typeInput(self: *Self, port: SerialPort, bytes: []const u8) void {
+            const u = switch (port) {
+                .usb => return self.usb.queueInput(bytes),
+                .uart0 => &self.uart0,
+                .uart1 => &self.uart1,
+            };
+            for (bytes) |b| if (u.rxSpace() > 0) u.pushRx(b);
         }
 
         /// From the USB host: what the device sent on its serial port.
         pub fn serialOut(self: *Self, bytes: []const u8) void {
-            self.consoleWrite(bytes);
+            self.consoleWrite(.usb, bytes);
         }
 
-        fn consoleWrite(self: *Self, bytes: []const u8) void {
-            self.console.write(self.gpa, bytes);
-            if (self.trace) |t| t.print(self.nowUs(), bytes);
+        /// What it sent on `port`: kept for a window, each port's apart; or on stdout, where what
+        /// it prints on its UARTs is left out once its USB serial port is open (where the SDK's
+        /// stdio prints the same).
+        fn consoleWrite(self: *Self, port: SerialPort, bytes: []const u8) void {
+            if (self.console.to_stdout) {
+                if (port == .usb or !self.usb.serialOpen()) host_posix.writeStdout(bytes);
+                return;
+            }
+            self.console.keep(self.gpa, port, bytes);
         }
 
         /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
@@ -1534,8 +1544,8 @@ pub fn Chip(comptime model: Model) type {
                 } else {
                     self.plainBlock(base)[off / 4] = val;
                 },
-                cfg.uart[0] => self.writeUart(&self.uart0, off, v, alias),
-                cfg.uart[1] => self.writeUart(&self.uart1, off, v, alias),
+                cfg.uart[0] => self.writeUart(.uart0, off, v, alias),
+                cfg.uart[1] => self.writeUart(.uart1, off, v, alias),
                 usb_mod.regs_base => self.usb.write32(off, val, v, alias),
                 cfg.timers[0] => self.timers[0].write(off, val, v, alias, self.nowUs()),
                 cfg.timers[1] => self.timers[1].write(off, val, v, alias, self.nowUs()),
@@ -1644,10 +1654,10 @@ pub fn Chip(comptime model: Model) type {
             return (v & 0x1f) | ((v >> 6) & 1) << 5 | ((v >> 8) & 0x1f) << 6 | ((v >> 13) & 0x3fff) << 11 | (v & 0xe000_0000);
         }
 
-        fn writeUart(self: *Self, u: *uart.Pl011Uart, off: u32, v: u32, alias: u2) void {
-            // What it prints on its UARTs goes to the console, unless its USB serial port is open (where
-            // the SDK prints the same)
-            if (off == 0 and !self.usb.serialOpen()) self.consoleWrite(&.{@truncate(v)});
+        fn writeUart(self: *Self, port: SerialPort, off: u32, v: u32, alias: u2) void {
+            const u = if (port == .uart0) &self.uart0 else &self.uart1;
+            // What it sends goes to the console
+            if (off == 0) self.consoleWrite(port, &.{@truncate(v)});
             // DR and ICR act on what is written; the others take the alias's result
             if (alias == 0 or off == 0x00 or off == 0x44) {
                 u.write32(off, v);
@@ -2126,24 +2136,27 @@ pub fn Chip(comptime model: Model) type {
     };
 }
 
+/// The Pico's serial ports.
+pub const SerialPort = enum { uart0, uart1, usb };
+
 /// What the Pico prints, on its UARTs and its USB serial port: on stdout, or kept for a window
-/// to show (`captureConsole`).
+/// to show (`captureConsole`), each port's apart.
 pub const Console = struct {
     to_stdout: bool = true,
-    out: std.ArrayListUnmanaged(u8) = .empty,
+    out: [3]std.ArrayListUnmanaged(u8) = @splat(.empty),
 
     /// The most kept, before the oldest goes.
     const max_kept = 1024 * 1024;
 
-    pub fn write(self: *Console, gpa: std.mem.Allocator, bytes: []const u8) void {
-        if (self.to_stdout) return host_posix.writeStdout(bytes);
-        if (self.out.items.len + bytes.len > max_kept) self.out.clearRetainingCapacity();
-        self.out.appendSlice(gpa, bytes) catch {};
+    fn keep(self: *Console, gpa: std.mem.Allocator, port: SerialPort, bytes: []const u8) void {
+        const out = &self.out[@intFromEnum(port)];
+        if (out.items.len + bytes.len > max_kept) out.clearRetainingCapacity();
+        out.appendSlice(gpa, bytes) catch {};
     }
 
-    /// Takes what has been printed since it was last taken (to free, with `gpa`).
-    pub fn take(self: *Console, gpa: std.mem.Allocator) []u8 {
-        return self.out.toOwnedSlice(gpa) catch &.{};
+    /// Takes what has been printed on `port` since it was last taken (to free, with `gpa`).
+    pub fn take(self: *Console, gpa: std.mem.Allocator, port: SerialPort) []u8 {
+        return self.out[@intFromEnum(port)].toOwnedSlice(gpa) catch &.{};
     }
 };
 

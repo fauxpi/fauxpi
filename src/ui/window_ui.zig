@@ -19,6 +19,7 @@ const rp2350 = @import("../rp2350/rp2350.zig");
 const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const SerialConsole = @import("serial_console.zig").SerialConsole;
+const SerialPort = rp2350.SerialPort;
 const timeline = @import("timeline.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 const Gpio = @import("../soc/gpio.zig").Gpio;
@@ -114,8 +115,12 @@ pub const Shell = struct {
     /// What the pointer is over on the board, to say what it is.
     board_tip: ?BoardDiagram.Tip = null,
     events: Events = .{},
-    /// A microcontroller's serial console, which its display area shows.
-    serial: SerialConsole = .{},
+    /// A microcontroller's serial consoles (UART0's, UART1's and USB's), which its display area
+    /// shows, and the one it shows.
+    serials: [3]SerialConsole = @splat(.{}),
+    serial_port: SerialPort = .uart0,
+    /// Whether one was chosen (rather than the first that printed, which it shows until then).
+    serial_chosen: bool = false,
     /// A microcontroller's pins over time (while it runs), and what of them is shown.
     trace: ?*const SignalTrace = null,
     timeline_view: timeline.View = .{},
@@ -391,6 +396,43 @@ pub const Shell = struct {
         sh.changed();
     }
 
+    /// The serial console it shows.
+    pub fn serial(sh: *Shell) *SerialConsole {
+        return &sh.serials[@intFromEnum(sh.serial_port)];
+    }
+
+    /// Adds what was printed on `port`; showing it, if it is the first to print (and none was
+    /// chosen).
+    pub fn serialPrinted(sh: *Shell, port: SerialPort, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (!sh.serial_chosen and sh.serial().len == 0) sh.serial_port = port;
+        sh.serials[@intFromEnum(port)].append(bytes);
+    }
+
+    /// Changes when what it shows of the serial consoles does.
+    pub fn serialGen(sh: *const Shell) u32 {
+        var g: u32 = @intFromEnum(sh.serial_port);
+        for (sh.serials) |c| g +%= c.gen;
+        return g;
+    }
+
+    fn chooseSerial(sh: *Shell, port: SerialPort) void {
+        sh.serial_port = port;
+        sh.serial_chosen = true;
+    }
+
+    pub fn showUart0(sh: *Shell) void {
+        sh.chooseSerial(.uart0);
+    }
+
+    pub fn showUart1(sh: *Shell) void {
+        sh.chooseSerial(.uart1);
+    }
+
+    pub fn showUsb(sh: *Shell) void {
+        sh.chooseSerial(.usb);
+    }
+
     pub fn showHdmi(sh: *Shell) void {
         sh.showDisplay(.hdmi);
     }
@@ -512,14 +554,14 @@ const Keyboard = struct {
                     if (!k.pressed or k.isModifier()) return true;
                     var buf: [4]u8 = undefined;
                     const ctrl_letter: ?u8 = if (k.ctrl) letterOf(k.key) else null;
-                    sh.serial.send(SerialConsole.keyBytes(&buf, k.char, ctrl_letter, switch (k.key) {
+                    sh.serial().send(SerialConsole.keyBytes(&buf, k.char, ctrl_letter, switch (k.key) {
                         .enter, .keypad_enter => .enter,
                         .backspace => .backspace,
                         .tab => .tab,
                         .escape => .escape,
                         else => .none,
                     }));
-                    sh.serial.scroll = 0;
+                    sh.serial().scroll = 0;
                     return true;
                 }
                 const code = kete.window.evdev.codeOf(k.key) orelse return false;
@@ -827,7 +869,8 @@ const DisplayArea = struct {
 };
 
 /// A microcontroller's area, where a computer's display would be: its pins on a timeline (with
-/// a choice, over their names, of which it shows), and its serial console under.
+/// a choice, over their names, of which it shows), and under, its serial consoles (with a tab
+/// for each).
 const PicoArea = struct {
     shell: *Shell,
 
@@ -849,8 +892,15 @@ const PicoArea = struct {
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
+        const port = sh.serial_port;
+        const tabs = cx.make(kete.Padding{ .padding = .{ .left = 16, .top = 8 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.PillBar{ .children = cx.makeAll(.{
+            kete.PillButton{ .label = "UART0", .selected = port == .uart0, .first = true, .on_press = .of(sh, Shell.showUart0) },
+            kete.PillButton{ .label = "UART1", .selected = port == .uart1, .on_press = .of(sh, Shell.showUart1) },
+            kete.PillButton{ .label = "USB", .selected = port == .usb, .last = true, .on_press = .of(sh, Shell.showUsb) },
+        }) }) }) });
         return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
             kete.Expanded{ .flex = 3, .child = plot },
+            tabs,
             kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) },
         }) }) });
     }
@@ -907,9 +957,9 @@ const ConsoleArea = struct {
             else => return false,
         };
         const lines: isize = @intFromFloat(@round(sc.dy / serial_line_h));
-        const max = sh.serial.lineCount() -| 1;
-        const up: isize = @as(isize, @intCast(sh.serial.scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
-        sh.serial.scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
+        const max = sh.serial().lineCount() -| 1;
+        const up: isize = @as(isize, @intCast(sh.serial().scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
+        sh.serial().scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
         n.ui.needs_frame = true;
         return true;
     }
@@ -933,18 +983,25 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
     defer c.restoreClip(old);
 
     const text_color = Color.rgb(0xd0d0d0);
-    if (sh.serial.len == 0) {
-        _ = c.drawText(serial_text_size, inner.x, inner.y + serial_text_size, "Serial console: what the Pico prints over its UART or USB shows here, and what is typed goes to it", text_color.withAlpha(0.5));
+    if (sh.serial().len == 0) {
+        const port: []const u8 = switch (sh.serial_port) {
+            .uart0 => "UART0",
+            .uart1 => "UART1",
+            .usb => "its USB serial port",
+        };
+        var msg_buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "What the Pico prints on {s} shows here, and what is typed goes to it", .{port}) catch "";
+        _ = c.drawText(serial_text_size, inner.x, inner.y + serial_text_size, msg, text_color.withAlpha(0.5));
         return;
     }
     var buf: [256][]const u8 = undefined;
     const fit: usize = @intFromFloat(@max(@floor(inner.h / serial_line_h), 1));
-    const lines = sh.serial.lastLines(buf[0..@min(fit, buf.len)]);
+    const lines = sh.serial().lastLines(buf[0..@min(fit, buf.len)]);
     var y = inner.y + inner.h - @as(f32, @floatFromInt(lines.len)) * serial_line_h + serial_text_size;
     for (lines, 0..) |line, i| {
         const end = c.drawText(serial_text_size, inner.x, y, line, text_color);
         // A block cursor after the line being printed, where what is typed goes
-        if (i == lines.len - 1 and sh.serial.scroll == 0)
+        if (i == lines.len - 1 and sh.serial().scroll == 0)
             c.fillRect(.{ .x = end + 1, .y = y - serial_text_size + 1, .w = serial_text_size * 0.55, .h = serial_text_size + 2 }, text_color);
         y += serial_line_h;
     }
@@ -2400,17 +2457,26 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     tw.status.board_model = .pico_2;
     tw.shell.sheet_open = false;
     tw.frame();
-    tw.shell.serial.append("Hello, world!\r\n");
+    // It shows the first port to print
+    tw.shell.serialPrinted(.usb, "Hello, world!\r\n");
     tw.frame();
+    try testing.expectEqual(SerialPort.usb, tw.shell.serial_port);
     // The console's dark panel is drawn
     const px = try tw.pixels();
     defer testing.allocator.free(px);
     try testing.expect(std.mem.indexOfScalar(u32, px, 0xff0c0c0c) != null);
 
+    // Its tabs choose the port: what is typed goes to it, and it keeps each port's apart
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "UART1").?));
+    try testing.expectEqual(SerialPort.uart1, tw.shell.serial_port);
+    tw.shell.serialPrinted(.uart0, "on UART0\r\n");
+    try testing.expectEqual(SerialPort.uart1, tw.shell.serial_port);
+    try testing.expectEqual(@as(usize, 0), tw.shell.serial().len);
     typeText(tw, "hi");
     pressKey(tw, .enter, 1);
     var buf: [16]u8 = undefined;
-    try testing.expectEqualStrings("hi\r", tw.shell.serial.takeInput(&buf));
+    try testing.expectEqualStrings("hi\r", tw.shell.serials[@intFromEnum(SerialPort.uart1)].takeInput(&buf));
+    try testing.expectEqual(@as(usize, 0), tw.shell.serials[@intFromEnum(SerialPort.usb)].input_len);
 }
 
 test {
@@ -2434,7 +2500,6 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
         const fast: u64 = if ((at / 50_000) % 2 == 1) 1 << 2 else 0;
         // GP15: an input, pulled up
         trace.record(.{ .at_us = at, .levels = led | fast | (1 << 15), .defined = (1 << 25) | (1 << 2) | (1 << 15), .outputs = (1 << 25) | (1 << 2), .inputs = 1 << 15 });
-        if (at % 1_000_000 == 0) trace.print(at, "Hello, world!\r\n");
     }
     trace.now_us = 3_000_000;
     tw.shell.trace = trace;
@@ -2454,6 +2519,10 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     tw.frame();
     try testing.expect(tw.shell.timeline_view.all);
     try testing.expectEqual(@as(u64, 0x1e7f_ffff), view.shown());
+    // (GP15's row, scrolled to the top)
+    try testing.expect(view.pinButton(tl, 26) == null); // past the bottom
+    tw.shell.timeline_view.rows_y = 15 * 24;
+    tw.frame();
     const pin15 = view.pinButton(tl, 15).?;
     tw.click(.{ tl_at[0] + pin15.x + pin15.w / 2, tl_at[1] + pin15.y + pin15.h / 2 });
     try testing.expectEqual(@as(u64, 1 << 15), tw.shell.timeline_view.pinned);
@@ -2463,7 +2532,7 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     tw.ui.pointerMotion(over);
     tw.ui.pointerScroll(over, 0, 10_000);
     tw.frame();
-    try testing.expectEqual(@as(f32, 28 * 24) - (tl.size.h - timeline.ruler_h), tw.shell.timeline_view.rows_y); // 26 pins, the LED and the serial
+    try testing.expectEqual(@as(f32, 27 * 24) - (tl.size.h - timeline.ruler_h), tw.shell.timeline_view.rows_y); // 26 pins and the LED
     tw.ui.pointerScroll(over, 0, -10_000);
     tw.frame();
     try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
@@ -2481,7 +2550,7 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
     typeText(tw, "x");
     var buf: [4]u8 = undefined;
-    try testing.expectEqualStrings("x", tw.shell.serial.takeInput(&buf));
+    try testing.expectEqualStrings("x", tw.shell.serial().takeInput(&buf));
 
     // Long after, nothing changes: none are active, but the pinned one
     trace.now_us = 100_000_000;
