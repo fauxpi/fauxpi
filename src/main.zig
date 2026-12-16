@@ -649,7 +649,7 @@ const PicoRun = struct {
             const core = &chip.cores[0];
             const deadline_ns = monotonicNs() + frame_ns;
             var n: u32 = 0;
-            while (core.halted == null and chip.nowUs() < target_us) {
+            while (!chip.stopped() and chip.nowUs() < target_us) {
                 if (chip.idle() and chip.nextAlarmUs() == null) {
                     // Asleep with nothing to wake it: time passes
                     core.tick(@intCast(@min(target_us - chip.nowUs(), 1_000_000) * rp2350.cycles_per_us));
@@ -694,7 +694,7 @@ const PicoRun = struct {
             try w.present();
         }
         if (self.chip) |chip| {
-            if (chip.cores[0].halted == null) {
+            if (!chip.stopped()) {
                 // Until the chip's next alarm (if soon), or the next frame
                 var wait_us: u64 = frame_ns / 1000;
                 if (chip.nextAlarmUs()) |at| {

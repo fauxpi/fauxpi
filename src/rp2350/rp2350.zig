@@ -302,6 +302,11 @@ pub const Rp2350 = struct {
         return std.mem.readInt(u16, m[0..2], .little) == 0xe7fe;
     }
 
+    /// Whether both cores have stopped (core 1 may run on after core 0 stops, as on the chip).
+    pub fn stopped(self: *const Rp2350) bool {
+        return self.cores[0].halted != null and (self.core1_off or self.cores[1].halted != null);
+    }
+
     /// Whether both cores sleep, with nothing yet to wake them.
     pub fn idle(self: *Rp2350) bool {
         return self.coreIdle(0) and self.coreIdle(1);
