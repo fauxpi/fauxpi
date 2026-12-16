@@ -26,8 +26,39 @@ pub const spi_bus = @import("../soc/spi_bus.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
-/// The Pico 2's flash: 4 MB.
-pub const pico2_flash_size = 4 * 1024 * 1024;
+/// The boards with these chips: the Pico (an RP2040) and the Pico 2 (an RP2350).
+pub const Board = enum {
+    pico,
+    pico_2,
+
+    pub fn model(self: Board) Model {
+        return switch (self) {
+            .pico => .rp2040,
+            .pico_2 => .rp2350,
+        };
+    }
+
+    /// Its flash: 2 MB on the Pico, 4 MB on the Pico 2.
+    pub fn flashSize(self: Board) usize {
+        return switch (self) {
+            .pico => 2 * 1024 * 1024,
+            .pico_2 => 4 * 1024 * 1024,
+        };
+    }
+
+    pub fn name(self: Board) []const u8 {
+        return switch (self) {
+            .pico => "Pico",
+            .pico_2 => "Pico 2",
+        };
+    }
+
+    /// The board by its name (a `BoardModel`'s), if it is one of these.
+    pub fn fromName(s: []const u8) ?Board {
+        return std.meta.stringToEnum(Board, s);
+    }
+};
+
 /// The Pico's and Pico 2's VSYS on USB power (VBUS, less its Schottky diode's drop), which it divides by 3 on
 /// to GPIO29 (ADC3).
 pub const pico_vsys_mv = 4700;

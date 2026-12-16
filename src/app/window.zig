@@ -245,10 +245,11 @@ pub const Window = struct {
     /// The UF2 file picked (in the file chooser) to write into the Pico's flash.
     pub fn setChosenFirmwarePath(self: *Window, path: []const u8) void {
         if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
-        self.board.loadFirmware(path) catch |err| {
+        const pico = board_state.picoBoard(self.status.board_model) orelse return;
+        self.board.loadFirmware(pico, path) catch |err| {
             self.board.showSnackbar(switch (err) {
-                error.NoFirmware => "That UF2 file has no firmware for the Pico 2",
-                error.FileTooBig => "That file is too big to be a Pico 2's firmware",
+                error.NoFirmware => if (pico == .pico) "That UF2 file has no firmware for the Pico" else "That UF2 file has no firmware for the Pico 2",
+                error.FileTooBig => if (pico == .pico) "That file is too big to be a Pico's firmware" else "That file is too big to be a Pico 2's firmware",
                 else => "Couldn't load that UF2 file",
             });
         };

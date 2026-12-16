@@ -237,6 +237,18 @@ pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diame
     facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
 } };
 
+/// The Pico: the Pico 2's layout, with its RP2040 (7 mm square too) a little nearer the middle.
+pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
+    castellated(25.5, 1.61, 20, 1),
+    castellated(25.5, 19.39, 20, 1),
+    castellated(1.4, 10.5, 1, 3),
+    chip(.soc, 24, 10.5, 7),
+    at(.flash, 35.5, 6.5, 5, 4),
+    at(.button, 38, 14.5, 4, 4.5),
+    at(.act_led, 44.5, 5.5, 1.8, 1.2),
+    facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
+} };
+
 pub const BoardModel = enum {
     pi_1_a_plus,
     pi_1_b_plus,
@@ -245,6 +257,7 @@ pub const BoardModel = enum {
     pi_zero,
     pi_zero_w,
     pi_zero_2_w,
+    pico,
     pico_2,
 
     pub const all = [_]BoardModel{
@@ -255,12 +268,14 @@ pub const BoardModel = enum {
         .pi_zero,
         .pi_zero_w,
         .pi_zero_2_w,
+        .pico,
         .pico_2,
     };
 
-    /// A microcontroller board (an RP2350's): it runs firmware from its flash, not an SD card.
+    /// A microcontroller board (an RP2040's or RP2350's): it runs firmware from its flash, not
+    /// an SD card.
     pub fn isMicrocontroller(self: BoardModel) bool {
-        return self == .pico_2;
+        return self == .pico or self == .pico_2;
     }
 
     pub fn windowTitle(self: BoardModel) []const u8 {
@@ -272,6 +287,7 @@ pub const BoardModel = enum {
             .pi_zero => "Raspberry Pi Zero",
             .pi_zero_w => "Raspberry Pi Zero W",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W",
+            .pico => "Raspberry Pi Pico",
             .pico_2 => "Raspberry Pi Pico 2",
         };
     }
@@ -285,6 +301,7 @@ pub const BoardModel = enum {
             .pi_zero => "Raspberry Pi Zero Rev 1.3",
             .pi_zero_w => "Raspberry Pi Zero W Rev 1.1",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W Rev 1.0",
+            .pico => "Raspberry Pi Pico",
             .pico_2 => "Raspberry Pi Pico 2",
         };
     }
@@ -298,7 +315,7 @@ pub const BoardModel = enum {
             .pi_zero => 0x00900093,
             .pi_zero_w => 0x009000c1,
             .pi_zero_2_w => 0x00902120,
-            .pico_2 => 0, // not a Raspberry Pi computer
+            .pico, .pico_2 => 0, // not Raspberry Pi computers
         };
     }
 
@@ -318,7 +335,7 @@ pub const BoardModel = enum {
                 .isp = .mhz(250, 250),
                 .sdram = .mhz(400, 400),
             },
-            .pi_zero, .pi_zero_w, .pico_2 => .{
+            .pi_zero, .pi_zero_w, .pico, .pico_2 => .{
                 .arm = .mhz(700, 1000),
                 .core = .mhz(250, 400),
                 .v3d = .mhz(250, 300),
@@ -347,7 +364,7 @@ pub const BoardModel = enum {
 
     pub fn hasWireless(self: BoardModel) bool {
         return switch (self) {
-            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pico_2 => false,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pico, .pico_2 => false,
             .pi_3_a_plus, .pi_3_b_plus, .pi_zero_w, .pi_zero_2_w => true,
         };
     }
@@ -355,7 +372,7 @@ pub const BoardModel = enum {
     pub fn hasHeadphoneJack(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus => true,
-            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico_2 => false,
+            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_2 => false,
         };
     }
 
@@ -363,7 +380,7 @@ pub const BoardModel = enum {
         return switch (self) {
             .pi_1_b_plus => .lan9514,
             .pi_3_b_plus => .lan7515,
-            .pi_1_a_plus, .pi_3_a_plus, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico_2 => .external,
+            .pi_1_a_plus, .pi_3_a_plus, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_2 => .external,
         };
     }
 
@@ -375,14 +392,14 @@ pub const BoardModel = enum {
     pub fn hasDisplayConnector(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus => true,
-            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico_2 => false,
+            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_2 => false,
         };
     }
 
     pub fn isBcm2837(self: BoardModel) bool {
         return switch (self) {
             .pi_3_a_plus, .pi_3_b_plus, .pi_zero_2_w => true,
-            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pi_zero_w, .pico_2 => false,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pi_zero_w, .pico, .pico_2 => false,
         };
     }
 
@@ -399,6 +416,7 @@ pub const BoardModel = enum {
             .pi_zero => "pi_zero",
             .pi_zero_w => "pi_zero_w",
             .pi_zero_2_w => "pi_zero_2_w",
+            .pico => "pico",
             .pico_2 => "pico_2",
         };
     }
@@ -421,6 +439,7 @@ pub fn forModel(bm: BoardModel) *const Board {
         .pi_zero => &pi_zero,
         .pi_zero_w => &pi_zero_w,
         .pi_zero_2_w => &pi_zero_2_w,
+        .pico => &pico,
         .pico_2 => &pico_2,
     };
 }
@@ -435,6 +454,7 @@ test "boards by their model" {
     try testing.expect(forModel(.pi_zero) == &pi_zero);
     try testing.expect(forModel(.pi_zero_w) == &pi_zero_w);
     try testing.expect(forModel(.pi_zero_2_w) == &pi_zero_2_w);
+    try testing.expect(forModel(.pico) == &pico);
     try testing.expect(forModel(.pico_2) == &pico_2);
 
     // USB and Ethernet stick out past the edge.

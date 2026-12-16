@@ -83,8 +83,9 @@ const CliOptions = struct {
     /// Plug a BMP280 sensor into the I2C1 pins.
     i2c_bmp280: bool = false,
     headless: bool = false,
-    /// Run a Pico 2 with this firmware instead of a Raspberry Pi.
-    pico2_uf2: ?[]const u8 = null,
+    /// Run a Pico or Pico 2 (`pico_board`) with this firmware instead of a Raspberry Pi.
+    pico_uf2: ?[]const u8 = null,
+    pico_board: rp2350_headless.Board = .pico_2,
     pico_wires: [8][]const u8 = undefined,
     pico_wire_count: usize = 0,
     /// Devices on the Pico's pins.
@@ -215,8 +216,9 @@ fn printUsage(sandboxed: bool) void {
     );
     if (!sandboxed) host_posix.writeStdout(
         \\  --headless          Run without opening a desktop window (needs --sd)
-        \\  --pico2 <file.uf2>  Run a Raspberry Pi Pico 2 with this firmware, without a window:
+        \\  --pico <file.uf2>   Run a Raspberry Pi Pico with this firmware, without a window:
         \\                      UART0 on stdout, GPIO changes on stderr
+        \\  --pico2 <file.uf2>  The same, on a Raspberry Pi Pico 2
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<sda>
         \\                      Put a device (bmp280) on the Pico's I2C pins, SDA at GPIO <sda>
@@ -337,8 +339,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.wifi_password = p;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             opts.headless = true;
-        } else if (std.mem.eql(u8, arg, "--pico2")) {
-            opts.pico2_uf2 = args.next() orelse {
+        } else if (std.mem.eql(u8, arg, "--pico") or std.mem.eql(u8, arg, "--pico2")) {
+            opts.pico_board = if (std.mem.eql(u8, arg, "--pico")) .pico else .pico_2;
+            opts.pico_uf2 = args.next() orelse {
                 printUsage(sandboxed);
                 return 1;
             };
@@ -391,10 +394,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Guest-visible randomness must repeat too for `--clock instructions` runs to be reproducible.
     host_posix.deterministic_random = opts.clock == .instructions;
 
-    if (opts.pico2_uf2) |path| {
+    if (opts.pico_uf2) |path| {
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
         defer threaded.deinit();
-        rp2350_headless.run(gpa, threaded.io(), .{ .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count], .devices = opts.pico_devices[0..opts.pico_device_count] }) catch |err| {
+        rp2350_headless.run(gpa, threaded.io(), .{ .board = opts.pico_board, .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count], .devices = opts.pico_devices[0..opts.pico_device_count] }) catch |err| {
             std.debug.print("fauxpi error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -411,7 +414,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (opts.headless and opts.board_model != null and opts.board_model.?.isMicrocontroller()) {
-        std.debug.print("A Pico 2 runs headless with --pico2 <file.uf2>\n", .{});
+        std.debug.print("A Pico runs headless with --pico <file.uf2>, and a Pico 2 with --pico2 <file.uf2>\n", .{});
         return 1;
     }
 
@@ -597,9 +600,12 @@ fn stopOnSignals() void {
     std.posix.sigaction(.TERM, &act, null);
 }
 
-/// A Pico 2 in the window: its RP2350 runs, in step with the host's clock, while it has power.
+/// A Pico or Pico 2 in the window: its chip runs, in step with the host's clock, while it has
+/// power.
 const PicoRun = struct {
-    chip: ?*rp2350.Rp2350 = null,
+    chip: ?PicoChip = null,
+    /// Which board `chip` is on.
+    board: rp2350.Board = .pico_2,
     /// When it was powered (host time), and whether the drawing shows what it is doing now.
     start_ns: u64 = 0,
     shown_power: ?bool = null,
@@ -615,36 +621,59 @@ const PicoRun = struct {
 
     /// Powers the chip down; what its firmware wrote to its flash is kept (in `w`'s board), as
     /// a Pico's flash keeps it.
+    const PicoChip = union(rp2350.Model) {
+        rp2040: *rp2350.Rp2040,
+        rp2350: *rp2350.Rp2350,
+    };
+
     fn stop(self: *PicoRun, w: ?*window.Window) void {
-        const chip = self.chip orelse return;
-        if (chip.flash_written) {
-            if (w) |win| win.board.writePicoFlash(chip.flash) catch |err| std.log.warn("cannot keep the Pico's flash: {s}", .{@errorName(err)});
+        switch (self.chip orelse return) {
+            inline else => |chip| {
+                if (chip.flash_written) {
+                    if (w) |win| win.board.writePicoFlash(self.board, chip.flash) catch |err| std.log.warn("cannot keep the Pico's flash: {s}", .{@errorName(err)});
+                }
+                chip.deinit();
+            },
         }
-        chip.deinit();
         self.chip = null;
     }
 
     fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
         const powered = w.status.power_connected;
-        if (!powered or w.power_reconnected) self.stop(w);
+        const board = ui_board_state.picoBoard(w.status.board_model).?;
+        if (!powered or w.power_reconnected or board != self.board) self.stop(w);
         if (powered and self.chip == null) {
             w.power_reconnected = false;
-            if (w.board.firmwareName() != null) {
-                const chip = try rp2350.Rp2350.init(gpa, rp2350.pico2_flash_size);
-                chip.log_pins = false; // the LED shows GP25
-                chip.captureConsole(); // the window shows it
-                try chip.startTrace(); // and what its pins do
+            if (w.board.firmwareName(board) != null) {
+                switch (board.model()) {
+                    inline else => |m| {
+                        const chip = try rp2350.Chip(m).init(gpa, board.flashSize());
+                        chip.log_pins = false; // the LED shows GP25
+                        chip.captureConsole(); // the window shows it
+                        try chip.startTrace(); // and what its pins do
+                        w.board.readPicoFlash(board, chip.flash);
+                        chip.boot();
+                        self.chip = @unionInit(PicoChip, @tagName(m), chip);
+                    },
+                }
                 w.shell.serial.clear();
                 w.shell.timeline_view = .{};
-                w.board.readPicoFlash(chip.flash);
-                chip.boot();
-                self.chip = chip;
+                self.board = board;
                 self.start_ns = monotonicNs();
             }
         }
+        if (self.chip) |c| switch (c) {
+            inline else => |chip| return self.frameWith(@TypeOf(chip.*), gpa, w, chip),
+        };
+        return self.frameWith(rp2350.Rp2350, gpa, w, null);
+    }
+
+    /// Runs the chip (if it has power) up to the host's time, and draws what it does.
+    fn frameWith(self: *PicoRun, comptime Chip: type, gpa: std.mem.Allocator, w: *window.Window, chip_or_null: ?*Chip) !void {
+        const powered = w.status.power_connected;
 
         // Run the chip up to the host's time (or to where it stops)
-        if (self.chip) |chip| {
+        if (chip_or_null) |chip| {
             const target_us = (monotonicNs() - self.start_ns) / 1000;
             const core = &chip.cores[0];
             const deadline_ns = monotonicNs() + frame_ns;
@@ -652,7 +681,7 @@ const PicoRun = struct {
             while (!chip.stopped() and chip.nowUs() < target_us) {
                 if (chip.idle() and chip.nextAlarmUs() == null) {
                     // Asleep with nothing to wake it: time passes
-                    core.tick(@intCast(@min(target_us - chip.nowUs(), 1_000_000) * rp2350.cycles_per_us));
+                    core.tick(@intCast(@min(target_us - chip.nowUs(), 1_000_000) * Chip.cfg.cycles_per_us));
                     break;
                 }
                 chip.step();
@@ -663,8 +692,8 @@ const PicoRun = struct {
         }
 
         // What its pins did
-        const trace = if (self.chip) |chip| chip.trace else null;
-        if (trace) |t| t.now_us = self.chip.?.nowUs();
+        const trace = if (chip_or_null) |chip| chip.trace else null;
+        if (trace) |t| t.now_us = chip_or_null.?.nowUs();
         const trace_changed = w.shell.trace != trace;
         w.shell.trace = trace;
         // The timeline moves on while it follows the latest (30 times a second)
@@ -672,7 +701,7 @@ const PicoRun = struct {
 
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
         // timeline's buttons drive them
-        if (self.chip) |chip| {
+        if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             const out = chip.console.take(gpa);
             defer gpa.free(out);
@@ -681,7 +710,7 @@ const PicoRun = struct {
             chip.typeInput(w.shell.serial.takeInput(&in_buf));
         }
 
-        const led = if (self.chip) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
+        const led = if (chip_or_null) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
         if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen or trace_changed or timeline_moved) {
             self.shown_serial = w.shell.serial.gen;
             if (trace) |t| self.shown_us = t.now_us;
@@ -693,7 +722,7 @@ const PicoRun = struct {
             w.compositeUi();
             try w.present();
         }
-        if (self.chip) |chip| {
+        if (chip_or_null) |chip| {
             if (!chip.stopped()) {
                 // Until the chip's next alarm (if soon), or the next frame
                 var wait_us: u64 = frame_ns / 1000;

@@ -1,11 +1,14 @@
-//! Runs a Pico 2 without a window: firmware from a UF2 file, what it prints (on its UARTs or USB
+//! Runs a Pico or Pico 2 without a window: firmware from a UF2 file, what it prints (on its UARTs or USB
 //! serial port) on stdout and the GPIO pins' changes on stderr.
 
 const std = @import("std");
 const rp = @import("rp2350.zig");
 const Bmp280 = @import("../soc/bmp280.zig").Bmp280;
 
+pub const Board = rp.Board;
+
 pub const Options = struct {
+    board: Board = .pico_2,
     uf2_path: []const u8,
     /// Stop after this many instructions (0: run until the firmware stops).
     max_steps: u64 = 0,
@@ -21,17 +24,24 @@ pub const Options = struct {
 pub const PinDevice = struct { spi: bool, spec: []const u8 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    switch (opts.board) {
+        inline else => |b| return runChip(rp.Chip(comptime b.model()), gpa, io, opts),
+    }
+}
+
+fn runChip(comptime Chip: type, gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    const name = @tagName(opts.board.model());
     const file = try std.Io.Dir.cwd().readFileAlloc(io, opts.uf2_path, gpa, .limited(16 * 1024 * 1024));
     defer gpa.free(file);
 
-    const chip = try rp.Rp2350.init(gpa, 4 * 1024 * 1024); // the Pico 2's 4 MB of flash
+    const chip = try Chip.init(gpa, opts.board.flashSize());
     defer chip.deinit();
     const written = chip.loadUf2(file) catch |err| {
         std.debug.print("{s}: not a UF2 file ({s})\n", .{ opts.uf2_path, @errorName(err) });
         return err;
     };
     if (written == 0) {
-        std.debug.print("{s}: nothing in it for an RP2350's Arm cores\n", .{opts.uf2_path});
+        std.debug.print("{s}: nothing in it for an {s}'s Arm cores\n", .{ opts.uf2_path, if (opts.board.model() == .rp2040) "RP2040" else "RP2350" });
         return error.NoFirmware;
     }
     for (opts.wires) |w| {
@@ -44,9 +54,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     for (opts.devices, 0..) |dev, i| {
         const spec = dev.spec;
         const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.BadDevice;
-        const name = spec[0..at];
-        if (!std.mem.eql(u8, name, "bmp280")) {
-            std.debug.print("{s}: unknown device (expected bmp280)\n", .{name});
+        const device = spec[0..at];
+        if (!std.mem.eql(u8, device, "bmp280")) {
+            std.debug.print("{s}: unknown device (expected bmp280)\n", .{device});
             return error.BadDevice;
         }
         bmp280s[i] = .{};
@@ -68,28 +78,28 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
         const core1 = &chip.cores[1];
         if (core1.halted != null and !core1_reported) {
             core1_reported = true;
-            std.debug.print("rp2350: core 1 stopped ({s}) at 0x{x:0>8}\n", .{ @tagName(core1.halted.?), core1.r[15] });
+            std.debug.print("{s}: core 1 stopped ({s}) at 0x{x:0>8}\n", .{ name, @tagName(core1.halted.?), core1.r[15] });
         }
         const core = &chip.cores[0];
         if (core.halted) |h| {
             // Core 1 runs on without it (for a while, if it is busy), as it would on the chip
             const run_on_until = chip.nowUs() + core1_run_on_us;
             while (!chip.idle() and chip.nowUs() < run_on_until) chip.step();
-            std.debug.print("rp2350: core 0 stopped ({s}) at 0x{x:0>8}\n", .{ @tagName(h), core.r[15] });
+            std.debug.print("{s}: core 0 stopped ({s}) at 0x{x:0>8}\n", .{ name, @tagName(h), core.r[15] });
             if (core.ipsr == 3) {
                 // In the HardFault handler: where the fault was, from the exception's frame
                 const sp = core.r[13];
                 const pc = chip.read32(0, sp +% 24) catch 0;
                 const lr = chip.read32(0, sp +% 20) catch 0;
-                std.debug.print("rp2350: a HardFault at 0x{x:0>8} (LR 0x{x:0>8}), CFSR 0x{x:0>8}\n", .{ pc, lr, core.cfsr });
+                std.debug.print("{s}: a HardFault at 0x{x:0>8} (LR 0x{x:0>8}), CFSR 0x{x:0>8}\n", .{ name, pc, lr, core.cfsr });
             }
             return;
         }
         if (opts.max_us != 0 and chip.nowUs() >= opts.max_us) return;
     }
     const core = &chip.cores[0];
-    std.debug.print("rp2350: stopped after {d} instructions, {d} us; core 0 at 0x{x:0>8} ({s}), IPSR {d}, LR 0x{x:0>8}\n", .{
-        steps, chip.nowUs(), core.r[15], @tagName(core.sleep), core.ipsr, core.r[14],
+    std.debug.print("{s}: stopped after {d} instructions, {d} us; core 0 at 0x{x:0>8} ({s}), IPSR {d}, LR 0x{x:0>8}\n", .{
+        name, steps, chip.nowUs(), core.r[15], @tagName(core.sleep), core.ipsr, core.r[14],
     });
 }
 

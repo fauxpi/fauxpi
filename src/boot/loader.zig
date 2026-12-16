@@ -252,7 +252,7 @@ pub fn dtbCandidatesForModel(board_model: BoardModel) []const []const u8 {
         .pi_3_a_plus => &.{"bcm2710-rpi-3-a-plus.dtb"},
         .pi_3_b_plus => &.{"bcm2710-rpi-3-b-plus.dtb"},
         .pi_zero_2_w => &.{"bcm2710-rpi-zero-2-w.dtb"},
-        .pico_2 => &.{}, // boots from its flash
+        .pico, .pico_2 => &.{}, // boot from their flash
     };
 }
 

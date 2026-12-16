@@ -852,7 +852,7 @@ const PicoArea = struct {
     }
 };
 
-/// The Pico 2's pins: GP0 to GP29, and the LED on GP25.
+/// A Pico's pins: GP0 to GP29, and the LED on GP25.
 fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
     return .{
         .name = std.fmt.bufPrint(buf, "GP{d}", .{pin}) catch "",
@@ -1299,7 +1299,7 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
 
     if (model.isMicrocontroller()) {
         // Its firmware, written into its flash as the boot ROM does from its USB drive
-        rows[n] = settingRow(cx, "Firmware", b.firmwareName() orelse "Flash is empty", powered, cx.make(kete.SizedBox{
+        rows[n] = settingRow(cx, "Firmware", b.firmwareName(board_state.picoBoard(model).?) orelse "Flash is empty", powered, cx.make(kete.SizedBox{
             .width = field_width,
             .child = cx.make(kete.OutlinedButton{
                 .label = "Load UF2…",
@@ -2334,7 +2334,20 @@ test "a Pico 2 is drawn, with its firmware in the settings and no Raspberry Pi i
     try testing.expect(tw.targetPoint(.power) != null);
     try testing.expect(tw.targetPoint(.sd_card) == null);
 
-    tw.board.setFirmwareName("blink.uf2");
+    tw.board.setFirmwareName(.pico_2, "blink.uf2");
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
+}
+
+test "a Pico has its own firmware, apart from a Pico 2's" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.shell.settings_open = true;
+    tw.status.board_model = .pico;
+    tw.board.setFirmwareName(.pico_2, "blink2.uf2");
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Flash is empty") != null);
+    tw.board.setFirmwareName(.pico, "blink.uf2");
     tw.frame();
     try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
 }

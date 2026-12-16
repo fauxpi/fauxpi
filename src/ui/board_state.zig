@@ -180,14 +180,37 @@ pub fn isValidWifiPassword(p: []const u8) bool {
     return true;
 }
 
+const pico_boards = std.enums.values(rp2350.Board);
+const FirmwareName = struct { buf: [128]u8 = undefined, len: usize = 0 };
+
+/// Its key in `settings.json` (the Pico 2's from before there was a Pico).
+fn firmwareKey(b: rp2350.Board) []const u8 {
+    return switch (b) {
+        .pico => "pico_1_firmware",
+        .pico_2 => "pico_firmware",
+    };
+}
+
+/// Where a Pico's flash is kept, in the data directory.
+fn flashFile(b: rp2350.Board) []const u8 {
+    return switch (b) {
+        .pico => "pico-flash.bin",
+        .pico_2 => "pico2-flash.bin",
+    };
+}
+
+/// The Pico board a board model is, if it is one.
+pub fn picoBoard(bm: BoardModel) ?rp2350.Board {
+    return rp2350.Board.fromName(@tagName(bm));
+}
+
 /// The board's settings and SD cards: what the window shows of them, and
 /// changes, and keeps in `settings.json`.
 pub const BoardState = struct {
     gpa: std.mem.Allocator,
 
-    /// The name of the firmware last written to the Pico's flash (its UF2 file's).
-    firmware_name_buf: [128]u8 = undefined,
-    firmware_name_len: usize = 0,
+    /// The name of the firmware last written to each Pico's flash (its UF2 file's).
+    firmware_names: [pico_boards.len]FirmwareName = @splat(.{}),
 
     serial_hex: [16]u8 = "00000000fa000001".*,
     serial_len: usize = 16,
@@ -315,28 +338,31 @@ pub const BoardState = struct {
         return self.settings_path_buf[0..self.settings_path_len];
     }
 
-    /// The name of the firmware in the Pico's flash, if there is any.
-    pub fn firmwareName(self: *const BoardState) ?[]const u8 {
-        return if (self.firmware_name_len == 0) null else self.firmware_name_buf[0..self.firmware_name_len];
+    /// The name of the firmware in a Pico's flash, if there is any.
+    pub fn firmwareName(self: *const BoardState, b: rp2350.Board) ?[]const u8 {
+        const f = &self.firmware_names[@backingInt(b)];
+        return if (f.len == 0) null else f.buf[0..f.len];
     }
 
-    pub fn setFirmwareName(self: *BoardState, name: []const u8) void {
-        const n = @min(name.len, self.firmware_name_buf.len);
-        @memcpy(self.firmware_name_buf[0..n], name[0..n]);
-        self.firmware_name_len = n;
+    pub fn setFirmwareName(self: *BoardState, b: rp2350.Board, name: []const u8) void {
+        const f = &self.firmware_names[@backingInt(b)];
+        const n = @min(name.len, f.buf.len);
+        @memcpy(f.buf[0..n], name[0..n]);
+        f.len = n;
     }
 
-    /// Where the Pico's flash is kept: `$XDG_DATA_HOME/fauxpi/pico2-flash.bin`.
-    pub fn picoFlashPath(self: *const BoardState, buf: []u8) ?[]const u8 {
+    /// Where a Pico's flash is kept: `$XDG_DATA_HOME/fauxpi/pico-flash.bin` (the Pico's) or
+    /// `pico2-flash.bin` (the Pico 2's).
+    pub fn picoFlashPath(self: *const BoardState, b: rp2350.Board, buf: []u8) ?[]const u8 {
         if (self.data_dir_len == 0) return null;
-        return std.fmt.bufPrint(buf, "{s}/pico2-flash.bin", .{self.dataDir()}) catch null;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.dataDir(), flashFile(b) }) catch null;
     }
 
-    /// Fills `flash` with what the Pico's flash holds; erased (all ones) where nothing was kept.
-    pub fn readPicoFlash(self: *const BoardState, flash: []u8) void {
+    /// Fills `flash` with what a Pico's flash holds; erased (all ones) where nothing was kept.
+    pub fn readPicoFlash(self: *const BoardState, b: rp2350.Board, flash: []u8) void {
         @memset(flash, 0xff);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = self.picoFlashPath(&path_buf) orelse return;
+        const path = self.picoFlashPath(b, &path_buf) orelse return;
         const fd = host_posix.openRead(path) catch return;
         defer host_posix.close(fd);
         var total: usize = 0;
@@ -347,23 +373,23 @@ pub const BoardState = struct {
         }
     }
 
-    /// Writes the UF2 file at `uf2_path` into the Pico's flash, as copying it to the Pico's USB
-    /// drive (with BOOTSEL held) does.
-    pub fn loadFirmware(self: *BoardState, uf2_path: []const u8) !void {
+    /// Writes the UF2 file at `uf2_path` into a Pico's flash, as copying it to the Pico's USB
+    /// drive (with BOOTSEL held) does: what is in it for the Pico's chip.
+    pub fn loadFirmware(self: *BoardState, b: rp2350.Board, uf2_path: []const u8) !void {
         const file = try readWholeFile(self.gpa, uf2_path, 16 * 1024 * 1024);
         defer self.gpa.free(file);
-        const flash = try self.gpa.alloc(u8, rp2350.pico2_flash_size);
+        const flash = try self.gpa.alloc(u8, b.flashSize());
         defer self.gpa.free(flash);
-        self.readPicoFlash(flash);
-        if (try rp2350.writeUf2(flash, file, .rp2350) == 0) return error.NoFirmware;
-        try self.writePicoFlash(flash);
-        self.setFirmwareName(std.fs.path.basename(uf2_path));
+        self.readPicoFlash(b, flash);
+        if (try rp2350.writeUf2(flash, file, b.model()) == 0) return error.NoFirmware;
+        try self.writePicoFlash(b, flash);
+        self.setFirmwareName(b, std.fs.path.basename(uf2_path));
     }
 
-    /// Keeps what the Pico's flash holds (for its next power on).
-    pub fn writePicoFlash(self: *const BoardState, flash: []const u8) !void {
+    /// Keeps what a Pico's flash holds (for its next power on).
+    pub fn writePicoFlash(self: *const BoardState, b: rp2350.Board, flash: []const u8) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = self.picoFlashPath(&path_buf) orelse return error.NoDataDir;
+        const path = self.picoFlashPath(b, &path_buf) orelse return error.NoDataDir;
         ensureDirPathLinux(self.dataDir());
         const fd = try host_posix.openCreateTruncWrite(path, false);
         defer host_posix.close(fd);
@@ -556,6 +582,7 @@ pub const BoardState = struct {
         ethernet_connected: ?bool = null,
         cpu_temperature_c: ?u8 = null,
         pico_firmware: ?[]const u8 = null,
+        pico_1_firmware: ?[]const u8 = null,
     };
 
     /// Writes the current board settings to `$XDG_DATA_HOME/fauxpi/settings.json`.
@@ -594,16 +621,23 @@ pub const BoardState = struct {
             esc_password_len += 1;
         }
 
-        var esc_firmware_buf: [2 * 128]u8 = undefined;
-        var esc_firmware_len: usize = 0;
-        for (self.firmwareName() orelse "") |ch| {
-            if (ch < 0x20) continue;
-            if (ch == '"' or ch == '\\') {
-                esc_firmware_buf[esc_firmware_len] = '\\';
-                esc_firmware_len += 1;
+        // Each Pico's firmware: `,\n  "key": "name"`
+        var firmware_buf: [pico_boards.len * (2 * 128 + 32)]u8 = undefined;
+        var firmware_len: usize = 0;
+        for (pico_boards) |b| {
+            const head = std.fmt.bufPrint(firmware_buf[firmware_len..], ",\n  \"{s}\": \"", .{firmwareKey(b)}) catch unreachable;
+            firmware_len += head.len;
+            for (self.firmwareName(b) orelse "") |ch| {
+                if (ch < 0x20) continue;
+                if (ch == '"' or ch == '\\') {
+                    firmware_buf[firmware_len] = '\\';
+                    firmware_len += 1;
+                }
+                firmware_buf[firmware_len] = ch;
+                firmware_len += 1;
             }
-            esc_firmware_buf[esc_firmware_len] = ch;
-            esc_firmware_len += 1;
+            firmware_buf[firmware_len] = '"';
+            firmware_len += 1;
         }
 
         var json_buf: [2048]u8 = undefined;
@@ -628,8 +662,7 @@ pub const BoardState = struct {
             \\  "usb_keyboard_connected": {},
             \\  "usb_mouse_connected": {},
             \\  "ethernet_connected": {},
-            \\  "cpu_temperature_c": {d},
-            \\  "pico_firmware": "{s}"
+            \\  "cpu_temperature_c": {d}{s}
             \\}}
             \\
         ,
@@ -653,7 +686,7 @@ pub const BoardState = struct {
                 status.usb_mouse_connected,
                 status.ethernet_connected,
                 self.effectiveCpuTemperature(status),
-                esc_firmware_buf[0..esc_firmware_len],
+                firmware_buf[0..firmware_len],
             },
         );
 
@@ -733,7 +766,9 @@ pub const BoardState = struct {
         if (!status.board_model.usesExternalUsbHub()) {
             status.usb_hub_connected = true;
         }
-        if (cfg.pico_firmware) |name| self.setFirmwareName(name);
+        inline for (comptime pico_boards) |b| {
+            if (@field(cfg, firmwareKey(b))) |name| self.setFirmwareName(b, name);
+        }
 
         if (cfg.selected_sd_card) |sel_name| {
             if (sel_name.len > 0) {
