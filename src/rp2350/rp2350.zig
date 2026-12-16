@@ -574,6 +574,17 @@ pub fn Chip(comptime model: Model) type {
             self.pin_masks_stale = true;
         }
 
+        /// Whether `port` is there to use: a UART with a pin set up as its TX or RX, or the USB
+        /// serial port, once a host has opened it.
+        pub fn serialAvailable(self: *Self, port: SerialPort) bool {
+            self.pinMasks();
+            return switch (port) {
+                .uart0 => self.uart_lines[0][0] | self.uart_lines[0][1] != 0,
+                .uart1 => self.uart_lines[1][0] | self.uart_lines[1][1] != 0,
+                .usb => self.usb.serialOpen(),
+            };
+        }
+
         /// What is typed on `port` (the USB serial port's, if it is open).
         pub fn typeInput(self: *Self, port: SerialPort, bytes: []const u8) void {
             const i: usize = switch (port) {

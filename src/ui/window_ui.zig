@@ -121,6 +121,8 @@ pub const Shell = struct {
     serial_port: SerialPort = .uart0,
     /// Whether one was chosen (rather than the first that printed, which it shows until then).
     serial_chosen: bool = false,
+    /// The ports there are to use (a UART with pins set up, USB once opened): only they have tabs.
+    serial_available: [3]bool = @splat(false),
     /// A microcontroller's pins over time (while it runs), and what of them is shown.
     trace: ?*const SignalTrace = null,
     timeline_view: timeline.View = .{},
@@ -405,14 +407,31 @@ pub const Shell = struct {
     /// chosen).
     pub fn serialPrinted(sh: *Shell, port: SerialPort, bytes: []const u8) void {
         if (bytes.len == 0) return;
-        if (!sh.serial_chosen and sh.serial().len == 0) sh.serial_port = port;
-        sh.serials[@intFromEnum(port)].append(bytes);
+        const i = @intFromEnum(port);
+        if (!sh.serial_chosen and sh.serial().len == 0 and sh.serial_available[i]) sh.serial_port = port;
+        sh.serials[i].append(bytes);
+    }
+
+    /// Notes which ports there are to use. If the one shown is not, it shows another that is
+    /// (one that printed, if any did).
+    pub fn setSerialAvailable(sh: *Shell, available: [3]bool) void {
+        sh.serial_available = available;
+        if (available[@intFromEnum(sh.serial_port)]) return;
+        var pick: ?usize = null;
+        for (available, sh.serials, 0..) |a, c, i| {
+            if (!a) continue;
+            if (pick == null or (c.len != 0 and sh.serials[pick.?].len == 0)) pick = i;
+        }
+        if (pick) |i| sh.serial_port = @enumFromInt(i);
     }
 
     /// Changes when what it shows of the serial consoles does.
     pub fn serialGen(sh: *const Shell) u32 {
         var g: u32 = @intFromEnum(sh.serial_port);
         for (sh.serials) |c| g +%= c.gen;
+        for (sh.serial_available, 0..) |a, i| {
+            if (a) g +%= @as(u32, 1) << @intCast(24 + i);
+        }
         return g;
     }
 
@@ -892,17 +911,30 @@ const PicoArea = struct {
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
-        const port = sh.serial_port;
-        const tabs = cx.make(kete.Padding{ .padding = .{ .left = 16, .top = 8 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.PillBar{ .children = cx.makeAll(.{
-            kete.PillButton{ .label = "UART0", .selected = port == .uart0, .first = true, .on_press = .of(sh, Shell.showUart0) },
-            kete.PillButton{ .label = "UART1", .selected = port == .uart1, .on_press = .of(sh, Shell.showUart1) },
-            kete.PillButton{ .label = "USB", .selected = port == .usb, .last = true, .on_press = .of(sh, Shell.showUsb) },
-        }) }) }) });
-        return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
+        // A tab for each port there is to use
+        const labels = [3][]const u8{ "UART0", "UART1", "USB" };
+        const presses = [3]kete.Callback{ .of(sh, Shell.showUart0), .of(sh, Shell.showUart1), .of(sh, Shell.showUsb) };
+        var pills: [3]Widget = undefined;
+        var count: usize = 0;
+        const shown = std.mem.count(bool, &sh.serial_available, &.{true});
+        for (sh.serial_available, 0..) |available, i| {
+            if (!available) continue;
+            pills[count] = cx.make(kete.PillButton{
+                .label = labels[i],
+                .selected = @intFromEnum(sh.serial_port) == i,
+                .first = count == 0,
+                .last = count + 1 == shown,
+                .on_press = presses[i],
+            });
+            count += 1;
+        }
+        const console = cx.make(kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) });
+        const column = if (count == 0) cx.makeAll(.{ kete.Expanded{ .flex = 3, .child = plot }, console }) else cx.makeAll(.{
             kete.Expanded{ .flex = 3, .child = plot },
-            tabs,
-            kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) },
-        }) }) });
+            kete.Padding{ .padding = .{ .left = 16, .top = 8 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.PillBar{ .children = pills[0..count] }) }) },
+            console,
+        });
+        return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = column }) });
     }
 };
 
@@ -969,8 +1001,8 @@ const ConsoleArea = struct {
 const serial_text_size: f32 = 14;
 const serial_line_h: f32 = 20;
 
-/// A microcontroller's serial console: what it printed, the latest at the bottom, on a dark
-/// panel (as a terminal is).
+/// A microcontroller's serial console: what it printed, from the top (the latest at the bottom,
+/// once it is full), on a dark panel (as a terminal is); empty, just its cursor.
 fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void {
     const area: Rect = .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h };
     c.fillRect(area, theme.surface);
@@ -984,21 +1016,11 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
     defer c.restoreClip(old);
 
     const text_color = Color.rgb(0xd0d0d0);
-    if (sh.serial().len == 0) {
-        const port: []const u8 = switch (sh.serial_port) {
-            .uart0 => "UART0",
-            .uart1 => "UART1",
-            .usb => "its USB serial port",
-        };
-        var msg_buf: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&msg_buf, "What the Pico prints on {s} shows here, and what is typed goes to it", .{port}) catch "";
-        _ = c.drawText(serial_text_size, inner.x, inner.y + serial_text_size, msg, text_color.withAlpha(0.5));
-        return;
-    }
     var buf: [256][]const u8 = undefined;
     const fit: usize = @intFromFloat(@max(@floor(inner.h / serial_line_h), 1));
     const lines = sh.serial().lastLines(buf[0..@min(fit, buf.len)]);
-    var y = inner.y + inner.h - @as(f32, @floatFromInt(lines.len)) * serial_line_h + serial_text_size;
+    // From the top, as a terminal fills (it has no more lines than fit)
+    var y = inner.y + serial_text_size;
     const sc = sh.serial();
     for (lines, 0..) |line, i| {
         // What was printed, and (greyed out) what was typed: a run of each at a time
@@ -2468,10 +2490,22 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     tw.status.board_model = .pico_2;
     tw.shell.sheet_open = false;
     tw.frame();
-    // It shows the first port to print
+    // With no ports set up, it has no tabs
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") == null);
+    // Tabs for the ports set up (UART0, and USB once opened), not UART1; it shows the first to
+    // print
+    tw.shell.setSerialAvailable(.{ true, false, true });
     tw.shell.serialPrinted(.usb, "Hello, world!\r\n");
     tw.frame();
     try testing.expectEqual(SerialPort.usb, tw.shell.serial_port);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART1") == null);
+    // USB closed, it shows UART0
+    tw.shell.setSerialAvailable(.{ true, false, false });
+    try testing.expectEqual(SerialPort.uart0, tw.shell.serial_port);
+    tw.shell.setSerialAvailable(.{ true, true, true });
+    tw.shell.serial_port = .usb;
+    tw.frame();
     // The console's dark panel is drawn
     const px = try tw.pixels();
     defer testing.allocator.free(px);
