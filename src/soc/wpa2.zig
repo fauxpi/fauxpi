@@ -201,6 +201,54 @@ pub const Authenticator = struct {
     }
 };
 
+/// A station's side of the 4-way handshake, as a Wi-Fi chip's own supplicant plays it (the
+/// CYW43439's, for the Pico W's driver, which gives it the passphrase)
+pub const Supplicant = struct {
+    pmk: [32]u8,
+    aa: [6]u8,
+    spa: [6]u8,
+    snonce: [32]u8,
+    ptk: ?Ptk = null,
+    state: State = .wait_m1,
+
+    pub const State = enum { wait_m1, wait_m3, done };
+
+    pub const Result = union(enum) {
+        /// Not a handshake frame for this state
+        ignore,
+        /// Send this EAPOL frame (message 2) to the access point
+        send: []const u8,
+        /// Message 3 verified: send this (message 4), and the keys are installed
+        done: []const u8,
+    };
+
+    /// Handles the access point's EAPOL frame `frame` (802.1X header onwards)
+    pub fn receive(self: *Supplicant, frame: []const u8, out: *[MAX_FRAME]u8) Result {
+        if (frame.len < KEY_DATA or frame[1] != 3 or frame[4] != 2) return .ignore;
+        const body_len = std.mem.readInt(u16, frame[2..4], .big);
+        if (4 + @as(usize, body_len) > frame.len) return .ignore;
+        const msg = frame[0 .. 4 + body_len];
+        const info = std.mem.readInt(u16, msg[KEY_INFO..][0..2], .big);
+        if ((info & (KI_PAIRWISE | KI_ACK)) != (KI_PAIRWISE | KI_ACK)) return .ignore;
+        const replay = std.mem.readInt(u64, msg[REPLAY..][0..8], .big);
+        switch (self.state) {
+            .wait_m1, .wait_m3 => if (info & KI_MIC == 0) {
+                // Message 1 (again, if the access point starts over): the ANonce
+                const ptk = derivePtk(self.pmk, self.aa, self.spa, msg[NONCE..][0..32].*, self.snonce);
+                self.ptk = ptk;
+                self.state = .wait_m3;
+                return .{ .send = buildKey(out, KI_VERSION_2 | KI_PAIRWISE | KI_MIC, replay, self.snonce, &rsn_ie, ptk.kck) };
+            } else if (self.state == .wait_m3) {
+                // Message 3, under the PTK: answered with message 4
+                if (!Authenticator.micMatches(self.ptk.?.kck, msg)) return .ignore;
+                self.state = .done;
+                return .{ .done = buildKey(out, KI_VERSION_2 | KI_PAIRWISE | KI_MIC | KI_SECURE, replay, @splat(0), &.{}, self.ptk.?.kck) };
+            } else return .ignore,
+            .done => return .ignore,
+        }
+    }
+};
+
 /// An EAPOL-Key frame (802.1X version 2, RSN key descriptor, CCMP key length), with a MIC
 /// under `kck` if given
 pub fn buildKey(out: *[MAX_FRAME]u8, info: u16, replay: u64, nonce: [32]u8, key_data: []const u8, kck: ?[16]u8) []const u8 {
@@ -290,5 +338,24 @@ test "WPA2 4-way handshake authorizes a station with the passphrase and fails on
         var m4_buf: [MAX_FRAME]u8 = undefined;
         const m4 = testStationReply(m3, KI_VERSION_2 | KI_PAIRWISE | KI_MIC | KI_SECURE, @splat(0), &.{}, sta_ptk.kck, &m4_buf);
         try std.testing.expectEqual(Authenticator.Result.done, auth.receive(m4, &out));
+    }
+}
+
+test "WPA2 supplicant completes the handshake with an authenticator of the same passphrase" {
+    const aa = [6]u8{ 0x1e, 0x8b, 0xaa, 0xda, 0x27, 0x96 };
+    const spa = [6]u8{ 0x28, 0xcd, 0xc1, 0x01, 0x02, 0x03 };
+    for ([_][]const u8{ "correct horse", "wrong horse" }) |passphrase| {
+        var auth = Authenticator{ .pmk = pmkFromPassphrase("correct horse", "tokamak"), .aa = aa, .spa = spa, .anonce = @splat(0xa5), .gtk = @splat(0x47) };
+        var sup = Supplicant{ .pmk = pmkFromPassphrase(passphrase, "tokamak"), .aa = aa, .spa = spa, .snonce = @splat(0x5a) };
+        var a_buf: [MAX_FRAME]u8 = undefined;
+        var s_buf: [MAX_FRAME]u8 = undefined;
+        const m2 = sup.receive(auth.message1(&a_buf), &s_buf).send;
+        const r3 = auth.receive(m2, &a_buf);
+        if (std.mem.eql(u8, passphrase, "wrong horse")) {
+            try std.testing.expectEqual(Authenticator.Result.failed, r3);
+            continue;
+        }
+        const m4 = sup.receive(r3.send, &s_buf).done;
+        try std.testing.expectEqual(Authenticator.Result.done, auth.receive(m4, &a_buf));
     }
 }
