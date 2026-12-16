@@ -221,6 +221,7 @@ fn printUsage(sandboxed: bool) void {
         \\                      UART0 on stdout, GPIO changes on stderr
         \\  --pico-w <file.uf2> The same, on a Raspberry Pi Pico W
         \\  --pico2 <file.uf2>  The same, on a Raspberry Pi Pico 2
+        \\  --pico2-w <file.uf2> The same, on a Raspberry Pi Pico 2 W
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<sda>
         \\                      Put a device (bmp280) on the Pico's I2C pins, SDA at GPIO <sda>
@@ -341,8 +342,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.wifi_password = p;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             opts.headless = true;
-        } else if (std.mem.eql(u8, arg, "--pico") or std.mem.eql(u8, arg, "--pico-w") or std.mem.eql(u8, arg, "--pico2")) {
-            opts.pico_board = if (std.mem.eql(u8, arg, "--pico")) .pico else if (std.mem.eql(u8, arg, "--pico-w")) .pico_w else .pico_2;
+        } else if (picoFlag(arg)) |board| {
+            opts.pico_board = board;
             opts.pico_uf2 = args.next() orelse {
                 printUsage(sandboxed);
                 return 1;
@@ -428,7 +429,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (opts.headless and opts.board_model != null and opts.board_model.?.isMicrocontroller()) {
-        std.debug.print("A Pico runs headless with --pico <file.uf2>, and a Pico 2 with --pico2 <file.uf2>\n", .{});
+        std.debug.print("A Pico runs headless with --pico <file.uf2> (--pico-w, --pico2 or --pico2-w for the others)\n", .{});
         return 1;
     }
 
@@ -621,6 +622,18 @@ fn stopOnSignals() void {
 
 /// A Pico or Pico 2 in the window: its chip runs, in step with the host's clock, while it has
 /// power.
+/// The board a headless run's flag names: --pico, --pico-w, --pico2 or --pico2-w.
+fn picoFlag(arg: []const u8) ?rp2350.Board {
+    const flags = [_]struct { []const u8, rp2350.Board }{
+        .{ "--pico", .pico },
+        .{ "--pico-w", .pico_w },
+        .{ "--pico2", .pico_2 },
+        .{ "--pico2-w", .pico_2_w },
+    };
+    for (flags) |f| if (std.mem.eql(u8, arg, f[0])) return f[1];
+    return null;
+}
+
 const PicoRun = struct {
     chip: ?PicoChip = null,
     /// Which board `chip` is on, and (a Pico W's) its CYW43439, whose network goes through `io`.

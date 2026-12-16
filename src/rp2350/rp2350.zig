@@ -27,24 +27,26 @@ pub const spi_bus = @import("../soc/spi_bus.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
-/// The boards with these chips: the Pico (an RP2040) and the Pico 2 (an RP2350).
+/// The boards with these chips: the Pico and Pico W (an RP2040), and the Pico 2 and Pico 2 W
+/// (an RP2350).
 pub const Board = enum {
     pico,
     pico_w,
     pico_2,
+    pico_2_w,
 
     pub fn model(self: Board) Model {
         return switch (self) {
             .pico, .pico_w => .rp2040,
-            .pico_2 => .rp2350,
+            .pico_2, .pico_2_w => .rp2350,
         };
     }
 
-    /// Its flash: 2 MB on the Pico and Pico W, 4 MB on the Pico 2.
+    /// Its flash: 2 MB on the Pico and Pico W, 4 MB on the Pico 2 and Pico 2 W.
     pub fn flashSize(self: Board) usize {
         return switch (self) {
             .pico, .pico_w => 2 * 1024 * 1024,
-            .pico_2 => 4 * 1024 * 1024,
+            .pico_2, .pico_2_w => 4 * 1024 * 1024,
         };
     }
 
@@ -53,15 +55,16 @@ pub const Board = enum {
             .pico => "Pico",
             .pico_w => "Pico W",
             .pico_2 => "Pico 2",
+            .pico_2_w => "Pico 2 W",
         };
     }
 
-    /// Whether it has a CYW43439 (Wi-Fi, and its LED), on gSPI.
+    /// Whether it has a CYW43439 (Wi-Fi, and its LED), on gSPI (on the same pins on both).
     pub fn hasWlan(self: Board) bool {
-        return self == .pico_w;
+        return self == .pico_w or self == .pico_2_w;
     }
 
-    /// The Pico W's Wi-Fi MAC address (Raspberry Pi's 28:cd:c1), from the chip's ID.
+    /// The Pico W's (and Pico 2 W's) Wi-Fi MAC address (Raspberry Pi's 28:cd:c1), from the chip's ID.
     pub fn wlanMac() [6]u8 {
         return .{ 0x28, 0xcd, 0xc1, @truncate(chip_id_lo >> 16), @truncate(chip_id_lo >> 8), @truncate(chip_id_lo) };
     }
