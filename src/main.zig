@@ -740,12 +740,19 @@ const PicoRun = struct {
         }
 
         // What its pins did
+        // (It shows the host's time, so that it moves on smoothly as it follows the latest, though
+        // the chip runs on in steps (asleep, to its next alarm); but no further than the chip
+        // has got, if it falls behind or stops.)
         const trace = if (chip_or_null) |chip| chip.trace else null;
-        if (trace) |t| t.now_us = chip_or_null.?.nowUs();
+        if (trace) |t| {
+            const chip = chip_or_null.?;
+            const host_us = (monotonicNs() - self.start_ns) / 1000;
+            t.now_us = if (chip.stopped()) chip.nowUs() else @min(chip.nowUs(), host_us);
+        }
         const trace_changed = w.shell.trace != trace;
         w.shell.trace = trace;
-        // The timeline moves on while it follows the latest (30 times a second)
-        const timeline_moved = if (trace) |t| w.shell.timeline_view.live() and t.now_us -% self.shown_us >= 33_000 else false;
+        // The timeline moves on each frame while it follows the latest
+        const timeline_moved = if (trace) |t| w.shell.timeline_view.live() and t.now_us != self.shown_us else false;
 
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
         // timeline's buttons drive them

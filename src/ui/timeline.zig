@@ -26,7 +26,8 @@ const max_span_us: f64 = 3600e6;
 
 /// What it shows: how long across, and where it ends.
 pub const View = struct {
-    span_us: f64 = 2e6,
+    /// (32 s: it moves slowly enough to read as it follows the latest.)
+    span_us: f64 = 32e6,
     /// Where it ends, or null to follow the latest.
     end_us: ?f64 = null,
     /// While dragged: where the pointer went down, and where it ended then.
@@ -142,7 +143,8 @@ pub const Timeline = struct {
         const now_x = xOf(plot, t0, span, @floatFromInt(t.now_us));
         var y = ruler_h;
         var pins = t.used;
-        const latest = t.latest();
+        // (As at the time it shows: the chip may have run a little past it)
+        const latest = t.at(t.now_us);
         if (pins == 0) {
             _ = c.drawText(text_size, 16, y + 24, "The pins the firmware uses show here", theme.on_surface_variant);
         }
@@ -235,18 +237,19 @@ pub const Timeline = struct {
 
     /// Where the button is that drives input `pin` low or `high`, if it is an input.
     pub fn driveButton(self: *const Timeline, pin: u6, high: bool) ?Rect {
-        if (self.trace.latest().inputs & (@as(u64, 1) << pin) == 0) return null;
+        if (self.trace.at(self.trace.now_us).inputs & (@as(u64, 1) << pin) == 0) return null;
         const above = self.trace.used & ((@as(u64, 1) << pin) - 1);
         return driveRect(ruler_h + @as(f32, @floatFromInt(@popCount(above))) * row_h, @intFromBool(high));
     }
 
     /// The input, and the level, whose button is at `pos`.
     fn driveAt(self: *const Timeline, pos: kete.Point) ?struct { pin: u6, high: bool } {
-        var pins = self.trace.latest().inputs & self.trace.used;
+        var pins = self.trace.used;
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
             for ([_]bool{ false, true }) |high| {
-                if (self.driveButton(pin, high).?.contains(pos)) return .{ .pin = pin, .high = high };
+                const r = self.driveButton(pin, high) orelse continue;
+                if (r.contains(pos)) return .{ .pin = pin, .high = high };
             }
         }
         return null;
@@ -360,7 +363,7 @@ test "an input's buttons drive it, and pressed again let it go" {
 }
 
 test "dragging goes back in time, and back to the latest follows it again" {
-    var v: View = .{};
+    var v: View = .{ .span_us = 2e6 };
     v.setEnd(2.5e6, 3_000_000);
     try std.testing.expect(!v.live());
     try std.testing.expectEqual(@as(?f64, 2.5e6), v.end_us);
