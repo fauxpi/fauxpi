@@ -66,6 +66,11 @@ pub const StateMachine = struct {
     /// fractional part's running total.
     next: u64 = 0,
     frac_acc: u8 = 0,
+    /// The ticks it has run.
+    ticks: u64 = 0,
+    /// Its last instruction jumped back (or wrapped), from `back_from`: it may be in a loop.
+    back: bool = false,
+    back_from: u5 = 0,
 
     fn sideSetCount(self: *const StateMachine) u3 {
         return @truncate(self.pinctrl >> 29);
@@ -159,6 +164,7 @@ pub const StateMachine = struct {
         const sum = @as(u16, self.frac_acc) + d.frac;
         self.frac_acc = @truncate(sum);
         self.next += d.int + (sum >> 8);
+        self.ticks += 1;
     }
 
     /// Moves the clock divider on `k` ticks.
@@ -167,6 +173,7 @@ pub const StateMachine = struct {
         const fsum = @as(u64, self.frac_acc) + k * d.frac;
         self.next += k * d.int + (fsum >> 8);
         self.frac_acc = @truncate(fsum);
+        self.ticks += k;
     }
 
     /// Moves the clock divider on to its first tick at or after `cycle` (without running). How
@@ -276,6 +283,13 @@ pub const Pios = struct {
     /// Something the rest of the chip could see happened: the pins, the IRQ flags, or the FIFOs
     /// changed.
     event: bool = false,
+    /// Counts the times something outside a state machine changed what it could see (`wake`).
+    epoch: u64 = 0,
+    /// Each state machine's state as it last jumped back, to see if it goes round a loop that
+    /// repeats exactly.
+    snaps: [num_blocks * num_sms]?Snap = @splat(null),
+    /// The ticks fast-forwarding has skipped.
+    skipped: u64 = 0,
 
     /// Whether a state machine is running (not stalled), so time can not be skipped.
     pub fn busy(self: *const Pios) bool {
@@ -289,6 +303,7 @@ pub const Pios = struct {
 
     /// Something outside changed (a register, or the pins): stalled state machines look again.
     pub fn wake(self: *Pios) void {
+        self.epoch += 1;
         for (&self.blocks) |*b| for (&b.sms) |*sm| {
             sm.stalled = false;
         };
@@ -330,10 +345,18 @@ pub const Pios = struct {
                 const sm = &self.blocks[n / num_sms].sms[n % num_sms];
                 if (sm.next != t) continue;
                 sm.advanceClock();
-                self.tick(host, n / num_sms, n % num_sms, &pins_changed);
+                const event_before = self.event;
+                self.event = false;
+                var own_pins = false;
+                self.tick(host, n / num_sms, n % num_sms, &own_pins);
+                // A state machine doing something others can see is not going round a loop
+                // that repeats exactly
+                if (self.event or own_pins or self.irq_changed) self.snaps[n] = null;
+                self.event = self.event or event_before;
+                pins_changed = pins_changed or own_pins;
+                self.fastForward(host, n / num_sms, n % num_sms, until);
                 // Only the IRQ flags and the pins are shared: other state machines look again
                 // when they change
-                self.tickRun(host, n / num_sms, n % num_sms, until);
                 if (self.irq_changed) {
                     self.irq_changed = false;
                     self.event = true;
@@ -353,31 +376,179 @@ pub const Pios = struct {
         }
     }
 
-    /// After state machine `si` of block `bi` ran a JMP X-- (or Y--) to itself: the rest of
-    /// that count down, to before `until`, in one go (as only its own register, and the time,
-    /// change). (If the system stops it, or forces an instruction on it, part way, it may be
-    /// found further on than it would have been.)
-    fn tickRun(self: *Pios, host: anytype, bi: usize, si: usize, until: u64) void {
-        _ = host;
+    /// After state machine `si` of block `bi` jumped back: if it goes round a loop that does
+    /// nothing the rest of the chip can see, the rounds of it before `until` in one go. (If the
+    /// system stops it, or forces an instruction on it, part way, it may be found further on
+    /// than it would have been.)
+    fn fastForward(self: *Pios, host: anytype, bi: usize, si: usize, until: u64) void {
         const sm = &self.blocks[bi].sms[si];
+        if (!sm.back) return;
+        sm.back = false;
+        // (Not worth looking for a few cycles)
+        if (until < self.cycle + ff_least) return;
         if (sm.latch != null or sm.stalled or sm.delay != 0) return;
-        const instr = self.blocks[bi].imem[sm.pc];
-        if (instr >> 13 != 0 or @as(u5, @truncate(instr)) != sm.pc) return;
-        const cond: u3 = @truncate(instr >> 5);
-        if (cond != 2 and cond != 4) return;
-        if (sm.autopull() and sm.osr_count >= sm.pullThresh()) return;
-        const reg = if (cond == 2) &sm.x else &sm.y;
-        if (reg.* == 0) return;
-        // Ticks each time round (with its delay, if the field has one)
-        const ss_count = sm.sideSetCount();
-        const delay_bits: u3 = 5 - @min(5, ss_count);
-        const per: u64 = 1 + (@as(u5, @truncate(instr >> 8)) & lowBits(delay_bits));
+        // Autopull would refill the OSR
+        if (sm.autopull() and sm.osr_count >= sm.pullThresh() and !sm.tx.empty()) return;
+        if (self.skipCounted(bi, si, until)) return;
+        self.skipRepeats(host, bi, si, until);
+    }
+
+    /// Fast-forwarding looks for loops only when it has at least this many cycles to skip.
+    const ff_least = 64;
+
+    /// A loop closed by a JMP X-- (or Y--) whose rounds only count X or Y down, and branch on
+    /// them: the rounds that go the same way, skipped (to before `until`). Whether it was such a
+    /// loop.
+    fn skipCounted(self: *Pios, bi: usize, si: usize, until: u64) bool {
+        const blk = &self.blocks[bi];
+        const sm = &blk.sms[si];
+        const end = sm.back_from;
+        const end_instr = blk.imem[end];
+        const end_cond: u3 = @truncate(end_instr >> 5);
+        if (end_instr >> 13 != 0 or (end_cond != 2 and end_cond != 4) or @as(u5, @truncate(end_instr)) != sm.pc) return false;
+        // One round, recording the branches' conditions
+        var x: u64 = sm.x;
+        var y: u64 = sm.y;
+        var dx: u64 = 0;
+        var dy: u64 = 0;
+        var pc = sm.pc;
+        var per: u64 = 0;
+        const Branch = struct { cond: u3, x: u64, y: u64 };
+        var branches: [32]Branch = undefined;
+        var nb: usize = 0;
+        var steps: usize = 0;
+        while (true) : (steps += 1) {
+            if (steps == 32) return false;
+            const instr = blk.imem[pc];
+            if (sideSets(sm, instr)) return false;
+            per += 1 + delayOf(sm, instr);
+            var next = if (pc == sm.wrapTop()) sm.wrapBottom() else pc +% 1;
+            switch (instr >> 13) {
+                0b000 => {
+                    const cond: u3 = @truncate(instr >> 5);
+                    const take = switch (cond) {
+                        0 => true,
+                        1 => x == 0,
+                        2 => x != 0,
+                        3 => y == 0,
+                        4 => y != 0,
+                        5 => x != y,
+                        6 => return false, // a pin
+                        7 => sm.osr_count < sm.pullThresh(),
+                    };
+                    if (cond != 0 and cond != 7) {
+                        branches[nb] = .{ .cond = cond, .x = x, .y = y };
+                        nb += 1;
+                    }
+                    if (cond == 2) {
+                        if (x == 0) return false;
+                        x -= 1;
+                        dx += 1;
+                    }
+                    if (cond == 4) {
+                        if (y == 0) return false;
+                        y -= 1;
+                        dy += 1;
+                    }
+                    if (take) next = @truncate(instr);
+                    if (pc == end) {
+                        if (!take) return false;
+                        break;
+                    }
+                },
+                0b101 => {
+                    // Only a NOP (MOV X, X or Y, Y)
+                    const dst: u3 = @truncate(instr >> 5);
+                    if (instr & 0x18 != 0 or dst != instr & 7 or (dst != 1 and dst != 2)) return false;
+                },
+                else => return false,
+            }
+            pc = next;
+        }
+        // How many more rounds take every branch the same way
+        var rounds: u64 = std.math.maxInt(u64);
+        for (branches[0..nb]) |b| {
+            const limit: u64 = switch (b.cond) {
+                1, 2 => if (dx == 0) continue else if (b.x == 0) 0 else (b.x - 1) / dx,
+                3, 4 => if (dy == 0) continue else if (b.y == 0) 0 else (b.y - 1) / dy,
+                5 => ne: {
+                    const d: i64 = @as(i64, @intCast(b.x)) - @as(i64, @intCast(b.y));
+                    const r: i64 = @as(i64, @intCast(dx)) - @as(i64, @intCast(dy));
+                    if (r == 0) continue;
+                    if (d == 0) break :ne 0;
+                    if (@rem(d, r) != 0 or @divTrunc(d, r) <= 0) continue;
+                    break :ne @intCast(@divTrunc(d, r) - 1);
+                },
+                else => unreachable,
+            };
+            rounds = @min(rounds, limit);
+        }
         var probe = sm.*;
-        const avail = probe.skipClockTo(until) / per;
-        const m = @min(reg.*, avail);
-        if (m == 0) return;
-        reg.* -= @intCast(m);
-        sm.advanceTicks(m * per);
+        const m = @min(rounds, probe.skipClockTo(until) / per);
+        if (m > 0) {
+            sm.x = @truncate(sm.x -% m * dx);
+            sm.y = @truncate(sm.y -% m * dy);
+            sm.advanceTicks(m * per);
+            self.skipped += m * per;
+        }
+        return true;
+    }
+
+    /// A state machine's state, as it jumped back, and when.
+    const Snap = struct {
+        pc: u5,
+        x: u32,
+        y: u32,
+        isr: u32,
+        osr: u32,
+        isr_count: u6,
+        osr_count: u6,
+        irq_waiting: bool,
+        fdebug: u32,
+        ticks: u64,
+        epoch: u64,
+
+        fn of(sm: *const StateMachine, fdebug: u32, epoch: u64) Snap {
+            return .{ .pc = sm.pc, .x = sm.x, .y = sm.y, .isr = sm.isr, .osr = sm.osr, .isr_count = sm.isr_count, .osr_count = sm.osr_count, .irq_waiting = sm.irq_waiting, .fdebug = fdebug, .ticks = sm.ticks, .epoch = epoch };
+        }
+
+        fn sameState(a: Snap, b: Snap) bool {
+            return a.pc == b.pc and a.x == b.x and a.y == b.y and a.isr == b.isr and a.osr == b.osr and
+                a.isr_count == b.isr_count and a.osr_count == b.osr_count and a.irq_waiting == b.irq_waiting and
+                a.fdebug == b.fdebug and a.epoch == b.epoch;
+        }
+    };
+
+    /// A loop whose rounds leave the state machine just as they found it, and do nothing others
+    /// can see (such as one polling pins that do not change): its rounds skipped, up to `until`
+    /// or until another state machine runs (and could change what it sees).
+    fn skipRepeats(self: *Pios, host: anytype, bi: usize, si: usize, until: u64) void {
+        _ = host;
+        const n = bi * num_sms + si;
+        const sm = &self.blocks[bi].sms[si];
+        const now = Snap.of(sm, self.blocks[bi].fdebug, self.epoch);
+        if (self.snaps[n]) |*prev| {
+            if (prev.pc == sm.pc and prev.sameState(now) and sm.ticks > prev.ticks) {
+                const per = sm.ticks - prev.ticks;
+                var limit = until;
+                for (self.active[0..self.active_count]) |o| {
+                    if (o == n) continue;
+                    const other = &self.blocks[o / num_sms].sms[o % num_sms];
+                    if (!other.stalled) limit = @min(limit, other.next);
+                }
+                var probe = sm.*;
+                const m = probe.skipClockTo(limit) / per;
+                if (m > 0) {
+                    sm.advanceTicks(m * per);
+                    self.skipped += m * per;
+                }
+                prev.ticks = sm.ticks;
+                return;
+            }
+            // A different loop, part way round this one, or one round of it changed something
+            if (prev.pc != sm.pc and sm.ticks - prev.ticks < 256) return;
+        }
+        self.snaps[n] = now;
     }
 
     /// Runs one cycle of state machine `si` of block `bi`.
@@ -409,9 +580,17 @@ pub const Pios = struct {
             sm.latch_forced = false;
         }
         if (r.jump) |to| {
+            if (!from_latch and to <= sm.pc) {
+                sm.back = true;
+                sm.back_from = sm.pc;
+            }
             sm.pc = to;
         } else if (!from_latch) {
-            sm.pc = if (sm.pc == sm.wrapTop()) sm.wrapBottom() else sm.pc +% 1;
+            if (sm.pc == sm.wrapTop()) {
+                sm.back = true;
+                sm.back_from = sm.pc;
+                sm.pc = sm.wrapBottom();
+            } else sm.pc +%= 1;
         }
         // An EXEC's own delay is ignored (its executee's is not), as is a forced instruction's
         sm.delay = if (r.exec != null or forced) 0 else r.delay;
@@ -923,6 +1102,21 @@ pub const Pios = struct {
     }
 };
 
+/// The delay in an instruction's delay/side-set field.
+fn delayOf(sm: *const StateMachine, instr: u16) u5 {
+    const delay_bits: u3 = 5 - @min(5, sm.sideSetCount());
+    return @truncate((instr >> 8) & lowBits(delay_bits));
+}
+
+/// Whether an instruction side-sets pins.
+fn sideSets(sm: *const StateMachine, instr: u16) bool {
+    const ss_count = sm.sideSetCount();
+    if (ss_count == 0) return false;
+    if (sm.execctrl & (1 << 30) == 0) return true;
+    // Optional: its top bit enables it
+    return (instr >> 12) & 1 != 0;
+}
+
 fn lowBits(n: u6) u32 {
     return if (n >= 32) 0xffff_ffff else (@as(u32, 1) << @intCast(n)) - 1;
 }
@@ -1128,4 +1322,97 @@ test "WAIT on a pin goes on when the pin changes" {
     p.wake();
     p.run(&h, 20);
     try std.testing.expectEqual(@as(u32, 3), b.sms[0].x);
+}
+
+const RecordingHost = struct {
+    inputs_: u32 = 0,
+    pios: *Pios,
+    /// When the pins changed, and what PIO 0 then drove.
+    log: std.ArrayList([2]u64) = .empty,
+
+    pub fn pioInputs(self: *RecordingHost, block: usize) u32 {
+        _ = block;
+        const b = &self.pios.blocks[0];
+        return (b.pad_out & b.pad_oe) | (self.inputs_ & ~b.pad_oe);
+    }
+    pub fn pioPinsChanged(self: *RecordingHost, cycle: u64) void {
+        self.log.append(std.testing.allocator, .{ cycle, self.pios.blocks[0].pad_out }) catch unreachable;
+    }
+};
+
+/// Runs a program set up by `setup` to `end` twice: in two long runs (so loops are fast-forwarded),
+/// and a cycle at a time (so they are not), with `change` made at `change_at`. Both must drive the
+/// pins at the same times, and end in the same state.
+fn expectFastForwardExact(setup: *const fn (*Pios, *RecordingHost) void, change_at: u64, change: *const fn (*Pios, *RecordingHost) void, end: u64) !void {
+    var fast: Pios = .{};
+    var hf: RecordingHost = .{ .pios = &fast };
+    defer hf.log.deinit(std.testing.allocator);
+    setup(&fast, &hf);
+    fast.run(&hf, change_at);
+    change(&fast, &hf);
+    fast.run(&hf, end);
+
+    var slow: Pios = .{};
+    var hs: RecordingHost = .{ .pios = &slow };
+    defer hs.log.deinit(std.testing.allocator);
+    setup(&slow, &hs);
+    var c: u64 = 1;
+    while (c <= end) : (c += 1) {
+        slow.run(&hs, c);
+        if (c == change_at) change(&slow, &hs);
+    }
+
+    try std.testing.expect(fast.skipped > fast.blocks[0].sms[0].ticks / 2);
+    try std.testing.expectEqual(@as(u64, 0), slow.skipped);
+    try std.testing.expectEqualSlices([2]u64, hs.log.items, hf.log.items);
+    for (fast.blocks[0].sms, slow.blocks[0].sms) |f, sl| {
+        try std.testing.expectEqual(sl.pc, f.pc);
+        try std.testing.expectEqual(sl.x, f.x);
+        try std.testing.expectEqual(sl.y, f.y);
+        try std.testing.expectEqual(sl.isr, f.isr);
+        try std.testing.expectEqual(sl.osr, f.osr);
+        try std.testing.expectEqual(sl.ticks, f.ticks);
+        try std.testing.expectEqual(sl.next, f.next);
+    }
+}
+
+test "fast-forwarding a counted loop (pio_pwm's) matches running it" {
+    const S = struct {
+        fn setup(p: *Pios, h: *RecordingHost) void {
+            const b = &p.blocks[0];
+            // .side_set 1 opt: pull noblock side 0; mov x, osr; mov y, isr; countloop: jmp x!=y
+            // noset; jmp skip side 1; noset: nop; skip: jmp y-- countloop
+            for ([_]u16{ 0x9080, 0xa027, 0xa046, 0x00a5, 0x1806, 0xa042, 0x0083 }, 0..) |w, i| b.imem[i] = w;
+            b.pad_oe = 1;
+            b.sms[0].pinctrl = 2 << 29;
+            b.sms[0].execctrl = (1 << 30) | (6 << 12);
+            b.sms[0].isr = 100; // the period
+            b.sms[0].clkdiv = (1 << 16) | (64 << 8); // 1.25
+            p.write(h, 0, 0x010, 30, 30, 0);
+            p.write(h, 0, 0x000, 1, 1, 0);
+        }
+        fn change(p: *Pios, h: *RecordingHost) void {
+            p.write(h, 0, 0x010, 70, 70, 0);
+        }
+    };
+    try expectFastForwardExact(S.setup, 2345, S.change, 6000);
+}
+
+test "fast-forwarding a loop polling a pin matches running it" {
+    const S = struct {
+        fn setup(p: *Pios, h: *RecordingHost) void {
+            const b = &p.blocks[0];
+            // poll: mov isr, null; in pins, 1; mov x, isr; jmp !x, poll; set pins, 1; jmp 5
+            for ([_]u16{ 0xa0c3, 0x4001, 0xa026, 0x0020, 0xe001, 0x0005 }, 0..) |w, i| b.imem[i] = w;
+            b.pad_oe = 1 << 2;
+            b.sms[0].pinctrl = (1 << 26) | (2 << 5) | (1 << 15);
+            b.sms[0].clkdiv = 3 << 16;
+            p.write(h, 0, 0x000, 1, 1, 0);
+        }
+        fn change(p: *Pios, h: *RecordingHost) void {
+            h.inputs_ = 1 << 1;
+            p.wake();
+        }
+    };
+    try expectFastForwardExact(S.setup, 3001, S.change, 6000);
 }
