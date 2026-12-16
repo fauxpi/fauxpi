@@ -498,8 +498,6 @@ const Keyboard = struct {
         const sh = self.shell;
         switch (e) {
             .key => |k| {
-                // (Control, held, has the wheel zoom the Pins timeline)
-                if (k.key == .left_ctrl or k.key == .right_ctrl) sh.timeline_view.ctrl = k.pressed;
                 // A key a field didn't take is not the guest's.
                 if (n.ui.focused != n) return false;
                 if (sh.sheetCovers()) {
@@ -528,10 +526,7 @@ const Keyboard = struct {
                 if (sh.hid) |h| h.handleEvdevKey(code, k.pressed);
                 return true;
             },
-            .blur => {
-                sh.timeline_view.ctrl = false;
-                if (sh.hid) |h| h.releaseAllKeys();
-            },
+            .blur => if (sh.hid) |h| h.releaseAllKeys(),
             else => {},
         }
         return false;
@@ -832,26 +827,29 @@ const DisplayArea = struct {
 };
 
 /// A microcontroller's area, where a computer's display would be: its pins on a timeline (with
-/// a bar to zoom it, and to go back to following the latest), and its serial console under.
+/// a choice, over their names, of which it shows), and its serial console under.
 const PicoArea = struct {
     shell: *Shell,
+
+    const which_options = [_]kete.MenuItem{ .{ .label = "Active" }, .{ .label = "All" } };
 
     pub fn build(self: *const PicoArea, cx: *BuildContext) Widget {
         const sh = self.shell;
         const t = cx.theme();
         const v = &sh.timeline_view;
-        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.Align.center(cx.make(kete.Text{
+        const plot = if (sh.trace) |trace| cx.make(kete.Overlay{ .children = cx.makeAll(.{
+            timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) },
+            kete.Align{ .alignment = .top_left, .child = cx.make(kete.Padding{ .padding = .{ .left = 8, .top = (timeline.ruler_h - kete.DropdownMenu.height) / 2 }, .child = cx.make(kete.DropdownMenu{
+                .options = &which_options,
+                .selected = @intFromBool(v.all),
+                .on_selected = .of(v, timeline.View.choose),
+                .width = timeline.header_w - 16,
+            }) }) },
+        }) }) else cx.make(kete.Align.center(cx.make(kete.Text{
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
-        const bar = cx.make(kete.Padding{ .padding = .{ .left = 12, .right = 8, .top = 4 }, .child = cx.make(kete.Row{ .spacing = 4, .children = cx.makeAll(.{
-            kete.Expanded{ .child = cx.make(kete.Text{ .text = "Pins", .style = .{ .size = 14, .color = t.on_surface } }) },
-            kete.Tooltip{ .text = "Zoom out", .child = cx.make(kete.IconButton{ .icon = .zoom_out, .on_press = .of(v, timeline.View.zoomOut) }) },
-            kete.Tooltip{ .text = "Zoom in", .child = cx.make(kete.IconButton{ .icon = .zoom_in, .on_press = .of(v, timeline.View.zoomIn) }) },
-            kete.Tooltip{ .text = "Latest", .child = cx.make(kete.IconButton{ .icon = .last_page, .on_press = if (v.live()) null else .of(v, timeline.View.goLive) }) },
-        }) }) });
         return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
-            bar,
             kete.Expanded{ .flex = 3, .child = plot },
             kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) },
         }) }) });
@@ -2421,7 +2419,7 @@ test {
     _ = @import("../soc/signal_trace.zig");
 }
 
-test "a Pico 2's pins are drawn on a timeline that follows the latest until dragged back" {
+test "a Pico 2's active pins are drawn on a timeline, or all of them, and those pinned" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
     tw.status.board_model = .pico_2;
@@ -2441,63 +2439,52 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     trace.now_us = 3_000_000;
     tw.shell.trace = trace;
     tw.frame();
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "Pins") != null);
-    try testing.expect(tw.shell.timeline_view.live());
+    const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
+    const view = tl.widget.as(timeline.Timeline).?;
+    const tl_at = tl.position();
 
-    // Dragging right goes back in time
-    const p0: Point = .{ 700, 300 };
-    tw.ui.pointerMotion(p0);
-    tw.ui.pointerButton(p0, .left, true);
-    tw.ui.pointerMotion(.{ 900, 300 });
-    tw.ui.pointerButton(.{ 900, 300 }, .left, false);
+    // At first, the active pins: GP2 and the LED (not GP15, which stays high)
+    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 25)), view.shown());
+    try testing.expect(view.driveButton(tl, 15, false) == null);
+
+    // Showing all: every pin on the header, and the LED; a pin's toggle pins it
+    tw.click(TestWindow.centre(TestWindow.findIn(tw.ui.root.?, kete.DropdownMenu).?));
     tw.frame();
-    try testing.expect(!tw.shell.timeline_view.live());
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, "All").?));
+    tw.frame();
+    try testing.expect(tw.shell.timeline_view.all);
+    try testing.expectEqual(@as(u64, 0x1e7f_ffff), view.shown());
+    const pin15 = view.pinButton(tl, 15).?;
+    tw.click(.{ tl_at[0] + pin15.x + pin15.w / 2, tl_at[1] + pin15.y + pin15.h / 2 });
+    try testing.expectEqual(@as(u64, 1 << 15), tw.shell.timeline_view.pinned);
 
-    // Its buttons zoom, and go back to the latest; what is typed still goes to the console
-    const span = tw.shell.timeline_view.span_us;
-    tw.click(TestWindow.centre(TestWindow.findIn(tw.ui.root.?, kete.IconButton).?));
-    try testing.expectEqual(span * 2, tw.shell.timeline_view.span_us);
-    var buttons: std.ArrayList(*WidgetNode) = .empty;
-    defer buttons.deinit(testing.allocator);
-    try findAll(tw.ui.root.?, kete.IconButton, &buttons);
-    const latest = for (buttons.items) |b| {
-        if (b.widget.as(kete.IconButton).?.icon == .last_page) break b;
-    } else return error.NoLatestButton;
-    tw.click(TestWindow.centre(latest));
-    try testing.expect(tw.shell.timeline_view.live());
+    // The wheel scrolls down through the rows (and no further than the last)
+    const over: Point = .{ tl_at[0] + 300, tl_at[1] + 100 };
+    tw.ui.pointerMotion(over);
+    tw.ui.pointerScroll(over, 0, 10_000);
+    tw.frame();
+    try testing.expectEqual(@as(f32, 28 * 24) - (tl.size.h - timeline.ruler_h), tw.shell.timeline_view.rows_y); // 26 pins, the LED and the serial
+    tw.ui.pointerScroll(over, 0, -10_000);
+    tw.frame();
+    try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
+
+    // Back to the active ones: GP15 shows too, pinned; its 0 button drives it low, and pressed
+    // again lets it go; what is typed still goes to the console
+    tw.shell.timeline_view.choose(0);
+    tw.frame();
+    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 15) | (1 << 25)), view.shown());
+    const zero = view.driveButton(tl, 15, false).?;
+    const press: Point = .{ tl_at[0] + zero.x + zero.w / 2, tl_at[1] + zero.y + zero.h / 2 };
+    tw.click(press);
+    try testing.expect(tw.shell.pin_drive.drives(15, false));
+    tw.click(press);
+    try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
     typeText(tw, "x");
     var buf: [4]u8 = undefined;
     try testing.expectEqualStrings("x", tw.shell.serial.takeInput(&buf));
 
-    // GP15 is an input: its 0 button drives it low, and pressed again lets it go
-    const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
-    const zero = tl.widget.as(timeline.Timeline).?.driveButton(tl, 15, false).?;
-    const tl_at = tl.position();
-    const press: Point = .{ tl_at[0] + zero.x + zero.w / 2, tl_at[1] + zero.y + zero.h / 2 };
-    tw.click(press);
-    try testing.expect(tw.shell.pin_drive.drives(15, false));
-    try testing.expect(tw.shell.timeline_view.live()); // not dragged
-    tw.click(press);
-    try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
-
-    // Each of the header's pins has a row, used or not; the wheel scrolls down through them (and
-    // no further than the last), and with Control held zooms
-    const names: Point = .{ tl_at[0] + 300, tl_at[1] + 60 };
-    tw.ui.pointerMotion(names);
-    tw.ui.pointerScroll(names, 0, 10_000);
-    tw.frame();
-    const most = tw.shell.timeline_view.rows_y;
-    try testing.expect(most > 0);
-    try testing.expectEqual(@as(f32, 28 * 24) - (tl.size.h - 24), most); // 26 pins, the LED and the serial
-    try testing.expect(tw.shell.timeline_view.span_us == span * 2);
-    tw.ui.pointerScroll(names, 0, -10_000);
-    tw.frame();
-    try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
-    tw.ui.keyEvent(.left_ctrl, true);
-    tw.ui.pointerScroll(names, 0, 100);
-    tw.ui.keyEvent(.left_ctrl, false);
-    tw.frame();
-    try testing.expect(tw.shell.timeline_view.span_us > span * 2);
-    try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
-    try testing.expect(!tw.shell.timeline_view.ctrl);
+    // Long after, nothing changes: none are active, but the pinned one
+    trace.now_us = 100_000_000;
+    tw.shell.timeline_view.pinned = 0;
+    try testing.expectEqual(@as(u64, 0), view.shown());
 }

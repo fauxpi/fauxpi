@@ -118,6 +118,7 @@ pub const Icon = enum {
     monitor,
     mouse,
     priority_high,
+    push_pin,
     thermostat,
     touch_app,
     usb,

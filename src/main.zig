@@ -705,7 +705,7 @@ const PicoRun = struct {
                     },
                 }
                 w.shell.serial.clear();
-                w.shell.timeline_view = .{};
+                w.shell.timeline_view.rows_y = 0;
                 self.board = board;
                 self.start_ns = monotonicNs();
             }
@@ -751,8 +751,8 @@ const PicoRun = struct {
         }
         const trace_changed = w.shell.trace != trace;
         w.shell.trace = trace;
-        // The timeline moves on each frame while it follows the latest
-        const timeline_moved = if (trace) |t| w.shell.timeline_view.live() and t.now_us != self.shown_us else false;
+        // The timeline moves on each frame, following the latest
+        const timeline_moved = if (trace) |t| t.now_us != self.shown_us else false;
 
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
         // timeline's buttons drive them
