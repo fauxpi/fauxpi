@@ -337,6 +337,9 @@ pub fn CortexM(comptime Bus: type, comptime arch: Arch) type {
             pub fn storeExclusive(self: *T32, comptime T: type, addr: u32, v: T) Fault!bool {
                 if (addr & (@sizeOf(T) - 1) != 0) return self.cpu.raise(.unaligned);
                 const held = self.cpu.exclusive == addr and (if (@hasDecl(Bus, "checkExclusive")) self.bus.checkExclusive(self.cpu.core_id, addr) else true);
+                // Its reservation goes back to open: an exclusivity event (so a WFE straight after
+                // a spin lock's store exclusive returns at once, as the RP2350's SDK relies on)
+                if (self.cpu.exclusive != null) self.cpu.event = true;
                 self.cpu.exclusive = null;
                 if (!held) return false;
                 try self.write(T, addr, v, false);
@@ -1324,6 +1327,23 @@ test "the M0+ runs Armv6-M's instructions, and faults on the rest" {
     // Two bits of priority
     try core.write(&bus, u8, scs_base + 0x400, 0xff);
     try std.testing.expectEqual(@as(u8, 0xc0), core.irq_priority[0]);
+}
+
+test "a store exclusive is an event: a WFE after it returns at once" {
+    // ldrex r1, [r0]; strex r2, r1, [r0]; wfe; wfe
+    const code = [_]u8{ 0x50, 0xe8, 0x00, 0x1f, 0x40, 0xe8, 0x00, 0x12, 0x20, 0xbf, 0x20, 0xbf };
+    var bus: TestBus = .{};
+    var core: CortexM33(TestBus) = .{};
+    std.mem.writeInt(u32, bus.mem[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, bus.mem[4..8], 0x2000_0101, .little);
+    @memcpy(bus.mem[0x100..][0..code.len], &code);
+    core.reset(&bus, 0x2000_0000);
+    core.r[0] = 0x2000_0200;
+    for (0..3) |_| core.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), core.r[2]); // it held
+    try std.testing.expectEqual(.awake, core.sleep);
+    core.step(&bus);
+    try std.testing.expectEqual(.wfe, core.sleep);
 }
 
 test "WFE and WFI sleep, and an event keeps WFE awake once" {

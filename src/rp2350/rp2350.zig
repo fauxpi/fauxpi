@@ -1320,7 +1320,12 @@ pub fn Chip(comptime model: Model) type {
         inline fn breakExclusive(self: *Self, core: u1, addr: u32) void {
             const other = &self.cores[core ^ 1];
             if (other.exclusive) |a| {
-                if ((a ^ addr) & ~@as(u32, 3) == 0) other.exclusive = null;
+                if ((a ^ addr) & ~@as(u32, 3) == 0) {
+                    other.exclusive = null;
+                    // (Its monitor goes back to open: an event, which wakes it from WFE)
+                    other.event = true;
+                    if (other.sleep == .wfe) other.sleep = .awake;
+                }
             }
         }
 
