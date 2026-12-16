@@ -60,6 +60,20 @@ pub const Board = enum {
         };
     }
 
+    /// The GPIOs on its header: GP0 to GP22 and GP26 to GP28, on all four. (GP23, 24, 25 and
+    /// 29 are the board's own: its power supply's, the LED and VBUS and VSYS sense; or on the W
+    /// boards, the CYW43439's.)
+    pub const header_pins: u64 = 0x7f_ffff | 0x7 << 26;
+
+    /// Where its LED is in the pins' trace: GP25's; or on the W boards, whose LED is the
+    /// CYW43439's (on none of the RP2040's or RP2350's GPIOs), `wlan_led_signal`.
+    pub fn ledSignal(self: Board) u6 {
+        return if (self.hasWlan()) wlan_led_signal else 25;
+    }
+
+    /// The W boards' LED, in the pins' trace (past the GPIOs).
+    pub const wlan_led_signal: u6 = 63;
+
     /// Whether it has a CYW43439 (Wi-Fi, and its LED), on gSPI (on the same pins on both).
     pub fn hasWlan(self: Board) bool {
         return self == .pico_w or self == .pico_2_w;
@@ -1051,7 +1065,13 @@ pub fn Chip(comptime model: Model) type {
         /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
         fn samplePins(self: *Self, at_us: u64) void {
             self.io_irqs.sample(self.chipInputs());
-            if (self.trace) |t| t.record(.{ .at_us = at_us, .levels = self.pinLevels(), .defined = self.definedPins(), .outputs = self.drivenPins(), .inputs = self.inputPins() });
+            if (self.trace) |t| {
+                // (And the W boards' LED, which the CYW43439 drives once it has power)
+                const led: u64 = 1 << Board.wlan_led_signal;
+                const wlan_led: u64 = if (self.wlan) |g| (if (g.powered) led else 0) else 0;
+                const led_level: u64 = if (self.wlan != null and self.ledOn()) led else 0;
+                t.record(.{ .at_us = at_us, .levels = self.pinLevels() | led_level, .defined = self.definedPins() | wlan_led, .outputs = self.drivenPins() | wlan_led, .inputs = self.inputPins() });
+            }
         }
 
         /// For PIO: the GPIOs a block sees (from its GPIOBASE).

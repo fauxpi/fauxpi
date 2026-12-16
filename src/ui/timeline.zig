@@ -1,6 +1,7 @@
-//! A board's pins on a timeline, as a logic analyser shows them: a row for each pin it has
-//! driven, high or low over time, and a row of the lines it printed, under a ruler of the
-//! board's time. It follows the latest (live) until it is dragged back; the wheel zooms.
+//! A board's pins on a timeline, as a logic analyser shows them: a row for each of its pins,
+//! high or low over time, and a row of the lines it printed, under a ruler of the board's time.
+//! It follows the latest (live) until it is dragged back; the wheel zooms (or, over the pins'
+//! names, scrolls through them).
 
 const std = @import("std");
 const kete = @import("kete");
@@ -15,10 +16,12 @@ const Theme = canvas_mod.Theme;
 const header_w: f32 = 128;
 /// An input's buttons, which drive it low or high: their size, and where the first is.
 const drive_w: f32 = 24;
-const drive_h: f32 = 20;
+const drive_h: f32 = 18;
 const drive_x: f32 = header_w - 2 * drive_w - 12;
 const ruler_h: f32 = 24;
-const row_h: f32 = 34;
+const row_h: f32 = 24;
+/// Where a row's text sits in it (its baseline).
+const text_y: f32 = 16;
 const text_size: f32 = 13;
 /// The least and most it shows across.
 const min_span_us: f64 = 20;
@@ -33,6 +36,8 @@ pub const View = struct {
     /// While dragged: where the pointer went down, and where it ended then.
     drag_x: ?f32 = null,
     drag_end_us: f64 = 0,
+    /// How far down its rows it has scrolled.
+    rows_y: f32 = 0,
 
     pub fn zoomIn(v: *View) void {
         v.span_us = @max(v.span_us / 2, min_span_us);
@@ -86,7 +91,7 @@ pub const Drive = struct {
     }
 };
 
-/// A pin's name, and what it is on the board (the Pico 2's LED is on GP25).
+/// A pin's name, and what it is on the board (the Pico's LED is on GP25).
 pub const PinLabel = struct {
     name: []const u8,
     role: []const u8 = "",
@@ -100,6 +105,8 @@ pub const Timeline = struct {
     font: *const canvas_mod.Font,
     /// What each pin is called.
     label: *const fn (pin: u6, buf: []u8) PinLabel,
+    /// Its pins (those on the board's header, and its LED's).
+    pins: u64,
 
     pub fn layout(_: *const Timeline, _: *kete.WidgetNode, c: kete.Constraints) kete.Size {
         return c.biggest();
@@ -141,26 +148,27 @@ pub const Timeline = struct {
         c.fillRect(.{ .x = 0, .y = ruler_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant);
 
         const now_x = xOf(plot, t0, span, @floatFromInt(t.now_us));
-        var y = ruler_h;
-        var pins = t.used;
+        // The rows, scrolled under the ruler
+        const rows_clip = c.clipTo(.{ .x = 0, .y = ruler_h, .w = n.size.w, .h = @max(n.size.h - ruler_h, 0) });
+        defer c.restoreClip(rows_clip);
+        var y = ruler_h - self.scrollY(n);
+        var pins = self.pins;
         // (As at the time it shows: the chip may have run a little past it)
         const latest = t.at(t.now_us);
-        if (pins == 0) {
-            _ = c.drawText(text_size, 16, y + 24, "The pins the firmware uses show here", theme.on_surface_variant);
-        }
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
             const bit = @as(u64, 1) << pin;
             const row: Rect = .{ .x = 0, .y = y, .w = n.size.w, .h = row_h };
             y += row_h;
             if (row.y > n.size.h) break;
+            if (row.y + row_h < ruler_h) continue;
             c.fillRect(.{ .x = 0, .y = row.y + row_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant.withAlpha(0.4));
 
             // Its name, and its level now
             var name_buf: [16]u8 = undefined;
             const l = self.label(pin, &name_buf);
-            const end_name = c.drawText(text_size, 12, row.y + 21, l.name, theme.on_surface);
-            if (l.role.len != 0) _ = c.drawText(11, end_name + 6, row.y + 21, l.role, theme.on_surface_variant);
+            const end_name = c.drawText(text_size, 12, row.y + text_y, l.name, theme.on_surface);
+            if (l.role.len != 0) _ = c.drawText(11, end_name + 6, row.y + text_y, l.role, theme.on_surface_variant);
             if (latest.inputs & bit != 0) {
                 // An input: buttons to drive it low or high (or, pressed again, let it go)
                 for ([_]bool{ false, true }, 0..) |high, k| {
@@ -168,18 +176,18 @@ pub const Timeline = struct {
                     const on = self.drive.drives(pin, high);
                     c.fillRoundedRect(r, .all(4), if (on) theme.primary else theme.surface_container_highest);
                     const label: []const u8 = if (high) "1" else "0";
-                    _ = c.drawText(text_size, r.x + (r.w - c.measureText(text_size, label)) / 2, row.y + 21, label, if (on) theme.on_primary else theme.on_surface);
+                    _ = c.drawText(text_size, r.x + (r.w - c.measureText(text_size, label)) / 2, row.y + text_y, label, if (on) theme.on_primary else theme.on_surface);
                 }
             } else {
                 const now_text: []const u8 = if (latest.defined & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
-                _ = c.drawText(text_size, header_w - 18, row.y + 21, now_text, theme.primary);
+                _ = c.drawText(text_size, header_w - 18, row.y + text_y, now_text, theme.primary);
             }
 
             // High and low over time
             const old = c.clipTo(plot);
             defer c.restoreClip(old);
-            const hi_y = row.y + 7;
-            const lo_y = row.y + row_h - 8;
+            const hi_y = row.y + 5;
+            const lo_y = row.y + row_h - 6;
             const colour = theme.primary;
             const start_us: u64 = @intFromFloat(@max(t0, 0));
             var state = t.at(start_us);
@@ -203,9 +211,9 @@ pub const Timeline = struct {
         }
 
         // What was printed: a mark at each line, with as much of it as fits before the next
-        if (t.lines.len != 0 and y < n.size.h) {
+        if (y < n.size.h) {
             const row: Rect = .{ .x = 0, .y = y, .w = n.size.w, .h = row_h };
-            _ = c.drawText(text_size, 12, row.y + 21, "Serial", theme.on_surface);
+            _ = c.drawText(text_size, 12, row.y + text_y, "Serial", theme.on_surface);
             const old = c.clipTo(plot);
             defer c.restoreClip(old);
             var i: usize = 0;
@@ -216,10 +224,10 @@ pub const Timeline = struct {
                 if (at > t1) break;
                 const x = xOf(plot, t0, span, at);
                 const next_x = if (i + 1 < t.lines.len) xOf(plot, t0, span, @floatFromInt(t.lines.get(i + 1).at_us)) else plot.x + plot.w;
-                c.fillRect(.{ .x = x, .y = row.y + 6, .w = 1.5, .h = row_h - 12 }, theme.on_surface_variant);
+                c.fillRect(.{ .x = x, .y = row.y + 4, .w = 1.5, .h = row_h - 8 }, theme.on_surface_variant);
                 if (next_x - x > 24) {
                     const clip = c.clipTo(.{ .x = x, .y = row.y, .w = next_x - x - 4, .h = row_h });
-                    _ = c.drawText(12, x + 5, row.y + 21, line.text(), theme.on_surface);
+                    _ = c.drawText(12, x + 5, row.y + text_y, line.text(), theme.on_surface);
                     c.restoreClip(clip);
                 }
             }
@@ -230,25 +238,36 @@ pub const Timeline = struct {
             c.fillRect(.{ .x = now_x, .y = ruler_h, .w = 1, .h = n.size.h - ruler_h }, theme.on_surface_variant.withAlpha(0.6));
     }
 
+    /// How far down its rows (its pins', and the serial's) it has scrolled: as far as it was,
+    /// unless they now fit further up.
+    fn scrollY(self: *const Timeline, n: *const kete.WidgetNode) f32 {
+        const rows: f32 = @floatFromInt(@popCount(self.pins) + 1);
+        const most = @max(rows * row_h - (n.size.h - ruler_h), 0);
+        return std.math.clamp(self.view.rows_y, 0, most);
+    }
+
     /// The button that drives the input in the row at `row_y` low (0) or high (1).
     fn driveRect(row_y: f32, k: usize) Rect {
         return .{ .x = drive_x + @as(f32, @floatFromInt(k)) * (drive_w + 4), .y = row_y + (row_h - drive_h) / 2, .w = drive_w, .h = drive_h };
     }
 
     /// Where the button is that drives input `pin` low or `high`, if it is an input.
-    pub fn driveButton(self: *const Timeline, pin: u6, high: bool) ?Rect {
-        if (self.trace.at(self.trace.now_us).inputs & (@as(u64, 1) << pin) == 0) return null;
-        const above = self.trace.used & ((@as(u64, 1) << pin) - 1);
-        return driveRect(ruler_h + @as(f32, @floatFromInt(@popCount(above))) * row_h, @intFromBool(high));
+    pub fn driveButton(self: *const Timeline, n: *const kete.WidgetNode, pin: u6, high: bool) ?Rect {
+        const bit = @as(u64, 1) << pin;
+        if (self.trace.at(self.trace.now_us).inputs & self.pins & bit == 0) return null;
+        const above = self.pins & (bit - 1);
+        const r = driveRect(ruler_h - self.scrollY(n) + @as(f32, @floatFromInt(@popCount(above))) * row_h, @intFromBool(high));
+        // (Not while scrolled up under the ruler)
+        return if (r.y < ruler_h) null else r;
     }
 
     /// The input, and the level, whose button is at `pos`.
-    fn driveAt(self: *const Timeline, pos: kete.Point) ?struct { pin: u6, high: bool } {
-        var pins = self.trace.used;
+    fn driveAt(self: *const Timeline, n: *const kete.WidgetNode, pos: kete.Point) ?struct { pin: u6, high: bool } {
+        var pins = self.pins;
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
             for ([_]bool{ false, true }) |high| {
-                const r = self.driveButton(pin, high) orelse continue;
+                const r = self.driveButton(n, pin, high) orelse continue;
                 if (r.contains(pos)) return .{ .pin = pin, .high = high };
             }
         }
@@ -257,7 +276,7 @@ pub const Timeline = struct {
 
     pub fn cursor(self: *const Timeline, n: *kete.WidgetNode, pos: kete.Point) ?kete.PointerCursor {
         if (self.view.drag_x != null) return .grabbing;
-        if (self.driveAt(pos) != null) return .pointer;
+        if (self.driveAt(n, pos) != null) return .pointer;
         return if (plotRect(n).contains(pos)) .grab else .default;
     }
 
@@ -268,7 +287,7 @@ pub const Timeline = struct {
         switch (e) {
             .press => |pr| {
                 if (pr.button != .left) return false;
-                if (self.driveAt(pr.pos)) |d| {
+                if (self.driveAt(n, pr.pos)) |d| {
                     self.drive.toggle(d.pin, d.high);
                     n.ui.needs_frame = true;
                     return true;
@@ -286,7 +305,13 @@ pub const Timeline = struct {
                 v.drag_x = null;
             },
             .scroll => |sc| {
-                if (sc.dx != 0 and @abs(sc.dx) > @abs(sc.dy)) {
+                if (sc.pos[0] < header_w and sc.dy != 0 and @abs(sc.dy) >= @abs(sc.dx)) {
+                    // Over the names: up and down through the rows
+                    const before = self.scrollY(n);
+                    v.rows_y = before + sc.dy;
+                    v.rows_y = self.scrollY(n);
+                    if (v.rows_y == before) return false;
+                } else if (sc.dx != 0 and @abs(sc.dx) > @abs(sc.dy)) {
                     // Sideways: back or forward in time
                     v.setEnd(v.end(now) + @as(f64, sc.dx / plot.w) * v.span_us, now);
                 } else if (sc.dy != 0) {

@@ -15,6 +15,7 @@ const host_posix = @import("../host/posix.zig");
 const canvas_mod = @import("canvas.zig");
 const board = @import("board.zig");
 const board_state = @import("board_state.zig");
+const rp2350 = @import("../rp2350/rp2350.zig");
 const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const SerialConsole = @import("serial_console.zig").SerialConsole;
@@ -834,7 +835,7 @@ const PicoArea = struct {
         const sh = self.shell;
         const t = cx.theme();
         const v = &sh.timeline_view;
-        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel }) else cx.make(kete.Align.center(cx.make(kete.Text{
+        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.Align.center(cx.make(kete.Text{
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
@@ -852,12 +853,31 @@ const PicoArea = struct {
     }
 };
 
-/// A Pico's pins: GP0 to GP29, and the LED on GP25.
+/// A Pico's pins, by their GPIO numbers (and its LED, on GP25; or the W boards', on none).
 fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
+    if (pin == rp2350.Board.wlan_led_signal) return .{ .name = "LED" };
     return .{
         .name = std.fmt.bufPrint(buf, "GP{d}", .{pin}) catch "",
         .role = if (pin == 25) "LED" else "",
     };
+}
+
+/// The pins the timeline shows: those on the board's header, and its LED's.
+fn shownPins(model: BoardModel) u64 {
+    const b = board_state.picoBoard(model) orelse return rp2350.Board.header_pins;
+    return rp2350.Board.header_pins | @as(u64, 1) << b.ledSignal();
+}
+
+test "the timeline shows a Pico's header and LED, not the pins of its own parts" {
+    // GP0 to GP22, GP25 (the LED) and GP26 to GP28
+    try testing.expectEqual(@as(u64, 0x1e7f_ffff), shownPins(.pico));
+    try testing.expectEqual(@as(u64, 0x1e7f_ffff), shownPins(.pico_2));
+    // Not GP25 on the W boards, where it is the CYW43439's: their LED is the CYW43439's
+    try testing.expectEqual(@as(u64, 0x8000_0000_1c7f_ffff), shownPins(.pico_w));
+    try testing.expectEqual(@as(u64, 0x8000_0000_1c7f_ffff), shownPins(.pico_2_w));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("LED", picoPinLabel(rp2350.Board.wlan_led_signal, &buf).name);
+    try testing.expectEqualStrings("LED", picoPinLabel(25, &buf).role);
 }
 
 /// A microcontroller's serial console; the wheel scrolls back through it.
@@ -2446,7 +2466,7 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
 
     // GP15 is an input: its 0 button drives it low, and pressed again lets it go
     const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
-    const zero = tl.widget.as(timeline.Timeline).?.driveButton(15, false).?;
+    const zero = tl.widget.as(timeline.Timeline).?.driveButton(tl, 15, false).?;
     const tl_at = tl.position();
     const press: Point = .{ tl_at[0] + zero.x + zero.w / 2, tl_at[1] + zero.y + zero.h / 2 };
     tw.click(press);
@@ -2454,4 +2474,18 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     try testing.expect(tw.shell.timeline_view.live()); // not dragged
     tw.click(press);
     try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
+
+    // Each of the header's pins has a row, used or not; the wheel over their names scrolls
+    // down through them (and no further than the last), and over the plot still zooms
+    const names: Point = .{ tl_at[0] + 20, tl_at[1] + 60 };
+    tw.ui.pointerMotion(names);
+    tw.ui.pointerScroll(names, 0, 10_000);
+    tw.frame();
+    const most = tw.shell.timeline_view.rows_y;
+    try testing.expect(most > 0);
+    try testing.expectEqual(@as(f32, 28 * 24) - (tl.size.h - 24), most); // 26 pins, the LED and the serial
+    try testing.expect(tw.shell.timeline_view.span_us == span * 2);
+    tw.ui.pointerScroll(names, 0, -10_000);
+    tw.frame();
+    try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
 }
