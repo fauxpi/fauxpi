@@ -15,11 +15,15 @@ const Dcp = @import("dcp.zig").Dcp;
 const pio_mod = @import("pio.zig");
 const dma_mod = @import("dma.zig");
 const pwm_mod = @import("pwm.zig");
+const adc_mod = @import("adc.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
 /// The Pico 2's flash: 4 MB.
 pub const pico2_flash_size = 4 * 1024 * 1024;
+/// The Pico 2's VSYS on USB power (VBUS, less its Schottky diode's drop), which it divides by 3 on
+/// to GPIO29 (ADC3).
+pub const pico2_vsys_mv = 4700;
 
 /// Writes a UF2 file's blocks for an RP2350's Arm cores into `flash` (as the boot ROM does with
 /// a file copied to its USB drive). How many bytes it wrote.
@@ -139,6 +143,13 @@ pub const Rp2350 = struct {
     pios: pio_mod.Pios = .{},
     dma: dma_mod.Dma = .{},
     pwm: pwm_mod.Pwm = .{},
+    adc: adc_mod.Adc = .{},
+    /// What the board connects to the ADC's inputs (GPIOs 26 to 29), in millivolts, where the
+    /// pin is not driven: the Pico 2 has VSYS / 3 on GPIO29.
+    analog_mv: [4]?u32 = .{ null, null, null, pico2_vsys_mv / 3 },
+    /// The pins the board drives: the Pico 2's VBUS sense, GPIO24, high (it is on USB power).
+    board_mask: u64 = 1 << 24,
+    board_levels: u64 = 1 << 24,
     /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
     /// pins each function has, and the pads' pulls and inputs.
     pin_masks_stale: bool = true,
@@ -248,6 +259,7 @@ pub const Rp2350 = struct {
             var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
             if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
             if (self.pwmWake()) |c| until = @min(until orelse c, c);
+            if (self.adcWake()) |c| until = @min(until orelse c, c);
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
                 const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
@@ -273,7 +285,7 @@ pub const Rp2350 = struct {
         const timer = self.nextTimerAlarmUs();
         var at = timer;
         // A DMA channel can make a transfer, or a PWM slice wraps
-        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake() }) |c| {
+        for ([_]?u64{ self.dma.nextCycle(self), self.pwmWake(), self.adcWake() }) |c| {
             if (c) |cycle| at = @min(at orelse cycle / cycles_per_us, cycle / cycles_per_us);
         }
         return at;
@@ -286,6 +298,26 @@ pub const Rp2350 = struct {
         var see_pins = self.pios.busy();
         for (self.io_irqs.inte[0]) |e| see_pins = see_pins or e != 0;
         return self.pwm.nextEventOf(if (see_pins) 0xfff else self.pwm.wrapsWanted());
+    }
+
+    /// When a sleeping core must look at the ADC again: as it next converts, if that may raise
+    /// its interrupt or let DMA go on.
+    fn adcWake(self: *const Rp2350) ?u64 {
+        if (!self.adc.inte and self.dma.dreqsWanted(adc_mod.dreq, 1) == 0) return null;
+        return self.adc.nextEvent();
+    }
+
+    /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
+    /// outside) reads as 0 or 3.3 V; else what the board connects to it, else its pull.
+    pub fn adcInput(self: *Rp2350, ch: u4) u16 {
+        if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(706) else 0; // 27°C
+        const bit = @as(u64, 1) << (26 + @as(u6, ch));
+        const driven = self.drivenPins();
+        const o = self.outside(driven, self.outputLevels() & driven);
+        if ((driven | o.mask) & bit == 0) {
+            if (self.analog_mv[ch]) |mv| return adc_mod.fromMillivolts(mv);
+        }
+        return if (self.pinLevels() & bit != 0) 4095 else 0;
     }
 
     /// When the timers' next alarm is due (or now, if the USB host has something to do).
@@ -314,6 +346,7 @@ pub const Rp2350 = struct {
         self.pwm.setDreqWanted(self.dma.dreqsWanted(pwm_mod.first_dreq, pwm_mod.num_slices));
         self.catchUp(self.cores[0].cycles);
         self.dma.run(self, self.cores[0].cycles);
+        self.adc.run(self, self.cores[0].cycles);
         var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels() | self.pwm.irqLevels();
         for (&self.timers, 0..) |*t, n| {
             t.fire(now);
@@ -328,6 +361,7 @@ pub const Rp2350 = struct {
         if (self.usb.irqPending()) levels |= 1 << usb_mod.irq;
         if (self.uart0.irqPending()) levels |= 1 << 33;
         if (self.uart1.irqPending()) levels |= 1 << 34;
+        if (self.adc.irqPending()) levels |= 1 << adc_mod.irq;
         if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
         if (self.pins_dirty) {
             self.pins_dirty = false;
@@ -456,10 +490,13 @@ pub const Rp2350 = struct {
 
     const Outside = struct { mask: u64, levels: u64 };
 
-    /// What drives the pins from outside the chip: `driveInputs`, and wires from pins the chip
-    /// drives (`driven`, at `levels`).
+    /// What drives the pins from outside the chip: the board, `driveInputs`, and wires from pins
+    /// the chip drives (`driven`, at `levels`).
     fn outside(self: *Rp2350, driven: u64, levels: u64) Outside {
-        var o: Outside = .{ .mask = self.gpio_ext_mask, .levels = self.gpio_ext & self.gpio_ext_mask };
+        var o: Outside = .{
+            .mask = self.gpio_ext_mask | self.board_mask,
+            .levels = (self.gpio_ext & self.gpio_ext_mask) | (self.board_levels & self.board_mask & ~self.gpio_ext_mask),
+        };
         for (self.wires[0..self.wire_count]) |w| {
             for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
                 const from = @as(u64, 1) << ends[0];
@@ -618,6 +655,7 @@ pub const Rp2350 = struct {
             },
             28, 30 => true, // a UART's TX (which sends at once)
             pwm_mod.first_dreq...pwm_mod.first_dreq + pwm_mod.num_slices - 1 => self.pwm.dreq(n - pwm_mod.first_dreq),
+            adc_mod.dreq => self.adc.dreqReady(),
             29 => self.uart0.rxSpace() < 64,
             31 => self.uart1.rxSpace() < 64,
             else => false,
@@ -737,6 +775,7 @@ pub const Rp2350 = struct {
             0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
             pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
             dma_mod.base => self.dma.read(off),
+            adc_mod.base => self.adc.read(off),
             pwm_mod.base => self.pwm.read(self.cores[0].cycles, off),
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
@@ -766,6 +805,8 @@ pub const Rp2350 = struct {
             0
         else if (pioBlockOf(base)) |n|
             self.pios.peek(n, off) // (without popping a FIFO)
+        else if (base == adc_mod.base)
+            self.adc.peek(off)
         else
             try self.readReg(core, base | off);
         const val = switch (alias) {
@@ -804,6 +845,7 @@ pub const Rp2350 = struct {
                 self.pins_dirty = true;
             },
             dma_mod.base => self.dma.write(off, val, v, alias),
+            adc_mod.base => self.adc.write(self, self.cores[0].cycles, off, val, v),
             pwm_mod.base => {
                 self.pwm.write(self, self.cores[0].cycles, off, val, v);
                 self.pins_dirty = true;
