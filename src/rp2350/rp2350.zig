@@ -20,6 +20,7 @@ const i2c_mod = @import("i2c.zig");
 const spi_mod = @import("spi.zig");
 const Interp = @import("interp.zig").Interp;
 const Rtc = @import("rtc.zig").Rtc;
+const trng_mod = @import("trng.zig");
 pub const Gspi = @import("../soc/cyw43_gspi.zig").Gspi;
 const rom_float = @import("rom_float.zig");
 pub const i2c_bus = @import("../soc/i2c_bus.zig");
@@ -149,6 +150,9 @@ pub const Layout = struct {
     adc: u32,
     /// The RP2040's RTC (the RP2350 has none).
     rtc: u32,
+    /// The RP2350's TRNG (the RP2040 has none), and its bit in RESETS.
+    trng: u32,
+    reset_trng: ?u5,
     pwm: u32,
     timers: [2]u32,
     pio: [pio_mod.num_blocks]u32,
@@ -174,6 +178,8 @@ pub const Layout = struct {
         i2c: u6,
         /// The RP2040's RTC.
         rtc: u6,
+        /// The RP2350's TRNG.
+        trng: u6,
     },
     /// RESETS's bits: all of them, and I2C0's and SPI0's (the next is the other instance's).
     resets_mask: u32,
@@ -238,6 +244,8 @@ pub const layouts = struct {
         .i2c = i2c_mod.bases,
         .adc = adc_mod.base,
         .rtc = 0xffff_c000,
+        .trng = trng_mod.base,
+        .reset_trng = 25,
         .pwm = pwm_mod.base,
         .timers = .{ 0x400b_0000, 0x400b_8000 },
         .pio = pio_mod.bases,
@@ -262,6 +270,7 @@ pub const layouts = struct {
             .adc = adc_mod.irq,
             .i2c = i2c_mod.first_irq,
             .rtc = 0,
+            .trng = trng_mod.irq,
         },
         .resets_mask = 0x1fff_ffff,
         .reset_i2c0 = 4,
@@ -303,6 +312,8 @@ pub const layouts = struct {
         .i2c = .{ 0x4004_4000, 0x4004_8000 },
         .adc = 0x4004_c000,
         .rtc = 0x4005_c000,
+        .trng = 0xffff_d000,
+        .reset_trng = null,
         .pwm = 0x4005_0000,
         .timers = .{ 0x4005_4000, 0xffff_4000 }, // (one)
         .pio = .{ 0x5020_0000, 0x5030_0000, 0xffff_8000 }, // (two)
@@ -327,6 +338,7 @@ pub const layouts = struct {
             .adc = 22,
             .i2c = 23,
             .rtc = 25,
+            .trng = 0,
         },
         .resets_mask = 0x01ff_ffff,
         .reset_i2c0 = 3,
@@ -416,6 +428,7 @@ pub fn Chip(comptime model: Model) type {
         /// The RP2040's flash interface (which the SDK drives itself, to read the flash's ID).
         ssi: Ssi = .{},
         rtc: Rtc = .{},
+        trng: trng_mod.Trng = .{},
         /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
         core1_off: bool = false,
         /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
@@ -643,6 +656,7 @@ pub fn Chip(comptime model: Model) type {
                 const c = us * cfg.cycles_per_us;
                 until = @min(until orelse c, c);
             };
+            if (self.trng.nextIrqCycle()) |c| until = @min(until orelse c, c);
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
                 const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
@@ -671,6 +685,7 @@ pub fn Chip(comptime model: Model) type {
             if (model == .rp2040) if (self.rtc.nextTickUs(self.nowUs())) |us| {
                 at = @min(at orelse us, us);
             };
+            if (self.trng.nextIrqCycle()) |c| at = @min(at orelse c / cfg.cycles_per_us, c / cfg.cycles_per_us);
             // The Pico W's CYW43439 looks at its network now and then
             if (self.wlan) |g| if (g.powered) {
                 const us = self.wlan_next_poll / cfg.cycles_per_us;
@@ -772,6 +787,7 @@ pub fn Chip(comptime model: Model) type {
             if (self.uart1.irqPending()) levels |= 1 << (cfg.irq.uart + 1);
             if (self.adc.irqPending()) levels |= 1 << cfg.irq.adc;
             if (model == .rp2040 and self.rtc.irqPending(now)) levels |= 1 << cfg.irq.rtc;
+            if (model == .rp2350 and self.trng.irqPending(self.cores[0].cycles)) levels |= 1 << cfg.irq.trng;
             for (self.i2c, 0..) |c, i| {
                 if (c.irqPending()) levels |= @as(u64, 1) << @intCast(cfg.irq.i2c + i);
             }
@@ -1445,6 +1461,7 @@ pub fn Chip(comptime model: Model) type {
                 cfg.timers[1] => self.timers[1].read(off, self.nowUs()),
                 0x1800_0000 => self.ssi.read(off),
                 cfg.rtc => self.rtc.read(off, self.nowUs()),
+                cfg.trng => self.trng.read(off, self.cores[0].cycles),
                 else => blk: {
                     self.reportOnce(base);
                     break :blk self.plainBlock(base)[off / 4];
@@ -1486,6 +1503,9 @@ pub fn Chip(comptime model: Model) type {
                 cfg.clocks => self.writeClocks(off, val),
                 cfg.resets => if (off == 0) {
                     self.resets = val & cfg.resets_mask;
+                    if (cfg.reset_trng) |bit| if (self.resets & (@as(u32, 1) << bit) != 0) {
+                        self.trng = .{};
+                    };
                     // Held in reset: I2C0, I2C1, SPI0 and SPI1 are cleared
                     for (0..2) |i| {
                         if (self.resets & (@as(u32, 1) << @intCast(cfg.reset_i2c0 + i)) != 0) self.i2c[i] = .{ .instance = @intCast(i), .cycle = self.cores[0].cycles };
@@ -1502,6 +1522,7 @@ pub fn Chip(comptime model: Model) type {
                 0x4000_0000 => {},
                 0x1800_0000 => self.ssi.write(off, v),
                 cfg.rtc => self.rtc.write(off, val, self.nowUs()),
+                cfg.trng => self.trng.write(off, val, self.cores[0].cycles),
                 // IO_QSPI: GPIO_QSPI_SS_CTRL's OUTOVER drives the flash's chip select
                 cfg.io_qspi => {
                     self.plainBlock(base)[off / 4] = val;
@@ -2383,6 +2404,7 @@ test {
     _ = @import("interp.zig");
     _ = @import("rom_float.zig");
     _ = @import("rtc.zig");
+    _ = @import("trng.zig");
     _ = @import("../soc/cyw43_gspi.zig");
 }
 
