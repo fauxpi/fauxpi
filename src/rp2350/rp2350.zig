@@ -13,6 +13,7 @@ const usb_mod = @import("usb.zig");
 const io_bank0 = @import("io_bank0.zig");
 const Dcp = @import("dcp.zig").Dcp;
 const pio_mod = @import("pio.zig");
+const dma_mod = @import("dma.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 
@@ -135,6 +136,7 @@ pub const Rp2350 = struct {
     wire_count: usize = 0,
     /// The three PIO blocks.
     pios: pio_mod.Pios = .{},
+    dma: dma_mod.Dma = .{},
     /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
     /// pins each function has, and the pads' pulls and inputs.
     pin_masks_stale: bool = true,
@@ -240,14 +242,14 @@ pub const Rp2350 = struct {
             // Asleep: skip ahead to the next thing that could wake it (a little at a time while
             // a PIO state machine runs, as it may raise an interrupt)
             const now = self.nowUs();
+            var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
+            if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
-                var until = core.cycles + pio_sleep_most;
-                if (self.nextTimerAlarmUs()) |at| until = @min(until, @max(at, now) * cycles_per_us);
-                const reached = self.pios.runUntilEvent(self, until);
+                const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
                 if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
-            } else if (self.nextAlarmUs()) |at| {
-                if (at > now) core.tick(@intCast(@min(at - now, 1_000_000) * cycles_per_us));
+            } else if (until) |u| {
+                if (u > core.cycles) core.tick(@intCast(@min(u - core.cycles, 1_000_000 * cycles_per_us)));
             }
         }
         core.step(self);
@@ -264,7 +266,10 @@ pub const Rp2350 = struct {
     pub fn nextAlarmUs(self: *const Rp2350) ?u64 {
         // A PIO state machine is running
         if (self.pios.busy()) return self.nowUs();
-        return self.nextTimerAlarmUs();
+        const timer = self.nextTimerAlarmUs();
+        // A DMA channel can make a transfer
+        const dma = if (self.dma.nextCycle(self)) |c| c / cycles_per_us else return timer;
+        return @min(timer orelse dma, dma);
     }
 
     /// When the timers' next alarm is due (or now, if the USB host has something to do).
@@ -290,7 +295,8 @@ pub const Rp2350 = struct {
         // PIO catches up (its stalled state machines look again if the pins changed)
         if (self.pins_dirty) self.pios.wake();
         self.pios.run(self, self.cores[0].cycles);
-        var levels: u64 = self.pios.irqLevels();
+        self.dma.run(self, self.cores[0].cycles);
+        var levels: u64 = self.pios.irqLevels() | self.dma.irqLevels();
         for (&self.timers, 0..) |*t, n| {
             t.fire(now);
             const ints = (t.intr | t.intf) & t.inte;
@@ -498,6 +504,41 @@ pub const Rp2350 = struct {
         } else std.debug.print(fmt, args);
     }
 
+    // ---- DMA ----------------------------------------------------------------------------------
+
+    /// The DMA's reads and writes (`size`: log2 of the bytes). It is not connected to SIO.
+    pub fn dmaRead(self: *Rp2350, addr: u32, size: u2) error{BusFault}!u32 {
+        if (addr >= 0xd000_0000) return error.BusFault;
+        return switch (size) {
+            0 => try self.read8(0, addr),
+            1 => try self.read16(0, addr),
+            else => try self.read32(0, addr),
+        };
+    }
+
+    pub fn dmaWrite(self: *Rp2350, addr: u32, size: u2, v: u32) error{BusFault}!void {
+        if (addr >= 0xd000_0000) return error.BusFault;
+        switch (size) {
+            0 => try self.write8(0, addr, @truncate(v)),
+            1 => try self.write16(0, addr, @truncate(v)),
+            else => try self.write32(0, addr, v),
+        }
+    }
+
+    /// Whether DREQ `n`'s peripheral can take another transfer (or has data for one) now.
+    pub fn dmaDreq(self: *const Rp2350, n: u6) bool {
+        return switch (n) {
+            0...23 => {
+                const sm = &self.pios.blocks[n / 8].sms[n % 4];
+                return if (n % 8 < 4) !sm.tx.full() else !sm.rx.empty();
+            },
+            28, 30 => true, // a UART's TX (which sends at once)
+            29 => self.uart0.rxSpace() < 64,
+            31 => self.uart1.rxSpace() < 64,
+            else => false,
+        };
+    }
+
     // ---- The bus ------------------------------------------------------------------------------
 
     pub fn read8(self: *Rp2350, core: u1, addr: u32) error{BusFault}!u8 {
@@ -610,6 +651,7 @@ pub const Rp2350 = struct {
             },
             0x4002_8000 => self.io_irqs.read(off) orelse self.io_bank0[off / 4],
             pio_mod.bases[0], pio_mod.bases[1], pio_mod.bases[2] => self.pios.read(pioBlock(base), off),
+            dma_mod.base => self.dma.read(off),
             0x4007_0000 => self.uart0.read32(off),
             0x4007_8000 => self.uart1.read32(off),
             usb_mod.regs_base => self.usb.read32(off),
@@ -675,6 +717,7 @@ pub const Rp2350 = struct {
                 self.pios.write(self, pioBlock(base), off, val, v, alias);
                 self.pins_dirty = true;
             },
+            dma_mod.base => self.dma.write(off, val, v, alias),
             0x400e_0000 => switch (off) {
                 0x80c...0x828 => self.bootlocks &= ~(@as(u8, 1) << @intCast((off - 0x80c) / 4)),
                 0x808 => {},
