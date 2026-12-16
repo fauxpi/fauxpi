@@ -614,6 +614,9 @@ pub const Pios = struct {
     pub fn force(self: *Pios, host: anytype, bi: usize, si: usize, instr: u16) void {
         const sm = &self.blocks[bi].sms[si];
         var pins_changed = false;
+        // A forced OUT whose OSR is empty takes its autopull at once (as the SDK's
+        // `pio_sm_put` then `pio_sm_exec(out x, 32)`, with the state machine stopped, relies on)
+        if (instr >> 13 == 0b011 and sm.autopull()) self.autopullRefill(sm);
         const r = self.execute(host, bi, si, instr, true, &pins_changed);
         if (r.stalled) {
             // It takes the place of any instruction latched before
