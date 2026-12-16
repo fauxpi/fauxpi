@@ -13,7 +13,7 @@ const Color = canvas_mod.Color;
 const Rect = canvas_mod.Rect;
 const Theme = canvas_mod.Theme;
 
-pub const header_w: f32 = 148;
+pub const header_w: f32 = 180;
 /// An input's buttons, which drive it low or high: their size, and where the first is.
 const drive_w: f32 = 24;
 const drive_h: f32 = 18;
@@ -74,6 +74,8 @@ pub const Drive = struct {
 pub const PinLabel = struct {
     name: []const u8,
     role: []const u8 = "",
+    /// It is the board's LED (drawn, lit or not, beside its name).
+    led: bool = false,
 };
 
 pub const Timeline = struct {
@@ -169,7 +171,23 @@ pub const Timeline = struct {
             var name_buf: [16]u8 = undefined;
             const l = self.label(pin, &name_buf);
             const end_name = c.drawText(text_size, name_x, row.y + text_y, l.name, theme.on_surface);
-            if (l.role.len != 0) _ = c.drawText(11, end_name + 6, row.y + text_y, l.role, theme.on_surface_variant);
+            // What it is set up as (a bus's pin), else what it is on the board
+            var bus_buf: [16]u8 = undefined;
+            const bus = t.roles[pin].name(&bus_buf);
+            const role = if (bus.len != 0) bus else l.role;
+            const end_role = if (role.len != 0) c.drawText(11, end_name + 6, row.y + text_y, role, theme.on_surface_variant) else end_name;
+            if (l.led) {
+                // The LED, square as on the board, lit (with its glow, as the board's drawing
+                // has it) or not
+                const led: Rect = .{ .x = end_role + 8, .y = row.y + (row_h - 8) / 2, .w = 8, .h = 8 };
+                if (latest.defined & latest.levels & bit != 0) {
+                    const lit = Color.rgb(0x22E55E);
+                    c.fillRoundedRect(led.outset(2.5), .all(3), lit.withAlpha(0.36));
+                    c.fillRoundedRect(led, .all(1), lit);
+                } else {
+                    c.strokeRoundedRect(led, .all(1), 1, theme.on_surface_variant.withAlpha(0.6));
+                }
+            }
             if (latest.inputs & bit != 0) {
                 // An input: buttons to drive it low or high (or, pressed again, let it go)
                 for ([_]bool{ false, true }, 0..) |high, k| {
@@ -179,7 +197,8 @@ pub const Timeline = struct {
                     const label: []const u8 = if (high) "1" else "0";
                     _ = c.drawText(text_size, r.x + (r.w - c.measureText(text_size, label)) / 2, row.y + text_y, label, if (on) theme.on_primary else theme.on_surface);
                 }
-            } else {
+            } else if (role.len == 0 and !l.led) {
+                // Its level now (a labelled pin's row says enough)
                 const now_text: []const u8 = if (latest.defined & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
                 _ = c.drawText(text_size, header_w - 18, row.y + text_y, now_text, theme.primary);
             }
@@ -194,6 +213,8 @@ pub const Timeline = struct {
             var state = t.at(start_us);
             var x = @max(plot.x, xOf(plot, t0, 0));
             var i = t.firstAfter(start_us);
+            // Where levels have changed faster than a pixel apart (drawn as a block)
+            var busy_from: ?f32 = null;
             while (true) : (i += 1) {
                 const next: ?*const SignalTrace.Change = if (i < t.changes.len) t.changes.get(i) else null;
                 const at = if (next) |ch| @as(f64, @floatFromInt(ch.at_us)) else t1;
@@ -201,11 +222,20 @@ pub const Timeline = struct {
                     // Only where it changes
                     if ((ch.levels ^ state.levels) & bit == 0 and (ch.defined ^ state.defined) & bit == 0) continue;
                 }
+                const last = next == null or at > t1;
                 const x_end = @min(xOf(plot, t0, @min(at, t1)), plot.x + plot.w);
-                drawLevel(&c, state, bit, x, x_end, hi_y, lo_y, colour);
-                if (next == null or at > t1) break;
-                // The edge
-                c.fillRect(.{ .x = x_end, .y = hi_y, .w = 1.5, .h = lo_y - hi_y + 1.5 }, colour);
+                if (!last and x_end - x < 1) {
+                    if (busy_from == null) busy_from = x;
+                } else {
+                    if (busy_from) |from| {
+                        c.fillRect(.{ .x = from, .y = hi_y, .w = @max(x - from, 1.5), .h = lo_y - hi_y + 1.5 }, colour.withAlpha(0.6));
+                        busy_from = null;
+                    }
+                    drawLevel(&c, state, bit, x, x_end, hi_y, lo_y, colour);
+                    if (last) break;
+                    // The edge
+                    c.fillRect(.{ .x = x_end, .y = hi_y, .w = 1.5, .h = lo_y - hi_y + 1.5 }, colour);
+                }
                 state = next.?.*;
                 x = x_end;
             }

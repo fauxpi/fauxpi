@@ -328,12 +328,18 @@ pub const Uart = struct {
     }
 };
 
+/// The UART instance a GPIO's UART function is (UART0 on GPIO0 to 3, UART1 on 4 to 11, and so
+/// on).
+pub fn instanceOf(pin: usize) u1 {
+    return @intCast(((pin + 4) / 8) % 2);
+}
+
 /// The UART instance and line on a GPIO with a UART function (`aux`: the RP2350's UART_AUX,
 /// which has TX and RX where CTS and RTS are), if it is TX or RX.
 pub fn lineOf(pin: usize, aux: bool) ?struct { instance: u1, rx: bool } {
     const at = pin % 4;
     const line = if (aux) (if (at >= 2) at - 2 else return null) else (if (at < 2) at else return null);
-    return .{ .instance = @intCast(((pin + 4) / 8) % 2), .rx = line == 1 };
+    return .{ .instance = instanceOf(pin), .rx = line == 1 };
 }
 
 /// A UART at 115200 baud from 125 MHz (IBRD 67, FBRD 52), 8N1, its FIFOs on.

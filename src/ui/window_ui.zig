@@ -908,10 +908,11 @@ const PicoArea = struct {
 
 /// A Pico's pins, by their GPIO numbers (and its LED, on GP25; or the W boards', on none).
 fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
-    if (pin == rp2350.Board.wlan_led_signal) return .{ .name = "LED" };
+    if (pin == rp2350.Board.wlan_led_signal) return .{ .name = "LED", .led = true };
     return .{
         .name = std.fmt.bufPrint(buf, "GP{d}", .{pin}) catch "",
         .role = if (pin == 25) "LED" else "",
+        .led = pin == 25,
     };
 }
 

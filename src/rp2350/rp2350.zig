@@ -571,6 +571,7 @@ pub fn Chip(comptime model: Model) type {
             t.* = .{};
             self.trace = t;
             self.pins_dirty = true;
+            self.pin_masks_stale = true;
         }
 
         /// What is typed on `port` (the USB serial port's, if it is open).
@@ -932,6 +933,15 @@ pub fn Chip(comptime model: Model) type {
                 self.out_over.add(ctrl >> cfg.out_over_shift, bit);
                 self.oe_over.add(ctrl >> cfg.oe_over_shift, bit);
                 self.in_over.add(ctrl >> 16, bit);
+                // (For the trace: the bus it is set up for)
+                if (self.trace) |t| t.roles[pin] = switch (self.function(pin)) {
+                    // (UART_AUX has TX and RX where CTS and RTS are)
+                    .uart => .{ .bus = .uart, .instance = uart_mod.instanceOf(pin), .line = @intCast(pin % 4) },
+                    .uart_aux => .{ .bus = .uart, .instance = uart_mod.instanceOf(pin), .line = @intCast((pin + 2) % 4) },
+                    .spi => .{ .bus = .spi, .instance = spi_mod.lineOf(pin).instance, .line = @intCast(pin % 4) },
+                    .i2c => .{ .bus = .i2c, .instance = i2c_mod.lineOf(pin).instance, .line = @intCast(pin % 2) },
+                    else => .{},
+                };
                 switch (self.function(pin)) {
                     .sio => self.sio_pins |= bit,
                     .pio0 => self.pio_pins[0] |= bit,
@@ -1071,14 +1081,14 @@ pub fn Chip(comptime model: Model) type {
             return driven | self.outside(driven, self.outputLevels() & driven).mask | self.pulled_up | self.pulled_down;
         }
 
-        /// The pins that are inputs of the SIO or a PIO block (that something outside may drive).
+        /// The pins that are inputs of the SIO, a PIO block, PWM or SPI (that something outside may
+        /// drive). (A UART's RX is not: the serial console's terminal drives it.)
         pub fn inputPins(self: *Self) u64 {
             self.pinMasks();
             var inputs = self.sio_pins & ~self.gpio_oe;
             for (0..cfg.num_pio) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
             inputs |= self.pwm_pins & ~self.pwmOutputs(true);
             for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
-            for (self.uart_lines) |l| inputs |= l[1];
             return inputs;
         }
 
@@ -2554,6 +2564,12 @@ test "a UART sends a frame on its TX pin, bit by bit, and what is typed comes in
     try chip.write32(0, uart0 + 0x30, 0x301); // UARTEN, TXE, RXE
     chip.update();
     try std.testing.expect(chip.pinLevels() & 0b11 == 0b11); // both idle high
+    var role_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("UART0 TX", chip.trace.?.roles[0].name(&role_buf));
+    try std.testing.expectEqualStrings("UART0 RX", chip.trace.?.roles[1].name(&role_buf));
+    try std.testing.expectEqualStrings("", chip.trace.?.roles[2].name(&role_buf));
+    // GP1 is the terminal's (not an input its buttons drive)
+    try std.testing.expect(chip.inputPins() & 0b10 == 0);
     try chip.write32(0, uart0, 'A');
     const out = chip.console.take(std.testing.allocator, .uart0);
     defer std.testing.allocator.free(out);

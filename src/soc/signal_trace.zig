@@ -12,6 +12,28 @@ pub const SignalTrace = struct {
     initial: Change = .{ .at_us = 0 },
     /// The board's time now.
     now_us: u64 = 0,
+    /// What each pin is set up as now (where it is a bus's).
+    roles: [64]Role = @splat(.{}),
+
+    /// The bus a pin is set up for, and which of its lines it is (as the Pico's pinout names
+    /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA").
+    pub const Role = struct {
+        bus: Bus = .none,
+        instance: u1 = 0,
+        line: u2 = 0,
+
+        pub const Bus = enum(u2) { none, uart, spi, i2c };
+
+        pub fn name(r: Role, buf: []u8) []const u8 {
+            const bus, const lines = switch (r.bus) {
+                .none => return "",
+                .uart => .{ "UART", [4][]const u8{ "TX", "RX", "CTS", "RTS" } },
+                .spi => .{ "SPI", [4][]const u8{ "RX", "CSn", "SCK", "TX" } },
+                .i2c => .{ "I2C", [4][]const u8{ "SDA", "SCL", "", "" } },
+            };
+            return std.fmt.bufPrint(buf, "{s}{d} {s}", .{ bus, r.instance, lines[r.line] }) catch "";
+        }
+    };
 
     pub const Change = struct {
         at_us: u64,
