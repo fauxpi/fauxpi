@@ -62,10 +62,19 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     chip.boot();
 
     var steps: u64 = 0;
+    var core1_reported = false;
     while (opts.max_steps == 0 or steps < opts.max_steps) : (steps += 1) {
         chip.step();
+        const core1 = &chip.cores[1];
+        if (core1.halted != null and !core1_reported) {
+            core1_reported = true;
+            std.debug.print("rp2350: core 1 stopped ({s}) at 0x{x:0>8}\n", .{ @tagName(core1.halted.?), core1.r[15] });
+        }
         const core = &chip.cores[0];
         if (core.halted) |h| {
+            // Core 1 runs on without it (for a while, if it is busy), as it would on the chip
+            const run_on_until = chip.nowUs() + core1_run_on_us;
+            while (!chip.idle() and chip.nowUs() < run_on_until) chip.step();
             std.debug.print("rp2350: core 0 stopped ({s}) at 0x{x:0>8}\n", .{ @tagName(h), core.r[15] });
             if (core.ipsr == 3) {
                 // In the HardFault handler: where the fault was, from the exception's frame
@@ -83,3 +92,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
         steps, chip.nowUs(), core.r[15], @tagName(core.sleep), core.ipsr, core.r[14],
     });
 }
+
+/// How long core 1 may run on, once core 0 has stopped (simulated microseconds).
+const core1_run_on_us = 100_000;

@@ -125,6 +125,16 @@ pub const Rp2350 = struct {
     /// BOOTRAM's boot locks: spinlocks for the boot ROM's own state.
     bootlocks: u8 = 0,
     fifo: [2]Fifo = .{ .{}, .{} },
+    /// Each core's doorbells (DOORBELL_IN), as the other core rings them.
+    doorbells: [2]u8 = @splat(0),
+    /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
+    core1_off: bool = false,
+    /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
+    /// and what it has been sent.
+    core1_seq: u3 = 0,
+    core1_launch: [3]u32 = @splat(0),
+    /// Core 1's ROM is to tell core 0 it has drained its FIFO (once it is out of reset).
+    core1_announce: bool = false,
 
     /// Where the chip's GPIO changes and messages go (stderr if unset).
     log: ?*std.Io.Writer = null,
@@ -259,32 +269,65 @@ pub const Rp2350 = struct {
     /// it there; core 1 waits in the ROM.
     pub fn boot(self: *Rp2350) void {
         self.cores[0].reset(self, flash_base);
-        self.cores[1].reset(self, 0);
-        self.cores[1].sleep = .wfe;
+        self.resetCore1(false);
     }
 
-    /// Runs core 0 for an instruction, and the peripherals alongside it.
+    /// Puts core 1 in the ROM, waiting to be launched (and, if `announce`, to push a 0 to core 0
+    /// first, as it does when it comes out of reset).
+    fn resetCore1(self: *Rp2350, announce: bool) void {
+        const c1 = &self.cores[1];
+        const cycles = self.cores[0].cycles;
+        c1.reset(self, 0);
+        c1.cycles = cycles;
+        c1.r[15] = core1_wait_addr;
+        self.core1_seq = 0;
+        self.core1_announce = announce;
+    }
+
+    /// Whether a core has nothing to do until something wakes it.
+    fn coreIdle(self: *Rp2350, n: u1) bool {
+        const core = &self.cores[n];
+        if (n == 1 and self.core1_off) return true;
+        return core.halted != null or (core.sleep != .awake and !core.wakePending());
+    }
+
+    /// Whether both cores sleep, with nothing yet to wake them.
+    pub fn idle(self: *Rp2350) bool {
+        return self.coreIdle(0) and self.coreIdle(1);
+    }
+
+    /// Runs a core for an instruction (the one that is behind, of those awake), and the
+    /// peripherals alongside it. A core that sleeps keeps up with the other.
     pub fn step(self: *Rp2350) void {
-        const core = &self.cores[0];
-        if (core.sleep != .awake and !core.wakePending()) {
-            // Asleep: skip ahead to the next thing that could wake it (a little at a time while
-            // a PIO state machine runs, as it may raise an interrupt)
-            const now = self.nowUs();
-            var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
-            if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
-            if (self.pwmWake()) |c| until = @min(until orelse c, c);
-            if (self.adcWake()) |c| until = @min(until orelse c, c);
-            if (self.busWake()) |c| until = @min(until orelse c, c);
-            if (self.pios.busy()) {
-                // PIO runs on until it does something that could wake the core
-                const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
-                if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
-            } else if (until) |u| {
-                if (u > core.cycles) core.tick(@intCast(@min(u - core.cycles, 1_000_000 * cycles_per_us)));
-            }
-        }
-        core.step(self);
+        const c0 = &self.cores[0];
+        const c1 = &self.cores[1];
+        const idle0 = self.coreIdle(0);
+        const idle1 = self.coreIdle(1);
+        if (idle0 and idle1) self.sleepAhead();
+        if (!idle1 and (idle0 or c1.cycles < c0.cycles)) c1.step(self) else c0.step(self);
+        if (idle1 and c1.cycles < c0.cycles) c1.tick(@intCast(c0.cycles - c1.cycles));
+        if (idle0 and c0.cycles < c1.cycles) c0.tick(@intCast(c1.cycles - c0.cycles));
         self.update();
+    }
+
+    /// Both cores sleep: core 0 skips ahead to the next thing that could wake one.
+    fn sleepAhead(self: *Rp2350) void {
+        const core = &self.cores[0];
+        // To the next thing that could wake a core (a little at a time while a PIO state
+        // machine runs, as it may raise an interrupt)
+        const now = self.nowUs();
+        var until: ?u64 = if (self.nextTimerAlarmUs()) |at| @max(at, now) * cycles_per_us else null;
+        if (self.dma.nextCycle(self)) |c| until = @min(until orelse c, c);
+        if (self.pwmWake()) |c| until = @min(until orelse c, c);
+        if (self.adcWake()) |c| until = @min(until orelse c, c);
+        if (self.busWake()) |c| until = @min(until orelse c, c);
+        if (self.pios.busy()) {
+            // PIO runs on until it does something that could wake the core
+            const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
+            if (reached > core.cycles) core.tick(@intCast(reached - core.cycles));
+        } else if (until) |u| {
+            if (u > core.cycles) core.tick(@intCast(@min(u - core.cycles, 1_000_000 * cycles_per_us)));
+        }
     }
 
     /// The furthest a sleeping core moves on at a time while PIO runs (system clock cycles).
@@ -398,15 +441,25 @@ pub const Rp2350 = struct {
         for (self.spi, 0..) |c, i| {
             if (c.irqPending()) levels |= @as(u64, 1) << @intCast(spi_mod.first_irq + i);
         }
-        if (self.fifo[0].count != 0) levels |= 1 << 25; // core 0's SIO_IRQ_FIFO: data for it
         if (self.pins_dirty) {
             self.pins_dirty = false;
             self.samplePins(now);
             if (self.log_pins) self.reportPins(now);
         }
-        if (self.io_irqs.pending(0)) levels |= 1 << io_bank0.irq;
-        self.cores[0].setIrqLevels(levels);
+        // Each core has its own SIO interrupts (its FIFO's, and its doorbells), and its own
+        // GPIO interrupt
+        for (&self.cores, 0..) |*core, n| {
+            var own = levels;
+            const f = &self.fifo[n];
+            if (f.count != 0 or f.underflow or self.fifo[n ^ 1].overflow) own |= 1 << sio_irq_fifo;
+            if (self.doorbells[n] != 0) own |= 1 << sio_irq_bell;
+            if (self.io_irqs.pending(n)) own |= 1 << io_bank0.irq;
+            core.setIrqLevels(own);
+        }
     }
+
+    const sio_irq_fifo = 25;
+    const sio_irq_bell = 26;
 
     /// Runs PIO and PWM up to system clock cycle `until`, in step: PIO up to each of PWM's events
     /// (so it sees PWM's outputs change when they do), then the event.
@@ -846,7 +899,17 @@ pub const Rp2350 = struct {
         return self.readReg(core, addr);
     }
 
+    /// A write by one core clears the other's exclusive monitor, if it marks the same place (as
+    /// the bus's global monitor would, so that its store exclusive fails).
+    inline fn breakExclusive(self: *Rp2350, core: u1, addr: u32) void {
+        const other = &self.cores[core ^ 1];
+        if (other.exclusive) |a| {
+            if ((a ^ addr) & ~@as(u32, 3) == 0) other.exclusive = null;
+        }
+    }
+
     pub fn write8(self: *Rp2350, core: u1, addr: u32, v: u8) error{BusFault}!void {
+        self.breakExclusive(core, addr);
         if (self.writableMemory(addr, 1)) |m| {
             m[0] = v;
             return;
@@ -856,6 +919,7 @@ pub const Rp2350 = struct {
     }
 
     pub fn write16(self: *Rp2350, core: u1, addr: u32, v: u16) error{BusFault}!void {
+        self.breakExclusive(core, addr);
         if (self.writableMemory(addr, 2)) |m| {
             std.mem.writeInt(u16, m[0..2], v, .little);
             return;
@@ -864,6 +928,7 @@ pub const Rp2350 = struct {
     }
 
     pub fn write32(self: *Rp2350, core: u1, addr: u32, v: u32) error{BusFault}!void {
+        self.breakExclusive(core, addr);
         if (self.writableMemory(addr, 4)) |m| {
             std.mem.writeInt(u32, m[0..4], v, .little);
             return;
@@ -1006,6 +1071,15 @@ pub const Rp2350 = struct {
             0x400b_0000 => self.timers[0].write(off, val, v, alias, self.nowUs()),
             0x400b_8000 => self.timers[1].write(off, val, v, alias, self.nowUs()),
             0x4000_0000 => {},
+            0x4001_8000 => {
+                self.plainBlock(base)[off / 4] = val;
+                // FRCE_OFF.PROC1: core 1 is held off, then comes out of reset into the ROM
+                if (off == 0x4) {
+                    const off1 = val & (1 << 24) != 0;
+                    if (self.core1_off and !off1) self.resetCore1(true);
+                    self.core1_off = off1;
+                }
+            },
             0x4002_8000 => {
                 if (!self.io_irqs.write(off, val, v, alias)) self.io_bank0[off / 4] = val;
                 self.pins_dirty = true;
@@ -1123,6 +1197,8 @@ pub const Rp2350 = struct {
             0x050 => self.fifo[core].status(&self.fifo[core ^ 1]),
             0x058 => self.fifo[core].pop(),
             0x05c => self.spinlocks,
+            0x180, 0x184 => self.doorbells[core ^ 1], // DOORBELL_OUT_SET, _CLR
+            0x188, 0x18c => self.doorbells[core], // DOORBELL_IN_SET, _CLR
             0x100...0x17c => blk: {
                 // Reading a spinlock claims it: its bit if it was free, 0 if not
                 const bit = @as(u32, 1) << @intCast((off - 0x100) / 4);
@@ -1158,6 +1234,10 @@ pub const Rp2350 = struct {
             0x050 => self.fifo[core].clearErrors(),
             0x054 => self.fifo[core ^ 1].push(v),
             0x100...0x17c => self.spinlocks &= ~(@as(u32, 1) << @intCast((off - 0x100) / 4)),
+            0x180 => self.doorbells[core ^ 1] |= @truncate(v),
+            0x184 => self.doorbells[core ^ 1] &= ~@as(u8, @truncate(v)),
+            0x188 => self.doorbells[core] |= @truncate(v),
+            0x18c => self.doorbells[core] &= ~@as(u8, @truncate(v)),
             else => {},
         }
     }
@@ -1265,14 +1345,74 @@ pub const Rp2350 = struct {
             std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
         }
         std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
-        // Core 1 waits here (WFE; B .) until it is launched
-        std.mem.writeInt(u16, rom[0x80..0x82], 0xbf20, .little);
-        std.mem.writeInt(u16, rom[0x82..0x84], 0xe7fd, .little);
+        // Core 1 waits here until it is launched: UDF #core1_wait_call (r0 is 0 until it is,
+        // then its entry); CMP r0, #0; BEQ back; BX r0
+        const wait = rom[core1_wait_addr..];
+        std.mem.writeInt(u16, wait[0..2], 0xde00 | @as(u16, core1_wait_call), .little);
+        std.mem.writeInt(u16, wait[2..4], 0x2800, .little);
+        std.mem.writeInt(u16, wait[4..6], 0xd0fc, .little);
+        std.mem.writeInt(u16, wait[6..8], 0x4700, .little);
+    }
+
+    const core1_wait_addr = 0x80;
+    const core1_wait_call = 0xc1;
+
+    /// Core 1's ROM, waiting to be launched: it echoes what core 0 sends it through the FIFO,
+    /// until it has had 0, 0, 1, then the vector table, stack pointer and entry point. It
+    /// leaves r0 with the entry point once it has them all (or sleeps until an event if it
+    /// has nothing to do, with r0 0).
+    fn core1Wait(self: *Rp2350, core: *Core) void {
+        core.r[0] = 0;
+        const in = &self.fifo[1];
+        const out = &self.fifo[0];
+        if (self.core1_announce) {
+            // Out of reset: it drains its FIFO, and tells core 0 with a 0
+            while (in.count != 0) _ = in.pop();
+            if (out.count == 4) return self.core1Sleep(core);
+            out.push(0);
+            self.sendEvent(1);
+            self.core1_announce = false;
+            return;
+        }
+        if (in.count == 0 or out.count == 4) return self.core1Sleep(core);
+        const cmd = in.pop();
+        out.push(cmd);
+        self.sendEvent(1);
+        const expected = [3]u32{ 0, 0, 1 };
+        if (self.core1_seq < 3) {
+            if (cmd == expected[self.core1_seq]) {
+                self.core1_seq += 1;
+            } else {
+                self.core1_seq = @intFromBool(cmd == 0);
+            }
+            return;
+        }
+        self.core1_launch[self.core1_seq - 3] = cmd;
+        self.core1_seq += 1;
+        if (self.core1_seq < 6) return;
+        // Launched: its vector table and stack, and back to waiting if its entry returns
+        self.core1_seq = 0;
+        core.vtor = self.core1_launch[0] & 0xffff_ff80;
+        core.msp = self.core1_launch[1];
+        core.r[13] = core.msp;
+        core.r[14] = core1_wait_addr | 1;
+        core.r[0] = self.core1_launch[2] | 1;
+    }
+
+    /// WFE, for core 1's ROM.
+    fn core1Sleep(_: *Rp2350, core: *Core) void {
+        if (core.event) core.event = false else core.sleep = .wfe;
     }
 
     /// Runs a stand-in ROM function, from its `UDF`.
     pub fn hostCall(self: *Rp2350, core: *Core, imm: u8) bool {
         if (core.r[15] >= rom_size) return false;
+        if (imm == core1_wait_call) {
+            if (core.core_id != 1) return false;
+            self.core1Wait(core);
+            return true;
+        }
+        if (imm > self.rom_codes.len) return false;
         if (imm == 0) {
             // rom_table_lookup(code, mask): a stub for each function; no data
             const code: u16 = @truncate(core.r[0]);
@@ -1495,6 +1635,63 @@ test "firmware in flash drives a pin through SIO, and reads it back" {
     try std.testing.expectEqual(Core.Halt.breakpoint, chip.cores[0].halted.?);
     try std.testing.expectEqual(@as(u32, 1 << 25), chip.cores[0].r[1] & (1 << 25));
     try std.testing.expectEqualStrings("[0.000 ms] GP25 = 0\n[0.000 ms] GP25 = 1\n", log.buffered());
+}
+
+test "core 1 is launched through the FIFO, as the ROM does" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    // Core 0's vector table and code: WFI; B . (the test plays core 0, through SIO)
+    std.mem.writeInt(u32, chip.flash[0..4], 0x2008_2000, .little);
+    std.mem.writeInt(u32, chip.flash[4..8], flash_base + 9, .little);
+    std.mem.writeInt(u32, chip.flash[8..12], 0xe7fd_bf30, .little);
+    // Core 1's entry: BKPT
+    std.mem.writeInt(u16, chip.sram[0x100..0x102], 0xbe00, .little);
+    chip.boot();
+
+    const fifo_st = 0xd000_0050;
+    const fifo_wr = 0xd000_0054;
+    const fifo_rd = 0xd000_0058;
+    // Out of reset (PSM), core 1 tells core 0 with a 0
+    try chip.write32(0, 0x4001_8004, 1 << 24);
+    try chip.write32(0, 0x4001_8004, 0);
+    for (0..20) |_| chip.step();
+    try std.testing.expectEqual(@as(u32, 1), try chip.read32(0, fifo_st) & 1);
+    try std.testing.expectEqual(@as(u32, 0), try chip.read32(0, fifo_rd));
+
+    // The launch sequence: each word is echoed back
+    const seq = [_]u32{ 0, 0, 1, sram_base + 0x200, sram_base + 0x1000, sram_base + 0x101 };
+    for (seq) |cmd| {
+        try chip.write32(0, fifo_wr, cmd);
+        chip.sendEvent(0);
+        for (0..20) |_| chip.step();
+        try std.testing.expectEqual(cmd, try chip.read32(0, fifo_rd));
+    }
+    for (0..20) |_| chip.step();
+    const c1 = &chip.cores[1];
+    try std.testing.expectEqual(Core.Halt.breakpoint, c1.halted.?);
+    try std.testing.expectEqual(sram_base + 0x100, c1.r[15]);
+    try std.testing.expectEqual(sram_base + 0x1000, c1.r[13]);
+    try std.testing.expectEqual(sram_base + 0x200, c1.vtor);
+    try std.testing.expectEqual(@as(u32, 1), try chip.read32(1, 0xd000_0000)); // CPUID
+}
+
+test "a doorbell rings the other core, and a store breaks its exclusive" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    try chip.write32(0, 0xd000_0180, 0x4); // DOORBELL_OUT_SET
+    chip.update();
+    try std.testing.expectEqual(@as(u32, 0x4), try chip.read32(1, 0xd000_018c));
+    try std.testing.expect(chip.cores[1].irq_level & (1 << Rp2350.sio_irq_bell) != 0);
+    try std.testing.expect(chip.cores[0].irq_level & (1 << Rp2350.sio_irq_bell) == 0);
+    try chip.write32(1, 0xd000_018c, 0x4); // DOORBELL_IN_CLR
+    chip.update();
+    try std.testing.expect(chip.cores[1].irq_level & (1 << Rp2350.sio_irq_bell) == 0);
+
+    chip.cores[1].exclusive = sram_base + 0x40;
+    try chip.write8(1, sram_base + 0x40, 1); // its own store leaves it
+    try std.testing.expect(chip.cores[1].exclusive != null);
+    try chip.write8(0, sram_base + 0x41, 1);
+    try std.testing.expect(chip.cores[1].exclusive == null);
 }
 
 test "a timer alarm fires its interrupt when its time comes" {
