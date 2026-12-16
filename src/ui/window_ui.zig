@@ -498,6 +498,8 @@ const Keyboard = struct {
         const sh = self.shell;
         switch (e) {
             .key => |k| {
+                // (Control, held, has the wheel zoom the Pins timeline)
+                if (k.key == .left_ctrl or k.key == .right_ctrl) sh.timeline_view.ctrl = k.pressed;
                 // A key a field didn't take is not the guest's.
                 if (n.ui.focused != n) return false;
                 if (sh.sheetCovers()) {
@@ -526,7 +528,10 @@ const Keyboard = struct {
                 if (sh.hid) |h| h.handleEvdevKey(code, k.pressed);
                 return true;
             },
-            .blur => if (sh.hid) |h| h.releaseAllKeys(),
+            .blur => {
+                sh.timeline_view.ctrl = false;
+                if (sh.hid) |h| h.releaseAllKeys();
+            },
             else => {},
         }
         return false;
@@ -2475,9 +2480,9 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     tw.click(press);
     try testing.expectEqual(@as(u64, 0), tw.shell.pin_drive.mask);
 
-    // Each of the header's pins has a row, used or not; the wheel over their names scrolls
-    // down through them (and no further than the last), and over the plot still zooms
-    const names: Point = .{ tl_at[0] + 20, tl_at[1] + 60 };
+    // Each of the header's pins has a row, used or not; the wheel scrolls down through them (and
+    // no further than the last), and with Control held zooms
+    const names: Point = .{ tl_at[0] + 300, tl_at[1] + 60 };
     tw.ui.pointerMotion(names);
     tw.ui.pointerScroll(names, 0, 10_000);
     tw.frame();
@@ -2488,4 +2493,11 @@ test "a Pico 2's pins are drawn on a timeline that follows the latest until drag
     tw.ui.pointerScroll(names, 0, -10_000);
     tw.frame();
     try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
+    tw.ui.keyEvent(.left_ctrl, true);
+    tw.ui.pointerScroll(names, 0, 100);
+    tw.ui.keyEvent(.left_ctrl, false);
+    tw.frame();
+    try testing.expect(tw.shell.timeline_view.span_us > span * 2);
+    try testing.expectEqual(@as(f32, 0), tw.shell.timeline_view.rows_y);
+    try testing.expect(!tw.shell.timeline_view.ctrl);
 }

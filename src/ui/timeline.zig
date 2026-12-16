@@ -1,7 +1,7 @@
 //! A board's pins on a timeline, as a logic analyser shows them: a row for each of its pins,
 //! high or low over time, and a row of the lines it printed, under a ruler of the board's time.
-//! It follows the latest (live) until it is dragged back; the wheel zooms (or, over the pins'
-//! names, scrolls through them).
+//! It follows the latest (live) until it is dragged back; the wheel scrolls through its rows,
+//! and with Control held (or a pinch) zooms.
 
 const std = @import("std");
 const kete = @import("kete");
@@ -38,6 +38,8 @@ pub const View = struct {
     drag_end_us: f64 = 0,
     /// How far down its rows it has scrolled.
     rows_y: f32 = 0,
+    /// Control is held: the wheel zooms.
+    ctrl: bool = false,
 
     pub fn zoomIn(v: *View) void {
         v.span_us = @max(v.span_us / 2, min_span_us);
@@ -49,6 +51,18 @@ pub const View = struct {
 
     pub fn goLive(v: *View) void {
         v.end_us = null;
+    }
+
+    /// Zooms by `factor` (more than 1: out), keeping the time at `x` where it is (or, live, the
+    /// latest).
+    fn zoomAt(v: *View, factor: f64, x: f32, plot: Rect, now: u64) void {
+        const span = std.math.clamp(v.span_us * factor, min_span_us, max_span_us);
+        if (!v.live()) {
+            const frac: f64 = std.math.clamp((x - plot.x) / plot.w, 0, 1);
+            const anchor = v.end(now) - (1 - frac) * v.span_us;
+            v.setEnd(anchor + (1 - frac) * span, now);
+        }
+        v.span_us = span;
     }
 
     pub fn live(v: *const View) bool {
@@ -305,26 +319,23 @@ pub const Timeline = struct {
                 v.drag_x = null;
             },
             .scroll => |sc| {
-                if (sc.pos[0] < header_w and sc.dy != 0 and @abs(sc.dy) >= @abs(sc.dx)) {
-                    // Over the names: up and down through the rows
-                    const before = self.scrollY(n);
-                    v.rows_y = before + sc.dy;
-                    v.rows_y = self.scrollY(n);
-                    if (v.rows_y == before) return false;
+                if (sc.dy != 0 and v.ctrl) {
+                    // Zoom
+                    v.zoomAt(std.math.exp(@as(f64, sc.dy) * 0.004), sc.pos[0], plot, now);
                 } else if (sc.dx != 0 and @abs(sc.dx) > @abs(sc.dy)) {
                     // Sideways: back or forward in time
                     v.setEnd(v.end(now) + @as(f64, sc.dx / plot.w) * v.span_us, now);
                 } else if (sc.dy != 0) {
-                    // Zoom, keeping the time under the pointer where it is (or the latest, live)
-                    const factor = std.math.exp(@as(f64, sc.dy) * 0.004);
-                    const span = std.math.clamp(v.span_us * factor, min_span_us, max_span_us);
-                    if (!v.live()) {
-                        const frac: f64 = std.math.clamp((sc.pos[0] - plot.x) / plot.w, 0, 1);
-                        const anchor = v.end(now) - (1 - frac) * v.span_us;
-                        v.setEnd(anchor + (1 - frac) * span, now);
-                    }
-                    v.span_us = span;
+                    // Up and down through the rows
+                    const before = self.scrollY(n);
+                    v.rows_y = before + sc.dy;
+                    v.rows_y = self.scrollY(n);
+                    if (v.rows_y == before) return false;
                 } else return false;
+            },
+            .pinch => |pi| {
+                if (pi.scale <= 0) return false;
+                v.zoomAt(1 / @as(f64, pi.scale), pi.pos[0], plot, now);
             },
             else => return false,
         }
