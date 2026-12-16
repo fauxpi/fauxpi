@@ -20,6 +20,7 @@ const i2c_mod = @import("i2c.zig");
 const spi_mod = @import("spi.zig");
 const Interp = @import("interp.zig").Interp;
 const Rtc = @import("rtc.zig").Rtc;
+pub const Gspi = @import("../soc/cyw43_gspi.zig").Gspi;
 const rom_float = @import("rom_float.zig");
 pub const i2c_bus = @import("../soc/i2c_bus.zig");
 pub const spi_bus = @import("../soc/spi_bus.zig");
@@ -29,19 +30,20 @@ const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 /// The boards with these chips: the Pico (an RP2040) and the Pico 2 (an RP2350).
 pub const Board = enum {
     pico,
+    pico_w,
     pico_2,
 
     pub fn model(self: Board) Model {
         return switch (self) {
-            .pico => .rp2040,
+            .pico, .pico_w => .rp2040,
             .pico_2 => .rp2350,
         };
     }
 
-    /// Its flash: 2 MB on the Pico, 4 MB on the Pico 2.
+    /// Its flash: 2 MB on the Pico and Pico W, 4 MB on the Pico 2.
     pub fn flashSize(self: Board) usize {
         return switch (self) {
-            .pico => 2 * 1024 * 1024,
+            .pico, .pico_w => 2 * 1024 * 1024,
             .pico_2 => 4 * 1024 * 1024,
         };
     }
@@ -49,8 +51,19 @@ pub const Board = enum {
     pub fn name(self: Board) []const u8 {
         return switch (self) {
             .pico => "Pico",
+            .pico_w => "Pico W",
             .pico_2 => "Pico 2",
         };
+    }
+
+    /// Whether it has a CYW43439 (Wi-Fi, and its LED), on gSPI.
+    pub fn hasWlan(self: Board) bool {
+        return self == .pico_w;
+    }
+
+    /// The Pico W's Wi-Fi MAC address (Raspberry Pi's 28:cd:c1), from the chip's ID.
+    pub fn wlanMac() [6]u8 {
+        return .{ 0x28, 0xcd, 0xc1, @truncate(chip_id_lo >> 16), @truncate(chip_id_lo >> 8), @truncate(chip_id_lo) };
     }
 
     /// The board by its name (a `BoardModel`'s), if it is one of these.
@@ -444,6 +457,12 @@ pub fn Chip(comptime model: Model) type {
         /// The pins the board drives: the Pico 2's VBUS sense, GPIO24, high (it is on USB power).
         board_mask: u64 = 1 << 24,
         board_levels: u64 = 1 << 24,
+        /// The Pico W's CYW43439, on its gSPI pins (`attachWlan`), and what it drives its data
+        /// pin to; when its network was last polled.
+        wlan: ?*Gspi = null,
+        wlan_drive: ?bool = null,
+        wlan_next_poll: u64 = 0,
+        led_reported: bool = false,
         /// The pins' set up, as masks (worked out again when IO_BANK0 or PADS_BANK0 changes): the
         /// pins each function has, and the pads' pulls and inputs.
         pin_masks_stale: bool = true,
@@ -649,6 +668,11 @@ pub fn Chip(comptime model: Model) type {
             if (model == .rp2040) if (self.rtc.nextTickUs(self.nowUs())) |us| {
                 at = @min(at orelse us, us);
             };
+            // The Pico W's CYW43439 looks at its network now and then
+            if (self.wlan) |g| if (g.powered) {
+                const us = self.wlan_next_poll / cfg.cycles_per_us;
+                at = @min(at orelse us, us);
+            };
             return at;
         }
 
@@ -714,6 +738,8 @@ pub fn Chip(comptime model: Model) type {
         fn update(self: *Self) void {
             const now = self.nowUs();
             // PIO catches up (its stalled state machines look again if the pins changed)
+            self.wlanUpdate();
+            if (self.pins_dirty) self.wlanPins();
             if (self.pins_dirty) self.pios.wake();
             if (self.pins_dirty) self.pwm.inputsChanged(self, self.pwm.cycle);
             self.pwm.setDreqWanted(self.dma.dreqsWanted(dreq_pwm, cfg.num_pwm));
@@ -946,6 +972,10 @@ pub fn Chip(comptime model: Model) type {
                 .mask = self.gpio_ext_mask | self.board_mask,
                 .levels = (self.gpio_ext & self.gpio_ext_mask) | (self.board_levels & self.board_mask & ~self.gpio_ext_mask),
             };
+            if (self.wlan_drive) |d| {
+                o.mask |= 1 << wl_data;
+                o.levels = if (d) o.levels | 1 << wl_data else o.levels & ~@as(u64, 1 << wl_data);
+            }
             for (self.wires[0..self.wire_count]) |w| {
                 for ([2][2]u6{ w, .{ w[1], w[0] } }) |ends| {
                     const from = @as(u64, 1) << ends[0];
@@ -1012,6 +1042,7 @@ pub fn Chip(comptime model: Model) type {
 
         /// For PIO: its pins changed, at system clock `cycle`.
         pub fn pioPinsChanged(self: *Self, cycle: u64) void {
+            self.wlanPins();
             self.samplePins(cycle / cfg.cycles_per_us);
             // (They may be a PWM slice's B input)
             self.pwm.inputsChanged(self, cycle);
@@ -1038,6 +1069,52 @@ pub fn Chip(comptime model: Model) type {
             self.pios.wake();
         }
 
+        // The Pico W's CYW43439: WL_ON, and its gSPI's data (and interrupt), chip select and clock
+        const wl_on = 23;
+        const wl_data = 24;
+        const wl_cs = 25;
+        const wl_clk = 29;
+
+        /// Whether the board's LED is on: GP25's, or the Pico W's (on its CYW43439's GPIO 0).
+        pub fn ledOn(self: *Self) bool {
+            if (self.wlan) |g| return g.wifi.gpio_out & 1 != 0;
+            return self.pinLevels() & (1 << 25) != 0;
+        }
+
+        /// Puts a CYW43439 on the Pico W's pins (which then has nothing of its own on GPIO24).
+        pub fn attachWlan(self: *Self, g: *Gspi) void {
+            self.wlan = g;
+            self.board_mask = 0;
+            self.board_levels = 0;
+            self.pins_dirty = true;
+        }
+
+        /// The CYW43439 sees its pins: what it drives its data pin to follows.
+        fn wlanPins(self: *Self) void {
+            const g = self.wlan orelse return;
+            self.wlan_drive = null;
+            const levels = self.pinLevels();
+            const pin = struct {
+                fn at(v: u64, n: u6) bool {
+                    return v & (@as(u64, 1) << n) != 0;
+                }
+            }.at;
+            // Without power (WL_ON low), it is held in reset
+            if (!pin(levels, wl_on)) return g.powerOff();
+            self.wlan_drive = g.pins(pin(levels, wl_cs), pin(levels, wl_clk), pin(levels, wl_data));
+        }
+
+        /// The CYW43439's interrupt may have changed (a frame came from its network), and its
+        /// network is polled now and then.
+        fn wlanUpdate(self: *Self) void {
+            const g = self.wlan orelse return;
+            if (self.cores[0].cycles >= self.wlan_next_poll) {
+                self.wlan_next_poll = self.cores[0].cycles + 1000 * cfg.cycles_per_us;
+                if (g.powered) g.wifi.pollNetwork();
+            }
+            if (g.powered and !g.selected and self.wlan_drive != g.interrupt()) self.pins_dirty = true;
+        }
+
         /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
         /// lets go of the others.
         pub fn driveInputs(self: *Self, mask: u64, levels: u64) void {
@@ -1051,7 +1128,16 @@ pub fn Chip(comptime model: Model) type {
         /// Logs the SIO's outputs' changes (not PIO's, which may change millions of times a second).
         fn reportPins(self: *Self, now: u64) void {
             self.pinMasks();
-            const driven = self.sio_pins & self.gpio_oe;
+            // (The Pico W's CYW43439's: its LED is reported, not its pins)
+            if (self.wlan != null) {
+                const led = self.ledOn();
+                if (led != self.led_reported) {
+                    self.led_reported = led;
+                    self.print("[{d}.{d:0>3} ms] LED = {d}\n", .{ now / 1000, now % 1000, @intFromBool(led) });
+                }
+            }
+            const wl_pins: u64 = if (self.wlan != null) 1 << wl_on | 1 << wl_data | 1 << wl_cs | 1 << wl_clk else 0;
+            const driven = self.sio_pins & self.gpio_oe & ~wl_pins;
             const levels = self.gpio_out & driven;
             const changed = ((levels ^ self.pins_reported) & driven) | (driven & ~self.pins_known);
             if (changed == 0) return;
@@ -2289,6 +2375,7 @@ test {
     _ = @import("interp.zig");
     _ = @import("rom_float.zig");
     _ = @import("rtc.zig");
+    _ = @import("../soc/cyw43_gspi.zig");
 }
 
 test "core 1 is launched through the FIFO, as the ROM does" {

@@ -22,12 +22,15 @@ const wpa2 = @import("wpa2.zig");
 pub const Chip = enum {
     cyw43430,
     cyw43455,
+    /// The Pico W's (on gSPI, not SDIO): a CYW43430's 802.11 and RAM, with Bluetooth LE
+    cyw43439,
 
     /// ChipCommon chip ID: 43430, or 0x4345 for the BCM4345 family
     pub fn id(self: Chip) u16 {
         return switch (self) {
             .cyw43430 => 43430,
             .cyw43455 => 0x4345,
+            .cyw43439 => 43439,
         };
     }
 
@@ -36,6 +39,7 @@ pub const Chip = enum {
         return switch (self) {
             .cyw43430 => 1,
             .cyw43455 => 6,
+            .cyw43439 => 0,
         };
     }
 
@@ -43,20 +47,21 @@ pub const Chip = enum {
         return switch (self) {
             .cyw43430 => 0xa9a6,
             .cyw43455 => 0xa9bf,
+            .cyw43439 => 0xa9af,
         };
     }
 
     /// Backplane address of the chip RAM (SOCRAM, or the Cortex-R4's TCM)
     pub fn ramBase(self: Chip) u32 {
         return switch (self) {
-            .cyw43430 => 0,
+            .cyw43430, .cyw43439 => 0,
             .cyw43455 => 0x198000,
         };
     }
 
     pub fn ramSize(self: Chip) u32 {
         return switch (self) {
-            .cyw43430 => 512 * 1024,
+            .cyw43430, .cyw43439 => 512 * 1024,
             .cyw43455 => 800 * 1024,
         };
     }
@@ -74,7 +79,7 @@ pub const Chip = enum {
     /// 40 MHz in both bands and 80 MHz (802.11ac) at 5 GHz.
     fn bandwidths(self: Chip, band: u32) u32 {
         return switch (self) {
-            .cyw43430 => if (band == 2) 1 else 0,
+            .cyw43430, .cyw43439 => if (band == 2) 1 else 0,
             .cyw43455 => if (band == 2) 1 | 2 else if (band == 1) 1 | 2 | 4 else 0,
         };
     }
@@ -170,6 +175,8 @@ pub const Cyw43430 = struct {
     const BRCMF_C_GET_RSSI: u32 = 127;
     const BRCMF_C_GET_WSEC: u32 = 133;
     const BRCMF_C_SET_WSEC: u32 = 134;
+    const BRCMF_C_GET_WPA_AUTH: u32 = 164;
+    const BRCMF_C_SET_WPA_AUTH: u32 = 165;
     const BRCMF_C_GET_PHY_NOISE: u32 = 135;
     const BRCMF_C_GET_BSS_INFO: u32 = 136;
     const BRCMF_C_GET_BANDLIST: u32 = 140;
@@ -238,6 +245,8 @@ pub const Cyw43430 = struct {
     sdio_tohostmailboxdata: u32 = 0x00040008, // HMB_DATA_FWREADY (0x08) | (SDPCM_PROT_VERSION=4 << 16)
 
     // SDPCM sequence numbers and Function 2 frame queue
+    /// Its GPIOs' levels, as the `gpioout` iovar sets them.
+    gpio_out: u32 = 0,
     rx_seq: u8 = 0,
     host_tx_seq: u8 = 0,
     event_msgs: [32]u8 = @splat(0),
@@ -265,6 +274,11 @@ pub const Cyw43430 = struct {
     /// the 4-way handshake on a WPA2 one
     authorized: bool = false,
     authenticator: ?wpa2.Authenticator = null,
+    /// Its own supplicant (`bsscfg:sup_wpa`), and the passphrase it has (WLC_SET_WSEC_PMK): the
+    /// Pico W's driver leaves the handshake to the firmware.
+    sup_wpa: bool = false,
+    sup_passphrase: [64]u8 = undefined,
+    sup_passphrase_len: usize = 0,
     /// The network behind the access point: user-mode NAT on 10.0.3.0/24
     net: net_mod.VirtualNetwork = .{ .subnet = 3 },
     /// Last transmit sequence number the host may use, as last advertised in a received frame
@@ -302,6 +316,8 @@ pub const Cyw43430 = struct {
         };
         self.net.dhcp_enabled = dhcp_enabled;
         self.net.io = io;
+        // The CYW43439 starts with its SOCRAM core in reset too (its driver checks)
+        if (chip == .cyw43439) self.wrap_reset[4] = 1;
     }
 
     pub const Security = enum { open, wpa2_personal };
@@ -337,6 +353,12 @@ pub const Cyw43430 = struct {
         if (!self.authorized) return;
         self.net.poll();
         self.deliverNetworkFrames();
+    }
+
+    /// The length of what F2 has for the host to read next (0: nothing), for gSPI's status.
+    pub fn pendingFrameLen(self: *const Cyw43430) usize {
+        if (self.rx_count == 0) return 0;
+        return self.rx_frame_lens[self.rx_head] - self.rx_frame_offset;
     }
 
     /// True while the network behind the access point has frames the guest has not taken
@@ -576,7 +598,9 @@ pub const Cyw43430 = struct {
                 SBSDIO_FUNC1_SBADDRMID => self.sbaddr_mid,
                 SBSDIO_FUNC1_SBADDRHIGH => self.sbaddr_high,
                 SBSDIO_FUNC1_FRAMECTRL => self.func1_framectrl,
-                SBSDIO_FUNC1_CHIPCLKCSR => self.func1_chipclkcsr,
+                // (Once its firmware runs, that keeps the clocks it needs)
+                SBSDIO_FUNC1_CHIPCLKCSR => self.func1_chipclkcsr |
+                    if (self.arm_running) SBSDIO_ALP_AVAIL | SBSDIO_HT_AVAIL else 0,
                 SBSDIO_FUNC1_SDIOPULLUP => self.func1_sdiopullup,
                 SBSDIO_FUNC1_WFRAMEBCLO,
                 SBSDIO_FUNC1_WFRAMEBCHI,
@@ -896,7 +920,9 @@ pub const Cyw43430 = struct {
 
     fn queueRxFrame(self: *Cyw43430, channel: u8, payload: []const u8) void {
         if (self.rx_count >= MAX_RX_FRAMES) return;
-        const hdr_len: usize = 12;
+        // (The CYW43439's firmware pads its data and events' headers by 2, so that their IP
+        // headers fall on a word: the Pico W's driver relies on it)
+        const hdr_len: usize = if (self.chip == .cyw43439 and channel != SDPCM_CONTROL_CHANNEL) 14 else 12;
         const total_len: usize = @min(hdr_len + payload.len, MAX_FRAME_LEN);
         const body_len = total_len - hdr_len;
 
@@ -912,10 +938,11 @@ pub const Cyw43430 = struct {
         self.rx_seq +%= 1;
         frame[5] = channel & 0x0f;
         frame[6] = 0; // len_nxtfrm = 0 (each frame header read individually)
-        frame[7] = hdr_len; // data_offset = 12
+        frame[7] = @intCast(hdr_len); // data_offset
         frame[8] = 0; // flow control = 0
-        // tx_seq_max: the host may send up to 32 frames past the last one it sent
-        self.tx_window_end = self.host_tx_seq +% 32;
+        // tx_seq_max: the host may send up to 16 frames past the last one it sent (the Pico's
+        // driver takes no credit more than 20 past the last)
+        self.tx_window_end = self.host_tx_seq +% 16;
         frame[9] = self.tx_window_end;
         frame[10] = 0;
         frame[11] = 0;
@@ -1130,6 +1157,16 @@ pub const Cyw43430 = struct {
                         if (arg.len >= 4) v.* = std.mem.readInt(u32, arg[0..4], .little);
                     } else if (std.mem.eql(u8, var_name, "cur_etheraddr")) {
                         if (arg.len >= 6) @memcpy(&self.mac_address, arg[0..6]);
+                    } else if (std.mem.eql(u8, var_name, "bsscfg:sup_wpa")) {
+                        // Its own supplicant: it does the 4-way handshake (the bsscfg, then on)
+                        if (arg.len >= 8) self.sup_wpa = std.mem.readInt(u32, arg[4..8], .little) != 0;
+                    } else if (std.mem.eql(u8, var_name, "gpioout")) {
+                        // A mask, then the levels (the Pico W's LED is on GPIO 0)
+                        if (arg.len >= 8) {
+                            const mask = std.mem.readInt(u32, arg[0..4], .little);
+                            const v = std.mem.readInt(u32, arg[4..8], .little);
+                            self.gpio_out = (self.gpio_out & ~mask) | (v & mask);
+                        }
                     } else if (std.mem.eql(u8, var_name, "event_msgs")) {
                         const n = @min(arg.len, self.event_msgs.len);
                         @memcpy(self.event_msgs[0..n], arg[0..n]);
@@ -1194,6 +1231,30 @@ pub const Cyw43430 = struct {
             },
             BRCMF_C_DISASSOC => {
                 leave = true;
+                out_body_len = 0;
+            },
+            // The security settings, as ioctls (the Pico W's driver's way) as well as iovars
+            BRCMF_C_GET_WSEC, BRCMF_C_SET_WSEC, BRCMF_C_GET_WPA_AUTH, BRCMF_C_SET_WPA_AUTH, BRCMF_C_GET_AUTH, BRCMF_C_SET_AUTH => {
+                const v = switch (cmd) {
+                    BRCMF_C_GET_WSEC, BRCMF_C_SET_WSEC => &self.wsec,
+                    BRCMF_C_GET_WPA_AUTH, BRCMF_C_SET_WPA_AUTH => &self.wpa_auth,
+                    else => &self.auth_type,
+                };
+                if (is_set) {
+                    if (body.len >= 4) v.* = std.mem.readInt(u32, body[0..4], .little);
+                    out_body_len = 0;
+                } else if (max_body >= 4) {
+                    std.mem.writeInt(u32, resp_buf[16..20], v.*, .little);
+                    out_body_len = 4;
+                }
+            },
+            BRCMF_C_SET_WSEC_PMK => {
+                // struct wsec_pmk_t: key_len, flags (WSEC_PASSPHRASE), key: for its supplicant
+                if (body.len >= 4) {
+                    const n = @min(std.mem.readInt(u16, body[0..2], .little), body.len - 4, self.sup_passphrase.len);
+                    @memcpy(self.sup_passphrase[0..n], body[4..][0..n]);
+                    self.sup_passphrase_len = n;
+                }
                 out_body_len = 0;
             },
             BRCMF_C_GET_BSS_INFO, BRCMF_C_GET_BSSID, BRCMF_C_GET_RSSI, BRCMF_C_GET_RATE => {
@@ -1538,7 +1599,52 @@ pub const Cyw43430 = struct {
             .gtk = gtk,
         };
         var m1: [wpa2.MAX_FRAME]u8 = undefined;
+        if (self.sup_wpa) return self.superviseHandshake(self.authenticator.?.message1(&m1));
         self.sendEapol(self.authenticator.?.message1(&m1));
+    }
+
+    const BRCMF_E_PSK_SUP: u32 = 46;
+    const WLC_SUP_KEYED: u32 = 6;
+    const WLC_SUP_KEYXCHANGE_WAIT_M3: u32 = 8;
+    const WLC_E_SUP_DEAUTH: u32 = 14;
+
+    /// Its own supplicant answers the access point's message 1 (`m1`), and the handshake runs
+    /// between the two: keyed, or (another passphrase) deauthenticated waiting for message 3.
+    fn superviseHandshake(self: *Cyw43430, m1: []const u8) void {
+        const ap = self.joined.?;
+        var snonce: [32]u8 = undefined;
+        host_posix.getRandomBytes(&snonce);
+        var sup: wpa2.Supplicant = .{
+            .pmk = wpa2.pmkFromPassphrase(self.sup_passphrase[0..self.sup_passphrase_len], self.ap_ssid[0..self.ap_ssid_len]),
+            .aa = ap.bssid,
+            .spa = self.mac_address,
+            .snonce = snonce,
+        };
+        var s_buf: [wpa2.MAX_FRAME]u8 = undefined;
+        var a_buf: [wpa2.MAX_FRAME]u8 = undefined;
+        const auth = &self.authenticator.?;
+        const keyed = blk: {
+            const m2 = switch (sup.receive(m1, &s_buf)) {
+                .send => |m| m,
+                else => break :blk false,
+            };
+            const m3 = switch (auth.receive(m2, &a_buf)) {
+                .send => |m| m,
+                else => break :blk false,
+            };
+            const m4 = switch (sup.receive(m3, &s_buf)) {
+                .done => |m| m,
+                else => break :blk false,
+            };
+            break :blk auth.receive(m4, &a_buf) == .done;
+        };
+        if (keyed) {
+            self.authorized = true;
+            self.queueEventFrom(BRCMF_E_PSK_SUP, WLC_SUP_KEYED, 0, 0, ap.bssid, &.{});
+        } else {
+            self.authenticator = null;
+            self.queueEventFrom(BRCMF_E_PSK_SUP, WLC_SUP_KEYXCHANGE_WAIT_M3, WLC_E_SUP_DEAUTH, 0, ap.bssid, &.{});
+        }
     }
 
     /// Disassociates (BRCMF_C_DISASSOC): the link goes down

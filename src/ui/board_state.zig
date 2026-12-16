@@ -187,6 +187,7 @@ const FirmwareName = struct { buf: [128]u8 = undefined, len: usize = 0 };
 fn firmwareKey(b: rp2350.Board) []const u8 {
     return switch (b) {
         .pico => "pico_1_firmware",
+        .pico_w => "pico_w_firmware",
         .pico_2 => "pico_firmware",
     };
 }
@@ -195,6 +196,7 @@ fn firmwareKey(b: rp2350.Board) []const u8 {
 fn flashFile(b: rp2350.Board) []const u8 {
     return switch (b) {
         .pico => "pico-flash.bin",
+        .pico_w => "pico-w-flash.bin",
         .pico_2 => "pico2-flash.bin",
     };
 }
@@ -583,6 +585,7 @@ pub const BoardState = struct {
         cpu_temperature_c: ?u8 = null,
         pico_firmware: ?[]const u8 = null,
         pico_1_firmware: ?[]const u8 = null,
+        pico_w_firmware: ?[]const u8 = null,
     };
 
     /// Writes the current board settings to `$XDG_DATA_HOME/fauxpi/settings.json`.

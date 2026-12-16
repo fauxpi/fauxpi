@@ -30,6 +30,7 @@ pub const dma = @import("soc/dma.zig");
 pub const qcow2 = @import("soc/qcow2.zig");
 pub const sdhost = @import("soc/sdhost.zig");
 pub const cyw43430 = @import("soc/cyw43430.zig");
+const cyw43_gspi = @import("soc/cyw43_gspi.zig");
 pub const wpa2 = @import("soc/wpa2.zig");
 pub const bluetooth = @import("soc/bluetooth.zig");
 pub const mphi = @import("soc/mphi.zig");
@@ -218,6 +219,7 @@ fn printUsage(sandboxed: bool) void {
         \\  --headless          Run without opening a desktop window (needs --sd)
         \\  --pico <file.uf2>   Run a Raspberry Pi Pico with this firmware, without a window:
         \\                      UART0 on stdout, GPIO changes on stderr
+        \\  --pico-w <file.uf2> The same, on a Raspberry Pi Pico W
         \\  --pico2 <file.uf2>  The same, on a Raspberry Pi Pico 2
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<sda>
@@ -339,8 +341,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.wifi_password = p;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             opts.headless = true;
-        } else if (std.mem.eql(u8, arg, "--pico") or std.mem.eql(u8, arg, "--pico2")) {
-            opts.pico_board = if (std.mem.eql(u8, arg, "--pico")) .pico else .pico_2;
+        } else if (std.mem.eql(u8, arg, "--pico") or std.mem.eql(u8, arg, "--pico-w") or std.mem.eql(u8, arg, "--pico2")) {
+            opts.pico_board = if (std.mem.eql(u8, arg, "--pico")) .pico else if (std.mem.eql(u8, arg, "--pico-w")) .pico_w else .pico_2;
             opts.pico_uf2 = args.next() orelse {
                 printUsage(sandboxed);
                 return 1;
@@ -397,7 +399,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (opts.pico_uf2) |path| {
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
         defer threaded.deinit();
-        rp2350_headless.run(gpa, threaded.io(), .{ .board = opts.pico_board, .uf2_path = path, .max_steps = opts.max_steps, .wires = opts.pico_wires[0..opts.pico_wire_count], .devices = opts.pico_devices[0..opts.pico_device_count] }) catch |err| {
+        var host_name_buf: [64]u8 = undefined;
+        const host_name = host_posix.hostName(&host_name_buf);
+        const wifi = wifiSecurity(null, opts);
+        rp2350_headless.run(gpa, threaded.io(), .{
+            .board = opts.pico_board,
+            .uf2_path = path,
+            .max_steps = opts.max_steps,
+            .wires = opts.pico_wires[0..opts.pico_wire_count],
+            .devices = opts.pico_devices[0..opts.pico_device_count],
+            .wifi_name = if (host_name.len != 0) host_name else "FauxPi",
+            .wifi_security = wifi.security,
+            .wifi_password = wifi.password,
+        }) catch |err| {
             std.debug.print("fauxpi error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -553,15 +567,20 @@ fn noteRealtimeIdle(since_ns: *?u64, timer_wait_us: u64, cpus: *[4]Cpu) void {
 /// `--wifi-password` where given (a password alone means WPA2), else the board settings, else
 /// (headless) WPA2-Personal with the default password
 fn syncWifiSecurity(soc: *Bcm2835, w: ?*const window.Window, opts: CliOptions) void {
+    const wifi = wifiSecurity(w, opts);
+    soc.sdhci.wifi.setAccessPointSecurity(wifi.security, wifi.password);
+}
+
+fn wifiSecurity(w: ?*const window.Window, opts: CliOptions) struct { security: cyw43430.Cyw43430.Security, password: []const u8 } {
     const ui: ?*const ui_board_state.BoardState = if (w) |win| &win.board else null;
     const security = opts.wifi_security orelse
         (if (opts.wifi_password != null) .wpa2_personal else if (ui) |u| u.wifi_security else .wpa2_personal);
     const password = opts.wifi_password orelse
         (if (ui) |u| u.wifiPassword() else ui_board_state.default_wifi_password);
-    soc.sdhci.wifi.setAccessPointSecurity(switch (security) {
+    return .{ .security = switch (security) {
         .open => .open,
         .wpa2_personal => .wpa2_personal,
-    }, password);
+    }, .password = password };
 }
 
 fn socOutput(d: ui_board_state.DisplayOutput) Bcm2835.Output {
@@ -604,8 +623,12 @@ fn stopOnSignals() void {
 /// power.
 const PicoRun = struct {
     chip: ?PicoChip = null,
-    /// Which board `chip` is on.
+    /// Which board `chip` is on, and (a Pico W's) its CYW43439, whose network goes through `io`.
     board: rp2350.Board = .pico_2,
+    wlan: ?*rp2350.Gspi = null,
+    gpa: ?std.mem.Allocator = null,
+    io: ?std.Io = null,
+    opts: CliOptions = .{},
     /// When it was powered (host time), and whether the drawing shows what it is doing now.
     start_ns: u64 = 0,
     shown_power: ?bool = null,
@@ -614,8 +637,6 @@ const PicoRun = struct {
     /// The chip's time the timeline was last drawn at.
     shown_us: u64 = 0,
 
-    /// The LED's pin (GP25).
-    const led_pin = 25;
     /// How much the chip runs before the window is drawn and its events taken.
     const frame_ns: u64 = 16_666_667;
 
@@ -636,6 +657,8 @@ const PicoRun = struct {
             },
         }
         self.chip = null;
+        if (self.wlan) |g| cyw43_gspi.destroy(g, self.gpa.?);
+        self.wlan = null;
     }
 
     fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
@@ -648,10 +671,22 @@ const PicoRun = struct {
                 switch (board.model()) {
                     inline else => |m| {
                         const chip = try rp2350.Chip(m).init(gpa, board.flashSize());
-                        chip.log_pins = false; // the LED shows GP25
+                        chip.log_pins = false; // the LED shows it
                         chip.captureConsole(); // the window shows it
                         try chip.startTrace(); // and what its pins do
                         w.board.readPicoFlash(board, chip.flash);
+                        if (board.hasWlan()) {
+                            const g = try cyw43_gspi.create(gpa, self.io, rp2350.Board.wlanMac());
+                            self.wlan = g;
+                            self.gpa = gpa;
+                            var host_name_buf: [64]u8 = undefined;
+                            const host_name = host_posix.hostName(&host_name_buf);
+                            g.wifi.setAccessPointName(if (host_name.len != 0) host_name else "FauxPi");
+                            const wifi = wifiSecurity(w, self.opts);
+                            g.wifi.setAccessPointSecurity(wifi.security, wifi.password);
+                            g.wifi.net.dhcp_enabled = w.status.dhcp_enabled;
+                            chip.attachWlan(g);
+                        }
                         chip.boot();
                         self.chip = @unionInit(PicoChip, @tagName(m), chip);
                     },
@@ -710,7 +745,7 @@ const PicoRun = struct {
             chip.typeInput(w.shell.serial.takeInput(&in_buf));
         }
 
-        const led = if (chip_or_null) |chip| chip.pinLevels() & (1 << led_pin) != 0 else false;
+        const led = if (chip_or_null) |chip| chip.ledOn() else false;
         if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serial.gen or trace_changed or timeline_moved) {
             self.shown_serial = w.shell.serial.gen;
             if (trace) |t| self.shown_us = t.now_us;
@@ -888,7 +923,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     // Host time since every core went idle with no timer armed (`--clock realtime`).
     var rt_idle_no_deadline_since_ns: ?u64 = null;
 
-    var pico: PicoRun = .{};
+    var pico: PicoRun = .{ .io = threaded.io(), .opts = opts };
     defer pico.stop(wl_win);
 
     while (true) {

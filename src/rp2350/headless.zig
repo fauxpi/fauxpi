@@ -4,6 +4,8 @@
 const std = @import("std");
 const rp = @import("rp2350.zig");
 const Bmp280 = @import("../soc/bmp280.zig").Bmp280;
+const gspi = @import("../soc/cyw43_gspi.zig");
+const Cyw43430 = @import("../soc/cyw43430.zig").Cyw43430;
 
 pub const Board = rp.Board;
 
@@ -17,6 +19,11 @@ pub const Options = struct {
     /// Pins wired together, as "2-3".
     wires: []const []const u8 = &.{},
     devices: []const PinDevice = &.{},
+    /// The Pico W's access point (as a Raspberry Pi's Wi-Fi finds): its name, security and
+    /// password.
+    wifi_name: []const u8 = "FauxPi",
+    wifi_security: Cyw43430.Security = .wpa2_personal,
+    wifi_password: []const u8 = "raspberry",
 };
 
 /// A device on the pins: on I2C as "bmp280@4" (its SDA pin), or SPI as "bmp280@18,17" (its SCK
@@ -36,6 +43,13 @@ fn runChip(comptime Chip: type, gpa: std.mem.Allocator, io: std.Io, opts: Option
 
     const chip = try Chip.init(gpa, opts.board.flashSize());
     defer chip.deinit();
+    const wlan: ?*rp.Gspi = if (opts.board.hasWlan()) try gspi.create(gpa, io, rp.Board.wlanMac()) else null;
+    defer if (wlan) |g| gspi.destroy(g, gpa);
+    if (wlan) |g| {
+        g.wifi.setAccessPointName(opts.wifi_name);
+        g.wifi.setAccessPointSecurity(opts.wifi_security, opts.wifi_password);
+        chip.attachWlan(g);
+    }
     const written = chip.loadUf2(file) catch |err| {
         std.debug.print("{s}: not a UF2 file ({s})\n", .{ opts.uf2_path, @errorName(err) });
         return err;

@@ -1308,6 +1308,12 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
             }),
         }));
         n += 1;
+        if (model.hasWireless()) {
+            rows[n] = wifiSecurityRow(cx, sh);
+            n += 1;
+            rows[n] = dhcpRow(cx, sh);
+            n += 1;
+        }
         return settingsBox(cx, rows[0..n]);
     }
 
@@ -1348,56 +1354,69 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
         }).withKey(fieldKey(3, b.identity_gen)));
         n += 1;
 
-        // The emulated access point (editable while the board runs)
-        const open = b.wifi_security == .open;
-        const invalid = !open and !board_state.isValidWifiPassword(b.wifiPassword());
-        var host_buf: [64]u8 = undefined;
-        const host = host_posix.hostName(&host_buf);
-        var security_options: [WifiSecurity.all.len]kete.MenuItem = undefined;
-        var security_idx: usize = 0;
-        for (WifiSecurity.all, 0..) |sec, i| {
-            security_options[i] = .{ .label = sec.label() };
-            if (sec == b.wifi_security) security_idx = i;
-        }
-        rows[n] = cx.make(kete.Row{ .spacing = 16, .children = cx.makeAll(.{
-            kete.Expanded{ .child = settingLabel(
-                cx,
-                "Wi-Fi Security",
-                if (invalid) "Password needs 8 to 63 characters" else cx.fmt("Emulated network \u{201c}{s}\u{201d}", .{if (host.len != 0) host else "FauxPi"}),
-                false,
-                invalid,
-            ) },
-            kete.DropdownMenu{
-                .options = &security_options,
-                .selected = security_idx,
-                .on_selected = .of(sh, Shell.setWifiSecurity),
-                .width = 160,
-            },
-            cx.make(kete.TextField{
-                .initial = b.wifiPassword(),
-                .placeholder = "Password",
-                .max_len = 63,
-                .width = field_width,
-                .enabled = !open,
-                .on_changed = .of(sh, Shell.setWifiPassword),
-            }).withKey(fieldKey(4, b.identity_gen)),
-        }) });
+        rows[n] = wifiSecurityRow(cx, sh);
         n += 1;
     }
 
-    rows[n] = settingRow(
+    rows[n] = dhcpRow(cx, sh);
+    n += 1;
+
+    return settingsBox(cx, rows[0..n]);
+}
+
+/// The emulated access point's security and password (editable while the board runs).
+fn wifiSecurityRow(cx: *BuildContext, sh: *Shell) Widget {
+    const b = sh.board;
+    const open = b.wifi_security == .open;
+    const invalid = !open and !board_state.isValidWifiPassword(b.wifiPassword());
+    var host_buf: [64]u8 = undefined;
+    const host = host_posix.hostName(&host_buf);
+    var security_options: [WifiSecurity.all.len]kete.MenuItem = undefined;
+    var security_idx: usize = 0;
+    for (WifiSecurity.all, 0..) |sec, i| {
+        security_options[i] = .{ .label = sec.label() };
+        if (sec == b.wifi_security) security_idx = i;
+    }
+    return cx.make(kete.Row{ .spacing = 16, .children = cx.makeAll(.{
+        kete.Expanded{ .child = settingLabel(
+            cx,
+            "Wi-Fi Security",
+            if (invalid) "Password needs 8 to 63 characters" else cx.fmt("Emulated network \u{201c}{s}\u{201d}", .{if (host.len != 0) host else "FauxPi"}),
+            false,
+            invalid,
+        ) },
+        kete.DropdownMenu{
+            .options = &security_options,
+            .selected = security_idx,
+            .on_selected = .of(sh, Shell.setWifiSecurity),
+            .width = 160,
+        },
+        cx.make(kete.TextField{
+            .initial = b.wifiPassword(),
+            .placeholder = "Password",
+            .max_len = 63,
+            .width = field_width,
+            .enabled = !open,
+            .on_changed = .of(sh, Shell.setWifiPassword),
+        }).withKey(fieldKey(4, b.identity_gen)),
+    }) });
+}
+
+/// The emulated network's DHCP server: which addresses it leases.
+fn dhcpRow(cx: *BuildContext, sh: *Shell) Widget {
+    const model = sh.status.board_model;
+    return settingRow(
         cx,
         "DHCP Server",
-        if (model.hasWireless())
+        if (model.isMicrocontroller())
+            "Lease 10.0.3.15/24 · Gateway & DNS 10.0.3.2"
+        else if (model.hasWireless())
             "Leases 10.0.2.15/24 (Ethernet), 10.0.3.15/24 (Wi-Fi) · Gateway & DNS .2"
         else
             "Lease 10.0.2.15/24 · Gateway & DNS 10.0.2.2",
         false,
-        cx.make(kete.Switch{ .value = st.dhcp_enabled, .on_changed = .of(sh, Shell.setDhcp) }),
+        cx.make(kete.Switch{ .value = sh.status.dhcp_enabled, .on_changed = .of(sh, Shell.setDhcp) }),
     );
-    n += 1;
-
-    return settingsBox(cx, rows[0..n]);
 }
 
 /// The settings' box: `rows`, then which FauxPi this is.
