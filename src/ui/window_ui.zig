@@ -1592,7 +1592,7 @@ const Sheet = struct {
             .child = if (sh.board_tip) |tip| cx.make(kete.Tooltip{ .text = tip.text, .child = cx.make(kete.SizedBox{}) }) else null,
         });
         n += 1;
-        // The SD card (or a Pico's firmware) at the left, and Settings in the middle
+        // The SD card (or a Pico's firmware) at the left, and Settings at the right
         items[n] = cx.make(kete.Row{
             .cross_axis_alignment = .center,
             .children = cx.makeAll(.{
@@ -1602,7 +1602,6 @@ const Sheet = struct {
                     .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
                     .on_press = .of(sh, Shell.toggleSettings),
                 },
-                kete.Expanded{ .child = cx.make(kete.SizedBox{}) },
             }),
         });
         n += 1;
