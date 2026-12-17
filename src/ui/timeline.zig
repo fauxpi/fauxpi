@@ -221,17 +221,8 @@ pub const Timeline = struct {
         }
         c.fillRect(.{ .x = 0, .y = ruler_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant);
 
-        // The toggle between the active pins and all: a pill (as kete's), small
-        const whole: Rect = .{ .x = toggle_x, .y = (ruler_h - toggle_h) / 2, .w = 2 * toggle_w, .h = toggle_h };
-        const round = toggle_h / 2;
-        for ([_][]const u8{ "Active", "All" }, 0..) |label, k| {
-            const seg = toggleRect(k);
-            const selected = self.view.all == (k == 1);
-            if (selected) c.fillRoundedRect(seg, if (k == 0) .{ .tl = round, .bl = round } else .{ .tr = round, .br = round }, theme.secondary_container);
-            _ = c.drawText(12, seg.x + (seg.w - c.measureText(12, label)) / 2, seg.y + 14, label, if (selected) theme.on_surface else theme.on_surface_variant);
-        }
-        c.strokeRoundedRect(whole, .all(round), 1, theme.outline);
-        c.fillRect(.{ .x = toggle_x + toggle_w - 0.5, .y = whole.y, .w = 1, .h = toggle_h }, theme.outline);
+        // The toggle between the active pins and all
+        SmallPills.draw(&c, theme, toggle_x, (ruler_h - toggle_h) / 2, &.{ "Active", "All" }, @intFromBool(self.view.all));
 
         // The rows, scrolled under the ruler
         const rows_clip = c.clipTo(.{ .x = 0, .y = ruler_h, .w = n.size.w, .h = @max(n.size.h - ruler_h, 0) });
@@ -387,7 +378,7 @@ pub const Timeline = struct {
 
     /// The toggle's segment for the active pins (0), or all (1).
     pub fn toggleRect(k: usize) Rect {
-        return .{ .x = toggle_x + @as(f32, @floatFromInt(k)) * toggle_w, .y = (ruler_h - toggle_h) / 2, .w = toggle_w, .h = toggle_h };
+        return SmallPills.segment(toggle_x, (ruler_h - toggle_h) / 2, k);
     }
 
     /// The button that drives the input in the row at `row_y` low (0) or high (1).
@@ -508,6 +499,73 @@ pub const Timeline = struct {
         }
         n.ui.needs_frame = true;
         return true;
+    }
+};
+
+/// A small pill of choices, side by side, the one chosen filled (as kete's pill buttons, but
+/// smaller): the timeline's toggle between the active pins and all, and the consoles' ports.
+pub const SmallPills = struct {
+    labels: []const []const u8,
+    selected: ?usize,
+    on_select: kete.ValueCallback(usize),
+    font: *const canvas_mod.Font,
+
+    const label_size: f32 = 12;
+
+    /// Where choice `k` is, in a pill at `x`, `y`.
+    pub fn segment(x: f32, y: f32, k: usize) Rect {
+        return .{ .x = x + @as(f32, @floatFromInt(k)) * toggle_w, .y = y, .w = toggle_w, .h = toggle_h };
+    }
+
+    /// Draws a pill of `labels` at `x`, `y`, with `selected` filled.
+    pub fn draw(c: *Canvas, theme: Theme, x: f32, y: f32, labels: []const []const u8, selected: ?usize) void {
+        if (labels.len == 0) return;
+        const round = toggle_h / 2;
+        const last = labels.len - 1;
+        for (labels, 0..) |label, k| {
+            const seg = segment(x, y, k);
+            const chosen = selected == k;
+            if (chosen) c.fillRoundedRect(seg, .{
+                .tl = if (k == 0) round else 0,
+                .bl = if (k == 0) round else 0,
+                .tr = if (k == last) round else 0,
+                .br = if (k == last) round else 0,
+            }, theme.secondary_container);
+            _ = c.drawText(label_size, seg.x + (seg.w - c.measureText(label_size, label)) / 2, seg.y + 14, label, if (chosen) theme.on_surface else theme.on_surface_variant);
+            if (k != 0) c.fillRect(.{ .x = seg.x - 0.5, .y = y, .w = 1, .h = toggle_h }, theme.outline);
+        }
+        c.strokeRoundedRect(.{ .x = x, .y = y, .w = @as(f32, @floatFromInt(labels.len)) * toggle_w, .h = toggle_h }, .all(round), 1, theme.outline);
+    }
+
+    fn at(self: *const SmallPills, pos: kete.Point) ?usize {
+        for (0..self.labels.len) |k| if (segment(0, 0, k).contains(pos)) return k;
+        return null;
+    }
+
+    pub fn layout(self: *const SmallPills, _: *kete.WidgetNode, c: kete.Constraints) kete.Size {
+        return c.constrain(.{ .w = @as(f32, @floatFromInt(self.labels.len)) * toggle_w, .h = toggle_h });
+    }
+
+    pub fn paint(self: *const SmallPills, n: *kete.WidgetNode, p: *kete.Painter) void {
+        var c: Canvas = .{ .painter = p, .font = self.font };
+        draw(&c, Theme.fromKete(n.theme()), 0, 0, self.labels, self.selected);
+    }
+
+    pub fn cursor(self: *const SmallPills, _: *kete.WidgetNode, pos: kete.Point) ?kete.PointerCursor {
+        return if (self.at(pos) != null) .pointer else .default;
+    }
+
+    pub fn event(self: *const SmallPills, n: *kete.WidgetNode, e: kete.Event) bool {
+        switch (e) {
+            .press => |pr| {
+                if (pr.button != .left) return false;
+                const k = self.at(pr.pos) orelse return false;
+                self.on_select.call(k);
+                n.ui.needs_frame = true;
+                return true;
+            },
+            else => return false,
+        }
     }
 };
 

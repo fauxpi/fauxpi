@@ -4,7 +4,8 @@
 //!
 //! What is on its bus comes from the host: `host.i2cFind(instance, addr)`, a device that ACKs the
 //! address, if any. As a slave it is such a device itself (`i2cAcks` and the rest). Its pins'
-//! waveforms are not modelled (they stay at their pulls).
+//! waveforms are not modelled (they stay at their pulls). What it does on the bus as a master it
+//! tells the host too, to show (`host.i2cLog(instance, event)`).
 
 const std = @import("std");
 const i2c_bus = @import("../soc/i2c_bus.zig");
@@ -62,6 +63,15 @@ fn Fifo(comptime T: type) type {
 
 /// What a master is doing on the bus (it ends at `done_at`).
 const Op = enum { address, data, stop };
+
+/// What a master did on its bus: a START (or RESTART) to an address that a device ACKed, or that
+/// none did; a byte written (and whether it was ACKed) or read; a STOP.
+pub const LogEvent = union(enum) {
+    start: struct { addr: u7, read: bool },
+    no_device: struct { addr: u7, read: bool },
+    byte: struct { value: u8, ack: bool = true },
+    stop,
+};
 
 pub const I2c = struct {
     instance: u1,
@@ -169,7 +179,11 @@ pub const I2c = struct {
                 const cmd = self.tx.peek().?;
                 const is_read = cmd & 0x100 != 0;
                 const addr: u7 = @truncate(self.tar);
-                const dev = host.i2cFind(self.instance, addr) orelse return self.abort(abrt_7b_addr_noack, t);
+                const dev = host.i2cFind(self.instance, addr) orelse {
+                    host.i2cLog(self.instance, .{ .no_device = .{ .addr = addr, .read = is_read } });
+                    return self.abort(abrt_7b_addr_noack, t);
+                };
+                host.i2cLog(self.instance, .{ .start = .{ .addr = addr, .read = is_read } });
                 // (START_DET is for RESTARTs too)
                 self.raw |= start_det;
                 if (self.device != null) self.raw |= restart_det;
@@ -187,9 +201,11 @@ pub const I2c = struct {
                 if (cmd & 0x100 != 0) {
                     // Held while the device stretches the clock
                     const b = dev.read(stop) orelse return self.stretch(t);
+                    host.i2cLog(self.instance, .{ .byte = .{ .value = b } });
                     if (!self.rx.push(b)) self.raw |= rx_over;
                 } else {
                     const ack = dev.write(@truncate(cmd)) orelse return self.stretch(t);
+                    host.i2cLog(self.instance, .{ .byte = .{ .value = @truncate(cmd), .ack = ack } });
                     if (!ack) return self.abort(abrt_txdata_noack, t);
                 }
                 _ = self.tx.pop();
@@ -202,6 +218,7 @@ pub const I2c = struct {
                 if (self.device) |d| d.stop();
                 self.device = null;
                 self.raw |= stop_det;
+                host.i2cLog(self.instance, .stop);
             },
         }
     }
@@ -438,6 +455,8 @@ const TestHost = struct {
         }
         return null;
     }
+
+    pub fn i2cLog(_: *TestHost, _: u1, _: LogEvent) void {}
 };
 
 const Mem = struct {

@@ -516,32 +516,22 @@ pub const Shell = struct {
         sh.serial_chosen = true;
     }
 
-    pub fn showUart0(sh: *Shell) void {
-        sh.chooseSerial(.uart0);
+    /// Shows the `k`th of the ports there are to use.
+    fn showAvailable(sh: *Shell, k: usize) void {
+        var i: usize = 0;
+        for (sh.serial_available, 0..) |available, port| {
+            if (!available) continue;
+            if (i == k) return sh.chooseSerial(@fromBackingInt(@intCast(port)));
+            i += 1;
+        }
     }
 
-    pub fn showUart1(sh: *Shell) void {
-        sh.chooseSerial(.uart1);
-    }
-
-    pub fn showUsb(sh: *Shell) void {
-        sh.chooseSerial(.usb);
-    }
-
-    pub fn showSpi0(sh: *Shell) void {
-        sh.chooseSerial(.spi0);
-    }
-
-    pub fn showSpi1(sh: *Shell) void {
-        sh.chooseSerial(.spi1);
-    }
-
-    /// Whether what is typed goes to the port shown (not an SPI's, which only shows what it sent
-    /// and got back).
+    /// Whether what is typed goes to the port shown (not an SPI's or I2C's, which only shows
+    /// what it sent and got back).
     fn serialTypable(sh: *const Shell) bool {
         return switch (sh.serial_port) {
             .uart0, .uart1, .usb => true,
-            .spi0, .spi1 => false,
+            .spi0, .spi1, .i2c0, .i2c1 => false,
         };
     }
 
@@ -1013,27 +1003,22 @@ const PicoArea = struct {
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
-        // A tab for each port there is to use
-        const labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1" };
-        const presses = [num_ports]kete.Callback{ .of(sh, Shell.showUart0), .of(sh, Shell.showUart1), .of(sh, Shell.showUsb), .of(sh, Shell.showSpi0), .of(sh, Shell.showSpi1) };
-        var pills: [num_ports]Widget = undefined;
+        // A choice of each port there is to use, in a small pill (as the pins' toggle)
+        const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
+        const labels = cx.arena.alloc([]const u8, num_ports) catch return cx.make(kete.SizedBox{});
         var count: usize = 0;
-        const shown = std.mem.count(bool, &sh.serial_available, &.{true});
+        var selected: ?usize = null;
         for (sh.serial_available, 0..) |available, i| {
             if (!available) continue;
-            pills[count] = cx.make(kete.PillButton{
-                .label = labels[i],
-                .selected = @backingInt(sh.serial_port) == i,
-                .first = count == 0,
-                .last = count + 1 == shown,
-                .on_press = presses[i],
-            });
+            if (@backingInt(sh.serial_port) == i) selected = count;
+            labels[count] = all_labels[i];
             count += 1;
         }
+        const ports = cx.make(timeline.SmallPills{ .labels = labels[0..count], .selected = selected, .on_select = .of(sh, Shell.showAvailable), .font = &sh.font });
         const console = cx.make(kete.Expanded{ .flex = 2, .child = cx.make(ConsoleArea{ .shell = sh }) });
         const column = if (count == 0) cx.makeAll(.{ kete.Expanded{ .flex = 3, .child = plot }, console }) else cx.makeAll(.{
             kete.Expanded{ .flex = 3, .child = plot },
-            kete.Padding{ .padding = .{ .left = 16, .top = 8 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.PillBar{ .children = pills[0..count] }) }) },
+            kete.Padding{ .padding = .{ .left = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = ports }) },
             console,
         });
         return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = column }) });
@@ -2872,20 +2857,19 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     tw.status.board_model = .pico_2;
     tw.shell.sheet_open = false;
     tw.frame();
-    // With no ports set up, it has no tabs
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") == null);
+    // With no ports set up, it has no choice of them
+    try testing.expect(tw.find(timeline.SmallPills) == null);
     // Tabs for the ports set up (UART0, and USB once opened), not UART1; it shows the first to
     // print
-    tw.shell.setSerialAvailable(.{ true, false, true, false, false });
+    tw.shell.setSerialAvailable(.{ true, false, true, false, false, false, false });
     tw.shell.serialPrinted(.usb, "Hello, world!\r\n");
     tw.frame();
     try testing.expectEqual(SerialPort.usb, tw.shell.serial_port);
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") != null);
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "UART1") == null);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "UART0", "USB" }), tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?.labels);
     // USB closed, it shows UART0
-    tw.shell.setSerialAvailable(.{ true, false, false, false, false });
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
     try testing.expectEqual(SerialPort.uart0, tw.shell.serial_port);
-    tw.shell.setSerialAvailable(.{ true, true, true, true, false });
+    tw.shell.setSerialAvailable(.{ true, true, true, true, false, true, false });
     tw.shell.serial_port = .usb;
     tw.frame();
     // The console's dark panel is drawn
@@ -2893,8 +2877,18 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     defer testing.allocator.free(px);
     try testing.expect(std.mem.indexOfScalar(u32, px, 0xff0c0c0c) != null);
 
-    // Its tabs choose the port: what is typed goes to it, and it keeps each port's apart
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "UART1").?));
+    // Its pill chooses the port (UART0, UART1, USB, SPI0, I2C0): what is typed goes to it, and
+    // it keeps each port's apart
+    const pills = tw.find(timeline.SmallPills).?;
+    try testing.expectEqual(@as(usize, 5), pills.widget.as(timeline.SmallPills).?.labels.len);
+    const pill = struct {
+        fn at(n: *WidgetNode, k: usize) Point {
+            const r = timeline.SmallPills.segment(0, 0, k);
+            const o = n.position();
+            return .{ o[0] + r.x + r.w / 2, o[1] + r.y + r.h / 2 };
+        }
+    }.at;
+    tw.click(pill(pills, 1));
     try testing.expectEqual(SerialPort.uart1, tw.shell.serial_port);
     tw.shell.serialPrinted(.uart0, "on UART0\r\n");
     try testing.expectEqual(SerialPort.uart1, tw.shell.serial_port);
@@ -2905,9 +2899,13 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     try testing.expectEqualStrings("hi\r", tw.shell.serials[@backingInt(SerialPort.uart1)].takeInput(&buf));
     try testing.expectEqual(@as(usize, 0), tw.shell.serials[@backingInt(SerialPort.usb)].input_len);
 
-    // An SPI's tab shows what it sent and got back: nothing is typed to it
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "SPI0").?));
+    // An SPI's or I2C's shows what it sent and got back: nothing is typed to it
+    tw.click(pill(tw.find(timeline.SmallPills).?, 3));
     try testing.expectEqual(SerialPort.spi0, tw.shell.serial_port);
+    typeText(tw, "x");
+    try testing.expectEqual(@as(usize, 0), tw.shell.serial().input_len);
+    tw.click(pill(tw.find(timeline.SmallPills).?, 4));
+    try testing.expectEqual(SerialPort.i2c0, tw.shell.serial_port);
     typeText(tw, "x");
     try testing.expectEqual(@as(usize, 0), tw.shell.serial().input_len);
 }

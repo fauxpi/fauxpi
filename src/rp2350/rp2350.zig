@@ -529,6 +529,7 @@ pub fn Chip(comptime model: Model) type {
         spi_soft_csn: [2]u64 = @splat(0),
         /// What each SPI sent and got back, for the window (`captureConsole`).
         spi_log: [2]SpiLog = @splat(.{}),
+        i2c_log: [2]I2cLog = @splat(.{}),
         /// UART's pins: TX and RX, for each instance.
         uart_lines: [2][2]u64 = @splat(@splat(0)),
         pulled_up: u64 = 0,
@@ -614,6 +615,13 @@ pub fn Chip(comptime model: Model) type {
                 .usb => self.usb.serialOpen(),
                 .spi0 => self.spi_lines[0][@backingInt(spi_mod.Line.sck)] != 0,
                 .spi1 => self.spi_lines[1][@backingInt(spi_mod.Line.sck)] != 0,
+                .i2c0, .i2c1 => {
+                    const instance: u1 = @intFromBool(port == .i2c1);
+                    for (0..cfg.num_gpios) |pin| {
+                        if (self.function(pin) == .i2c and i2c_mod.lineOf(pin).instance == instance) return true;
+                    }
+                    return false;
+                },
             };
         }
 
@@ -623,7 +631,7 @@ pub fn Chip(comptime model: Model) type {
                 .usb => return self.usb.queueInput(bytes),
                 .uart0 => 0,
                 .uart1 => 1,
-                .spi0, .spi1 => return,
+                .spi0, .spi1, .i2c0, .i2c1 => return,
             };
             _ = self.uart[i].receive(self.cores[0].cycles, bytes);
             self.pins_dirty = true;
@@ -1483,6 +1491,38 @@ pub fn Chip(comptime model: Model) type {
             w.writeAll("\n") catch {};
             log.n = 0;
             self.consoleWrite(if (instance == 0) .spi0 else .spi1, w.buffered());
+        }
+
+        /// For the window: what an I2C did on its bus, a line a transfer (from START to STOP):
+        /// `48 W 00  48 R 0B 80`, each address with R or W, and what was written or read; NACK
+        /// where nothing answered.
+        pub fn i2cLog(self: *Self, instance: u1, ev: i2c_mod.LogEvent) void {
+            if (self.console.to_stdout) return;
+            const log = &self.i2c_log[instance];
+            var buf: [16]u8 = undefined;
+            const text = switch (ev) {
+                .start => |s| std.fmt.bufPrint(&buf, "{s}{X:0>2} {s}", .{ if (log.len == 0) "" else "  ", s.addr, if (s.read) "R" else "W" }),
+                .no_device => |s| std.fmt.bufPrint(&buf, "{s}{X:0>2} {s} NACK", .{ if (log.len == 0) "" else "  ", s.addr, if (s.read) "R" else "W" }),
+                .byte => |b| std.fmt.bufPrint(&buf, " {X:0>2}{s}", .{ b.value, if (b.ack) "" else " NACK" }),
+                .stop => "",
+            } catch "";
+            // (A long one goes on over lines)
+            if (log.len + text.len > log.line.len) self.i2cLogLine(instance);
+            @memcpy(log.line[log.len..][0..text.len], text);
+            log.len += text.len;
+            // (Nothing answered and there was no START: there is no STOP either)
+            if (ev == .stop or ev == .no_device) self.i2cLogLine(instance);
+        }
+
+        fn i2cLogLine(self: *Self, instance: u1) void {
+            const log = &self.i2c_log[instance];
+            if (log.len == 0) return;
+            if (log.len < log.line.len) {
+                log.line[log.len] = '\n';
+                log.len += 1;
+            }
+            self.consoleWrite(if (instance == 0) .i2c0 else .i2c1, log.line[0..log.len]);
+            log.len = 0;
         }
 
         /// A blank line where an SPI's CSn went high (its transfer ended), if it sent anything.
@@ -2368,7 +2408,13 @@ pub fn Chip(comptime model: Model) type {
 /// The Pico's serial ports.
 /// Where the window's console reads: the UARTs, the USB serial port, and (what they sent and got
 /// back) the SPIs.
-pub const SerialPort = enum { uart0, uart1, usb, spi0, spi1 };
+pub const SerialPort = enum { uart0, uart1, usb, spi0, spi1, i2c0, i2c1 };
+
+/// What an I2C did on its bus as a master, kept until its STOP ends the line.
+const I2cLog = struct {
+    line: [128]u8 = undefined,
+    len: usize = 0,
+};
 
 /// The frames an SPI sent and got back, kept until a line of them is written.
 const SpiLog = struct {
@@ -2949,4 +2995,55 @@ test "a pin set up for the ADC is its input, named for it, and reads the voltage
         try std.testing.expectEqual(@as(u16, 0), chip.adcInput(0));
         try std.testing.expectEqualStrings("", chip.trace.?.roles[26].name(&buf));
     }
+}
+
+test "what an I2C does on its bus is written for the window, a line a transfer" {
+    const Mem = struct {
+        i2c_addr: u7 = 0x50,
+        i2c_first: bool = false,
+        i2c_reg: u8 = 0,
+        regs: [256]u8 = @splat(0),
+        const R = i2c_bus.RegisterDevice(@This());
+        pub const i2cAcks = R.i2cAcks;
+        pub const i2cStart = R.i2cStart;
+        pub const i2cWrite = R.i2cWrite;
+        pub const i2cRead = R.i2cRead;
+        pub const i2cStop = R.i2cStop;
+        pub fn readReg(self: *@This(), reg: u8) u8 {
+            return self.regs[reg];
+        }
+        pub fn writeReg(self: *@This(), reg: u8, v: u8) void {
+            self.regs[reg] = v;
+        }
+    };
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.captureConsole();
+    chip.boot();
+    std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
+    chip.cores[0].r[15] = sram_base;
+    var mem: Mem = .{};
+    mem.regs[1] = 0xab;
+    mem.regs[2] = 0xcd;
+    try chip.attachI2c(i2c_bus.Device.of(Mem, &mem), 4);
+    // GP4 and GP5: I2C0's SDA and SCL
+    for ([_]u32{ 4, 5 }) |pin| try chip.write32(0, Rp2040.cfg.io_bank0 + pin * 8 + 4, 3);
+    chip.update();
+    try std.testing.expect(chip.serialAvailable(.i2c0));
+    try std.testing.expect(!chip.serialAvailable(.i2c1));
+    const i2c0 = Rp2040.cfg.i2c[0];
+    try chip.write32(0, i2c0 + 0x04, 0x50); // TAR
+    try chip.write32(0, i2c0 + 0x6c, 1); // ENABLE
+    // Register 1 written, then two read back (a RESTART between), and a STOP
+    for ([_]u32{ 0x01, 0x100, 0x300 }) |cmd| try chip.write32(0, i2c0 + 0x10, cmd);
+    for (0..20_000) |_| chip.step();
+    // And nothing at 0x51
+    try chip.write32(0, i2c0 + 0x6c, 0);
+    try chip.write32(0, i2c0 + 0x04, 0x51);
+    try chip.write32(0, i2c0 + 0x6c, 1);
+    try chip.write32(0, i2c0 + 0x10, 0x200);
+    for (0..20_000) |_| chip.step();
+    const out = chip.console.take(std.testing.allocator, .i2c0);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("50 W 01  50 R AB CD\n51 W NACK\n", out);
 }
