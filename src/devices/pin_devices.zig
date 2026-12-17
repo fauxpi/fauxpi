@@ -147,14 +147,18 @@ pub const PinDevice = struct {
     bus: BusId,
     /// Its address, on I2C.
     addr: u7 = 0,
+    /// On SPI, the GPIO that selects it; or null, the bus's own chip select (its CSn, or the
+    /// GPIO the SDK drives by its SCK), wherever the firmware has it.
+    cs: ?u6 = null,
 
-    pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null }) PinDevice {
+    pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null, cs: ?u6 = null }) PinDevice {
         var d: PinDevice = .{
             .model = switch (kind_) {
                 .bmp280 => .{ .bmp280 = .{} },
             },
             .bus = bus,
             .addr = opts.addr orelse kind_.i2cAddresses()[0],
+            .cs = if (bus.bus() == .spi) opts.cs else null,
         };
         d.powerOn();
         return d;
@@ -177,7 +181,7 @@ pub const PinDevice = struct {
         switch (self.model) {
             .bmp280 => |*m| switch (self.bus.bus()) {
                 .i2c => try chip.attachI2c(m.i2cDevice(), self.bus.instance()),
-                .spi => try chip.attachSpi(m.spiDevice(), self.bus.instance()),
+                .spi => try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs),
                 .uart => return error.NotOnUart,
             },
         }
@@ -215,11 +219,12 @@ pub const PinDevice = struct {
         };
     }
 
-    /// It, as `parse` reads it: "bmp280@i2c0" (at its usual address), "bmp280@i2c0/77" or
-    /// "bmp280@spi0".
+    /// It, as `parse` reads it: "bmp280@i2c0" (at its usual address), "bmp280@i2c0/77",
+    /// "bmp280@spi0" (on its chip select) or "bmp280@spi0,17" (selected by GPIO 17).
     pub fn format(self: *const PinDevice, buf: []u8) []const u8 {
         const name = @tagName(self.kind());
         const bus = @tagName(self.bus);
+        if (self.cs) |cs| return std.fmt.bufPrint(buf, "{s}@{s},{d}", .{ name, bus, cs }) catch "";
         if (self.bus.bus() == .i2c and self.addr != self.kind().i2cAddresses()[0])
             return std.fmt.bufPrint(buf, "{s}@{s}/{x}", .{ name, bus, self.addr }) catch "";
         return std.fmt.bufPrint(buf, "{s}@{s}", .{ name, bus }) catch "";
@@ -236,10 +241,15 @@ pub const PinDevice = struct {
             addr = std.fmt.parseInt(u7, rest[slash + 1 ..], 16) catch return error.BadDevice;
             rest = rest[0..slash];
         }
+        var cs: ?u6 = null;
+        if (std.mem.indexOfScalar(u8, rest, ',')) |comma| {
+            cs = std.fmt.parseInt(u6, rest[comma + 1 ..], 10) catch return error.BadDevice;
+            if (cs.? >= 48) return error.BadDevice;
+            rest = rest[0..comma];
+        }
         const bus: BusId = BusId.fromName(rest) orelse blk: {
-            var parts = std.mem.splitScalar(u8, rest, ',');
-            const pin = std.fmt.parseInt(u6, parts.next() orelse "", 10) catch return error.BadDevice;
-            if (parts.next()) |_| {
+            const pin = std.fmt.parseInt(u6, rest, 10) catch return error.BadDevice;
+            if (cs != null) {
                 if (pin % 4 != 2) return error.BadDevice;
                 break :blk if (@as(u1, @truncate(pin / 8)) == 0) .spi0 else .spi1;
             }
@@ -248,7 +258,8 @@ pub const PinDevice = struct {
         };
         if (!k.canBeOn(bus.bus())) return error.BadDevice;
         if (addr) |a| if (bus.bus() != .i2c or std.mem.indexOfScalar(u7, k.i2cAddresses(), a) == null) return error.BadDevice;
-        return .init(k, bus, .{ .addr = addr });
+        if (cs != null and bus.bus() != .spi) return error.BadDevice;
+        return .init(k, bus, .{ .addr = addr, .cs = cs });
     }
 };
 
@@ -310,17 +321,25 @@ pub fn label(devices: []const PinDevice, i: usize, buf: []u8) []const u8 {
 }
 
 /// Why `devices` can't all be attached as they are, if they can't: two on an I2C bus at one
-/// address, or two on one UART or SPI (which has one chip select).
+/// address, two on an SPI bus with one chip select, or two on a UART.
 pub fn clash(devices: []const PinDevice, buf: []u8) ?[]const u8 {
     for (devices, 0..) |*d, i| for (devices[0..i], 0..) |*o, j| {
         if (o.bus != d.bus) continue;
-        if (d.bus.bus() == .i2c and o.addr != d.addr) continue;
+        switch (d.bus.bus()) {
+            .i2c => if (o.addr != d.addr) continue,
+            .spi => if (!std.meta.eql(o.cs, d.cs)) continue,
+            .uart => {},
+        }
         var name_buf: [16]u8 = undefined;
         const name = label(devices, j, &name_buf);
-        return if (d.bus.bus() == .i2c)
-            std.fmt.bufPrint(buf, "{s} is at 0x{x} on {s}", .{ name, o.addr, d.bus.label() }) catch ""
-        else
-            std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "";
+        return switch (d.bus.bus()) {
+            .i2c => std.fmt.bufPrint(buf, "{s} is at 0x{x} on {s}", .{ name, o.addr, d.bus.label() }) catch "",
+            .spi => if (d.cs) |cs|
+                std.fmt.bufPrint(buf, "{s} is selected by GP{d}", .{ name, cs }) catch ""
+            else
+                std.fmt.bufPrint(buf, "{s} is on {s}'s chip select", .{ name, d.bus.label() }) catch "",
+            .uart => std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "",
+        };
     };
     return null;
 }
@@ -337,10 +356,15 @@ test "a device is read as it is written, on its bus" {
     try testing.expectEqualStrings("bmp280@i2c1/77", b.format(&buf));
     const c = try PinDevice.parse("BMP280@spi1");
     try testing.expectEqualStrings("bmp280@spi1", c.format(&buf));
+    const e = try PinDevice.parse("bmp280@spi0,20");
+    try testing.expectEqual(@as(?u6, 20), e.cs);
+    try testing.expectEqualStrings("bmp280@spi0,20", e.format(&buf));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@i2c0,20"));
     // By a pin of its bus, as the command line has had it
     try testing.expectEqual(BusId.i2c0, (try PinDevice.parse("bmp280@4")).bus);
     try testing.expectEqual(BusId.i2c1, (try PinDevice.parse("bmp280@6/77")).bus);
     try testing.expectEqual(BusId.spi0, (try PinDevice.parse("bmp280@18,17")).bus);
+    try testing.expectEqual(@as(?u6, 17), (try PinDevice.parse("bmp280@18,17")).cs);
     try testing.expectEqual(BusId.spi1, (try PinDevice.parse("bmp280@10,9")).bus);
     try testing.expectError(error.UnknownDevice, PinDevice.parse("bme680@i2c0"));
     try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@5"));
@@ -349,14 +373,17 @@ test "a device is read as it is written, on its bus" {
     try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@spi0/77"));
 }
 
-test "devices clash on an I2C address used twice, or a UART or SPI used twice" {
+test "devices clash on an I2C address used twice, or an SPI chip select" {
     var buf: [64]u8 = undefined;
     const a: PinDevice = .init(.bmp280, .i2c0, .{});
     try testing.expect(clash(&.{ a, .init(.bmp280, .i2c0, .{ .addr = 0x77 }) }, &buf) == null);
     try testing.expect(clash(&.{ a, .init(.bmp280, .i2c1, .{}) }, &buf) == null);
     try testing.expectEqualStrings("BMP280 1 is at 0x76 on I2C0", clash(&.{ a, a }, &buf).?);
     const s: PinDevice = .init(.bmp280, .spi0, .{});
-    try testing.expectEqualStrings("BMP280 1 is on SPI0", clash(&.{ s, s }, &buf).?);
+    try testing.expectEqualStrings("BMP280 1 is on SPI0's chip select", clash(&.{ s, s }, &buf).?);
+    const g: PinDevice = .init(.bmp280, .spi0, .{ .cs = 20 });
+    try testing.expect(clash(&.{ s, g, .init(.bmp280, .spi0, .{ .cs = 21 }) }, &buf) == null);
+    try testing.expectEqualStrings("BMP280 2 is selected by GP20", clash(&.{ s, g, g }, &buf).?);
     try testing.expect(clash(&.{ .init(.bmp280, .spi1, .{}), s, a }, &buf) == null);
 }
 

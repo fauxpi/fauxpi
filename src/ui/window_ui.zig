@@ -150,7 +150,10 @@ pub const Shell = struct {
     /// The pins the firmware has each bus on (as the chip reports them; none while it is off):
     /// where the devices on them are wired, and (with none) warned of.
     bus_pins_used: [BusId.all.len]u64 = @splat(0),
-    /// What the tooltip says of a device whose bus isn't set up.
+    /// The pins the chip drives (none while it is off): a device's chip select it doesn't is
+    /// warned of.
+    pins_driven: u64 = 0,
+    /// What the tooltip says of a device warned of.
     bus_tip_buf: [64]u8 = undefined,
     /// What each device's inputs' sliders set.
     input_bindings: [board_state.max_pin_devices * max_inputs]InputBinding = undefined,
@@ -172,6 +175,8 @@ pub const Shell = struct {
         bus: BusId,
         /// Its address, on I2C.
         addr: u7,
+        /// On SPI, the GPIO that selects it (or null, the bus's chip select).
+        cs: ?u6 = null,
     };
 
     /// A device's input, as a slider sets it.
@@ -369,7 +374,7 @@ pub const Shell = struct {
             n += 1;
         }
         const f = sh.attach_form orelse return devices[0..n];
-        var d: PinDevice = .init(f.kind, f.bus, .{ .addr = f.addr });
+        var d: PinDevice = .init(f.kind, f.bus, .{ .addr = f.addr, .cs = f.cs });
         if (f.editing) |i| {
             if (devices[i].kind() == f.kind) d.model = devices[i].model;
             d.powerOn();
@@ -399,21 +404,51 @@ pub const Shell = struct {
         return buf[0..n];
     }
 
-    /// Puts the dialog's device on the first bus (and at the first address) where it doesn't
-    /// clash, or else its first.
+    /// The chip selects an SPI device can have: the bus's own, then the GPIOs on the header.
+    pub fn csChoices(buf: *[49]?u6) []?u6 {
+        buf[0] = null;
+        var n: usize = 1;
+        var m = rp2.Board.header_pins;
+        while (m != 0) : (m &= m - 1) {
+            buf[n] = @intCast(@ctz(m));
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// Puts the dialog's device on the first bus where it doesn't clash, or else its first: on
+    /// I2C, at the first address free; on SPI, on the bus's chip select, or else (another
+    /// device there) the first of GP20 to GP22 free, then any GPIO.
     fn placeAttach(sh: *Shell, buses: []const BusId) void {
         const f = &(sh.attach_form orelse return);
         var why: [64]u8 = undefined;
+        const spi_selects = [_]?u6{ null, 20, 21, 22 };
         for (buses) |b| {
             f.bus = b;
-            for (f.kind.i2cAddresses()) |a| {
-                f.addr = a;
-                if (sh.attachClash(&why) == null) return;
-                if (b.bus() != .i2c) break;
+            f.addr = f.kind.i2cAddresses()[0];
+            f.cs = null;
+            switch (b.bus()) {
+                .i2c => for (f.kind.i2cAddresses()) |a| {
+                    f.addr = a;
+                    if (sh.attachClash(&why) == null) return;
+                },
+                .spi => {
+                    var cs_buf: [49]?u6 = undefined;
+                    for (spi_selects ++ [_]?u6{}) |cs| {
+                        f.cs = cs;
+                        if (sh.attachClash(&why) == null) return;
+                    }
+                    for (csChoices(&cs_buf)) |cs| {
+                        f.cs = cs;
+                        if (sh.attachClash(&why) == null) return;
+                    }
+                },
+                .uart => if (sh.attachClash(&why) == null) return,
             }
         }
         f.bus = buses[0];
         f.addr = f.kind.i2cAddresses()[0];
+        f.cs = null;
     }
 
     /// Opens the dialog to attach a device (while the board is off, if there is room for one).
@@ -425,13 +460,13 @@ pub const Shell = struct {
         sh.placeAttach(busesFor(kind, &buf));
     }
 
-    /// Opens the dialog to change (or detach) the `i`th device (while the board is off).
+    /// Opens the dialog to change (or detach) the `i`th device; while the board is on, to show
+    /// how it is attached.
     pub fn editDevice(sh: *Shell, i: usize) void {
-        if (sh.status.power_connected) return;
         const devices = sh.board.pinDevices();
         if (i >= devices.len) return;
         const d = &devices[i];
-        sh.attach_form = .{ .editing = i, .kind = d.kind(), .bus = d.bus, .addr = d.addr };
+        sh.attach_form = .{ .editing = i, .kind = d.kind(), .bus = d.bus, .addr = d.addr, .cs = d.cs };
     }
 
     pub fn cancelAttach(sh: *Shell) void {
@@ -439,6 +474,7 @@ pub const Shell = struct {
     }
 
     pub fn setAttachKind(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         const kinds = std.enums.values(pin_devices.Kind);
         if (idx >= kinds.len or kinds[idx] == f.kind) return;
@@ -448,6 +484,7 @@ pub const Shell = struct {
     }
 
     pub fn setAttachBus(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         var buf: [BusId.all.len]BusId = undefined;
         const buses = busesFor(f.kind, &buf);
@@ -456,9 +493,18 @@ pub const Shell = struct {
     }
 
     pub fn setAttachAddr(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         const addrs = f.kind.i2cAddresses();
         if (idx < addrs.len) f.addr = addrs[idx];
+    }
+
+    pub fn setAttachCs(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected) return;
+        const f = &(sh.attach_form orelse return);
+        var buf: [49]?u6 = undefined;
+        const choices = csChoices(&buf);
+        if (idx < choices.len) f.cs = choices[idx];
     }
 
     /// Attaches the dialog's device (or changes the one it is of, keeping what was set on it).
@@ -484,16 +530,26 @@ pub const Shell = struct {
         sh.changed();
     }
 
-    /// The `i`th device's box was pressed on the sheet: while the board is off, to change it;
-    /// while it is on, to see its tab.
+    /// The `i`th device's box was pressed on the sheet: to change it (or, while the board is
+    /// on, see how it is attached).
     pub fn pressDevice(sh: *Shell, i: usize) void {
-        if (sh.status.power_connected) sh.device_tab = i else sh.editDevice(i);
+        sh.editDevice(i);
     }
 
-    /// Whether the `i`th device is warned of: the firmware (running) hasn't set its bus up.
+    /// Why the `i`th device is warned of, if it is (written in `buf`): the firmware (running)
+    /// hasn't set its bus up, or doesn't drive the GPIO that selects it.
+    pub fn deviceWarning(sh: *const Shell, i: usize, buf: []u8) ?[]const u8 {
+        if (!sh.status.power_connected or i >= sh.board.pin_device_count) return null;
+        const d = &sh.board.pin_devices[i];
+        if (sh.bus_pins_used[@backingInt(d.bus)] == 0) return std.fmt.bufPrint(buf, "The firmware hasn't set up {s}", .{d.bus.label()}) catch "";
+        if (d.cs) |cs| if (sh.pins_driven & (@as(u64, 1) << cs) == 0)
+            return std.fmt.bufPrint(buf, "The firmware doesn't drive GP{d}", .{cs}) catch "";
+        return null;
+    }
+
     pub fn deviceWarned(sh: *const Shell, i: usize) bool {
-        if (!sh.status.power_connected or i >= sh.board.pin_device_count) return false;
-        return sh.bus_pins_used[@backingInt(sh.board.pin_devices[i].bus)] == 0;
+        var buf: [64]u8 = undefined;
+        return sh.deviceWarning(i, &buf) != null;
     }
 
     /// The Pico shown, if it is one.
@@ -723,6 +779,7 @@ pub const Shell = struct {
     pub fn serialGen(sh: *const Shell) u32 {
         var g: u32 = @backingInt(sh.serial_port);
         for (sh.bus_pins_used) |m| g +%= @truncate(m *% 0x9e3779b97f4a7c15);
+        g +%= @truncate(sh.pins_driven *% 0xc2b2ae3d27d4eb4f);
         // (And what the devices show)
         for (sh.board.pin_devices[0..sh.board.pin_device_count]) |*d| g +%= d.shownGen();
         for (sh.serials) |c| g +%= c.gen;
@@ -1742,12 +1799,9 @@ const BoardDiagram = struct {
         const mm = self.toMm(n, pos);
         if (self.deviceAt(n, pos)) |dev| {
             const sh = self.shell;
-            if (sh.deviceWarned(dev.index)) return .{
-                .text = std.fmt.bufPrint(&sh.bus_tip_buf, "The firmware hasn't set up {s}", .{sh.board.pin_devices[dev.index].bus.label()}) catch "",
-                .rect = dev.rect,
-            };
+            if (sh.deviceWarning(dev.index, &sh.bus_tip_buf)) |why| return .{ .text = why, .rect = dev.rect };
             return .{
-                .text = if (sh.status.power_connected) "Show its inputs and outputs" else "Change or detach it",
+                .text = if (sh.status.power_connected) "Show how it is attached" else "Change or detach it",
                 .rect = dev.rect,
             };
         }
@@ -1902,7 +1956,9 @@ fn fileErrorDialog(cx: *BuildContext, sh: *Shell, e: *const board_state.FileErro
 fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     const t = cx.theme();
     const f = sh.attach_form.?;
-    var rows: [5]Widget = undefined;
+    // (While the board is on, it shows how the device is attached: it can't be changed)
+    const running = sh.status.power_connected;
+    var rows: [6]Widget = undefined;
     var n: usize = 0;
 
     const kinds = std.enums.values(pin_devices.Kind);
@@ -1911,7 +1967,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     rows[n] = settingRow(cx, "Device", f.kind.about(), false, cx.make(kete.DropdownMenu{
         .options = kind_options,
         .selected = std.mem.indexOfScalar(pin_devices.Kind, kinds, f.kind),
-        .on_selected = .of(sh, Shell.setAttachKind),
+        .on_selected = if (running) null else .of(sh, Shell.setAttachKind),
         .width = attach_field_w,
     }));
     n += 1;
@@ -1923,7 +1979,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     rows[n] = settingRow(cx, "Bus", "On the pins the firmware gives it", false, cx.make(kete.DropdownMenu{
         .options = bus_options,
         .selected = std.mem.indexOfScalar(BusId, buses, f.bus),
-        .on_selected = .of(sh, Shell.setAttachBus),
+        .on_selected = if (running) null else .of(sh, Shell.setAttachBus),
         .width = attach_field_w,
     }));
     n += 1;
@@ -1935,14 +1991,34 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         rows[n] = settingRow(cx, "Address", "Where on the bus it answers", false, cx.make(kete.DropdownMenu{
             .options = addr_options,
             .selected = std.mem.indexOfScalar(u7, addrs, f.addr),
-            .on_selected = .of(sh, Shell.setAttachAddr),
+            .on_selected = if (running) null else .of(sh, Shell.setAttachAddr),
+            .width = attach_field_w,
+        }));
+        n += 1;
+    }
+
+    if (f.bus.bus() == .spi) {
+        var cs_buf: [49]?u6 = undefined;
+        const choices = Shell.csChoices(&cs_buf);
+        const cs_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
+        for (choices, 0..) |c, i| cs_options[i] = .{ .label = if (c) |pin| cx.fmt("GP{d}", .{pin}) else cx.fmt("{s}'s", .{f.bus.label()}) };
+        rows[n] = settingRow(cx, "Chip Select", "What selects it: its bus's, or a GPIO", false, cx.make(kete.DropdownMenu{
+            .options = cs_options,
+            .selected = for (choices, 0..) |c, i| {
+                if (std.meta.eql(c, f.cs)) break i;
+            } else null,
+            .on_selected = if (running) null else .of(sh, Shell.setAttachCs),
             .width = attach_field_w,
         }));
         n += 1;
     }
 
     var why_buf: [64]u8 = undefined;
-    const why = sh.attachClash(&why_buf);
+    const why = if (running) null else sh.attachClash(&why_buf);
+    if (running) {
+        rows[n] = cx.make(kete.Text{ .text = "It can't be changed while the board is on", .style = .{ .size = 13, .color = t.on_surface_variant } });
+        n += 1;
+    }
     if (why) |text| {
         rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}", .{text}), .style = .{ .size = 13, .color = t.@"error" } });
         n += 1;
@@ -1952,17 +2028,20 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
             .label = "Detach",
             .icon = .delete_outline,
             .destructive = true,
-            .on_press = .of(sh, Shell.removeAttached),
+            .on_press = if (running) null else .of(sh, Shell.removeAttached),
         }) });
         n += 1;
     }
     var name_buf: [16]u8 = undefined;
     return cx.make(kete.Dialog{
-        .title = if (f.editing) |i| cx.fmt("Change {s}", .{pin_devices.label(sh.board.pinDevices(), i, &name_buf)}) else "Attach a Device",
+        .title = if (f.editing) |i|
+            cx.fmt("{s}{s}", .{ if (running) "" else "Change ", pin_devices.label(sh.board.pinDevices(), i, &name_buf) })
+        else
+            "Attach a Device",
         .content = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = rows[0..n] }),
-        .confirm_label = if (f.editing != null) "Save" else "Attach",
-        .on_confirm = if (why == null) .of(sh, Shell.confirmAttach) else null,
-        .dismiss_label = "Cancel",
+        .confirm_label = if (running) "Close" else if (f.editing != null) "Save" else "Attach",
+        .on_confirm = if (running) .of(sh, Shell.cancelAttach) else if (why == null) .of(sh, Shell.confirmAttach) else null,
+        .dismiss_label = if (running) "" else "Cancel",
         .on_dismiss = .of(sh, Shell.cancelAttach),
         .width = 520,
         .child = under,
@@ -1979,7 +2058,8 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
     var n: usize = 0;
     const where = switch (d.bus.bus()) {
         .i2c => cx.fmt("On {s} at 0x{x}", .{ d.bus.label(), d.addr }),
-        .spi, .uart => cx.fmt("On {s}", .{d.bus.label()}),
+        .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by GP{d}", .{ d.bus.label(), cs }) else cx.fmt("On {s}", .{d.bus.label()}),
+        .uart => cx.fmt("On {s}", .{d.bus.label()}),
     };
     rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}: {s}", .{ d.kind().about(), where }), .style = .{ .size = 13, .color = t.on_surface_variant } });
     n += 1;
@@ -3553,28 +3633,51 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     try testing.expectEqualStrings("BMP280 1 is at 0x76 on I2C0", tw.shell.attachClash(&why).?);
     tw.shell.setAttachBus(2);
     try testing.expectEqual(BusId.spi0, tw.shell.attach_form.?.bus);
+    try testing.expectEqual(@as(?u6, null), tw.shell.attach_form.?.cs);
     try testing.expect(tw.shell.attachClash(&why) == null);
+    tw.shell.confirmAttach();
+    // Another on SPI0 is selected by a GPIO (SPI0's own taken)
+    tw.shell.openAttach();
+    tw.shell.setAttachBus(2);
+    try testing.expectEqual(@as(?u6, 20), tw.shell.attach_form.?.cs);
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Chip Select") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "GP20") != null);
+    tw.shell.setAttachCs(0);
+    try testing.expectEqualStrings("BMP280 3 is on SPI0's chip select", tw.shell.attachClash(&why).?);
     tw.shell.cancelAttach();
     // Each has a tab, by its name
     tw.frame();
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "BMP280 1", "BMP280 2" }), tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?.labels);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "BMP280 1", "BMP280 2", "BMP280 3" }), tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?.labels);
 
     // Pressing its box (while off) changes it, or detaches it
     tw.click(tw.devicePoint(1).?);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Change BMP280 2") != null);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Detach").?));
-    try testing.expectEqual(@as(usize, 1), tw.board.pin_device_count);
+    try testing.expectEqual(@as(usize, 2), tw.board.pin_device_count);
     try testing.expect(tw.shell.attach_form == null);
 
-    // While it is on, none is attached or changed: pressing its box shows its tab, what can be
-    // set on it, and what it shows
+    // While it is on, none is attached or changed: pressing its box shows how it is attached,
+    // and it is closed
     tw.status.power_connected = true;
     tw.frame();
     tw.shell.openAttach();
     try testing.expect(tw.shell.attach_form == null);
     tw.click(tw.devicePoint(0).?);
+    try testing.expect(tw.shell.attach_form != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "It can't be changed while the board is on") != null);
+    tw.shell.setAttachBus(1);
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Detach").?));
+    tw.shell.confirmAttach();
+    try testing.expect(tw.shell.attach_form != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Save") == null);
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Close").?));
     try testing.expect(tw.shell.attach_form == null);
-    try testing.expectEqual(@as(?usize, 0), tw.shell.device_tab);
+    try testing.expectEqual(@as(usize, 2), tw.board.pin_device_count);
+    try testing.expectEqual(BusId.i2c0, tw.board.pin_devices[0].bus);
+    // Its tab shows what can be set on it, and what it shows
+    tw.shell.device_tab = 0;
+    tw.frame();
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Inputs") != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "25.0 °C") != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Sleep") != null);
@@ -3592,7 +3695,14 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     // (Its box moved over them)
     const q = tw.devicePoint(0).?;
     try testing.expect(q[0] != p[0]);
-    try testing.expectEqualStrings("Show its inputs and outputs", d.tipAt(n, .{ q[0] - at[0], q[1] - at[1] }).?.text);
+    try testing.expectEqualStrings("Show how it is attached", d.tipAt(n, .{ q[0] - at[0], q[1] - at[1] }).?.text);
+    // One selected by a GPIO the firmware doesn't drive is warned of
+    tw.board.pin_devices[1].cs = 20;
+    tw.shell.bus_pins_used[@backingInt(BusId.spi0)] = 0xf0000;
+    var warn_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("The firmware doesn't drive GP20", tw.shell.deviceWarning(1, &warn_buf).?);
+    tw.shell.pins_driven = 1 << 20;
+    try testing.expect(!tw.shell.deviceWarned(1));
     // (Off, it isn't)
     tw.shell.bus_pins_used = @splat(0);
     tw.status.power_connected = false;

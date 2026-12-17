@@ -121,12 +121,25 @@ pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.al
         // Its bus's pins (on the header), and the side most are on
         var pads: [max_wires]struct { pad: Pad, label: []const u8 } = undefined;
         var n: usize = 0;
+        // (Not the GPIOs selecting the bus's other devices; and, selected by a GPIO, not the
+        // bus's chip select, but that GPIO)
         var m = used[@backingInt(d.bus)];
+        for (devices) |*o| if (o != d and o.bus == d.bus) if (o.cs) |cs| {
+            m &= ~(@as(u64, 1) << cs);
+        };
+        if (d.cs) |cs| {
+            var lines = m;
+            while (lines != 0) : (lines &= lines - 1) {
+                const pin: u6 = @intCast(@ctz(lines));
+                if (std.mem.eql(u8, d.bus.lineLabel(pin), "CS")) m &= ~(@as(u64, 1) << pin);
+            }
+            m |= @as(u64, 1) << cs;
+        }
         while (m != 0 and n < max_wires) {
             const pin: u6 = @intCast(@ctz(m));
             m &= m - 1;
             const pd = padOf(b, pin) orelse continue;
-            pads[n] = .{ .pad = pd, .label = d.bus.lineLabel(pin) };
+            pads[n] = .{ .pad = pd, .label = if (d.cs == pin) "CS" else d.bus.lineLabel(pin) };
             n += 1;
         }
         var on_top: usize = 0;
@@ -341,6 +354,30 @@ test "a device's box is over the pins the firmware has its bus on, on their side
     // Boxes side by side don't overlap
     const other = find(&l, 2);
     try testing.expect(other.rect.x + other.rect.w <= i2c.rect.x or other.rect.x >= i2c.rect.x + i2c.rect.w);
+}
+
+test "an SPI device selected by a GPIO is wired to it, not the bus's chip select" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    // SPI0 on GP16 to GP19 (its CSn on GP17); the second selected by GP20
+    var used: [BusId.all.len]u64 = @splat(0);
+    used[@backingInt(BusId.spi0)] = 0xf0000;
+    const devices = [_]PinDevice{ .init(.bmp280, .spi0, .{}), .init(.bmp280, .spi0, .{ .cs = 20 }) };
+    const l = layout(&board.pico_2, &devices, used, &font);
+    for ([_]usize{ 0, 1 }) |i| {
+        const p = find(&l, i);
+        try testing.expectEqual(@as(usize, 4), p.wire_count);
+        var cs: ?[2]f32 = null;
+        for (p.wires[0..p.wire_count]) |w| if (std.mem.eql(u8, w.label, "CS")) {
+            try testing.expect(cs == null);
+            cs = w.pad;
+        };
+        const want = padOf(&board.pico_2, if (i == 0) 17 else 20).?.at;
+        try testing.expectEqual(want, cs.?);
+    }
+    // (Even with the bus not set up, it is wired to its own)
+    const off = layout(&board.pico_2, &devices, @splat(0), &font);
+    try testing.expectEqual(@as(usize, 0), find(&off, 0).wire_count);
+    try testing.expectEqual(@as(usize, 1), find(&off, 1).wire_count);
 }
 
 test "a wire from the board's other side goes round its end" {

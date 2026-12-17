@@ -228,8 +228,9 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico-i2c <dev>@<bus>[/<addr>]
         \\                      Put a device (bmp280) on a Pico's I2C bus (i2c0 or i2c1), on the
         \\                      pins its firmware has it (at hex address <addr>, if not its usual)
-        \\  --pico-spi <dev>@<bus>
-        \\                      Put a device (bmp280) on a Pico's SPI bus (spi0 or spi1)
+        \\  --pico-spi <dev>@<bus>[,<cs>]
+        \\                      Put a device (bmp280) on a Pico's SPI bus (spi0 or spi1),
+        \\                      selected by GPIO <cs> (if not the bus's chip select)
         \\
     );
     host_posix.writeStdout(
@@ -764,6 +765,7 @@ const PicoRun = struct {
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
         // timeline's buttons drive them (and, off, it has no buses set up)
         w.shell.bus_pins_used = @splat(0);
+        w.shell.pins_driven = 0;
         if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             chip.setAnalogInputs(w.shell.pin_drive.analog_mv);
@@ -774,6 +776,7 @@ const PicoRun = struct {
                 .i2c => .i2c,
                 .spi => .spi,
             }, id.instance());
+            w.shell.pins_driven = chip.drivenPins();
             var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;
             for (std.enums.values(rp2.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
             w.shell.setSerialAvailable(available);

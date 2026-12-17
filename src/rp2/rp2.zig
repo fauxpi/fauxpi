@@ -1299,8 +1299,8 @@ pub fn Chip(comptime model: Model) type {
             return self.in_over.apply(self.pinLevels() & self.inputs_enabled) & pin_mask;
         }
 
-        /// The pins the chip drives (as outputs of the SIO, or a PIO block).
-        fn drivenPins(self: *Self) u64 {
+        /// The pins the chip drives (as outputs of the SIO, a PIO block, PWM or its buses).
+        pub fn drivenPins(self: *Self) u64 {
             self.pinMasks();
             var driven = self.sio_pins & self.gpio_oe;
             for (0..cfg.num_pio) |n| driven |= self.pioOutputs(n, true);
@@ -1448,7 +1448,7 @@ pub fn Chip(comptime model: Model) type {
         // ---- I2C and SPI devices ------------------------------------------------------------------
 
         pub const AttachedI2c = struct { device: i2c_bus.Device, instance: u1 };
-        pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, selected: bool = false };
+        pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, cs: ?u6, selected: bool = false };
 
         /// Puts an I2C device on I2C `instance`'s bus, on whichever pins the firmware has it.
         pub fn attachI2c(self: *Self, device: i2c_bus.Device, instance: u1) !void {
@@ -1458,11 +1458,11 @@ pub fn Chip(comptime model: Model) type {
         }
 
         /// Puts an SPI device on SPI `instance`'s bus, on whichever pins the firmware has it:
-        /// selected by its chip select as the firmware drives it (its CSn, or the SDK's GPIO by its
-        /// SCK), or always, with neither.
-        pub fn attachSpi(self: *Self, device: spi_bus.Device, instance: u1) !void {
+        /// selected by GPIO `cs` held low; or (null) by the bus's chip select as the firmware drives
+        /// it (its CSn, or the SDK's GPIO by its SCK), or always, with neither.
+        pub fn attachSpi(self: *Self, device: spi_bus.Device, instance: u1, cs: ?u6) !void {
             if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
-            self.spi_devices[self.spi_device_count] = .{ .device = device, .instance = instance };
+            self.spi_devices[self.spi_device_count] = .{ .device = device, .instance = instance, .cs = cs };
             self.spi_device_count += 1;
         }
 
@@ -1505,13 +1505,33 @@ pub fn Chip(comptime model: Model) type {
             return null;
         }
 
+        /// The GPIOs that select devices on SPI `instance` (those given one).
+        fn spiDeviceSelects(self: *const Self, instance: u1) u64 {
+            var m: u64 = 0;
+            for (self.spi_devices[0..self.spi_device_count]) |d| {
+                if (d.instance == instance) if (d.cs) |cs| {
+                    m |= @as(u64, 1) << cs;
+                };
+            }
+            return m;
+        }
+
         /// Tells SPI devices their chip selects' levels, where they changed.
         fn spiSelects(self: *Self) void {
             if (self.spi_device_count == 0) return;
             const levels = self.pinLevels();
+            const defined = self.definedPins();
             for (self.spi_devices[0..self.spi_device_count]) |*d| {
-                const csn = self.spi_lines[d.instance][@backingInt(spi_mod.Line.csn)] | self.spi_soft_csn[d.instance];
-                const sel = csn == 0 or levels & csn != csn;
+                const sel = if (d.cs) |cs| blk: {
+                    // (A pin left floating selects nothing)
+                    const bit = @as(u64, 1) << cs;
+                    break :blk defined & bit != 0 and levels & bit == 0;
+                } else blk: {
+                    // (Not by a GPIO that selects another device on the bus)
+                    const all = self.spi_lines[d.instance][@backingInt(spi_mod.Line.csn)] | self.spi_soft_csn[d.instance];
+                    const csn = all & ~self.spiDeviceSelects(d.instance);
+                    break :blk all == 0 or (csn != 0 and levels & csn != csn);
+                };
                 if (sel == d.selected) continue;
                 d.selected = sel;
                 d.device.select(sel);
@@ -3116,6 +3136,42 @@ test "what an I2C does on its bus is written for the window, a line a transfer" 
     const out = chip.console.take(std.testing.allocator, .i2c0);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("50 W 01  50 R AB CD\n51 W NACK\n", out);
+}
+
+test "SPI devices on one bus are each selected by their own chip select" {
+    const Dev = struct {
+        answer: u16,
+        selected: bool = false,
+        pub fn spiSelect(self: *@This(), sel: bool) void {
+            self.selected = sel;
+        }
+        pub fn spiTransfer(self: *@This(), _: u16, _: u5) u16 {
+            return self.answer;
+        }
+    };
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+    var a: Dev = .{ .answer = 0xaa };
+    var b: Dev = .{ .answer = 0xbb };
+    // One on the bus's chip select (the SDK's GPIO by SCK, GP17), one selected by GP20
+    try chip.attachSpi(spi_bus.Device.of(Dev, &a), 0, null);
+    try chip.attachSpi(spi_bus.Device.of(Dev, &b), 0, 20);
+    for ([_]u32{ 16, 18, 19 }) |pin| try chip.write32(0, Rp2350.cfg.io_bank0 + pin * 8 + 4, 1);
+    for ([_]u32{ 17, 20 }) |pin| try chip.write32(0, Rp2350.cfg.io_bank0 + pin * 8 + 4, 5);
+    try chip.write32(0, 0xd000_0018, 1 << 17 | 1 << 20); // GPIO_OUT_SET: both high
+    try chip.write32(0, 0xd000_0038, 1 << 17 | 1 << 20); // GPIO_OE_SET
+    chip.update();
+    try std.testing.expectEqual(@as(u16, 0), chip.spiTransfer(0, 0, 8));
+    try chip.write32(0, 0xd000_0020, 1 << 17); // GPIO_OUT_CLR: GP17 low
+    try std.testing.expectEqual(@as(u16, 0xaa), chip.spiTransfer(0, 0, 8));
+    try std.testing.expect(a.selected and !b.selected);
+    try chip.write32(0, 0xd000_0018, 1 << 17);
+    try chip.write32(0, 0xd000_0020, 1 << 20); // GP20 low
+    try std.testing.expectEqual(@as(u16, 0xbb), chip.spiTransfer(0, 0, 8));
+    try std.testing.expect(!a.selected and b.selected);
+    // (Not on SPI1)
+    try std.testing.expectEqual(@as(u16, 0), chip.spiTransfer(1, 0, 8));
 }
 
 test "the pins the firmware has each bus on: a UART's, an I2C's, and an SPI's" {
