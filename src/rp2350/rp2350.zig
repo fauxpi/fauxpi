@@ -442,6 +442,10 @@ pub fn Chip(comptime model: Model) type {
         /// PADS_BANK0's registers (the pins' pulls, and whether their inputs are enabled).
         pads: *Block = undefined,
         spinlocks: u32 = 0,
+        /// Each core's last read of a peripheral, to see it poll one (`Poll`); and whether DMA
+        /// is reading (not a core).
+        polls: [2]Poll = .{ .{}, .{} },
+        dma_reading: bool = false,
         /// BOOTRAM's boot locks: spinlocks for the boot ROM's own state.
         bootlocks: u8 = 0,
         fifo: [2]Fifo = .{ .{}, .{} },
@@ -672,7 +676,47 @@ pub fn Chip(comptime model: Model) type {
             if (n == 1 and self.core1_off) return true;
             if (core.halted != null) return true;
             if (core.wakePending()) return false;
-            return core.sleep != .awake or self.spinsInPlace(core);
+            return core.sleep != .awake or self.spinsInPlace(core) or self.polls[n].polling;
+        }
+
+        /// A core's last read of a peripheral register: where it read it (the instruction's
+        /// address), what it read, and the core's registers then. When it reads it again from
+        /// there, the same, having stored nothing and with its registers as they were, it is
+        /// polling it (`while (uart_get_hw(uart)->fr & UART_UARTFR_TXFF_BITS) {}`): it goes
+        /// round and round, the same, until the peripheral changes, which it does only at its
+        /// next event. So it is idle until then, and skips ahead to it, rather than running
+        /// round its loop all the while.
+        pub const Poll = struct {
+            armed: bool = false,
+            polling: bool = false,
+            pc: u32 = 0,
+            addr: u32 = 0,
+            value: u32 = 0,
+            regs: [15]u32 = @splat(0),
+            apsr: u32 = 0,
+            it: u8 = 0,
+            ipsr: u9 = 0,
+        };
+
+        /// Core `n` read `value` from the peripheral register at `addr`.
+        fn watchPoll(self: *Self, n: u1, addr: u32, value: u32) void {
+            if (self.dma_reading) return;
+            const core = &self.cores[n];
+            const w = &self.polls[n];
+            const same = w.armed and w.pc == core.r[15] and w.addr == addr and w.value == value and
+                w.apsr == core.apsr and w.it == core.it and w.ipsr == core.ipsr and std.mem.eql(u32, &w.regs, core.r[0..15]);
+            if (same) {
+                w.polling = true;
+                return;
+            }
+            w.* = .{ .armed = true, .pc = core.r[15], .addr = addr, .value = value, .apsr = core.apsr, .it = core.it, .ipsr = core.ipsr };
+            @memcpy(&w.regs, core.r[0..15]);
+        }
+
+        /// Core `n` stored something: it is not just polling.
+        inline fn unwatchPoll(self: *Self, n: u1) void {
+            self.polls[n].armed = false;
+            self.polls[n].polling = false;
         }
 
         /// Whether a core is at a `B .` (outside an IT block), which goes nowhere until an
@@ -723,6 +767,9 @@ pub fn Chip(comptime model: Model) type {
                 until = @min(until orelse c, c);
             };
             if (self.trng.nextIrqCycle()) |c| until = @min(until orelse c, c);
+            // A core polling goes round its loop once more after this, to see what changed
+            // (before it could skip ahead again)
+            for (&self.polls) |*w| w.polling = false;
             if (self.pios.busy()) {
                 // PIO runs on until it does something that could wake the core
                 const reached = self.pios.runUntilEvent(self, @min(until orelse std.math.maxInt(u64), core.cycles + pio_sleep_most));
@@ -1424,6 +1471,8 @@ pub fn Chip(comptime model: Model) type {
         /// The DMA's reads and writes (`size`: log2 of the bytes). It is not connected to SIO.
         pub fn dmaRead(self: *Self, addr: u32, size: u2) error{BusFault}!u32 {
             if (addr >= 0xd000_0000) return error.BusFault;
+            self.dma_reading = true;
+            defer self.dma_reading = false;
             return switch (size) {
                 0 => try self.read8(0, addr),
                 1 => try self.read16(0, addr),
@@ -1502,6 +1551,7 @@ pub fn Chip(comptime model: Model) type {
         }
 
         pub fn write8(self: *Self, core: u1, addr: u32, v: u8) error{BusFault}!void {
+            self.unwatchPoll(core);
             self.breakExclusive(core, addr);
             if (self.writableMemory(addr, 1)) |m| {
                 m[0] = v;
@@ -1512,6 +1562,7 @@ pub fn Chip(comptime model: Model) type {
         }
 
         pub fn write16(self: *Self, core: u1, addr: u32, v: u16) error{BusFault}!void {
+            self.unwatchPoll(core);
             self.breakExclusive(core, addr);
             if (self.writableMemory(addr, 2)) |m| {
                 std.mem.writeInt(u16, m[0..2], v, .little);
@@ -1521,6 +1572,7 @@ pub fn Chip(comptime model: Model) type {
         }
 
         pub fn write32(self: *Self, core: u1, addr: u32, v: u32) error{BusFault}!void {
+            self.unwatchPoll(core);
             self.breakExclusive(core, addr);
             if (self.writableMemory(addr, 4)) |m| {
                 std.mem.writeInt(u32, m[0..4], v, .little);
@@ -1567,6 +1619,12 @@ pub fn Chip(comptime model: Model) type {
         }
 
         fn readReg(self: *Self, core: u1, addr: u32) error{BusFault}!u32 {
+            const v = try self.readRegNow(core, addr);
+            self.watchPoll(core, addr, v);
+            return v;
+        }
+
+        fn readRegNow(self: *Self, core: u1, addr: u32) error{BusFault}!u32 {
             if (addr >= 0xd000_0000 and addr < 0xd000_0200) return self.readSio(core, addr & 0x1ff);
             if (!isPeripheral(addr)) return error.BusFault;
             const base = addr & ~@as(u32, 0x3fff);
@@ -2772,4 +2830,43 @@ test "the temperature sensor reads the chip's temperature" {
     chip.temperature_c = 60;
     // 60°C: 706 - 33 * 1.721 = 649 mV
     try std.testing.expectEqual(adc_mod.fromMillivolts(649), chip.adcInput(4));
+}
+
+test "a core polling a UART until its FIFO has room skips ahead to when it has, at the baud rate" {
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.captureConsole();
+    chip.boot();
+    const uart0 = Rp2040.cfg.uart[0];
+    try chip.write32(0, uart0 + 0x24, 67); // IBRD 67, FBRD 52: 115200 baud at 125 MHz
+    try chip.write32(0, uart0 + 0x28, 52);
+    try chip.write32(0, uart0 + 0x2c, 0x70); // 8N1, its FIFOs on
+    try chip.write32(0, uart0 + 0x30, 0x101); // UARTEN, TXE
+    // uart_putc, for ever: wait for room (TXFF clear), then send
+    const code = [_]u16{
+        0x6982, // loop: LDR r2, [r0, #0x18] (FR)
+        0x0692, // LSLS r2, r2, #26 (TXFF into N)
+        0xd4fc, // BMI loop
+        0x6001, // STR r1, [r0]
+        0xe7fa, // B loop
+    };
+    for (code, 0..) |hw, i| std.mem.writeInt(u16, chip.sram[i * 2 ..][0..2], hw, .little);
+    const core = &chip.cores[0];
+    core.r[0] = uart0;
+    core.r[1] = 'x';
+    core.r[15] = sram_base;
+    const start = chip.nowUs();
+    var sent: usize = 0;
+    var steps: usize = 0;
+    while (sent < 96) : (steps += 1) {
+        chip.step();
+        const out = chip.console.take(std.testing.allocator, .uart0);
+        defer std.testing.allocator.free(out);
+        sent += out.len;
+    }
+    // Round its loop a few times a character, not thousands (a frame is 10,720 cycles)
+    try std.testing.expect(steps < 96 * 40);
+    // And the 64 past the FIFO's 32 at the baud rate: a frame (86 us) each
+    const us = chip.nowUs() - start;
+    try std.testing.expect(us >= 63 * 85 and us <= 65 * 87);
 }

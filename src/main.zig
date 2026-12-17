@@ -738,6 +738,9 @@ const PicoRun = struct {
                 // Too slow to keep up: let the window have its turn
                 if (n % 65536 == 0 and monotonicNs() > deadline_ns) break;
             }
+            // Still behind: its time runs slower than the host's (its clock is held back by
+            // what it couldn't run), rather than jumping on to catch up when it next sleeps
+            if (!chip.stopped() and chip.nowUs() < target_us) self.start_ns += (target_us - chip.nowUs()) * 1000;
         }
 
         // What its pins did
