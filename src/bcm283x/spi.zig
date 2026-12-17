@@ -1,5 +1,30 @@
 const std = @import("std");
 
+/// Where an SPI controller's frames go, on the header: to the SoC, which sends each to the
+/// device its chip selects select (SPI `instance`), and has what it sends back.
+pub const Exchange = struct {
+    ctx: *anyopaque,
+    instance: u1,
+    f: *const fn (ctx: *anyopaque, instance: u1, out: u16, bits: u5) u16,
+
+    fn frame(e: Exchange, out: u16, bits: u5) u16 {
+        return e.f(e.ctx, e.instance, out, bits);
+    }
+
+    /// `bits` (up to 32) of `out`, MSB first, a byte at a time: what came back.
+    fn word(e: Exchange, out: u32, bits: u6) u32 {
+        var in: u32 = 0;
+        var left = bits;
+        while (left > 0) {
+            const n: u5 = @intCast(@min(left, 8));
+            left -= n;
+            const part: u16 = @truncate((out >> @intCast(left)) & ((@as(u32, 1) << n) - 1));
+            in = (in << n) | e.frame(part, n);
+        }
+        return in;
+    }
+};
+
 /// BCM2835 Primary SPI0 Controller (`brcm,bcm2835-spi`) at `0x20204000` (size `0x200`).
 /// Supports PIO (8-bit FIFO), interrupt-driven transfers (IRQ 54 / Bank 2 bit 22),
 /// and 32-bit DMA transfers via `PERMAP 6` (TX) and `PERMAP 7` (RX).
@@ -63,6 +88,8 @@ pub const Spi0 = struct {
     /// When true, MOSI bytes are looped back into MISO RX FIFO; otherwise `miso_fill_byte` is shifted in.
     loopback: bool = false,
     miso_fill_byte: u8 = 0x00,
+    /// Its devices, on the header (with none, `miso_fill_byte` comes back).
+    exchange: ?Exchange = null,
 
     pub fn clearRxFifo(self: *Spi0) void {
         self.rx_head = 0;
@@ -72,7 +99,12 @@ pub const Spi0 = struct {
 
     fn pushRxByte(self: *Spi0, tx_byte: u8) void {
         if (self.rx_count >= RX_BUF_CAPACITY) return;
-        self.rx_fifo[self.rx_tail] = if (self.loopback) tx_byte else self.miso_fill_byte;
+        self.rx_fifo[self.rx_tail] = if (self.loopback)
+            tx_byte
+        else if (self.exchange) |e|
+            @truncate(e.frame(tx_byte, 8))
+        else
+            self.miso_fill_byte;
         self.rx_tail +%= 1;
         self.rx_count += 1;
     }
@@ -223,6 +255,8 @@ pub const AuxSpi = struct {
 
     loopback: bool = false,
     miso_fill_word: u32 = 0,
+    /// Its devices, on the header (with none, `miso_fill_word` comes back).
+    exchange: ?Exchange = null,
 
     pub fn clearFifo(self: *AuxSpi) void {
         self.rx_head = 0;
@@ -251,6 +285,12 @@ pub const AuxSpi = struct {
             }
             const mask: u32 = if (width == 0 or width >= 32) 0xffffffff else (@as(u32, 1) << @intCast(width)) - 1;
             break :blk val & mask;
+        } else if (self.exchange) |e| blk: {
+            // (Out of its top bits, MSB first; or the low, LSB first, as a device sees it the
+            // same)
+            const bits: u6 = if (width == 0) 32 else @min(width, 32);
+            const out: u32 = if ((self.cntl0 & CNTL0_MSBF_OUT) != 0 and bits <= 24) (val & 0x00ffffff) >> @intCast(24 - bits) else val;
+            break :blk e.word(out, bits);
         } else self.miso_fill_word;
 
         self.rx_fifo[self.rx_tail] = rx_word;

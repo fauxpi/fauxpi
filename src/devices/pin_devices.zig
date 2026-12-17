@@ -11,7 +11,46 @@ pub const Bus = enum {
     uart,
 };
 
-/// One of the RP2040's and RP2350's buses: their two UARTs, I2Cs and SPIs.
+/// The chip whose buses devices are on: a Pico's (an RP2040 or RP2350), or a Raspberry Pi's
+/// (a BCM283x, on its 40-pin header). Each has two of each bus, wired to its pins its own way.
+pub const Chip = enum {
+    rp2,
+    bcm283x,
+
+    /// Its GPIO `pin`'s name: "GP4" on a Pico, "GPIO4" on a Raspberry Pi.
+    pub fn pinName(c: Chip, pin: u6, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{s}{d}", .{ if (c == .rp2) "GP" else "GPIO", pin }) catch "";
+    }
+
+    /// The GPIO that selects an SPI device on `bus` when it isn't given one: on a Raspberry Pi,
+    /// the bus's CE0 (GPIO8 or GPIO18). (A Pico's has none: its chip select is wherever the
+    /// firmware has it.)
+    pub fn defaultCs(c: Chip, bus: BusId) ?u6 {
+        return switch (c) {
+            .rp2 => null,
+            .bcm283x => if (bus == .spi0) 8 else if (bus == .spi1) 18 else null,
+        };
+    }
+
+    /// What `bus`'s line on `pin` is (its SDA, SCK, TX...).
+    pub fn lineLabel(c: Chip, bus: BusId, pin: u6) []const u8 {
+        if (c == .rp2) return bus.lineLabel(pin);
+        return switch (bus.bus()) {
+            .i2c => if (pin % 2 == 0) "SDA" else "SCL",
+            .spi => switch (pin) {
+                9, 19 => "RX",
+                10, 20 => "TX",
+                11, 21 => "SCK",
+                else => "CS",
+            },
+            .uart => if (pin == 14) "TX" else "RX",
+        };
+    }
+};
+
+/// One of the RP2040's and RP2350's buses: their two UARTs, I2Cs and SPIs. (A Raspberry Pi's
+/// BCM283x has the same: its PL011 UART0 and mini UART1, its BSC0 and BSC1, and its SPI0 and
+/// auxiliary SPI1.)
 pub const BusId = enum {
     uart0,
     uart1,

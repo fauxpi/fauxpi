@@ -1,4 +1,5 @@
-//! The devices attached to a microcontroller's buses, drawn beside its board: each a box with its
+//! The devices attached to a board's buses (a Pico's, or a Raspberry Pi's on its header), drawn
+//! beside it: each a box with its
 //! name and its bus, wired (in its bus's colour) to the pins the firmware has that bus on as it
 //! runs; or, with the bus not set up, warned of. A box goes on the side of the board most of its
 //! pins are on, over them, its wires fanning out to it without crossing.
@@ -7,6 +8,7 @@ const canvas_mod = @import("canvas.zig");
 const board = @import("board.zig");
 const pin_devices = @import("../devices/pin_devices.zig");
 const rp2 = @import("../rp2/rp2.zig");
+const gpio_model = @import("gpio_model.zig");
 
 const Canvas = canvas_mod.Canvas;
 const Color = canvas_mod.Color;
@@ -16,6 +18,7 @@ const Theme = canvas_mod.Theme;
 const Font = canvas_mod.Font;
 const PinDevice = pin_devices.PinDevice;
 const BusId = pin_devices.BusId;
+const Chip = pin_devices.Chip;
 
 pub const max_boxes = 8;
 /// The index of the box to add a device with, drawn dotted where the next would go.
@@ -94,6 +97,16 @@ const Pad = struct { at: [2]f32, top: bool };
 /// Where pin `gpio` is on board `b` (in millimetres), and whether on its top edge, if it is on its
 /// header.
 fn padOf(b: *const board.Board, gpio: u6) ?Pad {
+    // A Raspberry Pi's 40-pin header, along its top edge: pin 1 at its left end, the odd pins
+    // in the row nearer the board's middle, the even along its edge
+    for (b.parts) |p| {
+        if (p.kind != .gpio and p.kind != .gpio_holes) continue;
+        const idx = for (gpio_model.header_40, 0..) |pin, i| {
+            if (pin == .gpio and pin.gpio == gpio) break i;
+        } else return null;
+        const at: [2]f32 = .{ p.rect.x + (@as(f32, @floatFromInt(idx / 2)) + 0.5) * 2.54, p.rect.y + p.rect.h * (if (idx % 2 == 0) @as(f32, 0.75) else 0.25) };
+        return .{ .at = at, .top = true };
+    }
     const number = rp2.Board.headerPin(gpio) orelse return null;
     for (b.parts) |p| {
         const nums = p.numbers orelse continue;
@@ -109,9 +122,9 @@ fn padOf(b: *const board.Board, gpio: u6) ?Pad {
     return null;
 }
 
-/// Where `devices` are drawn by board `b`, wired to `used` (the pins the firmware has each bus
-/// on, by `BusId`); and (`add`) the box to add another with.
-pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.all.len]u64, font: *const Font, add: bool) Layout {
+/// Where `devices` are drawn by board `b` (with `chip`'s pins), wired to `used` (the pins the
+/// firmware has each bus on, by `BusId`); and (`add`) the box to add another with.
+pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, used: [BusId.all.len]u64, font: *const Font, add: bool) Layout {
     var l: Layout = .{};
     for (devices, 0..) |*d, i| {
         if (l.count == max_boxes) break;
@@ -127,22 +140,24 @@ pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.al
         // (Not the GPIOs selecting the bus's other devices; and, selected by a GPIO, not the
         // bus's chip select, but that GPIO)
         var m = used[@backingInt(d.bus)];
-        for (devices) |*o| if (o != d and o.bus == d.bus) if (o.cs) |cs| {
+        for (devices) |*o| if (o != d and o.bus == d.bus) if (o.cs orelse chip.defaultCs(o.bus)) |cs| {
             m &= ~(@as(u64, 1) << cs);
         };
-        if (d.cs) |cs| {
+        const d_cs = d.cs orelse chip.defaultCs(d.bus);
+        if (d_cs) |cs| {
             var lines = m;
             while (lines != 0) : (lines &= lines - 1) {
                 const pin: u6 = @intCast(@ctz(lines));
-                if (std.mem.eql(u8, d.bus.lineLabel(pin), "CS")) m &= ~(@as(u64, 1) << pin);
+                if (std.mem.eql(u8, chip.lineLabel(d.bus, pin), "CS")) m &= ~(@as(u64, 1) << pin);
             }
-            m |= @as(u64, 1) << cs;
+            // (The bus's own CE0, once the bus is set up)
+            if (d.cs != null or m != 0) m |= @as(u64, 1) << cs;
         }
         while (m != 0 and n < max_wires) {
             const pin: u6 = @intCast(@ctz(m));
             m &= m - 1;
             const pd = padOf(b, pin) orelse continue;
-            pads[n] = .{ .pad = pd, .label = if (d.cs == pin) "CS" else d.bus.lineLabel(pin) };
+            pads[n] = .{ .pad = pd, .label = if (d_cs == pin) "CS" else chip.lineLabel(d.bus, pin) };
             n += 1;
         }
         var on_top: usize = 0;
@@ -360,7 +375,7 @@ test "a device's box is over the pins the firmware has its bus on, on their side
         .init(.bmp280, .spi0, .{}),
         .init(.bmp280, .i2c1, .{}),
     };
-    const l = layout(&board.pico_2, &devices, used, &font, false);
+    const l = layout(&board.pico_2, .rp2, &devices, used, &font, false);
     try testing.expectEqual(@as(usize, 3), l.count);
     const i2c = find(&l, 0);
     const spi = find(&l, 1);
@@ -395,7 +410,7 @@ test "an SPI device selected by a GPIO is wired to it, not the bus's chip select
     var used: [BusId.all.len]u64 = @splat(0);
     used[@backingInt(BusId.spi0)] = 0xf0000;
     const devices = [_]PinDevice{ .init(.bmp280, .spi0, .{}), .init(.bmp280, .spi0, .{ .cs = 20 }) };
-    const l = layout(&board.pico_2, &devices, used, &font, false);
+    const l = layout(&board.pico_2, .rp2, &devices, used, &font, false);
     for ([_]usize{ 0, 1 }) |i| {
         const p = find(&l, i);
         try testing.expectEqual(@as(usize, 4), p.wire_count);
@@ -408,20 +423,20 @@ test "an SPI device selected by a GPIO is wired to it, not the bus's chip select
         try testing.expectEqual(want, cs.?);
     }
     // (Even with the bus not set up, it is wired to its own)
-    const off = layout(&board.pico_2, &devices, @splat(0), &font, false);
+    const off = layout(&board.pico_2, .rp2, &devices, @splat(0), &font, false);
     try testing.expectEqual(@as(usize, 0), find(&off, 0).wire_count);
     try testing.expectEqual(@as(usize, 1), find(&off, 1).wire_count);
 }
 
 test "the box to add a device with goes where the next would: after the last along the top" {
     const font = try Font.init(canvas_mod.fira_ttf);
-    const none = layout(&board.pico_2, &.{}, @splat(0), &font, true);
+    const none = layout(&board.pico_2, .rp2, &.{}, @splat(0), &font, true);
     try testing.expectEqual(@as(usize, 1), none.count);
     const first = find(&none, add_index);
     try testing.expect(first.top);
     try testing.expectEqual(@as(f32, 0), first.rect.x);
     const devices = [_]PinDevice{ .init(.bmp280, .i2c0, .{}), .init(.bmp280, .i2c1, .{}) };
-    const two = layout(&board.pico_2, &devices, @splat(0), &font, true);
+    const two = layout(&board.pico_2, .rp2, &devices, @splat(0), &font, true);
     const add = find(&two, add_index);
     for ([_]usize{ 0, 1 }) |i| try testing.expect(find(&two, i).rect.x + find(&two, i).rect.w < add.rect.x);
     try testing.expectEqual(add_index, two.at(.{ add.rect.x + 1, add.rect.y + 1 }).?.index);
@@ -433,7 +448,7 @@ test "a wire from the board's other side goes round its end" {
     var used: [BusId.all.len]u64 = @splat(0);
     used[@backingInt(BusId.spi0)] = 0xe0010;
     const devices = [_]PinDevice{.init(.bmp280, .spi0, .{})};
-    const l = layout(&board.pico, &devices, used, &font, false);
+    const l = layout(&board.pico, .rp2, &devices, used, &font, false);
     const p = find(&l, 0);
     try testing.expect(!p.top);
     try testing.expectEqualStrings("RX", p.wires[0].label);

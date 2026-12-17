@@ -1,4 +1,5 @@
 const std = @import("std");
+const SignalTrace = @import("../ui/signal_trace.zig").SignalTrace;
 
 /// BCM2835 54-pin GPIO controller (`brcm,bcm2835-gpio`) at `0x20200000` (size `0xb4`).
 pub const Gpio = struct {
@@ -77,8 +78,96 @@ pub const Gpio = struct {
     gppudclk: [2]u32 = [_]u32{ 0, 0 },
     act_pulse_latch: bool = false,
     ui_dirty_latch: bool = false,
+    /// Where what the header's pins do is recorded (the window's), and the system timer's time
+    /// (in microseconds) to record it at.
+    trace: ?*SignalTrace = null,
+    clock_us: ?*const u64 = null,
 
     pub const HEADER_PIN_MASK: u64 = 0x0fff_ffff;
+
+    /// The header's pins changed (or may have): the window shows them again, and they are
+    /// recorded.
+    fn changed(self: *Gpio) void {
+        self.ui_dirty_latch = true;
+        self.record();
+    }
+
+    /// What header pin `pin`'s function makes it: a bus's line (UART0's TX on GPIO14, I2C1's
+    /// SDA on GPIO2...), or nothing.
+    pub fn roleOf(self: *const Gpio, pin: u6) SignalTrace.Role {
+        return switch (self.getPinFunction(pin)) {
+            .alt0 => switch (pin) {
+                0, 1 => .{ .bus = .i2c, .instance = 0, .line = @intCast(pin) },
+                2, 3 => .{ .bus = .i2c, .instance = 1, .line = @intCast(pin - 2) },
+                7, 8 => .{ .bus = .spi, .instance = 0, .line = 1 },
+                9 => .{ .bus = .spi, .instance = 0, .line = 0 },
+                10 => .{ .bus = .spi, .instance = 0, .line = 3 },
+                11 => .{ .bus = .spi, .instance = 0, .line = 2 },
+                14, 15 => .{ .bus = .uart, .instance = 0, .line = @intCast(pin - 14) },
+                else => .{},
+            },
+            .alt4 => switch (pin) {
+                16, 17, 18 => .{ .bus = .spi, .instance = 1, .line = 1 },
+                19 => .{ .bus = .spi, .instance = 1, .line = 0 },
+                20 => .{ .bus = .spi, .instance = 1, .line = 3 },
+                21 => .{ .bus = .spi, .instance = 1, .line = 2 },
+                else => .{},
+            },
+            .alt5 => switch (pin) {
+                14, 15 => .{ .bus = .uart, .instance = 1, .line = @intCast(pin - 14) },
+                else => .{},
+            },
+            else => .{},
+        };
+    }
+
+    /// The header's pins with function `f`.
+    pub fn pinsWith(self: *const Gpio, f: Function) u64 {
+        var m: u64 = 0;
+        for (0..28) |p| {
+            if (self.getPinFunction(@intCast(p)) == f) m |= @as(u64, 1) << @intCast(p);
+        }
+        return m;
+    }
+
+    /// Records the header's pins as they are now in `trace`: their levels, which the chip
+    /// drives (outputs, and its buses' lines), which are inputs (to drive), and what each is.
+    pub fn record(self: *Gpio) void {
+        const t = self.trace orelse return;
+        const inputs = self.pinsWith(.input);
+        const outputs = HEADER_PIN_MASK & ~inputs;
+        // (A UART's TX idles high: what it sends isn't followed bit by bit)
+        var idle_high: u64 = 0;
+        for (0..28) |p| {
+            t.roles[p] = self.roleOf(@intCast(p));
+            if (t.roles[p].bus == .uart and t.roles[p].line == 0) idle_high |= @as(u64, 1) << @intCast(p);
+        }
+        // (Inputs as at reset: neither watched for edges nor pulled otherwise)
+        const watched = self.gpren | self.gpfen | self.gphen | self.gplen | self.gparen | self.gpafen;
+        const pulled = (self.pull_up_mask ^ DEFAULT_PULL_UP_MASK) | (self.pull_down_mask ^ DEFAULT_PULL_DOWN_MASK);
+        t.quiet_inputs = inputs & ~(watched | pulled);
+        t.record(.{
+            .at_us = if (self.clock_us) |c| c.* else 0,
+            .levels = (self.effectiveLevels() | idle_high) & HEADER_PIN_MASK,
+            .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask) & HEADER_PIN_MASK),
+            .outputs = outputs,
+            .inputs = inputs,
+        });
+    }
+
+    /// Drives the header's input pins in `mask` to `levels` (from the window's timeline), and
+    /// lets the others go.
+    pub fn driveHeader(self: *Gpio, mask: u64, levels: u64) void {
+        const m = mask & HEADER_PIN_MASK;
+        const new_mask = (self.ext_mask & ~HEADER_PIN_MASK) | m;
+        const new_level = (self.ext_level & ~HEADER_PIN_MASK) | (levels & m);
+        if (new_mask == self.ext_mask and new_level & m == self.ext_level & m) return;
+        const prev = self.effectiveLevels();
+        self.ext_mask = new_mask;
+        self.ext_level = (self.ext_level & ~m) | (levels & m);
+        self.updateEdgeEvents(prev, self.effectiveLevels());
+        self.changed();
+    }
 
     pub fn takeUiDirty(self: *Gpio) bool {
         const d = self.ui_dirty_latch;
@@ -92,7 +181,7 @@ pub const Gpio = struct {
         const prev = self.effectiveLevels();
         self.ext_mask &= ~HEADER_PIN_MASK;
         self.updateEdgeEvents(prev, self.effectiveLevels());
-        self.ui_dirty_latch = true;
+        self.changed();
     }
 
     /// Resets volatile SoC GPIO register state (GPFSEL, GPSET/GPCLR, GPPUD/GPPUDCLK, event enables)
@@ -112,7 +201,7 @@ pub const Gpio = struct {
         self.gppud = 0;
         self.gppudclk = [_]u32{ 0, 0 };
         self.act_pulse_latch = false;
-        self.ui_dirty_latch = true;
+        self.changed();
     }
 
     pub fn effectiveLevels(self: *const Gpio) u64 {
@@ -143,7 +232,7 @@ pub const Gpio = struct {
             if (pin < 28) {
                 self.ext_mask &= ~(@as(u64, 1) << pin);
             }
-            self.ui_dirty_latch = true;
+            self.changed();
         }
     }
 
@@ -214,7 +303,7 @@ pub const Gpio = struct {
             },
         }
         self.updateEdgeEvents(prev, self.effectiveLevels());
-        self.ui_dirty_latch = true;
+        self.changed();
     }
 
     pub fn setExternalPin(self: *Gpio, pin: u6, high: bool) void {
@@ -228,7 +317,7 @@ pub const Gpio = struct {
             self.ext_level &= ~bit;
         }
         self.updateEdgeEvents(prev, self.effectiveLevels());
-        if (pin < 28) self.ui_dirty_latch = true;
+        if (pin < 28) self.changed();
     }
 
     fn applyPullClock(self: *Gpio, clk_mask: u64) void {
@@ -238,19 +327,19 @@ pub const Gpio = struct {
                 self.pull_up_mask &= ~clk_mask;
                 self.pull_down_mask &= ~clk_mask;
                 self.ext_mask &= ~(clk_mask & HEADER_PIN_MASK);
-                if ((clk_mask & HEADER_PIN_MASK) != 0) self.ui_dirty_latch = true;
+                if ((clk_mask & HEADER_PIN_MASK) != 0) self.changed();
             },
             1 => { // Pull-down
                 self.pull_down_mask |= clk_mask;
                 self.pull_up_mask &= ~clk_mask;
                 self.ext_mask &= ~(clk_mask & HEADER_PIN_MASK);
-                if ((clk_mask & HEADER_PIN_MASK) != 0) self.ui_dirty_latch = true;
+                if ((clk_mask & HEADER_PIN_MASK) != 0) self.changed();
             },
             2 => { // Pull-up
                 self.pull_up_mask |= clk_mask;
                 self.pull_down_mask &= ~clk_mask;
                 self.ext_mask &= ~(clk_mask & HEADER_PIN_MASK);
-                if ((clk_mask & HEADER_PIN_MASK) != 0) self.ui_dirty_latch = true;
+                if ((clk_mask & HEADER_PIN_MASK) != 0) self.changed();
             },
             else => {},
         }
@@ -311,7 +400,7 @@ pub const Gpio = struct {
                         const shift: u5 = @intCast(sub * 3);
                         if (((diff >> shift) & 7) != 0) {
                             self.ext_mask &= ~(@as(u64, 1) << pin);
-                            self.ui_dirty_latch = true;
+                            self.changed();
                         }
                     }
                 }
@@ -321,7 +410,7 @@ pub const Gpio = struct {
                 if ((val & (1 << 29)) != 0) self.act_pulse_latch = true;
                 const prev_out = self.out_level;
                 self.out_level |= @as(u64, val);
-                if (((self.out_level ^ prev_out) & HEADER_PIN_MASK) != 0) self.ui_dirty_latch = true;
+                if (((self.out_level ^ prev_out) & HEADER_PIN_MASK) != 0) self.changed();
                 self.updateEdgeEvents(prev, self.effectiveLevels());
             },
             0x20 => { // GPSET1
@@ -333,7 +422,7 @@ pub const Gpio = struct {
                 if ((val & (1 << 29)) != 0) self.act_pulse_latch = true;
                 const prev_out = self.out_level;
                 self.out_level &= ~@as(u64, val);
-                if (((self.out_level ^ prev_out) & HEADER_PIN_MASK) != 0) self.ui_dirty_latch = true;
+                if (((self.out_level ^ prev_out) & HEADER_PIN_MASK) != 0) self.changed();
                 self.updateEdgeEvents(prev, self.effectiveLevels());
             },
             0x2c => { // GPCLR1
@@ -343,17 +432,35 @@ pub const Gpio = struct {
             },
             0x40 => self.gpeds &= ~@as(u64, val), // GPEDS0 W1C
             0x44 => self.gpeds &= ~(@as(u64, val) << 32), // GPEDS1 W1C
-            0x4c => self.gpren = (self.gpren & 0xFFFFFFFF00000000) | val,
+            0x4c => {
+                self.gpren = (self.gpren & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x50 => self.gpren = (self.gpren & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
-            0x58 => self.gpfen = (self.gpfen & 0xFFFFFFFF00000000) | val,
+            0x58 => {
+                self.gpfen = (self.gpfen & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x5c => self.gpfen = (self.gpfen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
-            0x64 => self.gphen = (self.gphen & 0xFFFFFFFF00000000) | val,
+            0x64 => {
+                self.gphen = (self.gphen & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x68 => self.gphen = (self.gphen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
-            0x70 => self.gplen = (self.gplen & 0xFFFFFFFF00000000) | val,
+            0x70 => {
+                self.gplen = (self.gplen & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x74 => self.gplen = (self.gplen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
-            0x7c => self.gparen = (self.gparen & 0xFFFFFFFF00000000) | val,
+            0x7c => {
+                self.gparen = (self.gparen & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x80 => self.gparen = (self.gparen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
-            0x88 => self.gpafen = (self.gpafen & 0xFFFFFFFF00000000) | val,
+            0x88 => {
+                self.gpafen = (self.gpafen & 0xFFFFFFFF00000000) | val;
+                self.record();
+            },
             0x8c => self.gpafen = (self.gpafen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
             0x94 => self.gppud = val,
             0x98 => {
@@ -383,4 +490,37 @@ test "GPIO pin set/clear and HDMI_HPD_N pin 46" {
     try std.testing.expect(gpio.getPinLevel(47));
     gpio.write32(0x2c, 1 << (47 - 32)); // GPCLR1
     try std.testing.expect(!gpio.getPinLevel(47));
+}
+
+test "the header's pins are recorded as they change, each with what its function makes it" {
+    var t: SignalTrace = .{};
+    var now: u64 = 1000;
+    var g: Gpio = .{ .trace = &t, .clock_us = &now };
+    // GPIO17 an output, driven high; GPIO14 and 15 UART0's (ALT0); GPIO2 and 3 I2C1's
+    g.write32(0x04, (1 << 21) | (4 << 12) | (4 << 15)); // GPFSEL1: 17 output, 14 and 15 ALT0
+    g.write32(0x00, (4 << 6) | (4 << 9)); // GPFSEL0: 2 and 3 ALT0
+    now = 2000;
+    g.write32(0x1c, 1 << 17); // GPSET0
+    const last = t.latest();
+    try std.testing.expectEqual(@as(u64, 2000), last.at_us);
+    try std.testing.expect(last.levels & (1 << 17) != 0);
+    try std.testing.expect(last.outputs & (1 << 17) != 0);
+    try std.testing.expect(last.inputs & (1 << 17) == 0);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("UART0 TX", t.roles[14].name(&buf));
+    try std.testing.expectEqualStrings("UART0 RX", t.roles[15].name(&buf));
+    try std.testing.expectEqualStrings("I2C1 SDA", t.roles[2].name(&buf));
+    try std.testing.expectEqualStrings("", t.roles[17].name(&buf));
+    // The mini UART (ALT5) is UART1
+    g.write32(0x04, (1 << 21) | (2 << 12) | (2 << 15));
+    try std.testing.expectEqualStrings("UART1 TX", t.roles[14].name(&buf));
+
+    // An input driven from the timeline, and let go (to its pull-down)
+    try std.testing.expect(t.latest().inputs & (1 << 22) != 0);
+    now = 3000;
+    g.driveHeader(1 << 22, 1 << 22);
+    try std.testing.expect(g.getPinLevel(22));
+    try std.testing.expect(t.latest().levels & (1 << 22) != 0);
+    g.driveHeader(0, 0);
+    try std.testing.expect(!g.getPinLevel(22));
 }

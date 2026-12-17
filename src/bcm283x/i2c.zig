@@ -35,8 +35,10 @@ pub const BscController = struct {
     /// The Touch Display's chips, when its bus is wired to this controller (BSC0, through the
     /// display bus pins) and a display is plugged in.
     display: ?*TouchDisplay = null,
-    /// Other devices on its bus.
+    /// Other devices on its bus (on the header: there while `on_header`, its pins being set up
+    /// as its SDA and SCL).
     devices: [4]i2c_bus.Device = undefined,
+    on_header: bool = true,
     device_count: usize = 0,
     /// The device the transfer under way is with.
     current: ?i2c_bus.Device = null,
@@ -198,9 +200,9 @@ pub const BscController = struct {
         if (self.display) |d| {
             if (d.acks(addr)) return d.i2cDevice();
         }
-        for (self.devices[0..self.device_count]) |d| {
+        if (self.on_header) for (self.devices[0..self.device_count]) |d| {
             if (d.acks(addr)) return d;
-        }
+        };
         return null;
     }
 

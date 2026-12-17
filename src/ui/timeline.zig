@@ -600,10 +600,10 @@ fn activePins(t: *const SignalTrace, t0: f64, t1: f64) u64 {
     const start: u64 = @intFromFloat(@max(t0, 0));
     const end: u64 = @intFromFloat(@max(t1, 0));
     var state = t.at(start);
-    var active: u64 = t.at(t.now_us).inputs;
-    // (And the ADC's inputs, which may be set from here)
+    var active: u64 = t.at(t.now_us).inputs & ~t.quiet_inputs;
+    // (And the pins set up as a bus's, and the ADC's inputs, which may be set from here)
     for (t.roles, 0..) |r, pin| {
-        if (r.bus == .adc) active |= @as(u64, 1) << @intCast(pin);
+        if (r.bus != .none) active |= @as(u64, 1) << @intCast(pin);
     }
     var i = t.firstAfter(start);
     while (i < t.changes.len) : (i += 1) {

@@ -49,7 +49,8 @@ const WifiSecurity = board_state.WifiSecurity;
 const InteractiveTarget = drawing.InteractiveTarget;
 
 pub const title_bar_height: u32 = 44;
-pub const gpio_panel_height: u32 = 136;
+/// The row of tabs over a Raspberry Pi's display (its displays', its pins', its UARTs'...).
+pub const tabs_bar_height: u32 = 32;
 
 /// The guest's HDMI output.
 /// A display's picture (HDMI's, or the Touch Display's).
@@ -80,8 +81,6 @@ pub const Events = struct {
     pick_image: bool = false,
     /// A UF2 file is to be picked, to write into the Pico's flash.
     pick_firmware: bool = false,
-    /// The GPIO panel came or went: the window grows or shrinks for it.
-    gpio_toggled: bool = false,
     /// Another board was chosen: the window's title changes.
     board_changed: bool = false,
 };
@@ -102,21 +101,14 @@ pub const Shell = struct {
     /// The Touch Display's picture.
     dsi: Screen,
 
-    /// Whether the sheet is shown over the display (when the window is too
-    /// small for it to stay above it), and its settings are.
+    /// Whether the sheet is shown over the board's area, and its settings are.
     sheet_open: bool = true,
     settings_open: bool = false,
-    /// From the last layout: whether the sheet is above the display (and
-    /// can't be closed), the window's size, and the display's place in the
-    /// area under the title bar.
-    sheet_docked: bool = false,
+    /// From the last layout: the window's size, and the display's place in its area.
     width: u32 = 0,
     height: u32 = 0,
     display_rect: kete.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     display_area: Size = .{},
-    /// How tall the board's drawing may be: less, above the display, for the
-    /// display to fit.
-    diagram_max_h: f32 = BoardDiagram.max_height,
     /// What the pointer is over on the board, to say what it is.
     board_tip: ?BoardDiagram.Tip = null,
     events: Events = .{},
@@ -163,17 +155,25 @@ pub const Shell = struct {
     bus_tip_buf: [64]u8 = undefined,
     /// What each device's inputs' sliders set.
     input_bindings: [board_state.max_pin_devices * max_inputs]InputBinding = undefined,
+    /// On a Raspberry Pi, a display (rather than a port's, the CPU's or a device's tab), or its
+    /// pins, shown.
+    pi_view: ?PiView = .display,
 
     const max_cards = 64;
     const max_inputs = 4;
 
-    /// A tab under the pins: a port's (a bus's, or USB's), the CPU's, or a device's.
+    /// A tab: on a Raspberry Pi, a display's, or its pins'; a port's (a bus's, or USB's, a
+    /// Pico's under its pins), the CPU's, or a device's.
     pub const Tab = union(enum) {
+        display: board_state.DisplayOutput,
+        pins,
         port: SerialPort,
         cpu,
         device: usize,
     };
-    pub const max_tabs = num_ports + 1 + board_state.max_pin_devices;
+    pub const max_tabs = 3 + num_ports + 1 + board_state.max_pin_devices;
+
+    pub const PiView = enum { display, pins };
 
     /// What the attach dialog has: the device it attaches (or changes), and its bus.
     pub const AttachForm = struct {
@@ -194,7 +194,7 @@ pub const Shell = struct {
         input: usize,
 
         fn set(b: *InputBinding, v: f32) void {
-            const devices = b.shell.board.pinDevices();
+            const devices = b.shell.attached().slice();
             if (b.device >= devices.len) return;
             const d = &devices[b.device];
             const in = d.kind().inputs()[b.input];
@@ -227,7 +227,7 @@ pub const Shell = struct {
 
     /// Whether the sheet covers the display: the guest then gets no input.
     pub fn sheetCovers(sh: *const Shell) bool {
-        return sh.sheet_open and !sh.sheet_docked;
+        return sh.sheet_open;
     }
 
     fn changed(sh: *Shell) void {
@@ -274,11 +274,6 @@ pub const Shell = struct {
             .ethernet => {
                 st.ethernet_connected = !st.ethernet_connected;
                 if (sh.hid) |h| h.ethernet_connected = st.ethernet_connected;
-            },
-            .gpio => {
-                st.gpio_connected = !st.gpio_connected;
-                if (!st.gpio_connected) sh.gpio.clearHeaderExternalPins();
-                sh.events.gpio_toggled = true;
             },
         }
         sh.changed();
@@ -377,7 +372,7 @@ pub const Shell = struct {
     /// The devices as they would be with what the attach dialog has; `devices` holds them.
     fn proposed(sh: *Shell, devices: *[board_state.max_pin_devices]PinDevice) []PinDevice {
         var n: usize = 0;
-        for (sh.board.pinDevices()) |d| {
+        for (sh.attached().slice()) |d| {
             devices[n] = d;
             n += 1;
         }
@@ -412,11 +407,16 @@ pub const Shell = struct {
         return buf[0..n];
     }
 
-    /// The chip selects an SPI device can have: the bus's own, then the GPIOs on the header.
-    pub fn csChoices(buf: *[49]?u6) []?u6 {
+    /// The chip selects an SPI device can have: the bus's own (a Pi's CE0), then the GPIOs on
+    /// the header (but CE0, on a Pi).
+    pub fn csChoices(sh: *const Shell, bus: BusId, buf: *[49]?u6) []?u6 {
         buf[0] = null;
         var n: usize = 1;
-        var m = rp2.Board.header_pins;
+        var m: u64 = switch (sh.chip()) {
+            .rp2 => rp2.Board.header_pins,
+            .bcm283x => Gpio.HEADER_PIN_MASK,
+        };
+        if (sh.chip().defaultCs(bus)) |ce0| m &= ~(@as(u64, 1) << ce0);
         while (m != 0) : (m &= m - 1) {
             buf[n] = @intCast(@ctz(m));
             n += 1;
@@ -426,11 +426,14 @@ pub const Shell = struct {
 
     /// Puts the dialog's device on the first bus where it doesn't clash, or else its first: on
     /// I2C, at the first address free; on SPI, on the bus's chip select, or else (another
-    /// device there) the first of GP20 to GP22 free, then any GPIO.
+    /// device there) the first of GP20 to GP22 free (on a Pi, its CE1), then any GPIO.
     fn placeAttach(sh: *Shell, buses: []const BusId) void {
         const f = &(sh.attach_form orelse return);
         var why: [64]u8 = undefined;
-        const spi_selects = [_]?u6{ null, 20, 21, 22 };
+        const spi_selects: []const ?u6 = switch (sh.chip()) {
+            .rp2 => &.{ null, 20, 21, 22 },
+            .bcm283x => if (f.bus == .spi0) &.{ null, 7 } else &.{ null, 17, 16 },
+        };
         for (buses) |b| {
             f.bus = b;
             f.addr = f.kind.i2cAddresses()[0];
@@ -442,11 +445,11 @@ pub const Shell = struct {
                 },
                 .spi => {
                     var cs_buf: [49]?u6 = undefined;
-                    for (spi_selects ++ [_]?u6{}) |cs| {
+                    for (spi_selects) |cs| {
                         f.cs = cs;
                         if (sh.attachClash(&why) == null) return;
                     }
-                    for (csChoices(&cs_buf)) |cs| {
+                    for (sh.csChoices(b, &cs_buf)) |cs| {
                         f.cs = cs;
                         if (sh.attachClash(&why) == null) return;
                     }
@@ -471,7 +474,7 @@ pub const Shell = struct {
     /// Opens the dialog to change (or detach) the `i`th device; while the board is on, to show
     /// how it is attached.
     pub fn editDevice(sh: *Shell, i: usize) void {
-        const devices = sh.board.pinDevices();
+        const devices = sh.attached().slice();
         if (i >= devices.len) return;
         const d = &devices[i];
         sh.attach_form = .{ .editing = i, .kind = d.kind(), .bus = d.bus, .addr = d.addr, .cs = d.cs };
@@ -511,7 +514,7 @@ pub const Shell = struct {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         var buf: [49]?u6 = undefined;
-        const choices = csChoices(&buf);
+        const choices = sh.csChoices(f.bus, &buf);
         if (idx < choices.len) f.cs = choices[idx];
     }
 
@@ -521,8 +524,7 @@ pub const Shell = struct {
         if (sh.status.power_connected or sh.attach_form == null or sh.attachClash(&why) != null) return;
         var devices: [board_state.max_pin_devices]PinDevice = undefined;
         const ds = sh.proposed(&devices);
-        @memcpy(sh.board.pin_devices[0..ds.len], ds);
-        sh.board.pin_device_count = ds.len;
+        sh.attached().set(ds);
         sh.attach_form = null;
         sh.changed();
     }
@@ -532,7 +534,7 @@ pub const Shell = struct {
         const f = sh.attach_form orelse return;
         const i = f.editing orelse return;
         if (sh.status.power_connected) return;
-        sh.board.removePinDevice(i);
+        sh.attached().remove(i);
         sh.device_tab = null;
         sh.attach_form = null;
         sh.changed();
@@ -540,7 +542,7 @@ pub const Shell = struct {
 
     /// Whether a device can be attached now: while the board is off, with room for one.
     pub fn canAttach(sh: *const Shell) bool {
-        return !sh.status.power_connected and sh.board.pin_device_count < board_state.max_pin_devices;
+        return !sh.status.power_connected and sh.attached().len < board_state.max_pin_devices;
     }
 
     /// The `i`th device's box was pressed on the sheet: to change it (or, while the board is
@@ -552,17 +554,29 @@ pub const Shell = struct {
     /// Why the `i`th device is warned of, if it is (written in `buf`): the firmware (running)
     /// hasn't set its bus up, or doesn't drive the GPIO that selects it.
     pub fn deviceWarning(sh: *const Shell, i: usize, buf: []u8) ?[]const u8 {
-        if (!sh.status.power_connected or i >= sh.board.pin_device_count) return null;
-        const d = &sh.board.pin_devices[i];
-        if (sh.bus_pins_used[@backingInt(d.bus)] == 0) return std.fmt.bufPrint(buf, "The firmware hasn't set up {s}", .{d.bus.label()}) catch "";
-        if (d.cs) |cs| if (sh.pins_driven & (@as(u64, 1) << cs) == 0)
-            return std.fmt.bufPrint(buf, "The firmware doesn't drive GP{d}", .{cs}) catch "";
+        if (!sh.status.power_connected or i >= sh.attached().len) return null;
+        const d = &sh.attached().items[i];
+        if (sh.bus_pins_used[@backingInt(d.bus)] == 0) return std.fmt.bufPrint(buf, "The {s} hasn't set up {s}", .{ if (sh.chip() == .rp2) "firmware" else "software", d.bus.label() }) catch "";
+        if (d.cs orelse sh.chip().defaultCs(d.bus)) |cs| if (sh.pins_driven & (@as(u64, 1) << cs) == 0) {
+            var name_buf: [8]u8 = undefined;
+            return std.fmt.bufPrint(buf, "The {s} doesn't drive {s}", .{ if (sh.chip() == .rp2) "firmware" else "software", sh.chip().pinName(cs, &name_buf) }) catch "";
+        };
         return null;
     }
 
     pub fn deviceWarned(sh: *const Shell, i: usize) bool {
         var buf: [64]u8 = undefined;
         return sh.deviceWarning(i, &buf) != null;
+    }
+
+    /// The chip whose buses devices are attached to (a Pico's, or a Raspberry Pi's).
+    pub fn chip(sh: *const Shell) pin_devices.Chip {
+        return sh.status.board_model.chip();
+    }
+
+    /// The devices on its buses.
+    pub fn attached(sh: *const Shell) *board_state.DeviceList {
+        return sh.board.devices(sh.chip());
     }
 
     /// The Pico shown, if it is one.
@@ -752,14 +766,21 @@ pub const Shell = struct {
         return sh.serial_available[@backingInt(port)];
     }
 
-    /// Shows a tab that is there, if the one shown isn't.
+    /// Shows a tab that is there, if the one shown isn't (on a Raspberry Pi, its display).
     fn pickTab(sh: *Shell) void {
+        if (!sh.status.board_model.isMicrocontroller()) {
+            if (sh.shownTab() != null) return;
+            sh.cpu_tab = false;
+            sh.device_tab = null;
+            sh.pi_view = .display;
+            return;
+        }
         if (sh.cpu_tab) {
             if (sh.cpu_available) return;
             sh.cpu_tab = false;
         }
         if (sh.device_tab) |d| {
-            if (d < sh.board.pin_device_count) return;
+            if (d < sh.attached().len) return;
             sh.device_tab = null;
         }
         if (sh.portShown(sh.serial_port)) return;
@@ -770,12 +791,26 @@ pub const Shell = struct {
         }
         if (pick) |i| sh.serial_port = @fromBackingInt(@intCast(i)) else if (sh.cpu_available) {
             sh.cpu_tab = true;
-        } else if (sh.board.pin_device_count > 0) sh.device_tab = 0;
+        } else if (sh.attached().len > 0) sh.device_tab = 0;
     }
 
-    /// The tabs: each port's there is (in the ports' order), the CPU's, then each device's.
+    /// The tabs: (on a Raspberry Pi, its displays' and its pins') each port's there is (in the
+    /// ports' order), the CPU's, then each device's.
     pub fn tabs(sh: *const Shell, buf: *[max_tabs]Tab) []Tab {
         var n: usize = 0;
+        if (!sh.status.board_model.isMicrocontroller()) {
+            // HDMI's (with no display plugged in, its "no signal"), DSI's, and its pins
+            if (sh.status.hdmi_connected or !sh.status.dsiPluggedIn()) {
+                buf[n] = .{ .display = .hdmi };
+                n += 1;
+            }
+            if (sh.status.dsiPluggedIn()) {
+                buf[n] = .{ .display = .dsi };
+                n += 1;
+            }
+            buf[n] = .pins;
+            n += 1;
+        }
         for (std.enums.values(SerialPort)) |port| {
             if (!sh.portShown(port)) continue;
             buf[n] = .{ .port = port };
@@ -785,7 +820,7 @@ pub const Shell = struct {
             buf[n] = .cpu;
             n += 1;
         }
-        for (0..sh.board.pin_device_count) |i| {
+        for (0..sh.attached().len) |i| {
             buf[n] = .{ .device = i };
             n += 1;
         }
@@ -794,8 +829,12 @@ pub const Shell = struct {
 
     /// The tab shown, if it is there.
     pub fn shownTab(sh: *const Shell) ?Tab {
+        if (!sh.status.board_model.isMicrocontroller()) if (sh.pi_view) |v| return switch (v) {
+            .display => .{ .display = sh.status.shownDisplay() },
+            .pins => .pins,
+        };
         if (sh.cpu_tab) return if (sh.cpu_available) .cpu else null;
-        if (sh.device_tab) |d| return if (d < sh.board.pin_device_count) .{ .device = d } else null;
+        if (sh.device_tab) |d| return if (d < sh.attached().len) .{ .device = d } else null;
         return if (sh.portShown(sh.serial_port)) .{ .port = sh.serial_port } else null;
     }
 
@@ -805,7 +844,7 @@ pub const Shell = struct {
         for (sh.bus_pins_used) |m| g +%= @truncate(m *% 0x9e3779b97f4a7c15);
         g +%= @truncate(sh.pins_driven *% 0xc2b2ae3d27d4eb4f);
         // (And what the devices show)
-        for (sh.board.pin_devices[0..sh.board.pin_device_count]) |*d| g +%= d.shownGen();
+        for (sh.attached().slice()) |*d| g +%= d.shownGen();
         for (sh.serials) |c| g +%= c.gen;
         for (sh.serial_available, 0..) |a, i| {
             if (a) g +%= @as(u32, 1) << @intCast(24 + i);
@@ -819,6 +858,7 @@ pub const Shell = struct {
         sh.serial_chosen = true;
         sh.device_tab = null;
         sh.cpu_tab = false;
+        sh.pi_view = null;
     }
 
     /// Shows the `k`th of the tabs.
@@ -827,16 +867,25 @@ pub const Shell = struct {
         const ts = sh.tabs(&buf);
         if (k >= ts.len) return;
         switch (ts[k]) {
+            .display => |o| {
+                sh.pi_view = .display;
+                sh.showDisplay(o);
+            },
+            .pins => sh.pi_view = .pins,
             .port => |p| sh.chooseSerial(p),
             .cpu => {
                 sh.cpu_tab = true;
                 sh.device_tab = null;
+                sh.pi_view = null;
             },
             .device => |d| {
                 sh.device_tab = d;
                 sh.cpu_tab = false;
+                sh.pi_view = null;
             },
         }
+        // (The keyboard goes to what it shows: its guest's, or a port's)
+        if (sh.hid) |h| h.releaseAllKeys();
     }
 
     /// Whether what is typed goes to the port shown (not an SPI's or I2C's, which only shows
@@ -846,14 +895,6 @@ pub const Shell = struct {
             .uart0, .uart1, .usb => true,
             .spi0, .spi1, .i2c0, .i2c1 => false,
         };
-    }
-
-    pub fn showHdmi(sh: *Shell) void {
-        sh.showDisplay(.hdmi);
-    }
-
-    pub fn showDsi(sh: *Shell) void {
-        sh.showDisplay(.dsi);
     }
 
     pub fn toggleSheet(sh: *Shell) void {
@@ -927,10 +968,6 @@ pub const Root = struct {
         n += 1;
         rows[n] = cx.make(kete.Expanded{ .child = cx.make(Body{ .shell = sh, .children = bodyChildren(cx, sh) }) });
         n += 1;
-        if (sh.status.gpio_connected) {
-            rows[n] = cx.make(kete.SizedBox{ .height = gpio_panel_height, .child = cx.make(GpioPanel{ .shell = sh }) });
-            n += 1;
-        }
         var content = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = rows[0..n] });
         if (sh.board.hasSnackbar()) {
             content = cx.make(kete.Snackbar{
@@ -989,7 +1026,10 @@ const Keyboard = struct {
                     }
                     return true;
                 }
-                if (sh.status.board_model.isMicrocontroller()) {
+                // (A Raspberry Pi's keyboard is its display's; or a UART's console's, shown)
+                const shown = sh.shownTab();
+                const to_guest = shown != null and shown.? == .display;
+                if (!to_guest and (sh.status.board_model.isMicrocontroller() or (shown != null and shown.? == .port))) {
                     // To its serial console, as a terminal sends keys
                     if (!k.pressed or k.isModifier() or !sh.serialTypable()) return true;
                     var buf: [4]u8 = undefined;
@@ -1004,6 +1044,7 @@ const Keyboard = struct {
                     sh.serial().scroll = 0;
                     return true;
                 }
+                if (!to_guest) return true;
                 const code = kete.window.evdev.codeOf(k.key) orelse return false;
                 if (sh.hid) |h| h.handleEvdevKey(code, k.pressed);
                 return true;
@@ -1021,8 +1062,7 @@ fn letterOf(key: kete.window.KeyboardKey) ?u8 {
     return if (name.len == 1 and name[0] >= 'a' and name[0] <= 'z') name[0] else null;
 }
 
-/// The bar across the top: the board's name, and (while the window is too
-/// small for the sheet to stay above the display) the button that shows it.
+/// The bar across the top: the board's name, and the button that shows the sheet.
 /// Dragging it moves the window; kete's window buttons are over its right end.
 const TitleBar = struct {
     shell: *Shell,
@@ -1030,7 +1070,7 @@ const TitleBar = struct {
     pub fn build(self: *const TitleBar, cx: *BuildContext) Widget {
         const sh = self.shell;
         const t = cx.theme();
-        var items: [3]Widget = undefined;
+        var items: [2]Widget = undefined;
         var n: usize = 0;
         items[n] = cx.make(kete.Text{
             .text = sh.status.board_model.windowTitle(),
@@ -1039,28 +1079,17 @@ const TitleBar = struct {
             .ellipsis = true,
         });
         n += 1;
-        // Which display is shown, when both are connected
-        if (sh.status.hdmi_connected and sh.status.dsiPluggedIn()) {
-            const shown = sh.status.shownDisplay();
-            items[n] = cx.make(kete.PillBar{ .children = cx.makeAll(.{
-                kete.PillButton{ .label = "HDMI", .icon = .monitor, .selected = shown == .hdmi, .first = true, .on_press = .of(sh, Shell.showHdmi) },
-                kete.PillButton{ .label = "DSI", .icon = .touch_app, .selected = shown == .dsi, .last = true, .on_press = .of(sh, Shell.showDsi) },
-            }) });
-            n += 1;
-        }
-        if (!sh.sheet_docked) {
-            // The board, and which way the sheet goes: tinted while it is open.
-            items[n] = if (sh.sheet_open) cx.make(kete.TonalButton{
-                .icon = .developer_board,
-                .trailing_icon = .expand_less,
-                .on_press = .of(sh, Shell.toggleSheet),
-            }) else cx.make(kete.TextButton{
-                .icon = .developer_board,
-                .trailing_icon = .expand_more,
-                .on_press = .of(sh, Shell.toggleSheet),
-            });
-            n += 1;
-        }
+        // The board, and which way the sheet goes: tinted while it is open.
+        items[n] = if (sh.sheet_open) cx.make(kete.TonalButton{
+            .icon = .developer_board,
+            .trailing_icon = .expand_less,
+            .on_press = .of(sh, Shell.toggleSheet),
+        }) else cx.make(kete.TextButton{
+            .icon = .developer_board,
+            .trailing_icon = .expand_more,
+            .on_press = .of(sh, Shell.toggleSheet),
+        });
+        n += 1;
         return cx.make(kete.SizedBox{
             .height = title_bar_height,
             .child = cx.make(kete.RoundedBox{
@@ -1073,63 +1102,36 @@ const TitleBar = struct {
     }
 };
 
-/// The display, and the sheet (dimming the display when it covers it).
+/// The board's area (a Raspberry Pi's display and its other tabs, or a Pico's pins and its
+/// tabs), and the sheet over it when it is open (dimming what it covers).
 fn bodyChildren(cx: *BuildContext, sh: *Shell) []const Widget {
     var out: [3]Widget = undefined;
     var n: usize = 0;
-    // A microcontroller has its pins and serial console where a display would be
-    out[n] = if (sh.status.board_model.isMicrocontroller()) cx.make(PicoArea{ .shell = sh }) else cx.make(DisplayArea{ .shell = sh });
+    out[n] = if (sh.status.board_model.isMicrocontroller()) cx.make(PicoArea{ .shell = sh }) else cx.make(PiArea{ .shell = sh });
     n += 1;
-    if (sh.sheet_docked or sh.sheet_open) {
-        if (!sh.sheet_docked) {
-            out[n] = cx.make(Scrim{ .shell = sh });
-            n += 1;
-        }
+    if (sh.sheet_open) {
+        out[n] = cx.make(Scrim{ .shell = sh });
+        n += 1;
         out[n] = cx.make(Sheet{ .shell = sh });
         n += 1;
     }
     return cx.arena.dupe(Widget, out[0..n]) catch &.{};
 }
 
-/// Under the title bar: the display, with the sheet above it when there is
-/// room for both (the sheet scrolling if it is taller than its share), or
-/// else over it.
+/// Under the title bar: the board's area, with the sheet over it (scrolling, if it is taller
+/// than the window).
 const Body = struct {
     shell: *Shell,
     children: []const Widget,
 
-    /// The space between the sheet and the display when docked.
-    const margin = 8;
-
-    pub fn layout(self: *const Body, n: *WidgetNode, c: Constraints) Size {
-        const sh = self.shell;
+    pub fn layout(_: *const Body, n: *WidgetNode, c: Constraints) Size {
         const size = c.biggest();
         const sheet_w = @min(@min(@max(size.w - 32, 360), 740), size.w);
-        const disp_h = @min(size.h, @as(f32, @floatFromInt(sh.screen().height)));
-        // Above the display if the board (drawn smaller, if need be) and its
-        // Settings button fit there.
-        const above = size.h - disp_h - margin;
-        const docked = above >= BoardDiagram.min_height + Sheet.chrome;
-        sh.diagram_max_h = if (docked) @min(BoardDiagram.max_height, above - Sheet.chrome) else BoardDiagram.max_height;
-        if (docked != sh.sheet_docked) {
-            sh.sheet_docked = docked;
-            // The title bar's button, and what is under the sheet.
-            n.ui.needs_frame = true;
-        }
-
-        var sheet_h: f32 = 0;
         for (n.children.items) |ch| {
-            if (!ch.widget.is(Sheet)) continue;
-            const max_h = if (docked) size.h - disp_h - margin else size.h;
-            sheet_h = @min(Sheet.contentHeight(ch, sheet_w), max_h);
-            _ = ch.layout(.tight(.{ .w = sheet_w, .h = sheet_h }));
-            ch.place(@round((size.w - sheet_w) / 2), 0);
-        }
-        for (n.children.items) |ch| {
-            if (ch.widget.is(Sheet)) continue;
-            if ((ch.widget.is(DisplayArea) or ch.widget.is(PicoArea)) and docked) {
-                _ = ch.layout(.tight(.{ .w = size.w, .h = size.h - sheet_h }));
-                ch.place(0, sheet_h);
+            if (ch.widget.is(Sheet)) {
+                const sheet_h = @min(Sheet.contentHeight(ch, sheet_w), size.h);
+                _ = ch.layout(.tight(.{ .w = sheet_w, .h = sheet_h }));
+                ch.place(@round((size.w - sheet_w) / 2), 0);
             } else {
                 _ = ch.layout(.tight(size));
                 ch.place(0, 0);
@@ -1138,15 +1140,9 @@ const Body = struct {
         return size;
     }
 
-    /// The display and the sheet shrink (and scroll) to fit: the window's
-    /// least size is its own.
+    /// The area and the sheet shrink (and scroll) to fit: the window's least size is its own.
     pub fn minSize(_: *const Body, _: *WidgetNode, c: Constraints) Size {
         return c.smallest();
-    }
-
-    pub fn paint(self: *const Body, n: *WidgetNode, p: *kete.Painter) void {
-        // Beside the sheet above the display.
-        if (self.shell.sheet_docked) p.canvas().fillRect(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, n.theme().surface);
     }
 };
 
@@ -1319,41 +1315,83 @@ const PicoArea = struct {
         const t = cx.theme();
         const v = &sh.timeline_view;
         const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .active = sh.trace_active, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.SizedBox{});
-        // A choice of each port there is to use, in a small pill (as the pins' toggle)
-        // (each attached bus's, USB's, and then each device's)
-        const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
-        sh.pickTab();
-        var tab_buf: [Shell.max_tabs]Shell.Tab = undefined;
-        const tabs = sh.tabs(&tab_buf);
-        const labels = cx.arena.alloc([]const u8, tabs.len) catch return cx.make(kete.SizedBox{});
-        const shown = sh.shownTab();
-        var selected: ?usize = null;
-        for (tabs, 0..) |tab, i| {
-            if (shown != null and std.meta.eql(shown.?, tab)) selected = i;
-            labels[i] = switch (tab) {
-                .port => |port| all_labels[@backingInt(port)],
-                .cpu => "CPU",
-                .device => |d| blk: {
-                    const buf = cx.arena.alloc(u8, 16) catch return cx.make(kete.SizedBox{});
-                    break :blk pin_devices.label(sh.board.pinDevices(), d, buf);
-                },
-            };
-        }
-        const count = tabs.len;
-        const ports = cx.make(timeline.SmallPills{ .labels = labels[0..count], .selected = selected, .on_select = .of(sh, Shell.showAvailable), .font = &sh.font });
-        const console = cx.make(kete.Expanded{ .flex = 2, .child = if (shown) |tab| switch (tab) {
-            .device => |d| devicePanel(cx, sh, d),
-            .cpu => cpuPanel(cx, sh),
-            .port => cx.make(ConsoleArea{ .shell = sh }),
-        } else cx.make(ConsoleArea{ .shell = sh }) });
-        const column = if (count == 0) cx.makeAll(.{ kete.Expanded{ .flex = 3, .child = plot }, console }) else cx.makeAll(.{
+        const tabs = tabPills(cx, sh);
+        const console = cx.make(kete.Expanded{ .flex = 2, .child = if (tabs.shown) |tab| tabContent(cx, sh, tab) else cx.make(ConsoleArea{ .shell = sh }) });
+        const column = if (tabs.count == 0) cx.makeAll(.{ kete.Expanded{ .flex = 3, .child = plot }, console }) else cx.makeAll(.{
             kete.Expanded{ .flex = 3, .child = plot },
-            kete.Padding{ .padding = .{ .left = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = ports }) },
+            tabs.row,
             console,
         });
         return cx.make(kete.RoundedBox{ .color = t.surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = column }) });
     }
 };
+
+/// A Raspberry Pi's area: its tabs (its displays', its pins', its UARTs', its CPU's and its
+/// devices'), each a small pill along its top, over the one shown.
+const PiArea = struct {
+    shell: *Shell,
+
+    pub fn build(self: *const PiArea, cx: *BuildContext) Widget {
+        const sh = self.shell;
+        const tabs = tabPills(cx, sh);
+        const shown = tabs.shown orelse Shell.Tab{ .display = sh.status.shownDisplay() };
+        return cx.make(kete.RoundedBox{ .color = cx.theme().surface, .child = cx.make(kete.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
+            kete.SizedBox{ .height = tabs_bar_height, .child = tabs.row },
+            kete.Expanded{ .child = tabContent(cx, sh, shown) },
+        }) }) });
+    }
+};
+
+/// The tabs' small pills (in a row, from the left), the tab shown, and how many there are.
+fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.Tab, count: usize } {
+    // A choice of each there is, in a small pill (as the pins' toggle): (a Raspberry Pi's
+    // displays and pins) each attached bus's, USB's, the CPU's, and then each device's
+    const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
+    sh.pickTab();
+    var tab_buf: [Shell.max_tabs]Shell.Tab = undefined;
+    const tabs = sh.tabs(&tab_buf);
+    const shown = sh.shownTab();
+    const labels = cx.arena.alloc([]const u8, tabs.len) catch return .{ .row = cx.make(kete.SizedBox{}), .shown = shown, .count = 0 };
+    var selected: ?usize = null;
+    for (tabs, 0..) |tab, i| {
+        if (shown != null and std.meta.eql(shown.?, tab)) selected = i;
+        labels[i] = switch (tab) {
+            .display => |o| if (o == .hdmi) "HDMI" else "DSI",
+            .pins => "GPIO",
+            .port => |port| all_labels[@backingInt(port)],
+            .cpu => "CPU",
+            .device => |d| blk: {
+                const buf = cx.arena.alloc(u8, 16) catch break :blk "";
+                break :blk pin_devices.label(sh.attached().slice(), d, buf);
+            },
+        };
+    }
+    const pills = cx.make(timeline.SmallPills{ .labels = labels, .selected = selected, .on_select = .of(sh, Shell.showAvailable), .font = &sh.font });
+    return .{
+        .row = cx.make(kete.Padding{ .padding = .{ .left = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = pills }) }),
+        .shown = shown,
+        .count = tabs.len,
+    };
+}
+
+/// What tab `tab` shows.
+fn tabContent(cx: *BuildContext, sh: *Shell, tab: Shell.Tab) Widget {
+    return switch (tab) {
+        .display => cx.make(DisplayArea{ .shell = sh }),
+        .pins => if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .active = sh.trace_active, .view = &sh.timeline_view, .drive = &sh.pin_drive, .font = &sh.font, .label = piPinLabel, .pins = Gpio.HEADER_PIN_MASK }) else cx.make(kete.SizedBox{}),
+        .device => |d| devicePanel(cx, sh, d),
+        .cpu => cpuPanel(cx, sh),
+        .port => cx.make(ConsoleArea{ .shell = sh }),
+    };
+}
+
+/// A Raspberry Pi's pins, by their GPIO numbers (and their pins on its header).
+fn piPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
+    const number: ?u8 = for (gpio_model.header_40, 1..) |p, i| {
+        if (p == .gpio and p.gpio == pin) break @intCast(i);
+    } else null;
+    return .{ .name = std.fmt.bufPrint(buf, "GPIO{d}", .{pin}) catch "", .number = number };
+}
 
 /// A Pico's pins, by their GPIO numbers (and its LED, on GP25; or the W boards', on none).
 fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
@@ -1625,10 +1663,8 @@ const BoardDiagram = struct {
         rect: board.Rect,
     };
 
-    /// As tall as the drawing is at the sheet's width, up to this (or less,
-    /// down to `min_height`, for the display to fit under it).
+    /// As tall as the drawing is at the sheet's width, up to this.
     const max_height = 300;
-    const min_height = 180;
 
     pub fn layout(self: *const BoardDiagram, n: *WidgetNode, c: Constraints) Size {
         const sz = c.constrain(self.size(c));
@@ -1653,7 +1689,7 @@ const BoardDiagram = struct {
     fn size(self: *const BoardDiagram, c: Constraints) Size {
         const w = if (c.boundedWidth()) c.max_w else 600;
         const r = drawing.boardBoundsWithPeripherals(self.shell.status.board_model.drawing());
-        return .{ .w = w, .h = @min(w * r.h / r.w, self.shell.diagram_max_h) };
+        return .{ .w = w, .h = @min(w * r.h / r.w, max_height) };
     }
 
     pub fn paint(self: *const BoardDiagram, n: *WidgetNode, p: *kete.Painter) void {
@@ -1665,10 +1701,9 @@ const BoardDiagram = struct {
             .font = &sh.font,
             .hovered = n.state(State).hovered,
         });
-        // The devices on a Pico's pins, by it
-        if (sh.pico() == null) return;
+        // The devices on its buses, by it
         const d = sh.status.board_model.drawing();
-        const lay = device_drawing.layout(d, sh.board.pinDevices(), sh.bus_pins_used, &sh.font, sh.canAttach());
+        const lay = device_drawing.layout(d, sh.chip(), sh.attached().slice(), sh.bus_pins_used, &sh.font, sh.canAttach());
         const tr = drawing.boardTransform(d, .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
         var warn: [device_drawing.max_boxes]bool = undefined;
         for (&warn, 0..) |*wb, i| wb.* = sh.deviceWarned(i);
@@ -1679,8 +1714,7 @@ const BoardDiagram = struct {
     /// `device_drawing.add_index`), and where it is.
     fn deviceAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?struct { index: usize, rect: board.Rect } {
         const sh = self.shell;
-        if (sh.pico() == null) return null;
-        const lay = device_drawing.layout(sh.status.board_model.drawing(), sh.board.pinDevices(), sh.bus_pins_used, &sh.font, sh.canAttach());
+        const lay = device_drawing.layout(sh.status.board_model.drawing(), sh.chip(), sh.attached().slice(), sh.bus_pins_used, &sh.font, sh.canAttach());
         const p = lay.at(self.toMm(n, pos)) orelse return null;
         return .{ .index = p.index, .rect = p.rect };
     }
@@ -1902,9 +1936,14 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
 
     if (f.bus.bus() == .spi) {
         var cs_buf: [49]?u6 = undefined;
-        const choices = Shell.csChoices(&cs_buf);
+        const choices = sh.csChoices(f.bus, &cs_buf);
         const cs_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
-        for (choices, 0..) |c, i| cs_options[i] = .{ .label = if (c) |pin| cx.fmt("GP{d}", .{pin}) else cx.fmt("{s}'s", .{f.bus.label()}) };
+        for (choices, 0..) |c, i| cs_options[i] = .{ .label = if (c) |pin|
+            cx.fmt("{s}", .{sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return under)})
+        else if (sh.chip().defaultCs(f.bus)) |ce0|
+            cx.fmt("CE0 (GPIO{d})", .{ce0})
+        else
+            cx.fmt("{s}'s", .{f.bus.label()}) };
         rows[n] = settingRow(cx, "Chip Select", "What selects it: its bus's, or a GPIO", false, cx.make(kete.DropdownMenu{
             .options = cs_options,
             .selected = for (choices, 0..) |c, i| {
@@ -1938,7 +1977,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     var name_buf: [16]u8 = undefined;
     return cx.make(kete.Dialog{
         .title = if (f.editing) |i|
-            cx.fmt("{s}{s}", .{ if (running) "" else "Change ", pin_devices.label(sh.board.pinDevices(), i, &name_buf) })
+            cx.fmt("{s}{s}", .{ if (running) "" else "Change ", pin_devices.label(sh.attached().slice(), i, &name_buf) })
         else
             "Attach a Device",
         .content = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = rows[0..n] }),
@@ -1956,12 +1995,12 @@ const attach_field_w = 220;
 /// The `i`th device's tab: its wiring, what can be set on it (as it runs), and what it shows.
 fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
     const t = cx.theme();
-    const d = &sh.board.pinDevices()[i];
+    const d = &sh.attached().slice()[i];
     var rows: [3 + Shell.max_inputs + 4]Widget = undefined;
     var n: usize = 0;
     const where = switch (d.bus.bus()) {
         .i2c => cx.fmt("On {s} at 0x{x}", .{ d.bus.label(), d.addr }),
-        .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by GP{d}", .{ d.bus.label(), cs }) else cx.fmt("On {s}", .{d.bus.label()}),
+        .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
         .uart => cx.fmt("On {s}", .{d.bus.label()}),
     };
     rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}: {s}", .{ d.kind().about(), where }), .style = .{ .size = 13, .color = t.on_surface_variant } });
@@ -2013,22 +2052,25 @@ fn cpuPanel(cx: *BuildContext, sh: *Shell) Widget {
     const t = cx.theme();
     const c = sh.board.effectiveCpuTemperature(sh.status.*);
     const mv = rp2.sensorMillivolts(@floatFromInt(c));
+    const pi = !sh.status.board_model.isMicrocontroller();
+    const rows = cx.makeAll(.{
+        kete.Text{ .text = if (pi) "The SoC's temperature sensor" else "Its temperature sensor, on the ADC's input 4", .style = .{ .size = 13, .color = t.on_surface_variant } },
+        deviceHeading(cx, "Inputs"),
+        kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+            kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Temperature", .style = .{ .size = 14, .color = t.on_surface } }) },
+            kete.Expanded{ .child = cx.make(kete.Slider{ .value = @floatFromInt(c), .min = 0, .max = 100, .on_changed = .of(sh, Shell.setCpuTemperature) }) },
+            kete.SizedBox{ .width = 96, .child = cx.make(kete.Text{ .text = cx.fmt("{d} °C", .{c}), .style = .{ .size = 14, .color = t.on_surface } }) },
+        }) },
+        deviceHeading(cx, "Outputs"),
+        kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+            kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Sensor", .style = .{ .size = 14, .color = t.on_surface_variant } }) },
+            kete.Text{ .text = cx.fmt("{d:.3} V", .{@as(f32, @floatFromInt(mv)) / 1000}), .style = .{ .size = 14, .color = t.on_surface } },
+        }) },
+    });
+    // (A Raspberry Pi's sensor is read in the SoC: there is no voltage to show)
     return cx.make(kete.ScrollView{ .child = cx.make(kete.Padding{
         .padding = .{ .left = 16, .right = 16, .top = 8, .bottom = 16 },
-        .child = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = cx.makeAll(.{
-            kete.Text{ .text = "Its temperature sensor, on the ADC's input 4", .style = .{ .size = 13, .color = t.on_surface_variant } },
-            deviceHeading(cx, "Inputs"),
-            kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
-                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Temperature", .style = .{ .size = 14, .color = t.on_surface } }) },
-                kete.Expanded{ .child = cx.make(kete.Slider{ .value = @floatFromInt(c), .min = 0, .max = 100, .on_changed = .of(sh, Shell.setCpuTemperature) }) },
-                kete.SizedBox{ .width = 96, .child = cx.make(kete.Text{ .text = cx.fmt("{d} °C", .{c}), .style = .{ .size = 14, .color = t.on_surface } }) },
-            }) },
-            deviceHeading(cx, "Outputs"),
-            kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
-                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Sensor", .style = .{ .size = 14, .color = t.on_surface_variant } }) },
-                kete.Text{ .text = cx.fmt("{d:.3} V", .{@as(f32, @floatFromInt(mv)) / 1000}), .style = .{ .size = 14, .color = t.on_surface } },
-            }) },
-        }) }),
+        .child = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = if (pi) rows[0..3] else rows }),
     }) });
 }
 
@@ -2520,179 +2562,6 @@ fn shortName(buf: *[max_file_name + 4]u8, name: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}…{s}", .{ name[0..head], name[tail..] }) catch name[0..head];
 }
 
-/// Below the display, while the GPIO ribbon cable is in: an LED for each
-/// header pin the guest drives, and a switch for each it reads.
-const GpioPanel = struct {
-    shell: *Shell,
-
-    pub const State = struct {
-        hovered: ?usize = null,
-    };
-
-    /// The header's pins set as outputs and as inputs, by their number on
-    /// the header (1 to 40).
-    const Pins = struct {
-        outputs: [28]Pin = undefined,
-        output_count: usize = 0,
-        inputs: [28]Pin = undefined,
-        input_count: usize = 0,
-    };
-
-    const Pin = struct {
-        /// The pin's number on the 40-pin header.
-        header_pin: u8,
-        /// Its Broadcom GPIO line (0..27).
-        bcm: u6,
-    };
-
-    fn pins(gpio: *const Gpio) Pins {
-        var out: Pins = .{};
-        for (gpio_model.header_40, 0..) |entry, idx| {
-            switch (entry) {
-                .gpio => |bcm| {
-                    if (bcm >= 28) continue;
-                    const pin: Pin = .{ .header_pin = @intCast(idx + 1), .bcm = @intCast(bcm) };
-                    switch (gpio.getPinFunction(bcm)) {
-                        .output => {
-                            out.outputs[out.output_count] = pin;
-                            out.output_count += 1;
-                        },
-                        .input => {
-                            out.inputs[out.input_count] = pin;
-                            out.input_count += 1;
-                        },
-                        else => {},
-                    }
-                },
-                .power_3v3, .power_5v, .ground => {},
-            }
-        }
-        return out;
-    }
-
-    /// Where item `idx` of a row of `count` is (the LEDs' row at the top,
-    /// the switches' below), in a panel `w` wide.
-    fn cell(w: f32, idx: usize, count: usize, y: f32, h: f32) Rect {
-        const avail_w = @max(280.0, w - 112.0 - 20.0);
-        const pitch: f32 = @min(40.0, @floor(avail_w / @as(f32, @floatFromInt(@max(count, 28)))));
-        return .{ .x = 112.0 + @as(f32, @floatFromInt(idx)) * pitch, .y = y, .w = pitch - 2.0, .h = h };
-    }
-
-    fn ledCell(w: f32, idx: usize, count: usize) Rect {
-        return cell(w, idx, count, 10.0, 46.0);
-    }
-
-    fn switchCell(w: f32, idx: usize, count: usize) Rect {
-        return cell(w, idx, count, 68.0, 58.0);
-    }
-
-    fn switchAt(self: *const GpioPanel, n: *const WidgetNode, pos: Point) ?usize {
-        const p = pins(self.shell.gpio);
-        for (0..p.input_count) |i| {
-            if (switchCell(n.size.w, i, p.input_count).contains(pos)) return i;
-        }
-        return null;
-    }
-
-    pub fn paint(self: *const GpioPanel, n: *WidgetNode, p: *kete.Painter) void {
-        const sh = self.shell;
-        const gpio = sh.gpio;
-        const t = Theme.fromKete(n.theme());
-        var c: Canvas = .{ .painter = p, .font = &sh.font };
-        const w = n.size.w;
-        const h = n.size.h;
-        const hovered = n.state(State).hovered;
-        const list = pins(gpio);
-
-        c.fillRect(.{ .x = 0, .y = 0, .w = w, .h = h }, t.surface_container);
-        c.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 1.0 }, t.outline_variant);
-        const card_r: Rect = .{ .x = 12.0, .y = 8.0, .w = w - 24.0, .h = h - 16.0 };
-        c.fillRoundedRect(card_r, .all(10.0), t.surface);
-        c.strokeRoundedRect(card_r, .all(10.0), 1.0, t.outline_variant);
-        // Between the outputs and the inputs
-        c.fillRect(.{ .x = card_r.x + 12.0, .y = 60.0, .w = card_r.w - 24.0, .h = 1.0 }, t.outline_variant.withAlpha(0.6));
-        const num_st: canvas_mod.Style = .{ .font = &sh.font, .size = 11.0 };
-
-        // The outputs: an LED for each, lit while the guest drives it high
-        _ = c.drawText(13.0, 24.0, 32.0, "Outputs", t.on_surface);
-        _ = c.drawText(11.0, 24.0, 47.0, "GPIO LEDs", t.on_surface_variant);
-        if (list.output_count == 0) {
-            _ = c.drawText(12.5, 116.0, 39.0, "No pins configured as outputs", t.on_surface_variant);
-        }
-        for (list.outputs[0..list.output_count], 0..) |pin, idx| {
-            const r = ledCell(w, idx, list.output_count);
-            const cx = @round(r.x + r.w * 0.5);
-            const cy = @round(r.y + 15.0);
-            const high = gpio.getPinLevel(pin.bcm);
-            if (high) {
-                const led: Color = .rgb(0x22E55E);
-                c.fillCircle(.{ cx, cy }, 9.5, led.withAlpha(0.28));
-                c.fillCircle(.{ cx, cy }, 6.5, led);
-                c.fillCircle(.{ cx - 1.8, cy - 1.8 }, 2.0, Color.rgb(0xC8FFDA));
-                c.strokeCircle(.{ cx, cy }, 6.5, 1.0, Color.rgb(0x16A34A));
-            } else {
-                c.fillCircle(.{ cx, cy }, 6.5, t.surface_container_highest);
-                c.strokeCircle(.{ cx, cy }, 6.5, 1.2, t.outline);
-            }
-            var buf: [8]u8 = undefined;
-            const label = std.fmt.bufPrint(&buf, "{d}", .{pin.header_pin}) catch "";
-            _ = c.drawText(11.0, @round(cx - c.measureText(11.0, label) * 0.5), @round(r.y + 32.0 + num_st.ascent()), label, if (high) t.on_surface else t.on_surface_variant);
-        }
-
-        // The inputs: a switch for each, which sets the pin's level
-        _ = c.drawText(13.0, 24.0, 93.0, "Inputs", t.on_surface);
-        _ = c.drawText(11.0, 24.0, 108.0, "GPIO Switches", t.on_surface_variant);
-        if (list.input_count == 0) {
-            _ = c.drawText(12.5, 116.0, 100.0, "No pins configured as inputs", t.on_surface_variant);
-        }
-        for (list.inputs[0..list.input_count], 0..) |pin, idx| {
-            const r = switchCell(w, idx, list.input_count);
-            const cx = @round(r.x + r.w * 0.5);
-            const high = gpio.getPinLevel(pin.bcm);
-            const hov = hovered == idx;
-            const sw: Rect = .{ .x = @round(cx - 8.0), .y = @round(r.y + 3.0), .w = 16.0, .h = 30.0 };
-            c.fillRoundedRect(sw, .all(8.0), if (high) t.primary else t.surface_container_highest);
-            c.strokeRoundedRect(sw, .all(8.0), if (hov) 1.5 else 1.1, if (hov) t.on_surface else if (high) t.primary else t.outline);
-            c.fillCircle(.{ cx, if (high) sw.y + 8.0 else sw.y + sw.h - 8.0 }, 5.5, if (high) t.on_primary else t.on_surface_variant);
-            var buf: [8]u8 = undefined;
-            const label = std.fmt.bufPrint(&buf, "{d}", .{pin.header_pin}) catch "";
-            _ = c.drawText(11.0, @round(cx - c.measureText(11.0, label) * 0.5), @round(r.y + 38.0 + num_st.ascent()), label, if (high or hov) t.on_surface else t.on_surface_variant);
-        }
-    }
-
-    pub fn cursor(self: *const GpioPanel, n: *WidgetNode, pos: Point) ?kete.PointerCursor {
-        return if (self.switchAt(n, pos) != null) .pointer else .default;
-    }
-
-    pub fn event(self: *const GpioPanel, n: *WidgetNode, e: kete.Event) bool {
-        const st = n.state(State);
-        switch (e) {
-            .motion => |pos| {
-                const at = self.switchAt(n, pos);
-                if (at != st.hovered) {
-                    st.hovered = at;
-                    n.ui.needs_frame = true;
-                }
-            },
-            .leave => if (st.hovered != null) {
-                st.hovered = null;
-                n.ui.needs_frame = true;
-            },
-            .press => |pr| return pr.button == .left and self.switchAt(n, pr.pos) != null,
-            .release => |r| {
-                if (r.button != .left or !r.inside) return true;
-                const idx = self.switchAt(n, r.pos) orelse return true;
-                const gpio = self.shell.gpio;
-                const bcm = pins(gpio).inputs[idx].bcm;
-                gpio.setExternalPin(bcm, !gpio.getPinLevel(bcm));
-                n.ui.needs_frame = true;
-            },
-            else => return false,
-        }
-        return true;
-    }
-};
-
 const testing = std.testing;
 
 /// The window's widgets, in a UI of their own (drawn on the CPU), for tests.
@@ -2828,26 +2697,13 @@ fn pressKey(tw: *TestWindow, key: kete.KeyboardKey, times: usize) void {
     tw.frame();
 }
 
-test "the sheet stays above the display when there is room, or else covers it until closed" {
-    // Tall: the board above the display, with no button to hide it.
-    const tall = try TestWindow.create(1280, 1100);
-    defer tall.destroy();
-    try testing.expect(tall.shell.sheet_docked);
-    try testing.expect(!tall.shell.sheetCovers());
-    try testing.expect(tall.find(kete.TonalButton) == null);
-    try testing.expect(tall.find(kete.TextButton) == null);
-    try testing.expect(tall.find(Scrim) == null);
-    const sheet = tall.find(Sheet).?;
-    const display = tall.find(DisplayArea).?;
-    try testing.expect(display.position()[1] >= sheet.position()[1] + sheet.size.h);
-    try testing.expectEqual(@as(f32, 720), tall.shell.display_rect.h);
-
-    // As tall as the display: the sheet covers it, until the title bar's
-    // button, or a press on the display beside it, closes it.
-    const tw = try TestWindow.create(1280, 764);
+test "the sheet covers the board's area until closed" {
+    // Over the display, until the title bar's button, or a press on the display beside it,
+    // closes it
+    const tw = try TestWindow.create(1280, 1100);
     defer tw.destroy();
-    try testing.expect(!tw.shell.sheet_docked);
     try testing.expect(tw.shell.sheetCovers());
+    try testing.expect(tw.find(Scrim) != null);
     // Open: the board with an arrow up, tinted.
     const button = tw.find(kete.TonalButton).?;
     try testing.expectEqual(kete.IconName.expand_less, button.widget.as(kete.TonalButton).?.trailing_icon.?);
@@ -2892,14 +2748,6 @@ test "pressing what is plugged into the board pulls it out, or plugs it in" {
     tw.click(tw.targetPoint(.power).?);
     try testing.expect(st.power_connected);
     try testing.expect(tw.shell.events.power_on);
-
-    // The GPIO cable brings its panel, below the display.
-    tw.click(tw.targetPoint(.gpio).?);
-    try testing.expect(st.gpio_connected);
-    try testing.expect(tw.shell.events.gpio_toggled);
-    const panel = tw.find(GpioPanel).?;
-    try testing.expectEqual(@as(f32, gpio_panel_height), panel.size.h);
-    try testing.expectEqual(@as(f32, @floatFromInt(tw.height - gpio_panel_height)), panel.position()[1]);
 }
 
 test "the SD card button offers to make a card, then the cards made, which go in the slot while the board is off" {
@@ -3061,29 +2909,6 @@ test "a Pico's CPU has a tab once its temperature sensor is on, which sets its t
     try testing.expectEqual(Shell.Tab{ .port = .uart0 }, tw.shell.shownTab().?);
 }
 
-test "the GPIO panel lights the outputs, and its switches set the inputs" {
-    const tw = try TestWindow.create(1280, 900);
-    defer tw.destroy();
-    tw.status.gpio_connected = true;
-    // GPIO 5 (header pin 29) an output, driven high
-    tw.gpio.write32(0x00, tw.gpio.read32(0x00) | (0b001 << 15));
-    tw.gpio.write32(0x1C, 1 << 5);
-    tw.frame();
-    const panel = tw.find(GpioPanel).?;
-    const pins = GpioPanel.pins(&tw.gpio);
-    try testing.expectEqual(@as(usize, 1), pins.output_count);
-    try testing.expectEqual(@as(u8, 29), pins.outputs[0].header_pin);
-    try testing.expectEqual(@as(u8, 7), pins.inputs[2].header_pin);
-    try testing.expectEqual(@as(u6, 4), pins.inputs[2].bcm);
-
-    // Header pin 7's switch (GPIO 4) pulls it low.
-    try testing.expect(tw.gpio.getPinLevel(4));
-    const r = GpioPanel.switchCell(panel.size.w, 2, pins.input_count);
-    const at = panel.position();
-    tw.click(.{ at[0] + r.x + r.w / 2, at[1] + r.y + r.h / 2 });
-    try testing.expect(!tw.gpio.getPinLevel(4));
-}
-
 test "a boot error shows at the bottom of the window until dismissed" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
@@ -3104,7 +2929,6 @@ test "the window is drawn" {
         const tw = try TestWindow.create(size[0], size[1]);
         defer tw.destroy();
         tw.shell.settings_open = true;
-        tw.status.gpio_connected = true;
         tw.status.board_model = .pi_3_b_plus;
         tw.board.showBootErrorSnackbar(error.KernelNotFound);
         tw.frame();
@@ -3163,36 +2987,89 @@ test "long file names are shortened in the middle" {
     try testing.expectEqualStrings("2025-05-13-raspios…-bookworm-lite.img", shortName(&buf, "2025-05-13-raspios-bookworm-arm64-bookworm-lite.img"));
 }
 
-test "the Touch Display's ribbon plugs in, and the title bar then picks the display shown" {
+/// The labels of the tabs there are.
+fn tabLabels(tw: *TestWindow, buf: *[Shell.max_tabs][]const u8) []const []const u8 {
+    tw.frame();
+    const pills = tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?;
+    for (pills.labels, 0..) |l, i| buf[i] = l;
+    return buf[0..pills.labels.len];
+}
+
+test "a Raspberry Pi's tabs: its displays (the Touch Display's once plugged in), and its pins" {
     const tw = try TestWindow.create(1280, 1100);
     defer tw.destroy();
     tw.status.board_model = .pi_3_b_plus;
     tw.frame();
+    // No buttons in the title bar for them
     try testing.expect(tw.find(kete.PillBar) == null);
+    var buf: [Shell.max_tabs][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "GPIO" }), tabLabels(tw, &buf));
+    try testing.expectEqual(Shell.Tab{ .display = .hdmi }, tw.shell.shownTab().?);
 
     tw.click(tw.targetPoint(.dsi).?);
     try testing.expect(tw.status.dsi_connected);
     try testing.expectEqual(board_state.DisplayOutput.hdmi, tw.status.shownDisplay());
     try testing.expectEqual(@as(f32, 1280), tw.shell.display_rect.w);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "DSI", "GPIO" }), tabLabels(tw, &buf));
 
-    // Both connected: the toggle picks one, the display taking its size
-    var segments: std.ArrayList(*WidgetNode) = .empty;
-    defer segments.deinit(testing.allocator);
-    try findAll(tw.ui.root.?, kete.PillButton, &segments);
-    try testing.expectEqual(@as(usize, 2), segments.items.len);
-    tw.click(TestWindow.centre(segments.items[1]));
+    // DSI's tab shows the Touch Display, the display taking its size
+    tw.shell.showAvailable(1);
+    tw.frame();
     try testing.expectEqual(board_state.DisplayOutput.dsi, tw.status.shownDisplay());
     try testing.expectEqual(@as(f32, 800), tw.shell.display_rect.w);
     try testing.expectEqual(@as(f32, 480), tw.shell.display_rect.h);
 
-    // HDMI out: the Touch Display alone, and no toggle
+    // HDMI out: the Touch Display alone
     tw.click(tw.targetPoint(.hdmi).?);
-    try testing.expect(tw.find(kete.PillBar) == null);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "DSI", "GPIO" }), tabLabels(tw, &buf));
     try testing.expectEqual(board_state.DisplayOutput.dsi, tw.status.shownDisplay());
+
+    // The pins' tab: their timeline, in place of the display
+    tw.shell.showAvailable(1);
+    tw.frame();
+    try testing.expectEqual(Shell.Tab.pins, tw.shell.shownTab().?);
+    try testing.expect(tw.find(DisplayArea) == null);
 
     // A Zero has no display connector: HDMI is shown, whatever was plugged in
     tw.status.board_model = .pi_zero_2_w;
     try testing.expectEqual(board_state.DisplayOutput.hdmi, tw.status.shownDisplay());
+}
+
+test "a Raspberry Pi's UART has a tab once it is used, its console taking the keyboard" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    const hid = try testing.allocator.create(UsbHidComposite);
+    defer testing.allocator.destroy(hid);
+    hid.* = .{};
+    tw.shell.hid = hid;
+    tw.status.board_model = .pi_3_b_plus;
+    tw.shell.sheet_open = false;
+    tw.frame();
+    // Its display has the keyboard
+    tw.ui.key(.{ .key = .a, .pressed = true, .char = 'a' });
+    try testing.expect(hid.kbd_state[2] != 0);
+    tw.ui.key(.{ .key = .a, .pressed = false });
+
+    // UART0 printed: its tab, after the pins'
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
+    tw.shell.serialPrinted(.uart0, "login: ");
+    var buf: [Shell.max_tabs][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "GPIO", "UART0" }), tabLabels(tw, &buf));
+    // Still the display shown, until its tab is chosen
+    try testing.expectEqual(Shell.Tab{ .display = .hdmi }, tw.shell.shownTab().?);
+    tw.shell.showAvailable(2);
+    tw.frame();
+    try testing.expectEqual(Shell.Tab{ .port = .uart0 }, tw.shell.shownTab().?);
+    try testing.expect(tw.find(ConsoleArea) != null);
+    typeText(tw, "pi");
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(0)), &hid.kbd_state);
+    var in: [16]u8 = undefined;
+    try testing.expectEqualStrings("pi", tw.shell.serials[@backingInt(SerialPort.uart0)].takeInput(&in));
+
+    // Gone (the board off): the display again
+    tw.shell.setSerialAvailable(@splat(false));
+    tw.frame();
+    try testing.expectEqual(Shell.Tab{ .display = .hdmi }, tw.shell.shownTab().?);
 }
 
 test "the pointer on the Touch Display's picture touches it" {
@@ -3204,6 +3081,7 @@ test "the pointer on the Touch Display's picture touches it" {
     tw.status.hdmi_connected = false;
     tw.status.dsi_connected = true;
     tw.status.display_active = true;
+    tw.shell.sheet_open = false;
     tw.frame();
     const dr = tw.shell.display_rect;
     const area = tw.find(DisplayArea).?.position();
@@ -3553,10 +3431,10 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
         tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Attach").?));
     }
     try testing.expect(tw.shell.attach_form == null);
-    try testing.expectEqual(@as(usize, 2), tw.board.pin_device_count);
-    try testing.expectEqual(BusId.i2c0, tw.board.pin_devices[0].bus);
-    try testing.expectEqual(@as(u7, 0x76), tw.board.pin_devices[0].addr);
-    try testing.expectEqual(@as(u7, 0x77), tw.board.pin_devices[1].addr);
+    try testing.expectEqual(@as(usize, 2), tw.board.devices(.rp2).len);
+    try testing.expectEqual(BusId.i2c0, tw.board.devices(.rp2).items[0].bus);
+    try testing.expectEqual(@as(u7, 0x76), tw.board.devices(.rp2).items[0].addr);
+    try testing.expectEqual(@as(u7, 0x77), tw.board.devices(.rp2).items[1].addr);
     try testing.expect(tw.shell.events.save);
     // A third goes on the next bus with room: I2C1
     tw.shell.openAttach();
@@ -3588,7 +3466,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     tw.click(tw.devicePoint(1).?);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Change BMP280 2") != null);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Detach").?));
-    try testing.expectEqual(@as(usize, 2), tw.board.pin_device_count);
+    try testing.expectEqual(@as(usize, 2), tw.board.devices(.rp2).len);
     try testing.expect(tw.shell.attach_form == null);
 
     // While it is on, none is attached or changed: pressing its box shows how it is attached,
@@ -3609,8 +3487,8 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Save") == null);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Close").?));
     try testing.expect(tw.shell.attach_form == null);
-    try testing.expectEqual(@as(usize, 2), tw.board.pin_device_count);
-    try testing.expectEqual(BusId.i2c0, tw.board.pin_devices[0].bus);
+    try testing.expectEqual(@as(usize, 2), tw.board.devices(.rp2).len);
+    try testing.expectEqual(BusId.i2c0, tw.board.devices(.rp2).items[0].bus);
     // Its tab shows what can be set on it, and what it shows
     tw.shell.device_tab = 0;
     tw.frame();
@@ -3633,7 +3511,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     try testing.expect(q[0] != p[0]);
     try testing.expectEqualStrings("Show how it is attached", d.tipAt(n, .{ q[0] - at[0], q[1] - at[1] }).?.text);
     // One selected by a GPIO the firmware doesn't drive is warned of
-    tw.board.pin_devices[1].cs = 20;
+    tw.board.devices(.rp2).items[1].cs = 20;
     tw.shell.bus_pins_used[@backingInt(BusId.spi0)] = 0xf0000;
     var warn_buf: [64]u8 = undefined;
     try testing.expectEqualStrings("The firmware doesn't drive GP20", tw.shell.deviceWarning(1, &warn_buf).?);

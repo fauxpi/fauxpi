@@ -27,7 +27,6 @@ const line_w: f32 = 1.25;
 const heavy_w: f32 = 1.75;
 
 pub const InteractiveTarget = enum {
-    gpio,
     hdmi,
     /// The Touch Display's ribbon cable, and the display connector it goes in.
     dsi,
@@ -51,7 +50,8 @@ pub const HubLayout = struct {
     pub const spare_port_rect: board.Rect = .{ .x = 96.4, .y = 14.0, .w = 8.6, .h = 5.2 };
     pub const eth_port_rect: board.Rect = .{ .x = 108.6, .y = 14.0, .w = 11.6, .h = 6.8 };
 
-    pub const gpio_cable_min_y: f32 = -11.0;
+    /// Above the GPIO header, the boxes of the devices on its buses (see `device_drawing`).
+    pub const devices_min_y: f32 = -16.5;
     pub const top_cable_min_y: f32 = 0.0;
     pub const bottom_cable_max_y: f32 = 48.0;
     pub const usb_cable_horiz_y: f32 = 45.2;
@@ -128,10 +128,10 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
         },
         else => {},
     };
-    // Room for the Touch Display's ribbon (by the SD card), the GPIO ribbon cable and the plugs on
-    // the right
+    // Room for the Touch Display's ribbon (by the SD card), the devices on the GPIO header (above
+    // it) and the plugs on the right
     const x0 = if (has_sd) @min(r.x, -HubLayout.sd_ext_left_mm) else r.x - 2.0;
-    const y0 = if (has_gpio) @min(r.y, HubLayout.gpio_cable_min_y) else r.y - 2.0;
+    const y0 = if (has_gpio) @min(r.y, HubLayout.devices_min_y) else r.y - 2.0;
     const x1 = if (hl.has_external_hub)
         @max(r.x + r.w, hl.hub_rect.x + hl.hub_rect.w + 1.0)
     else if (has_right)
@@ -233,15 +233,6 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
     var usb_double_idx: usize = 0;
     for (drawing.parts) |p| {
         switch (p.kind) {
-            .gpio, .gpio_holes => {
-                const gpio_hit: board.Rect = .{
-                    .x = p.rect.x - 0.5,
-                    .y = HubLayout.gpio_cable_min_y,
-                    .w = p.rect.w + 1.0,
-                    .h = (p.rect.y + p.rect.h) - HubLayout.gpio_cable_min_y,
-                };
-                if (rectContainsMm(gpio_hit, pt)) return .{ .target = .gpio, .rect = gpio_hit };
-            },
             .display => if (rectContainsMm(p.rect, pt)) return .{ .target = .dsi, .rect = p.rect },
             .mini_hdmi, .hdmi => {
                 const hdmi_hit: board.Rect = .{
@@ -343,7 +334,6 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         }
     }.f;
     return switch (target) {
-        .gpio => if (has(drawing, .gpio)) "GPIO header" else "GPIO pins",
         .hdmi => if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
         .dsi => "Display (DSI)",
         .audio => "Audio",
@@ -494,7 +484,6 @@ pub fn paintBoard(
                 break :blk !hl.has_external_hub and (look.hovered == if (idx == 0) InteractiveTarget.usb_keyboard else InteractiveTarget.usb_mouse);
             },
             .ethernet => !hl.has_external_hub and look.hovered == .ethernet,
-            .gpio, .gpio_holes => look.hovered == .gpio,
             else => false,
         };
         const pr = map(tr, part.rect);
@@ -518,24 +507,6 @@ pub fn paintBoard(
 
     const max_y = tr.y + hl.bottom_cable_max_y * s;
     const max_x = tr.x + hl.right_cable_max_x * s;
-
-    // 0. 40-pin GPIO IDC ribbon cable connector on the top edge of the board
-    for (b.parts) |part| {
-        if (part.kind == .gpio or part.kind == .gpio_holes) {
-            const hovered = (look.hovered == .gpio);
-            drawGpioRibbonCable(
-                c,
-                map(tr, part.rect),
-                tr.y + HubLayout.gpio_cable_min_y * s,
-                s,
-                if (hovered) t.primary else ink,
-                t.primary,
-                t.surface,
-                status.gpio_connected,
-                hovered,
-            );
-        }
-    }
 
     // 1. The micro-SD card in its slot, if there is one, faint (it is behind the ribbon)
     if (status.sd_connected) for (b.parts) |part| {
@@ -1683,84 +1654,6 @@ fn drawUsbHubAndPeripherals(
     );
 }
 
-/// Draws the 40-pin GPIO IDC ribbon cable and connector above/on the GPIO header.
-/// When `connected` is true, the IDC connector sits over the 40-pin GPIO header with the flat
-/// ribbon cable extending up to `min_y`. When `connected` is false, the IDC connector is pulled
-/// up above the top edge of the board with a visible gap above the GPIO pins.
-pub fn drawGpioRibbonCable(
-    c: *Canvas,
-    gpio_r: Rect,
-    min_y: f32,
-    s: f32,
-    ink: Color,
-    accent: Color,
-    surface_bg: Color,
-    connected: bool,
-    hovered: bool,
-) void {
-    const conn_r: Rect = if (connected)
-        gpio_r.outset(0.35 * s)
-    else
-        .{
-            .x = gpio_r.x - 0.35 * s,
-            .y = gpio_r.y - 7.8 * s,
-            .w = gpio_r.w + 0.7 * s,
-            .h = gpio_r.h,
-        };
-
-    const ribbon_x = gpio_r.x + 0.8 * s;
-    const ribbon_w = gpio_r.w - 1.6 * s;
-    const ribbon_bottom = conn_r.y;
-    if (ribbon_bottom > min_y and ribbon_w > 2.0) {
-        const rib_r: Rect = .{
-            .x = ribbon_x,
-            .y = min_y,
-            .w = ribbon_w,
-            .h = ribbon_bottom - min_y,
-        };
-        c.fillRect(rib_r, surface_bg);
-        c.fillRect(rib_r, if (hovered) accent.withAlpha(0.20) else ink.withAlpha(0.12));
-
-        // Vertical conductor grooves across the flat ribbon cable
-        const grooves: usize = 19;
-        for (1..grooves) |gi| {
-            const gx = rib_r.x + (rib_r.w * @as(f32, @floatFromInt(gi))) / @as(f32, @floatFromInt(grooves));
-            c.fillRect(.{ .x = gx, .y = rib_r.y, .w = 1.0, .h = rib_r.h }, ink.withAlpha(0.28));
-        }
-
-        // Left and right outer edges of the ribbon cable
-        c.fillRect(.{ .x = rib_r.x, .y = rib_r.y, .w = line_w, .h = rib_r.h }, ink);
-        c.fillRect(.{ .x = rib_r.x + rib_r.w - line_w, .y = rib_r.y, .w = line_w, .h = rib_r.h }, ink);
-    }
-
-    // IDC 40-pin connector housing with strain-relief clamp bar and center polarizing key
-    const rad: Radii = .all(0.7 * s);
-    c.fillRoundedRect(conn_r, rad, surface_bg);
-    c.fillRoundedRect(conn_r, rad, if (hovered) accent.withAlpha(0.28) else ink.withAlpha(0.18));
-    c.strokeRoundedRect(conn_r, rad, heavy_w, ink);
-
-    // Strain-relief bar running horizontally across the middle of the IDC housing
-    const bar_h = @max(1.5, conn_r.h * 0.34);
-    const bar_r: Rect = .{
-        .x = conn_r.x + 1.0 * s,
-        .y = conn_r.y + (conn_r.h - bar_h) * 0.5,
-        .w = conn_r.w - 2.0 * s,
-        .h = bar_h,
-    };
-    c.strokeRoundedRect(bar_r, .all(0.3 * s), line_w, ink.withAlpha(0.85));
-
-    // Polarizing center tab on top of the IDC housing
-    const key_w = @min(6.0 * s, conn_r.w * 0.14);
-    const key_h = @max(1.2, 1.1 * s);
-    const key_r: Rect = .{
-        .x = conn_r.x + (conn_r.w - key_w) * 0.5,
-        .y = conn_r.y,
-        .w = key_w,
-        .h = key_h,
-    };
-    c.fillRect(key_r, ink.withAlpha(0.45));
-}
-
 test "every board offers its connectors, and what is plugged into them" {
     for (board.BoardModel.all) |model| {
         const b = model.drawing();
@@ -1780,7 +1673,7 @@ test "every board offers its connectors, and what is plugged into them" {
             try std.testing.expect(found.eql(expected));
             continue;
         }
-        for ([_]InteractiveTarget{ .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet }) |t| {
+        for ([_]InteractiveTarget{ .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet }) |t| {
             if (!found.contains(t)) {
                 std.debug.print("{s} has no {s}\n", .{ @tagName(model), @tagName(t) });
                 return error.TestUnexpectedResult;

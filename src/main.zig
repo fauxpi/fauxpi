@@ -86,6 +86,8 @@ const CliOptions = struct {
     touch_display: bool = false,
     /// Plug a BMP280 sensor into the I2C1 pins.
     i2c_bmp280: bool = false,
+    /// In the window, what a Pi's UARTs send goes to stdout too (it always does headless).
+    uart_stdout: bool = false,
     headless: bool = false,
     /// Run a Pico or Pico 2 (`pico_board`) with this firmware instead of a Raspberry Pi.
     pico_uf2: ?[]const u8 = null,
@@ -212,6 +214,8 @@ fn printUsage(sandboxed: bool) void {
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
         \\  --i2c-bmp280        Plug a BMP280 sensor into the I2C1 pins (GPIO2 and 3), at 0x76
+        \\  --uart-stdout       Also write what a Pi's UART0 and UART1 send to stdout (the window
+        \\                      shows them in its tabs; headless, they always go to stdout)
         \\  --wifi-security <s> Security of the emulated Wi-Fi network: wpa2 (default) or open,
         \\                      overriding the board settings
         \\  --wifi-password <p> WPA2 passphrase <p> (8-63 characters) of the emulated Wi-Fi network,
@@ -310,6 +314,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.touch_display = true;
         } else if (std.mem.eql(u8, arg, "--i2c-bmp280")) {
             opts.i2c_bmp280 = true;
+        } else if (std.mem.eql(u8, arg, "--uart-stdout")) {
+            opts.uart_stdout = true;
         } else if (std.mem.eql(u8, arg, "--hdmi-size")) {
             const s = args.next() orelse {
                 printUsage(sandboxed);
@@ -708,7 +714,7 @@ const PicoRun = struct {
                         chip.useTrace(self.trace.?); // and what its pins do
                         w.board.readPicoFlash(board, chip.flash);
                         chip.setUniqueId(w.status.serial_u64);
-                        for (w.board.pinDevices()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
+                        for (w.board.devices(.rp2).slice()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
                         if (board.hasWlan()) {
                             const g = try cyw43_gspi.create(gpa, self.io, w.status.wifi_mac_address);
                             self.wlan = g;
@@ -843,6 +849,93 @@ const PicoRun = struct {
     }
 };
 
+/// What a Raspberry Pi's window shows of its SoC beside its displays: what its header's pins
+/// did (kept, inactive, once it is off), its UARTs' consoles, the devices on its buses, and its
+/// CPU.
+const PiWindow = struct {
+    gpa: std.mem.Allocator,
+    trace: ?*SignalTrace = null,
+    shown_serial: u32 = 0,
+    shown_us: u64 = 0,
+    shown_active: bool = false,
+
+    fn deinit(self: *PiWindow) void {
+        if (self.trace) |t| self.gpa.destroy(t);
+    }
+
+    /// The SoC has just been reset to boot: what its pins do is recorded again (from its
+    /// start), its consoles start again, and the devices are attached to its buses.
+    fn booted(self: *PiWindow, w: *window.Window, soc: *Bcm2835) !void {
+        if (self.trace == null) {
+            self.trace = try self.gpa.create(SignalTrace);
+        }
+        self.trace.?.* = .{};
+        soc.gpio.trace = self.trace;
+        soc.gpio.clock_us = &soc.timer.counter;
+        soc.gpio.record();
+        for (&w.shell.serials) |*sc| sc.clear();
+        w.shell.timeline_view.rows_y = 0;
+        for (w.board.devices(.bcm283x).slice()) |*d| d.attach(soc) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
+    }
+
+    /// What the window shows of the SoC (`running`, or off): whether it changed, to draw it
+    /// again.
+    fn sync(self: *PiWindow, w: *window.Window, soc: *Bcm2835, running: bool) bool {
+        const sh = &w.shell;
+        if (self.trace == null) {
+            self.trace = self.gpa.create(SignalTrace) catch return false;
+            self.trace.?.* = .{};
+        }
+        const trace = self.trace.?;
+        if (running) trace.now_us = soc.timer.counter;
+        const trace_changed = sh.trace != @as(?*const SignalTrace, trace) or self.shown_active != running;
+        sh.trace = trace;
+        sh.trace_active = running;
+        self.shown_active = running;
+
+        // Where the software has each bus (where its devices are wired, or, with none, warned
+        // of); its UARTs' consoles; its inputs, as the timeline's buttons drive them
+        sh.bus_pins_used = @splat(0);
+        sh.pins_driven = 0;
+        sh.cpu_available = running;
+        var available: [std.enums.values(rp2.SerialPort).len]bool = @splat(false);
+        if (running) {
+            soc.gpio.driveHeader(sh.pin_drive.mask, sh.pin_drive.levels);
+            for (0..28) |p| {
+                const pin: u6 = @intCast(p);
+                const role = soc.gpio.roleOf(pin);
+                const f = soc.gpio.getPinFunction(pin);
+                if (f != .input) sh.pins_driven |= @as(u64, 1) << pin;
+                const id: ?pin_devices.BusId = switch (role.bus) {
+                    .uart => if (role.instance == 0) .uart0 else .uart1,
+                    .i2c => if (role.instance == 0) .i2c0 else .i2c1,
+                    .spi => if (role.instance == 0) .spi0 else .spi1,
+                    else => null,
+                };
+                if (id) |b| sh.bus_pins_used[@backingInt(b)] |= @as(u64, 1) << pin;
+            }
+            // (A UART is there once it is on the header's pins, or has sent anything: Linux's
+            // console does before it sets up the pins)
+            available[@backingInt(rp2.SerialPort.uart0)] = soc.uart0.console.sent or sh.bus_pins_used[@backingInt(pin_devices.BusId.uart0)] != 0;
+            available[@backingInt(rp2.SerialPort.uart1)] = soc.aux_uart.console.sent or sh.bus_pins_used[@backingInt(pin_devices.BusId.uart1)] != 0;
+            sh.serialPrinted(.uart0, soc.uart0.console.take());
+            sh.serialPrinted(.uart1, soc.aux_uart.console.take());
+            var in_buf: [64]u8 = undefined;
+            for (sh.serials[@backingInt(rp2.SerialPort.uart0)].takeInput(in_buf[0..soc.uart0.rxSpace()])) |b| soc.uart0.pushRx(b);
+            for (sh.serials[@backingInt(rp2.SerialPort.uart1)].takeInput(in_buf[0..soc.aux_uart.rxSpace()])) |b| soc.aux_uart.pushRx(b);
+        }
+        sh.setSerialAvailable(available);
+
+        // (The timeline moves on, following the latest, while it is shown)
+        const shown = sh.shownTab();
+        const timeline_moved = trace.now_us != self.shown_us and shown != null and shown.? == .pins;
+        self.shown_us = trace.now_us;
+        const gen = sh.serialGen();
+        defer self.shown_serial = gen;
+        return trace_changed or timeline_moved or gen != self.shown_serial;
+    }
+};
+
 fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliOptions) !void {
     // Pages are committed as the guest touches them; each boot clears the board's RAM.
     const ram = try gpa.alloc(u8, Bcm2835.BUS_RAM_SIZE);
@@ -874,6 +967,9 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
 
     const soc = try gpa.create(Bcm2835);
     defer gpa.destroy(soc);
+    // (Its reset keeps where what the UARTs send goes)
+    soc.uart0 = .{};
+    soc.aux_uart = .{};
     soc.initInPlace(ram, opts.width, opts.height);
     soc.usb.hid.net.io = threaded.io();
     soc.sdhci.wifi.net.io = threaded.io();
@@ -909,6 +1005,10 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         wl_win = try window.Window.create(gpa, threaded.io(), environ, opts.width, opts.height, &soc.usb.hid, &soc.gpio, &soc.touch_display);
         wl_win.?.wifi_net = &soc.sdhci.wifi.net;
         wl_win.?.status.power_connected = opts.power;
+        // What the UARTs send is the window's to show (and stdout's, if asked)
+        for ([_]*uart.ConsoleOut{ &soc.uart0.console, &soc.aux_uart.console }) |c| c.enabled = true;
+        soc.uart0.stdout_enabled = opts.uart_stdout;
+        soc.aux_uart.stdout_enabled = opts.uart_stdout;
         if (opts.sd_path) |sd_path| {
             if (qcow2.Qcow2Disk.getFileSizeLinux(sd_path)) |fsize| {
                 const card_sz = ui_board_state.SdCardSize.smallestFitting(@max(fsize, 256 * 1024 * 1024)) orelse .gb_32;
@@ -931,6 +1031,8 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         soc.setDsiConnected(opts.touch_display and (opts.board_model orelse ui_board_state.BoardModel.pi_3_b_plus).hasDisplayConnector());
     }
     if (opts.i2c_bmp280) soc.setBmp280(true);
+    var pi_win: PiWindow = .{ .gpa = gpa };
+    defer pi_win.deinit();
 
     const initial_sd = if (wl_win) |w|
         (w.status.sd_connected and (w.board.activeSdCard() != null or sd_image_buf != null or headless_qcow2 != null))
@@ -950,7 +1052,10 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         else
             null;
         if (loadGuestBoot(gpa, opts, ram, soc, active_qcow2, if (initial_sd) sd_image_buf else null, bm, serial, mac, wifi_mac)) |boot_res| {
-            if (wl_win) |w| syncWindowPeripheralsToSoc(w, soc);
+            if (wl_win) |w| {
+                syncWindowPeripheralsToSoc(w, soc);
+                try pi_win.booted(w, soc);
+            }
             resetCpusForBoard(cpus, &num_cores, bm, boot_res);
             guest_booted = true;
             guest_boot_ns = monotonicNs();
@@ -1047,6 +1152,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     if (host_audio) |ha| ha.setPaused(true);
                     if (loadGuestBoot(gpa, opts, ram, soc, active_qcow2, active_sd, w.status.board_model, w.status.serial_u64, w.status.mac_address, w.status.wifi_mac_address)) |reboot_res| {
                         syncWindowPeripheralsToSoc(w, soc);
+                        try pi_win.booted(w, soc);
                         resetCpusForBoard(cpus, &num_cores, w.status.board_model, reboot_res);
                         guest_booted = true;
                         boot_failed = false;
@@ -1078,7 +1184,8 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 if (host_audio) |ha| ha.setPaused(true);
                 const state_changed = (idle_rendered_power != w.status.power_connected) or
                     (idle_rendered_booted != guest_booted);
-                const needs_redraw = w.ui_dirty or
+                const needs_redraw = pi_win.sync(w, soc, false) or
+                    w.ui_dirty or
                     soc.gpio.takeUiDirty() or
                     state_changed;
 
@@ -1468,10 +1575,11 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     w.notifyDisplayUpdated();
                 }
 
-                const gpio_ui_dirty = soc.gpio.takeUiDirty() and w.status.gpio_connected;
+                _ = soc.gpio.takeUiDirty();
+                const pi_changed = pi_win.sync(w, soc, true);
                 const need_present = hdmi_changed or
                     leds_changed or
-                    gpio_ui_dirty or
+                    pi_changed or
                     w.ui_dirty;
                 if (need_present) {
                     w.compositeUi();

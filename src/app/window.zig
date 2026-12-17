@@ -89,8 +89,8 @@ pub const Window = struct {
         hid.net.dhcp_enabled = status.dhcp_enabled;
 
         const width = display_width;
-        const height = display_height + window_ui.title_bar_height +
-            (if (status.gpio_connected) window_ui.gpio_panel_height else 0);
+        // (And the tabs over the display)
+        const height = display_height + window_ui.title_bar_height + window_ui.tabs_bar_height;
 
         const win = try gpa.create(Window);
         errdefer gpa.destroy(win);
@@ -229,7 +229,6 @@ pub const Window = struct {
         if (ev.sd_chosen) self.sd_image_chosen = true;
         if (ev.pick_image) self.picker.open(self, self.environ, .sd_image);
         if (ev.pick_firmware) self.picker.open(self, self.environ, .firmware);
-        if (ev.gpio_toggled) self.fitGpioPanel();
         if (ev.board_changed) self.kwin.setTitle(self.status.board_model.windowTitle());
         if (ev.save) self.board.saveSettings(self.status) catch {};
     }
@@ -316,16 +315,6 @@ pub const Window = struct {
         }
     }
 
-    /// The GPIO panel was connected (or disconnected): the window grows
-    /// (or shrinks) by its height, so that the display keeps its size,
-    /// unless it is maximized.
-    fn fitGpioPanel(self: *Window) void {
-        if (self.kwin.isMaximized()) return;
-        const panel = window_ui.gpio_panel_height;
-        const h = if (self.status.gpio_connected) self.shell.height + panel else self.shell.height -| panel;
-        self.kwin.setSize(self.shell.width, @max(h, window_ui.title_bar_height + 120));
-    }
-
     /// Makes the board a `bm` (from the command line), keeping its identity.
     pub fn setBoardModel(self: *Window, bm: board_state.BoardModel) void {
         self.shell.setBoardModel(bm);
@@ -335,6 +324,6 @@ pub const Window = struct {
 
     /// Whether the board is drawn now (so its LEDs show).
     pub fn boardShown(self: *const Window) bool {
-        return self.shell.sheet_open or self.shell.sheet_docked;
+        return self.shell.sheet_open;
     }
 };

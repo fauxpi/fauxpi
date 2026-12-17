@@ -14,6 +14,9 @@ pub const SignalTrace = struct {
     now_us: u64 = 0,
     /// What each pin is set up as now (where it is a bus's).
     roles: [64]Role = @splat(.{}),
+    /// Inputs not shown as active for being inputs alone (a Raspberry Pi's, which are all
+    /// inputs until set up otherwise, unless watched for edges or pulled otherwise).
+    quiet_inputs: u64 = 0,
 
     /// The bus a pin is set up for, and which of its lines it is (as the Pico's pinout names
     /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA"); or the ADC's input it is ("ADC0").

@@ -16,6 +16,36 @@ const PinDevice = pin_devices.PinDevice;
 /// bus).
 pub const max_pin_devices = 8;
 
+/// The devices attached to a board's buses.
+pub const DeviceList = struct {
+    items: [max_pin_devices]PinDevice = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *DeviceList) []PinDevice {
+        return self.items[0..self.len];
+    }
+
+    /// Attaches `d` (if there is room for another).
+    pub fn add(self: *DeviceList, d: PinDevice) void {
+        if (self.len == max_pin_devices) return;
+        self.items[self.len] = d;
+        self.len += 1;
+    }
+
+    /// Detaches the `i`th.
+    pub fn remove(self: *DeviceList, i: usize) void {
+        if (i >= self.len) return;
+        std.mem.copyForwards(PinDevice, self.items[i .. self.len - 1], self.items[i + 1 .. self.len]);
+        self.len -= 1;
+    }
+
+    /// Has just `ds`.
+    pub fn set(self: *DeviceList, ds: []const PinDevice) void {
+        @memcpy(self.items[0..ds.len], ds);
+        self.len = ds.len;
+    }
+};
+
 pub const SdCardSize = qcow2_mod.SdCardSize;
 pub const Qcow2Disk = qcow2_mod.Qcow2Disk;
 
@@ -97,7 +127,6 @@ pub const SystemStatus = struct {
     audio_connected: bool = true,
     power_connected: bool = false,
     sd_connected: bool = false,
-    gpio_connected: bool = false,
     usb_hub_connected: bool = true,
     usb_keyboard_connected: bool = true,
     usb_mouse_connected: bool = true,
@@ -296,9 +325,9 @@ pub const BoardState = struct {
     snackbar_len: usize = 0,
     /// A file that couldn't be chosen or read, and why (shown until dismissed).
     file_error: ?FileError = null,
-    /// The devices on a Pico's buses (the same on each Pico), attached while it is off.
-    pin_devices: [max_pin_devices]PinDevice = undefined,
-    pin_device_count: usize = 0,
+    /// The devices on a Pico's buses (the same on each Pico), and on a Raspberry Pi's (on its
+    /// header, the same on each), by `pin_devices.Chip`: attached while it is off.
+    device_lists: [2]DeviceList = .{ .{}, .{} },
 
     pub const AsyncSdCreateTask = struct {
         card_name_buf: [64]u8 = @splat(0),
@@ -705,7 +734,6 @@ pub const BoardState = struct {
         dhcp_enabled: ?bool = null,
         selected_sd_card: ?[]const u8 = null,
         sd_connected: ?bool = null,
-        gpio_connected: ?bool = null,
         hdmi_connected: ?bool = null,
         dsi_connected: ?bool = null,
         shown_display: ?[]const u8 = null,
@@ -720,6 +748,7 @@ pub const BoardState = struct {
         pico_w_firmware: ?[]const u8 = null,
         pico_2_w_firmware: ?[]const u8 = null,
         pico_devices: ?[]const []const u8 = null,
+        pi_devices: ?[]const []const u8 = null,
     };
 
     /// Writes the current board settings to `$XDG_DATA_HOME/fauxpi/settings.json`.
@@ -777,15 +806,18 @@ pub const BoardState = struct {
             firmware_len += 1;
         }
 
-        // The devices on a Pico's buses: `,\n  "pico_devices": ["bmp280@i2c0", ...]`
-        var devices_buf: [max_pin_devices * 32 + 32]u8 = undefined;
-        var devices_len = (std.fmt.bufPrint(&devices_buf, ",\n  \"pico_devices\": [", .{}) catch unreachable).len;
-        for (self.pin_devices[0..self.pin_device_count], 0..) |*d, i| {
-            var spec_buf: [32]u8 = undefined;
-            devices_len += (std.fmt.bufPrint(devices_buf[devices_len..], "{s}\"{s}\"", .{ if (i == 0) "" else ", ", d.format(&spec_buf) }) catch unreachable).len;
+        // The devices on a Pico's buses and a Raspberry Pi's: `,\n  "pico_devices": ["bmp280@i2c0", ...]`
+        var devices_buf: [2 * (max_pin_devices * 32 + 32)]u8 = undefined;
+        var devices_len: usize = 0;
+        for (&self.device_lists, [_][]const u8{ "pico_devices", "pi_devices" }) |*list, key| {
+            devices_len += (std.fmt.bufPrint(devices_buf[devices_len..], ",\n  \"{s}\": [", .{key}) catch unreachable).len;
+            for (list.items[0..list.len], 0..) |*d, i| {
+                var spec_buf: [32]u8 = undefined;
+                devices_len += (std.fmt.bufPrint(devices_buf[devices_len..], "{s}\"{s}\"", .{ if (i == 0) "" else ", ", d.format(&spec_buf) }) catch unreachable).len;
+            }
+            devices_buf[devices_len] = ']';
+            devices_len += 1;
         }
-        devices_buf[devices_len] = ']';
-        devices_len += 1;
 
         var json_buf: [4096]u8 = undefined;
         const json_str = try std.fmt.bufPrint(
@@ -800,7 +832,6 @@ pub const BoardState = struct {
             \\  "dhcp_enabled": {},
             \\  "selected_sd_card": "{s}",
             \\  "sd_connected": {},
-            \\  "gpio_connected": {},
             \\  "hdmi_connected": {},
             \\  "dsi_connected": {},
             \\  "shown_display": "{s}",
@@ -823,7 +854,6 @@ pub const BoardState = struct {
                 status.dhcp_enabled,
                 esc_name_buf[0..esc_len],
                 status.sd_connected,
-                status.gpio_connected,
                 status.hdmi_connected,
                 status.dsi_connected,
                 status.shown_display.id(),
@@ -894,7 +924,6 @@ pub const BoardState = struct {
         if (cfg.wifi_password) |pw| self.setWifiPassword(pw);
 
         if (cfg.dhcp_enabled) |v| status.dhcp_enabled = v;
-        if (cfg.gpio_connected) |v| status.gpio_connected = v;
         if (cfg.hdmi_connected) |v| status.hdmi_connected = v;
         if (cfg.dsi_connected) |v| status.dsi_connected = v;
         if (cfg.shown_display) |v| {
@@ -917,12 +946,14 @@ pub const BoardState = struct {
         inline for (comptime pico_boards) |b| {
             if (@field(cfg, firmwareKey(b))) |name| self.setFirmwareName(b, name);
         }
-        self.pin_device_count = 0;
-        for (cfg.pico_devices orelse &.{}) |spec| {
-            if (self.pin_device_count == max_pin_devices) break;
-            self.pin_devices[self.pin_device_count] = PinDevice.parse(spec) catch continue;
-            var why: [64]u8 = undefined;
-            if (pin_devices.clash(self.pin_devices[0 .. self.pin_device_count + 1], &why) == null) self.pin_device_count += 1;
+        for (&self.device_lists, [_]?[]const []const u8{ cfg.pico_devices, cfg.pi_devices }) |*list, specs| {
+            list.len = 0;
+            for (specs orelse &.{}) |spec| {
+                if (list.len == max_pin_devices) break;
+                list.items[list.len] = PinDevice.parse(spec) catch continue;
+                var why: [64]u8 = undefined;
+                if (pin_devices.clash(list.items[0 .. list.len + 1], &why) == null) list.len += 1;
+            }
         }
 
         if (cfg.selected_sd_card) |sel_name| {
@@ -1060,22 +1091,9 @@ pub const BoardState = struct {
         self.file_error = null;
     }
 
-    pub fn pinDevices(self: *BoardState) []PinDevice {
-        return self.pin_devices[0..self.pin_device_count];
-    }
-
-    /// Attaches `d` (if there is room for another).
-    pub fn addPinDevice(self: *BoardState, d: PinDevice) void {
-        if (self.pin_device_count == max_pin_devices) return;
-        self.pin_devices[self.pin_device_count] = d;
-        self.pin_device_count += 1;
-    }
-
-    /// Detaches the `i`th device.
-    pub fn removePinDevice(self: *BoardState, i: usize) void {
-        if (i >= self.pin_device_count) return;
-        std.mem.copyForwards(PinDevice, self.pin_devices[i .. self.pin_device_count - 1], self.pin_devices[i + 1 .. self.pin_device_count]);
-        self.pin_device_count -= 1;
+    /// The devices on `chip`'s buses.
+    pub fn devices(self: *BoardState, chip: pin_devices.Chip) *DeviceList {
+        return &self.device_lists[@backingInt(chip)];
     }
 
     pub fn dismissSnackbar(self: *BoardState) void {
@@ -1766,8 +1784,9 @@ test "the settings, and the card images, are kept in the data directory" {
         status.shown_display = .dsi;
         b.selected_sd_card_idx = 0;
         // The devices on a Pico's pins: one on I2C at its other address, one on SPI
-        b.addPinDevice(.init(.bmp280, .i2c0, .{ .addr = 0x77 }));
-        b.addPinDevice(.init(.bmp280, .spi1, .{}));
+        b.devices(.rp2).add(.init(.bmp280, .i2c0, .{ .addr = 0x77 }));
+        b.devices(.rp2).add(.init(.bmp280, .spi1, .{}));
+        b.devices(.bcm283x).add(.init(.bmp280, .spi0, .{ .cs = 7 }));
         try b.saveSettings(status);
     }
 
@@ -1777,9 +1796,11 @@ test "the settings, and the card images, are kept in the data directory" {
     const gen = b.identity_gen;
     b.configureDataDir(dir.path(), &status);
 
-    try testing.expectEqual(@as(usize, 2), b.pin_device_count);
-    try testing.expectEqual(@as(u7, 0x77), b.pin_devices[0].addr);
-    try testing.expectEqual(pin_devices.BusId.spi1, b.pin_devices[1].bus);
+    try testing.expectEqual(@as(usize, 2), b.devices(.rp2).len);
+    try testing.expectEqual(@as(u7, 0x77), b.devices(.rp2).items[0].addr);
+    try testing.expectEqual(pin_devices.BusId.spi1, b.devices(.rp2).items[1].bus);
+    try testing.expectEqual(@as(usize, 1), b.devices(.bcm283x).len);
+    try testing.expectEqual(@as(?u6, 7), b.devices(.bcm283x).items[0].cs);
 
     try testing.expectEqual(BoardModel.pi_zero_2_w, status.board_model);
     // Fields showing the identity start again with what was loaded.

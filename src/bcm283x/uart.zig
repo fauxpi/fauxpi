@@ -2,6 +2,28 @@ const std = @import("std");
 const host_posix = @import("../host/posix.zig");
 const spi_mod = @import("spi.zig");
 
+/// What a UART has sent, kept for the window's console (when `enabled`), until it takes it.
+pub const ConsoleOut = struct {
+    enabled: bool = false,
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+    /// Whether it has sent anything since it was reset.
+    sent: bool = false,
+
+    fn put(self: *ConsoleOut, ch: u8) void {
+        self.sent = true;
+        if (!self.enabled or self.len == self.buf.len) return;
+        self.buf[self.len] = ch;
+        self.len += 1;
+    }
+
+    /// What it has sent since this was last called (valid until it sends more).
+    pub fn take(self: *ConsoleOut) []const u8 {
+        defer self.len = 0;
+        return self.buf[0..self.len];
+    }
+};
+
 /// ARM PrimeCell PL011 UART0 (`0x20201000`, size `0x1000` for AMBA PeriphID at `0xfe0..0xffc`).
 pub const Pl011Uart = struct {
     pub const BASE_ADDR: u32 = 0x20201000;
@@ -25,6 +47,7 @@ pub const Pl011Uart = struct {
     ris: u32 = INT_TX, // TX is always ready
 
     stdout_enabled: bool = true,
+    console: ConsoleOut = .{},
     tx_log: [256]u8 = @splat(0),
     tx_log_len: usize = 0,
 
@@ -110,6 +133,7 @@ pub const Pl011Uart = struct {
                     self.tx_log[self.tx_log_len] = ch;
                     self.tx_log_len += 1;
                 }
+                self.console.put(ch);
                 if (self.stdout_enabled) {
                     const buf = [1]u8{ch};
                     host_posix.writeStdout(&buf);
@@ -164,6 +188,7 @@ pub const AuxMiniUart = struct {
     spi2: spi_mod.AuxSpi = .{},
 
     stdout_enabled: bool = true,
+    console: ConsoleOut = .{},
 
     /// When set, transmitted bytes are held in `tx_capture_buf` for an attached device
     /// (the Bluetooth controller with `dtoverlay=miniuart-bt`) instead of going to the console.
@@ -262,9 +287,12 @@ pub const AuxMiniUart = struct {
                             self.tx_capture_buf[self.tx_capture_len] = ch;
                             self.tx_capture_len += 1;
                         }
-                    } else if (self.stdout_enabled) {
-                        const buf = [1]u8{ch};
-                        host_posix.writeStdout(&buf);
+                    } else {
+                        self.console.put(ch);
+                        if (self.stdout_enabled) {
+                            const buf = [1]u8{ch};
+                            host_posix.writeStdout(&buf);
+                        }
                     }
                     if ((self.ier & 2) != 0) self.tx_irq_pending = true;
                 }

@@ -339,6 +339,11 @@ pub const BoardModel = enum {
         };
     }
 
+    /// The chip whose buses devices are attached to.
+    pub fn chip(self: BoardModel) @import("../devices/pin_devices.zig").Chip {
+        return if (self.isMicrocontroller()) .rp2 else .bcm283x;
+    }
+
     pub fn windowTitle(self: BoardModel) []const u8 {
         return switch (self) {
             .pi_1_a_plus => "Raspberry Pi 1 Model A+",
