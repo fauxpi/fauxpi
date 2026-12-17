@@ -1142,24 +1142,41 @@ pub const BoardState = struct {
     }
 
     /// Renames SD card `idx` to `new_name` (and renames its persistent `.qcow2` file on disk if present).
+    /// A name for a file: trimmed, with `_` for what a file's name can't have (64 bytes at most).
+    fn cleanName(buf: *[64]u8, name: []const u8) ?[]const u8 {
+        const trimmed = std.mem.trim(u8, name, " \t\r\n");
+        const n = @min(trimmed.len, buf.len);
+        if (n == 0) return null;
+        for (trimmed[0..n], buf[0..n]) |ch, *out| out.* = if (ch == '/' or ch == '\\' or ch < 0x20) '_' else ch;
+        return buf[0..n];
+    }
+
+    /// Renames firmware `idx` (and its flash): not to another's name.
+    pub fn renameFirmware(self: *BoardState, idx: usize, new_name: []const u8) bool {
+        if (idx >= self.firmwares.items.len) return false;
+        var name_buf: [64]u8 = undefined;
+        const name = cleanName(&name_buf, new_name) orelse return false;
+        const fw = self.firmwares.items[idx];
+        if (std.mem.eql(u8, fw.name(), name)) return true;
+        if (self.findFirmware(fw.model, name) != null) return false;
+        var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var new_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (self.firmwarePath(fw.model, fw.name(), &old_buf)) |old_path| {
+            const new_path = self.firmwarePath(fw.model, name, &new_buf) orelse return false;
+            if (!host_posix.renameFile(old_path, new_path)) return false;
+        }
+        _ = self.firmwares.orderedRemove(idx);
+        self.addFirmware(fw.model, name) catch return false;
+        for (pico_boards) |b| {
+            if (b.model() == fw.model and std.mem.eql(u8, self.firmwareName(b) orelse "", fw.name())) self.setFirmwareName(b, name);
+        }
+        return true;
+    }
+
     pub fn renameSdCard(self: *BoardState, idx: usize, new_name: []const u8) bool {
         if (idx >= self.sd_cards.items.len) return false;
-        const trimmed = std.mem.trim(u8, new_name, " \t\r\n");
-        if (trimmed.len == 0) return false;
-
         var safe_buf: [64]u8 = undefined;
-        var safe_len: usize = 0;
-        for (trimmed) |ch| {
-            if (safe_len >= safe_buf.len) break;
-            if (ch == '/' or ch == '\\' or ch < 0x20) {
-                safe_buf[safe_len] = '_';
-            } else {
-                safe_buf[safe_len] = ch;
-            }
-            safe_len += 1;
-        }
-        if (safe_len == 0) return false;
-        const clean_name = safe_buf[0..safe_len];
+        const clean_name = cleanName(&safe_buf, new_name) orelse return false;
 
         const card = &self.sd_cards.items[idx];
         if (std.mem.eql(u8, card.name(), clean_name)) return true;
@@ -1950,8 +1967,14 @@ test "firmware is kept for the Picos to choose from, each with its own flash" {
         try testing.expectEqualStrings("hello", again.firmwareName(.pico_2).?);
     }
 
+    // Renamed, the Pico that had it still has it
+    try testing.expect(b.renameFirmware(b.findFirmware(.rp2350, "hello").?, "hi/there"));
+    try testing.expectEqualStrings("hi_there", b.firmwareName(.pico_2).?);
+    b.readPicoFlash(.pico_2, flash);
+    try testing.expectEqual(@as(u8, 7), flash[300]);
+    try testing.expect(!b.renameFirmware(b.findFirmware(.rp2350, "hi_there").?, "blink"));
     // Taken away, the Pico that had it has none
-    b.deleteFirmware(b.findFirmware(.rp2350, "hello").?);
+    b.deleteFirmware(b.findFirmware(.rp2350, "hi_there").?);
     try testing.expect(b.firmwareName(.pico_2) == null);
     try testing.expectEqual(@as(usize, 1), b.firmwares.items.len);
 }

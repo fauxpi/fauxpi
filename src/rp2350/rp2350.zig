@@ -455,6 +455,8 @@ pub fn Chip(comptime model: Model) type {
         /// Its unique ID: the RP2350's, in its OTP; or the RP2040's flash's, which the SDK reads
         /// as the board's.
         unique_id: u64 = default_unique_id,
+        /// Its temperature (°C), which its sensor (ADC channel 4) reads.
+        temperature_c: f32 = 27,
         rtc: Rtc = .{},
         trng: trng_mod.Trng = .{},
         /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
@@ -795,7 +797,8 @@ pub fn Chip(comptime model: Model) type {
         /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
         /// outside) reads as 0 or 3.3 V; else what the board connects to it, else its pull.
         pub fn adcInput(self: *Self, ch: u4) u16 {
-            if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(706) else 0; // 27°C
+            // The sensor: 706 mV at 27°C, 1.721 mV less each degree warmer
+            if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(@intFromFloat(@round(@max(0, 706 - (self.temperature_c - 27) * 1.721)))) else 0;
             const bit = @as(u64, 1) << (26 + @as(u6, ch));
             const driven = self.drivenPins();
             const o = self.outside(driven, self.outputLevels() & driven);
@@ -2758,4 +2761,15 @@ test "the RP2040's flash answers its unique ID command with the chip's ID, as it
     for (&id) |*b| b.* = @truncate(chip.ssi.read(0x60));
     try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }, id[5..]);
     try std.testing.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), chip.unique_id);
+}
+
+test "the temperature sensor reads the chip's temperature" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.adc.cs |= 2; // TS_EN
+    const at27 = chip.adcInput(4);
+    try std.testing.expectEqual(adc_mod.fromMillivolts(706), at27);
+    chip.temperature_c = 60;
+    // 60°C: 706 - 33 * 1.721 = 649 mV
+    try std.testing.expectEqual(adc_mod.fromMillivolts(649), chip.adcInput(4));
 }

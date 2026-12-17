@@ -40,6 +40,8 @@ pub const InteractiveTarget = enum {
     usb_mouse,
     ethernet,
     cpu,
+    /// A microcontroller's firmware (beside it).
+    firmware,
 };
 
 /// Geometry of the 3-port USB Hub with Ethernet and external cables in board millimetres (`mm`).
@@ -115,9 +117,7 @@ pub const Look = struct {
     cpu_temperature_c: u8 = 42,
     /// The name of the card in (or to go in) the slot, if there is a card.
     sd_card_name: ?[]const u8 = null,
-    /// A microcontroller's chip shows its firmware (rather than its temperature): its name, or
-    /// (with none) a warning when the power is in or about to be.
-    microcontroller: bool = false,
+    /// A microcontroller's firmware (beside it): its name, if it has any.
     firmware_name: ?[]const u8 = null,
 };
 
@@ -347,6 +347,7 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
             .soc, .soc_with_ram => {
                 if (!p.underside and rectContainsMm(p.rect, pt)) return .{ .target = .cpu, .rect = p.rect };
             },
+            .firmware => if (rectContainsMm(p.rect, pt)) return .{ .target = .firmware, .rect = p.rect },
             else => {},
         }
     }
@@ -380,6 +381,7 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         .usb_mouse => "USB mouse",
         .ethernet => "Ethernet",
         .cpu => "Processor",
+        .firmware => "Firmware",
     };
 }
 
@@ -463,14 +465,13 @@ pub fn paintBoard(
             const fg = if (part_hovered) t.primary else ink;
             drawPart(c, &part, pr, s, fg);
             if (part.numbers) |nums| drawPinNumbers(c, pr, s, part.pins[0], nums);
-            if ((part.kind == .soc or part.kind == .soc_with_ram) and look.microcontroller and look.firmware_name == null) {
-                if (status.power_connected or look.hovered == .power) drawWarning(c, pr, s);
+            if (part.kind == .firmware) {
+                const missing = look.firmware_name == null and (status.power_connected or look.hovered == .power);
+                drawFirmware(c, pr, s, ink, t.primary, t.surface, look.hovered == .firmware, look.firmware_name, missing);
+                if (missing) drawWarning(c, pr, s);
             } else if (part.kind == .soc or part.kind == .soc_with_ram) {
                 var temp_buf: [16]u8 = undefined;
-                const temp_str = if (look.microcontroller)
-                    look.firmware_name.?
-                else
-                    std.fmt.bufPrint(&temp_buf, "{d}°C", .{look.cpu_temperature_c}) catch "42°C";
+                const temp_str = std.fmt.bufPrint(&temp_buf, "{d}°C", .{look.cpu_temperature_c}) catch "42°C";
                 var icon_sz = 4.2 * s;
                 var font_sz = 2.5 * s;
                 var gap = 0.6 * s;
@@ -495,7 +496,7 @@ pub fn paintBoard(
                 const group_h = icon_sz + gap + text_h;
                 const top_y = pr.y + (pr.h - group_h) * 0.5;
                 c.drawIcon(
-                    if (look.microcontroller) .memory else .thermostat,
+                    .thermostat,
                     @round(pr.x + (pr.w - icon_sz) * 0.5),
                     @round(top_y),
                     icon_sz,
@@ -799,7 +800,31 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             c.strokeCircle(.{ r.x + r.w * 0.5, r.y + r.h * 0.5 }, @min(r.w, r.h) * 0.3, line_w, ink);
         },
         .act_led, .pwr_led => ledOutline(c, r, s, ink),
+        // (Drawn with what it shows: `drawFirmware`)
+        .firmware => {},
     }
+}
+
+/// A microcontroller's firmware, in `r` beside it: a dotted box (as a Raspberry Pi's SD card is,
+/// with no card) with a chip in, and its name, if it has any.
+fn drawFirmware(c: *Canvas, r: Rect, s: f32, ink: Color, accent: Color, surface_bg: Color, hovered: bool, name: ?[]const u8, warned: bool) void {
+    c.fillRect(r, surface_bg);
+    c.fillRect(r, if (hovered) accent.withAlpha(0.28) else ink.withAlpha(0.08));
+    const fg = if (hovered) accent else ink;
+    c.strokeDashedRect(r, heavy_w, 1.0 * s, fg);
+    const icon_sz = 4.0 * s;
+    const text = name orelse {
+        // (None: just the chip's icon, faint; or, where it is missing, the warning)
+        if (!warned) c.drawIcon(.memory, r.x + (r.w - icon_sz) / 2, r.y + (r.h - icon_sz) / 2, icon_sz, fg.withAlpha(0.5));
+        return;
+    };
+    var size = 2.2 * s;
+    const max_w = r.w - 2.0 * s;
+    const w = c.measureText(size, text);
+    if (w > max_w) size *= max_w / w;
+    const top = r.y + (r.h - icon_sz - 1.0 * s - size) / 2;
+    c.drawIcon(.memory, r.x + (r.w - icon_sz) / 2, top, icon_sz, fg);
+    _ = c.drawText(size, r.x + (r.w - c.measureText(size, text)) / 2, top + icon_sz + 1.0 * s + size * 0.8, text, fg);
 }
 
 /// The boxes the Pico's pinout numbers its pins in: their colour, and their text's.
@@ -1977,10 +2002,12 @@ test "every board offers its connectors, and what is plugged into them" {
             }
         }
         if (model.isMicrocontroller()) {
-            // Its USB socket, for power, and its chip: none of a computer's connectors
+            // Its USB socket, for power, its chip, and its firmware beside it: none of a
+            // computer's connectors
             var expected: std.EnumSet(InteractiveTarget) = .empty;
             expected.insert(.power);
             expected.insert(.cpu);
+            expected.insert(.firmware);
             try std.testing.expect(found.eql(expected));
             continue;
         }

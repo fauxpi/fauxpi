@@ -50,6 +50,9 @@ pub const Kind = enum {
     button,
     /// Flash memory.
     flash,
+    /// Where a microcontroller's firmware is shown, beside the board (as a Raspberry Pi's SD card
+    /// is, pulled out).
+    firmware,
 };
 
 pub const Part = struct {
@@ -241,11 +244,15 @@ fn numbered(p: Part, n: Numbering) Part {
     return q;
 }
 
+/// Where the Pico's firmware is shown: left of the board.
+const pico_firmware = at(.firmware, -11, 10.5, 15, 12);
+
 const pico_holes = [_][2]f32{ .{ 2, 4.8 }, .{ 2, 16.2 }, .{ 49, 4.8 }, .{ 49, 16.2 } };
 
 pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
+    pico_firmware,
     castellated(1.4, 10.5, 1, 3),
     chip(.soc, 22, 10.5, 7),
     at(.flash, 34, 7, 5, 4),
@@ -258,6 +265,7 @@ pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diame
 pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
+    pico_firmware,
     castellated(1.4, 10.5, 1, 3),
     chip(.soc, 24, 10.5, 7),
     at(.flash, 35.5, 6.5, 5, 4),
@@ -271,6 +279,7 @@ pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diamete
 pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
+    pico_firmware,
     at(.antenna, 4.5, 10.5, 5, 13),
     at(.wireless_can, 14, 10.5, 9, 10),
     chip(.soc, 26, 10.5, 7),
@@ -285,6 +294,7 @@ pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diame
 pub const pico_2_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
+    pico_firmware,
     at(.antenna, 4.5, 10.5, 5, 13),
     at(.wireless_can, 14, 10.5, 9, 10),
     chip(.soc, 25, 10.5, 7),
@@ -538,10 +548,12 @@ test "board ARM clocks" {
     try std.testing.expectEqual(@as(u32, 600_000_000), BoardModel.pi_zero_2_w.clocks().arm.min_hz);
 }
 
-test "every part is on or at the edge of its board" {
+test "every part is on or at the edge of its board (but a microcontroller's firmware, beside it)" {
     for (BoardModel.all) |bm| {
         const b = forModel(bm);
         for (b.parts) |p| {
+            // (Beside it: not on it)
+            if (p.kind == .firmware) continue;
             try testing.expect(p.rect.x + p.rect.w > 0 and p.rect.x < b.width);
             try testing.expect(p.rect.y + p.rect.h > 0 and p.rect.y < b.height);
             try testing.expect(p.rect.x >= -18 and p.rect.x + p.rect.w <= b.width + 3);

@@ -759,6 +759,7 @@ const PicoRun = struct {
         // timeline's buttons drive them
         if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
+            chip.temperature_c = @floatFromInt(w.board.effectiveCpuTemperature(w.status));
             var available: [std.enums.values(rp2350.SerialPort).len]bool = undefined;
             for (std.enums.values(rp2350.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
             w.shell.setSerialAvailable(available);
