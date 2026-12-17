@@ -378,15 +378,47 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
     };
 }
 
-/// The camera connector (CSI) at `pt` (in board millimetres), which nothing plugs into here.
-pub fn cameraAt(drawing: *const board.Board, pt: [2]f32) ?board.Rect {
+/// A part that does nothing when pressed (a chip, or the camera connector, which nothing plugs
+/// into here), but is named in a tooltip: its name, and where it is.
+pub const Named = struct {
+    text: []const u8,
+    rect: board.Rect,
+};
+
+/// The chip or connector at `pt` (in board millimetres) that is only named, if there is one.
+pub fn namedAt(drawing: *const board.Board, pt: [2]f32) ?Named {
     for (drawing.parts) |p| {
-        if (p.kind == .camera and !p.underside and rectContainsMm(p.rect, pt)) return p.rect;
+        if (p.underside or !rectContainsMm(p.rect, pt)) continue;
+        const text: []const u8 = switch (p.kind) {
+            .soc => "Processor",
+            .soc_with_ram => "Processor and memory",
+            .ram => "Memory",
+            .usb_ethernet => "USB and Ethernet",
+            .wireless, .wireless_can => "Wi-Fi and Bluetooth",
+            .pmic => "Power management",
+            .flash => "Flash memory",
+            .camera => "Camera (CSI)",
+            else => continue,
+        };
+        return .{ .text = text, .rect = p.rect };
     }
     return null;
 }
 
-pub const camera_description = "Camera (CSI)";
+test "every board's processor is named, though it does nothing pressed" {
+    for (board.BoardModel.all) |model| {
+        const b = model.drawing();
+        var found = false;
+        for (b.parts) |p| {
+            if (p.underside or (p.kind != .soc and p.kind != .soc_with_ram)) continue;
+            const named = namedAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }).?;
+            try std.testing.expect(std.mem.startsWith(u8, named.text, "Processor"));
+            try std.testing.expect(hitAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }, false) == null);
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
 
 /// Draws board `b` fitted into `box`, with what `status` has connected.
 pub fn paintBoard(

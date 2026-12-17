@@ -1471,7 +1471,7 @@ const BoardDiagram = struct {
         const d = self.shell.status.board_model.drawing();
         const mm = self.toMm(n, pos);
         if (drawing.hitAt(d, mm, self.shell.status.sd_connected)) |h| return .{ .text = drawing.describe(d, h.target), .rect = h.rect };
-        if (drawing.cameraAt(d, mm)) |r| return .{ .text = drawing.camera_description, .rect = r };
+        if (drawing.namedAt(d, mm)) |named| return .{ .text = named.text, .rect = named.rect };
         return null;
     }
 
