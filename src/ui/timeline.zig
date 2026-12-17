@@ -79,13 +79,52 @@ pub const Drive = struct {
     }
 };
 
-/// A pin's name, and what it is on the board (the Pico's LED is on GP25).
+/// A pin's name, its header pin, and what it is on the board (the Pico's LED is on GP25).
 pub const PinLabel = struct {
     name: []const u8,
+    /// Its pin on the header (1 to 40), if it is on it.
+    number: ?u8 = null,
     role: []const u8 = "",
     /// It is the board's LED (drawn, lit or not, beside its name).
     led: bool = false,
+    /// It is the W boards' LED, the CYW43439's (its label coloured as the pinout has it).
+    wireless: bool = false,
 };
+
+/// The boxes the Pico's pinout labels its pins with: their colours, and the colours of their
+/// text.
+const Box = struct {
+    bg: Color,
+    fg: Color = Color.rgb(0xffffff),
+
+    const number: Box = .{ .bg = Color.rgb(0xdadcd9), .fg = Color.rgb(0x363a44) };
+    const gpio: Box = .{ .bg = Color.rgb(0x7ac943) };
+    const wireless: Box = .{ .bg = Color.rgb(0xfcee21), .fg = Color.rgb(0x363a44) };
+
+    /// A bus's pin: darker on the pins the SDK has for it by default.
+    fn of(role: SignalTrace.Role, pin: u6) Box {
+        const sdk = role.sdkDefault(pin);
+        return .{ .bg = Color.rgb(switch (role.bus) {
+            .none => 0x7ac943,
+            .uart => if (sdk) 0x613da5 else 0x9d89ce,
+            .spi => if (sdk) 0xa22c6f else 0xd83a94,
+            .i2c => if (sdk) 0x1d6089 else 0x439ed6,
+        }) };
+    }
+
+    /// Draws `text` in the box, at `x` in the row at `row_y`, at least `min_w` wide; where it ends.
+    fn draw(b: Box, c: *Canvas, x: f32, row_y: f32, min_w: f32, text: []const u8) f32 {
+        const w = @max(min_w, c.measureText(box_text, text) + 10);
+        const r: Rect = .{ .x = x, .y = row_y + (row_h - box_h) / 2, .w = w, .h = box_h };
+        c.fillRect(r, b.bg);
+        _ = c.drawText(box_text, r.x + (w - c.measureText(box_text, text)) / 2, r.y + box_h - 4.5, text, b.fg);
+        return r.x + r.w;
+    }
+};
+const box_h: f32 = 16;
+const box_text: f32 = 11;
+/// A header pin's number's box: wide enough for two digits.
+const number_w: f32 = 22;
 
 pub const Timeline = struct {
     trace: *const SignalTrace,
@@ -189,14 +228,23 @@ pub const Timeline = struct {
                 c.drawIcon(.push_pin, r.x, r.y, pin_icon, if (pinned) theme.primary else theme.on_surface_variant.withAlpha(0.35));
                 name_x = r.x + r.w + 6;
             }
+            // As the Pico's pinout has it: its header pin's number, and what it is set up as (a
+            // bus's pin), else its GPIO's name; and what it is on the board
             var name_buf: [16]u8 = undefined;
             const l = self.label(pin, &name_buf);
-            const end_name = c.drawText(text_size, name_x, row.y + text_y, l.name, theme.on_surface);
-            // What it is set up as (a bus's pin), else what it is on the board
+            if (l.number) |num| {
+                var num_buf: [4]u8 = undefined;
+                _ = Box.number.draw(&c, name_x, row.y, number_w, std.fmt.bufPrint(&num_buf, "{d}", .{num}) catch "");
+            }
+            const label_x = name_x + number_w + 4;
             var bus_buf: [16]u8 = undefined;
             const bus = t.roles[pin].name(&bus_buf);
+            const end_label = if (bus.len != 0)
+                Box.of(t.roles[pin], pin).draw(&c, label_x, row.y, 0, bus)
+            else
+                (if (l.wireless) Box.wireless else Box.gpio).draw(&c, label_x, row.y, 0, l.name);
             const role = if (bus.len != 0) bus else l.role;
-            if (role.len != 0) _ = c.drawText(11, end_name + 6, row.y + text_y, role, theme.on_surface_variant);
+            if (bus.len == 0 and l.role.len != 0) _ = c.drawText(11, end_label + 6, row.y + text_y, l.role, theme.on_surface_variant);
             if (l.led) {
                 // The LED, as the board's drawing has it (1.8 by 1.2 mm), lit or not: where the
                 // others have their level

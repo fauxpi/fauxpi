@@ -65,6 +65,13 @@ pub const Board = enum {
     /// boards, the CYW43439's.)
     pub const header_pins: u64 = 0x7f_ffff | 0x7 << 26;
 
+    /// The header pin (1 to 40) a GPIO is on, if it is on the header (the same on all four).
+    pub fn headerPin(gpio: u6) ?u8 {
+        const pins = [_]u8{ 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 25, 26, 27, 29, 0, 0, 0, 31, 32, 34 };
+        if (gpio >= pins.len or pins[gpio] == 0) return null;
+        return pins[gpio];
+    }
+
     /// Where its LED is in the pins' trace: GP25's; or on the W boards, whose LED is the
     /// CYW43439's (on none of the RP2040's or RP2350's GPIOs), `wlan_led_signal`.
     pub fn ledSignal(self: Board) u6 {

@@ -24,6 +24,18 @@ pub const SignalTrace = struct {
 
         pub const Bus = enum(u2) { none, uart, spi, i2c };
 
+        /// Whether it is on the pin the Pico's SDK has for it by default (as the Pico's pinout
+        /// marks them): UART0 on GP0 and GP1, I2C0 on GP4 and GP5, SPI0 on GP16 to GP19.
+        pub fn sdkDefault(r: Role, pin: u6) bool {
+            if (r.instance != 0) return false;
+            return switch (r.bus) {
+                .none => false,
+                .uart => pin == r.line,
+                .i2c => pin == 4 + @as(u6, r.line),
+                .spi => pin == 16 + @as(u6, r.line),
+            };
+        }
+
         pub fn name(r: Role, buf: []u8) []const u8 {
             const bus, const lines = switch (r.bus) {
                 .none => return "",
