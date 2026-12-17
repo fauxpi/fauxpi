@@ -27,8 +27,6 @@ const line_w: f32 = 1.25;
 const heavy_w: f32 = 1.75;
 
 pub const InteractiveTarget = enum {
-    sd_connector,
-    sd_card,
     gpio,
     hdmi,
     /// The Touch Display's ribbon cable, and the display connector it goes in.
@@ -109,13 +107,6 @@ pub const Look = struct {
     theme: *const Theme,
     font: *const Font,
     hovered: ?InteractiveTarget = null,
-    /// The CPU is picked (its temperature is being set).
-    /// The name of the card in (or to go in) the slot, if there is a card.
-    sd_card_name: ?[]const u8 = null,
-    /// A microcontroller's chip has a warning while it has no firmware, when the power is in or
-    /// about to be.
-    microcontroller: bool = false,
-    firmware_name: ?[]const u8 = null,
 };
 
 pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
@@ -137,7 +128,8 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
         },
         else => {},
     };
-    // Room for the SD card pulled out, the GPIO ribbon cable and the plugs on the right
+    // Room for the Touch Display's ribbon (by the SD card), the GPIO ribbon cable and the plugs on
+    // the right
     const x0 = if (has_sd) @min(r.x, -HubLayout.sd_ext_left_mm) else r.x - 2.0;
     const y0 = if (has_gpio) @min(r.y, HubLayout.gpio_cable_min_y) else r.y - 2.0;
     const x1 = if (hl.has_external_hub)
@@ -180,8 +172,8 @@ fn rectContainsMm(r: board.Rect, pt: [2]f32) bool {
 }
 
 /// Hit-tests interactive connectors and peripherals at `pt` (in board millimetres).
-pub fn targetAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?InteractiveTarget {
-    return if (hitAt(drawing, pt, sd_connected)) |h| h.target else null;
+pub fn targetAt(drawing: *const board.Board, pt: [2]f32) ?InteractiveTarget {
+    return if (hitAt(drawing, pt)) |h| h.target else null;
 }
 
 /// An interactive connector or peripheral, and the area (in board millimetres) it is pressed in.
@@ -191,7 +183,7 @@ pub const Hit = struct {
 };
 
 /// The interactive connector or peripheral at `pt` (in board millimetres), with where it is.
-pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
+pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
     const hl = HubLayout.forBoard(drawing);
 
     if (hl.has_external_hub) {
@@ -249,17 +241,6 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
                     .h = (p.rect.y + p.rect.h) - HubLayout.gpio_cable_min_y,
                 };
                 if (rectContainsMm(gpio_hit, pt)) return .{ .target = .gpio, .rect = gpio_hit };
-            },
-            .micro_sd => {
-                const ext_w: f32 = if (sd_connected) 9.0 else HubLayout.sd_ext_left_mm;
-                const sd_card_hit: board.Rect = .{
-                    .x = p.rect.x - ext_w,
-                    .y = p.rect.y,
-                    .w = ext_w,
-                    .h = p.rect.h,
-                };
-                if (rectContainsMm(sd_card_hit, pt)) return .{ .target = .sd_card, .rect = sd_card_hit };
-                if (rectContainsMm(p.rect, pt)) return .{ .target = .sd_connector, .rect = p.rect };
             },
             .display => if (rectContainsMm(p.rect, pt)) return .{ .target = .dsi, .rect = p.rect },
             .mini_hdmi, .hdmi => {
@@ -362,8 +343,6 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         }
     }.f;
     return switch (target) {
-        .sd_connector => "Micro-SD card slot",
-        .sd_card => "Micro-SD card",
         .gpio => if (has(drawing, .gpio)) "GPIO header" else "GPIO pins",
         .hdmi => if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
         .dsi => "Display (DSI)",
@@ -395,6 +374,7 @@ pub fn namedAt(drawing: *const board.Board, pt: [2]f32) ?Named {
             .wireless, .wireless_can => "Wi-Fi and Bluetooth",
             .pmic => "Power management",
             .flash => "Flash memory",
+            .micro_sd => "Micro-SD card slot",
             .debug => "Debug (SWD)",
             // (Three pads by themselves, at the Pico's end, are its debug pads)
             .castellated => if (p.pins[1] == 3) "Debug (SWD)" else continue,
@@ -414,7 +394,7 @@ test "every board's processor is named, though it does nothing pressed" {
             if (p.underside or (p.kind != .soc and p.kind != .soc_with_ram)) continue;
             const named = namedAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }).?;
             try std.testing.expect(std.mem.startsWith(u8, named.text, "Processor"));
-            try std.testing.expect(hitAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }, false) == null);
+            try std.testing.expect(hitAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }) == null);
             found = true;
         }
         try std.testing.expect(found);
@@ -461,7 +441,6 @@ pub fn paintBoard(
     var usb_double_idx: usize = 0;
     for (b.parts) |part| {
         const part_hovered = switch (part.kind) {
-            .micro_sd => look.hovered == .sd_connector or (status.sd_connected and look.hovered == .sd_card),
             .mini_hdmi, .hdmi => look.hovered == .hdmi,
             .display => look.hovered == .dsi,
             .audio => look.hovered == .audio,
@@ -490,8 +469,6 @@ pub fn paintBoard(
             const fg = if (part_hovered) t.primary else ink;
             drawPart(c, &part, pr, s, fg);
             if (part.numbers) |nums| drawPinNumbers(c, pr, s, part.pins[0], nums);
-            if ((part.kind == .soc or part.kind == .soc_with_ram) and look.microcontroller and look.firmware_name == null and
-                (status.power_connected or look.hovered == .power)) drawWarning(c, pr, s);
         }
         if (part_hovered) {
             c.fillRoundedRect(pr, partRadius(&part, s), t.primary.withAlpha(0.22));
@@ -519,14 +496,16 @@ pub fn paintBoard(
         }
     }
 
-    // 1. The Touch Display's ribbon cable, under the SD card where they cross (and faded there)
-    const sd_card: ?Rect = for (b.parts) |part| {
-        if (part.kind == .micro_sd) break sdCardRect(map(tr, part.rect), s, status.sd_connected);
-    } else null;
+    // 1. The micro-SD card in its slot, if there is one, faint (it is behind the ribbon)
+    if (status.sd_connected) for (b.parts) |part| {
+        if (part.kind == .micro_sd) drawSdCard(c, map(tr, part.rect), s, ink.withAlpha(0.45), t.surface);
+    };
+
+    // 2. The Touch Display's ribbon cable, over the SD card where they cross
     for (b.parts) |part| {
         if (part.kind != .display) continue;
         const hovered = look.hovered == .dsi;
-        drawRibbon(
+        drawRibbonLayer(
             c,
             Ribbon.forConnector(part.rect, status.dsi_connected, hl.bottom_cable_max_y),
             tr,
@@ -535,35 +514,8 @@ pub fn paintBoard(
             t.surface,
             status.dsi_connected,
             hovered,
-            sd_card,
+            1.0,
         );
-    }
-
-    // 2. Micro-SD card (connected into slot or pulled out to the left)
-    const sd_card_name = look.sd_card_name orelse "";
-    const show_sd_warning = !status.sd_connected and (status.power_connected or look.hovered == .power);
-    for (b.parts) |part| {
-        if (part.kind == .micro_sd) {
-            const hovered = (look.hovered == .sd_card) or (status.sd_connected and look.hovered == .sd_connector);
-            const slot_r = map(tr, part.rect);
-            drawSdCard(
-                c,
-                slot_r,
-                tr.y + HubLayout.top_cable_min_y * s,
-                max_y,
-                s,
-                if (hovered) t.primary else ink,
-                t.primary,
-                t.surface,
-                status.sd_connected,
-                hovered,
-                sd_card_name,
-                look.sd_card_name != null,
-            );
-            if (show_sd_warning) {
-                drawSdSocketWarning(c, slot_r, s, part.underside);
-            }
-        }
     }
 
     // 3. USB peripherals:
@@ -930,73 +882,6 @@ const plug_icon_below_mm: f32 = 4.4;
 /// Draws the Touch Display's ribbon (`rb`, in board millimetres, placed by `tr`): its run down,
 /// then the run to the connector folded over it, with its stiffened end in the connector or,
 /// pulled out, beside it with the contacts showing.
-/// How faint the ribbon is where it passes the SD card, and how far from the card it takes to
-/// fade back in.
-const ribbon_under_card_alpha: f32 = 0.25;
-const ribbon_fade_mm: f32 = 6.0;
-
-/// Draws the Touch Display's ribbon, faded where it passes under `card` (on screen), if there
-/// is one, so the card stands out: rings around the card, each drawn clipped at its own
-/// opacity, fading back in further out.
-fn drawRibbon(
-    c: *Canvas,
-    rb: Ribbon,
-    tr: anytype,
-    ink: Color,
-    accent: Color,
-    surface_bg: Color,
-    connected: bool,
-    hovered: bool,
-    card: ?Rect,
-) void {
-    const s = tr.scale;
-    const b = rb.bounds();
-    // Its bounds on screen, with room for its outline
-    const bounds = Rect.outset(.{ .x = tr.x + b.x * s, .y = tr.y + b.y * s, .w = b.w * s, .h = b.h * s }, 4);
-    const pass = struct {
-        fn draw(cv: *Canvas, clip: Rect, within: Rect, r: Ribbon, t: @TypeOf(tr), k: Color, a: Color, bg: Color, conn: bool, hov: bool, alpha: f32) void {
-            if (clip.w <= 0 or clip.h <= 0 or Rect.intersect(clip, within) == null) return;
-            const old = cv.clipTo(clip);
-            defer cv.restoreClip(old);
-            drawRibbonLayer(cv, r, t, k, a, bg, conn, hov, alpha);
-        }
-    }.draw;
-    const around = card orelse return drawRibbonLayer(c, rb, tr, ink, accent, surface_bg, connected, hovered, 1.0);
-
-    const fade = ribbon_fade_mm * s;
-    const steps: usize = @intFromFloat(std.math.clamp(@ceil(fade / 2.0), 4, 24));
-    const ringRect = struct {
-        fn f(r: Rect, d: f32) Rect {
-            const o = Rect.outset(r, d);
-            const x0 = @round(o.x);
-            const y0 = @round(o.y);
-            return .{ .x = x0, .y = y0, .w = @round(o.x + o.w) - x0, .h = @round(o.y + o.h) - y0 };
-        }
-    }.f;
-    var inner = ringRect(around, 0.5 * s);
-    pass(c, inner, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, ribbon_under_card_alpha);
-    for (1..steps + 2) |i| {
-        // Past the last ring, everything else, at full strength
-        const last = i == steps + 1;
-        const outer = if (last) Rect.outset(bounds, 1) else ringRect(around, 0.5 * s + fade * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps)));
-        const outer_all: Rect = if (last) .{
-            .x = @min(outer.x, inner.x),
-            .y = @min(outer.y, inner.y),
-            .w = @max(outer.x + outer.w, inner.x + inner.w) - @min(outer.x, inner.x),
-            .h = @max(outer.y + outer.h, inner.y + inner.h) - @min(outer.y, inner.y),
-        } else outer;
-        const t = if (last) 1.0 else (@as(f32, @floatFromInt(i)) - 0.5) / @as(f32, @floatFromInt(steps));
-        const alpha = std.math.lerp(ribbon_under_card_alpha, 1.0, t * t * (3 - 2 * t));
-        const o = outer_all;
-        // The ring between `inner` and `o`: above, below, left and right of `inner`
-        pass(c, .{ .x = o.x, .y = o.y, .w = o.w, .h = inner.y - o.y }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
-        pass(c, .{ .x = o.x, .y = inner.y + inner.h, .w = o.w, .h = o.y + o.h - (inner.y + inner.h) }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
-        pass(c, .{ .x = o.x, .y = inner.y, .w = inner.x - o.x, .h = inner.h }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
-        pass(c, .{ .x = inner.x + inner.w, .y = inner.y, .w = o.x + o.w - (inner.x + inner.w), .h = inner.h }, bounds, rb, tr, ink, accent, surface_bg, connected, hovered, alpha);
-        inner = o;
-    }
-}
-
 /// Draws the ribbon at `alpha`.
 fn drawRibbonLayer(
     c: *Canvas,
@@ -1084,152 +969,22 @@ fn drawRibbonLayer(
 
 /// Where the micro-SD card is on a left-facing SD slot (`slot_r`, on screen): seated in it, or
 /// pulled out to its left.
-fn sdCardRect(slot_r: Rect, s: f32, connected: bool) Rect {
-    const card_h = slot_r.h * 0.80;
-    const y = slot_r.y + (slot_r.h - card_h) * 0.5;
-    if (connected) {
-        const x = slot_r.x - 4.2 * s;
-        return .{ .x = x, .y = y, .w = slot_r.x + slot_r.w - x, .h = card_h };
-    }
-    return .{ .x = slot_r.x - 2.8 * s - 13.0 * s, .y = y, .w = 13.0 * s, .h = card_h };
-}
-
-/// Draws the micro-SD card on a left-facing SD slot:
-/// - When `connected` is true: the card is seated inside the slot with its left tab protruding slightly.
-/// - When `connected` is false: the card is pulled out to the left of the slot with a gap and exposed contact pins.
-/// - When `card_name` is non-empty: draws the active image/card name rotated 90 degrees CCW along the left edge of the card.
-pub fn drawSdCard(
-    c: *Canvas,
-    slot_r: Rect,
-    min_y: f32,
-    max_y: f32,
-    s: f32,
-    ink: Color,
-    accent: Color,
-    surface_bg: Color,
-    connected: bool,
-    hovered: bool,
-    card_name: []const u8,
-    /// Whether there is a card image to insert; without one the card is a dashed outline.
-    available: bool,
-) void {
+/// Draws the micro-SD card seated in its left-facing slot (`slot_r`), in `ink`: its tab
+/// sticking out, with its fingernail lip, and its outline inside the slot.
+fn drawSdCard(c: *Canvas, slot_r: Rect, s: f32, ink: Color, surface_bg: Color) void {
     const cy = slot_r.y + slot_r.h * 0.5;
     const card_h = slot_r.h * 0.80;
     const card_y = cy - card_h * 0.5;
     const protrude_w = 4.2 * s;
-    const gap = 2.8 * s;
-    const card_w = 13.0 * s;
-    const card_left_x = if (connected) (slot_r.x - protrude_w) else (slot_r.x - gap - card_w);
-
-    if (connected) {
-        // Seated inside the slot: draw protruding left tab and subtle outline inside cage
-        const tab_rect: Rect = .{
-            .x = slot_r.x - protrude_w,
-            .y = card_y,
-            .w = protrude_w + 0.2 * s,
-            .h = card_h,
-        };
-        const radii: Radii = .{ .tl = 0.8 * s, .bl = 0.8 * s, .tr = 0, .br = 0 };
-        c.fillRoundedRect(tab_rect, radii, surface_bg);
-        c.fillRoundedRect(tab_rect, radii, if (hovered) accent.withAlpha(0.28) else ink.withAlpha(0.10));
-        c.strokeRoundedRect(tab_rect, radii, heavy_w, ink);
-
-        // Raised fingernail lip on left edge of micro-SD card
-        const lip_h = card_h * 0.62;
-        c.fillRect(.{
-            .x = tab_rect.x + 1.2 * s,
-            .y = cy - lip_h * 0.5,
-            .w = line_w,
-            .h = lip_h,
-        }, ink.withAlpha(0.75));
-
-        // Faint outline of card body inside the metal slot cage
-        const inner_rect: Rect = .{
-            .x = slot_r.x + 0.4 * s,
-            .y = card_y + 0.6 * s,
-            .w = slot_r.w - 2.0 * s,
-            .h = card_h - 1.2 * s,
-        };
-        c.strokeRoundedRect(inner_rect, .{ .tl = 0, .bl = 0, .tr = 0.5 * s, .br = 0.5 * s }, line_w, ink.withAlpha(0.35));
-    } else {
-        // Pulled out to the left of the slot with exposed contact pads
-        const card_rect: Rect = .{
-            .x = slot_r.x - gap - card_w,
-            .y = card_y,
-            .w = card_w,
-            .h = card_h,
-        };
-        const radii: Radii = .{ .tl = 0.8 * s, .bl = 0.8 * s, .tr = 0.4 * s, .br = 0.4 * s };
-        c.fillRoundedRect(card_rect, radii, surface_bg);
-        c.fillRoundedRect(card_rect, radii, if (hovered) accent.withAlpha(0.28) else ink.withAlpha(0.08));
-        if (available) {
-            c.strokeRoundedRect(card_rect, radii, heavy_w, ink);
-        } else {
-            c.strokeDashedRect(card_rect, heavy_w, 1.0 * s, ink);
-        }
-
-        // Exposed contact pads along the right edge facing the slot
-        const pad_w = 2.2 * s;
-        const pad_h = @max(1.0, 0.7 * s);
-        const pad_x = card_rect.x + card_rect.w - pad_w - 0.8 * s;
-        for (0..6) |i| {
-            const frac = (@as(f32, @floatFromInt(i)) + 0.5) / 6.0;
-            const py = card_rect.y + card_h * (0.14 + frac * 0.72) - pad_h * 0.5;
-            c.fillRect(.{ .x = pad_x, .y = py, .w = pad_w, .h = pad_h }, ink.withAlpha(0.75));
-        }
-
-        // Raised fingernail lip near the left edge
-        const lip_h = card_h * 0.62;
-        c.fillRect(.{
-            .x = card_rect.x + 1.3 * s,
-            .y = cy - lip_h * 0.5,
-            .w = line_w,
-            .h = lip_h,
-        }, ink.withAlpha(0.70));
-
-        // "SD" label in the middle of the unplugged card
-        const lbl = "SD";
-        const font_sz = 2.8 * s;
-        const tw = c.measureText(font_sz, lbl);
-        _ = c.drawText(
-            font_sz,
-            card_rect.x + (card_w - pad_w - tw) * 0.5 + 0.4 * s,
-            cy + font_sz * 0.36,
-            lbl,
-            ink,
-        );
-    }
-
-    if (card_name.len > 0) {
-        var name_sz = 2.6 * s;
-        var name_w = c.measureText(name_sz, card_name);
-        const avail_h = @max(8.0 * s, (max_y - min_y) - 2.0 * s);
-        if (name_w > avail_h and name_w > 0) {
-            name_sz = @max(1.6 * s, name_sz * (avail_h / name_w));
-            name_w = c.measureText(name_sz, card_name);
-        }
-        const baseline_x = card_left_x - 1.3 * s;
-        const start_y = std.math.clamp(
-            cy + name_w * 0.5,
-            min_y + 1.0 * s + name_w,
-            max_y - 1.0 * s,
-        );
-        _ = c.drawTextRotated90(name_sz, baseline_x, start_y, card_name, ink);
-    }
-}
-
-/// Draws a red exclamation mark over the SD card socket (`slot_r`) when the SD card is
-/// disconnected and the user is hovering over the power cable or power is connected.
-/// On boards with an underside microSD slot (`underside == true`), shifts right to clear the top-side DSI connector.
-pub fn drawSdSocketWarning(c: *Canvas, slot_r: Rect, s: f32, underside: bool) void {
-    const dx: f32 = if (underside) 3.2 * s else 0.0;
-    drawWarning(c, .{ .x = slot_r.x + dx, .y = slot_r.y, .w = slot_r.w, .h = slot_r.h }, s);
-}
-
-/// Draws a red exclamation mark over `r`: what is missing there for the board to start.
-pub fn drawWarning(c: *Canvas, r: Rect, s: f32) void {
-    const icon_sz = 8.0 * s;
-    c.drawIcon(.priority_high, r.x + (r.w - icon_sz) * 0.5, r.y + (r.h - icon_sz) * 0.5, icon_sz, red);
+    const tab_rect: Rect = .{ .x = slot_r.x - protrude_w, .y = card_y, .w = protrude_w + 0.2 * s, .h = card_h };
+    const radii: Radii = .{ .tl = 0.8 * s, .bl = 0.8 * s, .tr = 0, .br = 0 };
+    c.fillRoundedRect(tab_rect, radii, surface_bg);
+    c.fillRoundedRect(tab_rect, radii, ink.withAlpha(0.10));
+    c.strokeRoundedRect(tab_rect, radii, heavy_w, ink);
+    const lip_h = card_h * 0.62;
+    c.fillRect(.{ .x = tab_rect.x + 1.2 * s, .y = cy - lip_h * 0.5, .w = line_w, .h = lip_h }, ink);
+    const inner_rect: Rect = .{ .x = slot_r.x + 0.4 * s, .y = card_y + 0.6 * s, .w = slot_r.w - 2.0 * s, .h = card_h - 1.2 * s };
+    c.strokeRoundedRect(inner_rect, .{ .tl = 0, .bl = 0, .tr = 0.5 * s, .br = 0.5 * s }, line_w, ink);
 }
 
 /// Draws a bottom-facing plug and straight vertical cable (used for Mini HDMI and Power).
@@ -1974,7 +1729,7 @@ test "every board offers its connectors, and what is plugged into them" {
         while (y < r.y + r.h) : (y += 0.5) {
             var x = r.x;
             while (x < r.x + r.w) : (x += 0.5) {
-                if (targetAt(b, .{ x, y }, false)) |t| found.insert(t);
+                if (targetAt(b, .{ x, y })) |t| found.insert(t);
             }
         }
         if (model.isMicrocontroller()) {
@@ -1984,7 +1739,7 @@ test "every board offers its connectors, and what is plugged into them" {
             try std.testing.expect(found.eql(expected));
             continue;
         }
-        for ([_]InteractiveTarget{ .sd_connector, .sd_card, .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet }) |t| {
+        for ([_]InteractiveTarget{ .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet }) |t| {
             if (!found.contains(t)) {
                 std.debug.print("{s} has no {s}\n", .{ @tagName(model), @tagName(t) });
                 return error.TestUnexpectedResult;

@@ -219,35 +219,40 @@ pub const Shell = struct {
                 if (!st.gpio_connected) sh.gpio.clearHeaderExternalPins();
                 sh.events.gpio_toggled = true;
             },
-            .sd_connector, .sd_card => return sh.toggleSd(),
         }
         sh.changed();
     }
 
-    /// Puts the SD card in, or takes it out: there must be a card image to
-    /// put in.
-    pub fn toggleSd(sh: *Shell) void {
-        const st = sh.status;
-        if (!st.sd_connected and !sh.board.hasActiveSdCard()) return;
-        st.sd_connected = !st.sd_connected;
-        if (st.sd_connected) sh.events.sd_in = true else sh.events.sd_out = true;
-        sh.changed();
-    }
-
-    /// The card image in (or to go in) the slot changed.
+    /// The card chosen changed: it is in the slot (there is no taking it out), or (with none)
+    /// the slot is empty.
     fn sdCardChanged(sh: *Shell) void {
         if (sh.board.activeSdCard() == null) {
             sh.status.sd_connected = false;
             sh.events.sd_out = true;
         } else {
+            sh.status.sd_connected = true;
             sh.events.sd_chosen = true;
         }
         sh.changed();
     }
 
+    /// Puts the card `idx` in the slot, while the board is off.
     pub fn selectSdCard(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected or idx >= sh.board.sd_cards.items.len) return;
         sh.board.selected_sd_card_idx = idx;
         sh.sdCardChanged();
+    }
+
+    /// Takes away the card `idx`: not the one in the slot while the board is on.
+    pub fn deleteSdCard(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected and sh.board.selected_sd_card_idx == idx) return;
+        if (sh.board.deleteSdCard(idx)) sh.sdCardChanged();
+    }
+
+    /// What the SD card's menu offers `i`: the cards, then (after a divider) Manage Cards.
+    pub fn pickCardOption(sh: *Shell, i: usize) void {
+        if (i < sh.board.sd_cards.items.len) return sh.selectSdCard(i);
+        if (i == sh.board.sd_cards.items.len + 1) sh.openSdManager();
     }
 
     /// Opens the Manage SD Cards dialog: making a card, if there are none.
@@ -581,7 +586,7 @@ const CardAction = struct {
     }
 
     fn delete(a: *CardAction) void {
-        if (a.shell.board.deleteSdCard(a.idx)) a.shell.sdCardChanged();
+        a.shell.deleteSdCard(a.idx);
     }
 };
 
@@ -1234,10 +1239,10 @@ const Sheet = struct {
             .child = if (sh.board_tip) |tip| cx.make(kete.Tooltip{ .text = tip.text, .child = cx.make(kete.SizedBox{}) }) else null,
         });
         n += 1;
-        // A Pico's firmware at the left, Settings in the middle, and the CPU's temperature at the
-        // right
+        // The SD card (or a Pico's firmware) at the left, Settings in the middle, and the CPU's
+        // temperature at the right
         items[n] = cx.make(kete.Row{ .cross_axis_alignment = .center, .children = cx.makeAll(.{
-            kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = firmwareButton(cx, sh) }) },
+            kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = if (sh.pico() != null) firmwareButton(cx, sh) else sdCardButton(cx, sh) }) },
             kete.OutlinedButton{
                 .label = "Settings",
                 .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
@@ -1461,9 +1466,6 @@ const BoardDiagram = struct {
             .theme = &theme,
             .font = &sh.font,
             .hovered = n.state(State).hovered,
-            .sd_card_name = if (sh.board.hasActiveSdCard()) sh.board.activeSdCardName() else null,
-            .microcontroller = sh.pico() != null,
-            .firmware_name = if (sh.pico()) |b| sh.board.firmwareName(b) else null,
         });
     }
 
@@ -1474,14 +1476,14 @@ const BoardDiagram = struct {
     }
 
     fn targetAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?InteractiveTarget {
-        return drawing.targetAt(self.shell.status.board_model.drawing(), self.toMm(n, pos), self.shell.status.sd_connected);
+        return drawing.targetAt(self.shell.status.board_model.drawing(), self.toMm(n, pos));
     }
 
     /// What to say about what is at `pos`: an interactive part, or the camera connector.
     fn tipAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?Tip {
         const d = self.shell.status.board_model.drawing();
         const mm = self.toMm(n, pos);
-        if (drawing.hitAt(d, mm, self.shell.status.sd_connected)) |h| return .{ .text = drawing.describe(d, h.target), .rect = h.rect };
+        if (drawing.hitAt(d, mm)) |h| return .{ .text = drawing.describe(d, h.target), .rect = h.rect };
         if (drawing.namedAt(d, mm)) |named| return .{ .text = named.text, .rect = named.rect };
         return null;
     }
@@ -1504,7 +1506,7 @@ const BoardDiagram = struct {
             .release => |r| {
                 if (r.button != .left or !r.inside) return true;
                 const target = self.targetAt(n, r.pos) orelse return true;
-                self.press(n, target, r.pos);
+                self.press(target);
                 n.ui.needs_frame = true;
                 return true;
             },
@@ -1528,43 +1530,34 @@ const BoardDiagram = struct {
         n.ui.needs_frame = true;
     }
 
-    fn press(self: *const BoardDiagram, n: *WidgetNode, target: InteractiveTarget, pos: Point) void {
-        const sh = self.shell;
-        const at = n.position();
-        const where: Point = .{ at[0] + pos[0], at[1] + pos[1] };
-        switch (target) {
-            // Without a card image there is nothing to put in: like the
-            // card, the slot then offers the images (or to make one).
-            .sd_connector, .sd_card => {
-                if (sh.status.sd_connected or (target == .sd_connector and sh.board.hasActiveSdCard())) return sh.toggleSd();
-                if (sh.board.sd_cards.items.len == 0) return sh.openSdManager();
-                openCardMenu(n, sh, where);
-            },
-            else => sh.toggle(target),
-        }
+    fn press(self: *const BoardDiagram, target: InteractiveTarget) void {
+        self.shell.toggle(target);
     }
 };
 
-/// The card images to put in the slot, and the dialog to manage them.
-fn openCardMenu(n: *WidgetNode, sh: *Shell, at: Point) void {
+/// A Raspberry Pi's SD card, at the left of the Settings button: a menu of the cards to put in
+/// its slot (while it is off), and the dialog to manage them; with none, a button for the
+/// dialog. (A Pico has its firmware there instead.)
+fn sdCardButton(cx: *BuildContext, sh: *Shell) Widget {
     const b = sh.board;
+    const powered = sh.status.power_connected;
     const count = @min(b.sd_cards.items.len, Shell.max_cards);
-    var items: [Shell.max_cards + 2]kete.MenuItem = undefined;
-    var labels: [Shell.max_cards][96]u8 = undefined;
+    if (count == 0) return cx.make(kete.OutlinedButton{ .label = "No SD Card", .icon = .sd_card, .on_press = .of(sh, Shell.openSdManager) });
+    const options = cx.arena.alloc(kete.MenuItem, count + 2) catch return cx.make(kete.SizedBox{});
     for (b.sd_cards.items[0..count], 0..) |*card, i| {
-        sh.card_actions[i] = .{ .shell = sh, .idx = i };
-        items[i] = .{
-            .label = std.fmt.bufPrint(&labels[i], "{s} ({s})", .{ card.name(), card.size.label() }) catch card.name(),
-            .kind = .radio,
-            .checked = b.selected_sd_card_idx == i,
-            .on_press = .of(&sh.card_actions[i], CardAction.select),
-        };
+        options[i] = .{ .label = cx.fmt("{s} ({s})", .{ card.name(), card.size.label() }), .enabled = !powered };
     }
     // Managing them stays in view below the cards, however many there are.
-    items[count] = .{ .kind = .divider, .pinned = true };
-    items[count + 1] = .{ .label = "Manage Cards…", .pinned = true, .on_press = .of(sh, Shell.openSdManager) };
-    // The menu copies the items, and their labels.
-    n.ui.openMenu(n, at, items[0 .. count + 2]);
+    options[count] = .{ .kind = .divider, .pinned = true };
+    options[count + 1] = .{ .label = "Manage Cards…", .pinned = true };
+    return cx.make(kete.DropdownMenu{
+        .options = options,
+        .selected = if (b.hasActiveSdCard()) b.selected_sd_card_idx else null,
+        .label = if (b.hasActiveSdCard()) b.activeSdCardName() else null,
+        .placeholder = "No SD Card",
+        .icon = .sd_card,
+        .on_selected = .of(sh, Shell.pickCardOption),
+    });
 }
 
 /// A Pico's firmware, at the left of the Settings button: a menu of the firmware for its chip to
@@ -2449,12 +2442,13 @@ test "pressing what is plugged into the board pulls it out, or plugs it in" {
     try testing.expectEqual(@as(f32, @floatFromInt(tw.height - gpio_panel_height)), panel.position()[1]);
 }
 
-test "the SD card slot offers to make a card, then the cards made" {
+test "the SD card button offers to make a card, then the cards made, which go in the slot while the board is off" {
     const tw = try TestWindow.create(1280, 1100);
     defer tw.destroy();
+    tw.frame();
 
-    // With no card images, the card (or the slot) offers to make one.
-    tw.click(tw.targetPoint(.sd_connector).?);
+    // With no card images, the button offers to make one.
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "No SD Card").?));
     try testing.expect(tw.board.sd_manage_open);
     try testing.expect(tw.board.isSdCreateView());
     try testing.expect(tw.find(kete.Dialog) != null);
@@ -2465,7 +2459,7 @@ test "the SD card slot offers to make a card, then the cards made" {
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Choose Image…").?));
     try testing.expect(tw.shell.events.pick_image);
 
-    // An image in memory is made into a card at once.
+    // An image in memory is made into a card at once, and is in the slot.
     var img: [512]u8 = @splat(0);
     img[510] = 0x55;
     img[511] = 0xAA;
@@ -2480,25 +2474,41 @@ test "the SD card slot offers to make a card, then the cards made" {
     try testing.expect(!tw.board.sd_manage_open);
     try testing.expectEqualStrings("test", tw.board.activeSdCardName());
     try testing.expect(tw.shell.events.sd_chosen);
-
-    // Now pressing the slot puts the card in, and the card takes it out.
-    tw.click(tw.targetPoint(.sd_connector).?);
     try testing.expect(tw.status.sd_connected);
-    try testing.expect(tw.shell.events.sd_in);
-    tw.click(tw.targetPoint(.sd_card).?);
-    try testing.expect(!tw.status.sd_connected);
+    // The slot does nothing pressed: there is no taking the card out.
+    try testing.expect(tw.targetPoint(.power) != null);
 
-    // Out of the slot, the card offers the cards in a menu.
-    tw.click(tw.targetPoint(.sd_card).?);
+    // The button now offers the cards in a menu, and the dialog.
+    _ = try tw.board.addNamedSdCardFromSlice("other", "other.img", .gb_4, &img);
+    tw.board.selected_sd_card_idx = 0;
+    tw.frame();
+    tw.click(TestWindow.centre(tw.find(kete.DropdownMenu).?));
     try testing.expect(tw.ui.menu != null);
-    try testing.expect(tw.ui.menu.?.content == .items);
+    var label_buf: [32]u8 = undefined;
+    const label = try std.fmt.bufPrint(&label_buf, "other ({s})", .{board_state.SdCardSize.gb_4.label()});
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, label).?));
+    try testing.expectEqualStrings("other", tw.board.activeSdCardName());
+    try testing.expect(tw.status.sd_connected);
+
+    // Not while the board is on: neither another card, nor taking away the one in the slot.
+    tw.status.power_connected = true;
+    tw.shell.selectSdCard(0);
+    tw.shell.deleteSdCard(1);
+    try testing.expectEqualStrings("other", tw.board.activeSdCardName());
+    try testing.expectEqual(@as(usize, 2), tw.board.sd_cards.items.len);
+    tw.status.power_connected = false;
+    tw.shell.deleteSdCard(1);
+    try testing.expectEqualStrings("test", tw.board.activeSdCardName());
+    tw.shell.deleteSdCard(0);
+    try testing.expect(!tw.status.sd_connected);
 }
 
 test "the settings set which board it is, its identity while it's off, and its network" {
     // Tall enough for all of them above the display.
     const tw = try TestWindow.create(1280, 1700);
     defer tw.destroy();
-    tw.click(TestWindow.centre(tw.find(kete.OutlinedButton).?));
+    tw.frame();
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Settings").?));
     try testing.expect(tw.shell.settings_open);
 
     // The serial number, typed (keeping only hex digits).
@@ -2664,7 +2674,7 @@ test "a long list of cards scrolls in their menu, with Manage Cards in view belo
     img[511] = 0xAA;
     for (0..40) |_| _ = try tw.board.addSdCardFromSlice("card.img", .gb_4, &img);
     tw.frame();
-    tw.click(tw.targetPoint(.sd_card).?);
+    tw.click(TestWindow.centre(tw.find(kete.DropdownMenu).?));
     const menu = tw.ui.menu_root.?;
     try testing.expect(menu.position()[1] + menu.size.h <= @as(f32, @floatFromInt(tw.height)));
     const manage = TestWindow.findText(menu, "Manage Cards…").?;
@@ -2795,7 +2805,7 @@ test "a Pico 2 is drawn, with its serial number and no MAC address" {
     try testing.expect(TestWindow.findText(root, "DHCP Server") == null);
     // Its USB socket is where its power goes in
     try testing.expect(tw.targetPoint(.power) != null);
-    try testing.expect(tw.targetPoint(.sd_card) == null);
+    try testing.expect(TestWindow.findText(root, "No SD Card") == null);
 
     // A Pico 2 W has its Wi-Fi MAC address too
     tw.status.board_model = .pico_2_w;

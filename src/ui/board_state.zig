@@ -905,9 +905,8 @@ pub const BoardState = struct {
                 }
             }
         }
-        if (cfg.sd_connected) |v| {
-            status.sd_connected = v and (self.selected_sd_card_idx != null);
-        }
+        // The card chosen is in the slot: there is no taking it out
+        status.sd_connected = self.selected_sd_card_idx != null;
         status.power_connected = false;
         return true;
     }
