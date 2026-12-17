@@ -1546,7 +1546,7 @@ fn firmwareList(cx: *BuildContext, sh: *Shell) Widget {
         kete.Padding{ .padding = .{ .top = 12 }, .child = cx.make(kete.Align{
             .alignment = .center_left,
             .height_factor = 1,
-            .child = cx.make(kete.OutlinedButton{ .label = "Load UF2…", .icon = .add, .on_press = if (powered) null else .of(sh, Shell.chooseFirmware) }),
+            .child = cx.make(kete.OutlinedButton{ .label = "Add Firmware…", .icon = .add, .on_press = if (powered) null else .of(sh, Shell.chooseFirmware) }),
         }) },
     }) });
 }
@@ -2690,7 +2690,7 @@ test "a Pico's firmware is chosen beside it, from the firmware for its chip, and
     // With none, the dialog to load some
     tw.click(tw.targetPoint(.firmware).?);
     try testing.expect(tw.shell.firmware_manage_open);
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Load UF2…").?));
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Add Firmware…").?));
     try testing.expect(tw.shell.events.pick_firmware);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Done").?));
     try testing.expect(!tw.shell.firmware_manage_open);
