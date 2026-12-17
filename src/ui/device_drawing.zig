@@ -68,6 +68,9 @@ pub const Placed = struct {
     pub const Wire = struct {
         label: []const u8,
         pad: [2]f32,
+        /// Where the pin is, if not at `pad`: a Raspberry Pi's in its header's inner row, which
+        /// it goes from diagonally to `pad`, between the outer row's pins.
+        pin: ?[2]f32 = null,
         x: f32 = 0,
         jog: f32 = 0,
         around: ?struct { out_y: f32, round_x: f32 } = null,
@@ -92,7 +95,7 @@ pub const Layout = struct {
     }
 };
 
-const Pad = struct { at: [2]f32, top: bool };
+const Pad = struct { at: [2]f32, top: bool, pin: ?[2]f32 = null };
 
 /// Where pin `gpio` is on board `b` (in millimetres), and whether on its top edge, if it is on its
 /// header.
@@ -105,6 +108,8 @@ fn padOf(b: *const board.Board, gpio: u6) ?Pad {
             if (pin == .gpio and pin.gpio == gpio) break i;
         } else return null;
         const at: [2]f32 = .{ p.rect.x + (@as(f32, @floatFromInt(idx / 2)) + 0.5) * 2.54, p.rect.y + p.rect.h * (if (idx % 2 == 0) @as(f32, 0.75) else 0.25) };
+        // (From the inner row, its wire goes up and right, then up between the outer row's pins)
+        if (idx % 2 == 0) return .{ .at = .{ at[0] + 1.27, at[1] - 1.27 }, .top = true, .pin = at };
         return .{ .at = at, .top = true };
     }
     const number = rp2.Board.headerPin(gpio) orelse return null;
@@ -171,7 +176,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         var sum_x: f32 = 0;
         var near: f32 = 0;
         for (pads[0..n]) |pd| if (pd.pad.top != p.top) {
-            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at, .around = .{
+            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at, .pin = pd.pad.pin, .around = .{
                 .out_y = if (pd.pad.top) -numbers_h - 0.8 else b.height + numbers_h + 0.8,
                 .round_x = around_x - @as(f32, @floatFromInt(p.wire_count)) * 0.8,
             } };
@@ -179,7 +184,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         };
         const first_near = p.wire_count;
         for (pads[0..n]) |pd| if (pd.pad.top == p.top) {
-            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at };
+            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at, .pin = pd.pad.pin };
             p.wire_count += 1;
             sum_x += pd.pad.at[0];
             near += 1;
@@ -291,8 +296,12 @@ pub fn paint(c: *Canvas, l: *const Layout, tr: Transform, theme: *const Theme, h
         const colour = busColour(p.bus.bus());
         const edge = if (p.top) p.rect.y + p.rect.h else p.rect.y;
         for (p.wires[0..p.wire_count]) |w| {
-            var pts: [7]Point = undefined;
+            var pts: [8]Point = undefined;
             var n: usize = 0;
+            if (w.pin) |pin| {
+                pts[n] = map(tr, pin);
+                n += 1;
+            }
             pts[n] = map(tr, w.pad);
             n += 1;
             if (w.around) |a| {
@@ -454,4 +463,30 @@ test "a wire from the board's other side goes round its end" {
     try testing.expectEqualStrings("RX", p.wires[0].label);
     try testing.expect(p.wires[0].around.?.round_x < 0);
     for (p.wires[1..p.wire_count]) |w| try testing.expect(w.around == null);
+}
+
+test "on a Raspberry Pi's header, a wire from the inner row goes between the outer row's pins" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    // SPI0 on GPIO 9 to 11 (pins 21, 19 and 23, in the inner row), selected by GPIO8 (its CE0,
+    // pin 24, in the outer row)
+    var used: [BusId.all.len]u64 = @splat(0);
+    used[@backingInt(BusId.spi0)] = 0xe00;
+    const devices = [_]PinDevice{.init(.bmp280, .spi0, .{})};
+    const l = layout(&board.pi_zero_2_w, .bcm283x, &devices, used, &font, false);
+    const p = find(&l, 0);
+    try testing.expectEqual(@as(usize, 4), p.wire_count);
+    var sck: ?Placed.Wire = null;
+    var cs: ?Placed.Wire = null;
+    for (p.wires[0..p.wire_count]) |w| {
+        if (std.mem.eql(u8, w.label, "SCK")) sck = w;
+        if (std.mem.eql(u8, w.label, "CS")) cs = w;
+    }
+    // CS's pin is in the outer row: its wire goes straight to it
+    try testing.expect(cs.?.pin == null);
+    // SCK's (in the inner row, under CS's): up and right, then up beside CS's pin
+    const pin = sck.?.pin.?;
+    try testing.expectApproxEqAbs(cs.?.pad[0], pin[0], 0.01);
+    try testing.expectApproxEqAbs(pin[0] + 1.27, sck.?.pad[0], 0.01);
+    try testing.expectApproxEqAbs(pin[1] - 1.27, sck.?.pad[1], 0.01);
+    try testing.expect(sck.?.pad[1] > cs.?.pad[1]);
 }
