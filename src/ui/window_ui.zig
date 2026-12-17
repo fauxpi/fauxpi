@@ -1697,18 +1697,21 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     var rows: [9]Widget = undefined;
     var n: usize = 0;
 
-    rows[n] = cx.make(kete.Text{
-        .text = if (model.isMicrocontroller() and !model.hasWireless())
-            "Power down the board to set its model and serial number"
-        else if (model.isMicrocontroller())
-            "Power down the board to set its model, serial number and MAC address"
-        else
-            "Power down the board to set its model, serial number and MAC addresses",
-        .style = .{ .size = 12.5, .color = t.on_surface_variant },
-    });
-    n += 1;
-    rows[n] = cx.make(kete.HorizontalDivider{});
-    n += 1;
+    // (Only while it is powered, when they can't be)
+    if (powered) {
+        rows[n] = cx.make(kete.Text{
+            .text = if (model.isMicrocontroller() and !model.hasWireless())
+                "Power down the board to set its model and serial number"
+            else if (model.isMicrocontroller())
+                "Power down the board to set its model, serial number and MAC address"
+            else
+                "Power down the board to set its model, serial number and MAC addresses",
+            .style = .{ .size = 12.5, .color = t.on_surface_variant },
+        });
+        n += 1;
+        rows[n] = cx.make(kete.HorizontalDivider{});
+        n += 1;
+    }
 
     var board_options: [BoardModel.all.len]kete.MenuItem = undefined;
     var board_idx: usize = 0;
