@@ -3,9 +3,10 @@
 //! periods; or a slave that devices' masters (another controller wired to it) address.
 //!
 //! What is on its bus comes from the host: `host.i2cFind(instance, addr)`, a device that ACKs the
-//! address, if any. As a slave it is such a device itself (`i2cAcks` and the rest). Its pins'
-//! waveforms are not modelled (they stay at their pulls). What it does on the bus as a master it
-//! tells the host too, to show (`host.i2cLog(instance, event)`).
+//! address, if any. As a slave it is such a device itself (`i2cAcks` and the rest). As a master
+//! its SCL and SDA are as it drives them (`lineLevels`), a bit each SCL period, with what the
+//! device answers; and what it does on the bus it tells the host too, to show
+//! (`host.i2cLog(instance, event)`).
 
 const std = @import("std");
 const i2c_bus = @import("../devices/i2c_bus.zig");
@@ -61,8 +62,9 @@ fn Fifo(comptime T: type) type {
     };
 }
 
-/// What a master is doing on the bus (it ends at `done_at`).
-const Op = enum { address, data, stop };
+/// What a master is doing on the bus (it ends at `done_at`): a START (or RESTART) and an address,
+/// a byte, the clock held low while the device stretches it, or a STOP.
+const Op = enum { address, data, stretch, stop };
 
 /// What a master did on its bus: a START (or RESTART) to an address that a device ACKed, or that
 /// none did; a byte written (and whether it was ACKed) or read; a STOP.
@@ -102,9 +104,22 @@ pub const I2c = struct {
 
     // As a master: what it is doing, the device it has addressed, and whether it is reading it.
     op: ?Op = null,
+    /// When `op` started, and its SCL period.
+    op_at: u64 = 0,
+    op_period: u64 = 1,
     done_at: u64 = 0,
     device: ?i2c_bus.Device = null,
     reading: bool = false,
+    /// What `op` sends on SDA: its byte (the address and R/W, or data), then the ACK bit (low for
+    /// an ACK), as the device answers.
+    sda_bits: u9 = 0x1ff,
+    /// What the device answered: to the address, the device that ACKed it; to a byte written,
+    /// whether it ACKed; or the byte read.
+    found: ?i2c_bus.Device = null,
+    acked: bool = false,
+    read_byte: u8 = 0,
+    /// SCL's and SDA's levels as last run to (to tell when they change).
+    shown_lines: u2 = 3,
     /// The system clock cycle it has run to.
     cycle: u64 = 0,
 
@@ -130,17 +145,56 @@ pub const I2c = struct {
         return @max(8, hl + self.fs_spklen + 7);
     }
 
-    /// When the master next finishes something on the bus.
-    pub fn nextEvent(self: *const I2c) ?u64 {
-        return if (self.op != null) self.done_at else null;
+    /// When the master next finishes something on the bus; or (`edges`, for whom its pins are
+    /// watched) its SCL or SDA may next change, a quarter of an SCL period on.
+    pub fn nextEvent(self: *const I2c, edges: bool) ?u64 {
+        if (self.op == null) return null;
+        if (!edges) return self.done_at;
+        const q = (self.cycle -| self.op_at) * 4 / self.op_period + 1;
+        return @min(self.done_at, self.op_at + (q * self.op_period + 3) / 4);
+    }
+
+    /// Whether it drives its SCL and SDA (enabled, as a master).
+    pub fn driving(self: *const I2c) bool {
+        return self.enabled() and self.master();
+    }
+
+    /// SCL's and SDA's levels at `t`: high when the bus is free; SCL low while it holds the bus
+    /// between commands (or the device stretches it); during a byte, SDA set while SCL is low
+    /// and SCL high for each bit's second half; a START (SDA falling while SCL is high) before
+    /// an address, and a STOP (SDA rising while SCL is high) after the last byte.
+    pub fn lineLevels(self: *const I2c, t: u64) struct { scl: bool, sda: bool } {
+        const op = self.op orelse return if (self.device != null) .{ .scl = false, .sda = false } else .{ .scl = true, .sda = true };
+        const dt = t -| self.op_at;
+        const k = dt / self.op_period;
+        const quarter = (dt % self.op_period) * 4 / self.op_period;
+        switch (op) {
+            .stretch => return .{ .scl = false, .sda = false },
+            .stop => return .{ .scl = quarter >= 1, .sda = quarter >= 3 },
+            .address, .data => {
+                var bit = k;
+                if (op == .address) {
+                    // (A RESTART first lets SDA up, while SCL is low)
+                    if (k == 0) return .{ .scl = quarter >= 1 or self.device == null, .sda = quarter < 2 };
+                    bit -= 1;
+                }
+                const b = (self.sda_bits >> @intCast(8 - @min(bit, 8))) & 1;
+                return .{ .scl = quarter >= 2, .sda = b != 0 };
+            },
+        }
+    }
+
+    fn lines(self: *const I2c) u2 {
+        const l = self.lineLevels(self.cycle);
+        return @as(u2, @intFromBool(l.sda)) << 1 | @intFromBool(l.scl);
     }
 
     pub fn busy(self: *const I2c) bool {
         return self.op != null;
     }
 
-    /// Runs the master up to system clock cycle `until`.
-    pub fn run(self: *I2c, host: anytype, until: u64) void {
+    /// Runs the master up to system clock cycle `until`; true if SCL's or SDA's level changed.
+    pub fn run(self: *I2c, host: anytype, until: u64) bool {
         while (true) {
             if (self.op == null) self.begin(host, self.cycle);
             if (self.op == null or self.done_at > until) break;
@@ -149,26 +203,51 @@ pub const I2c = struct {
             self.finish(host, t);
         }
         if (until > self.cycle) self.cycle = until;
+        const l = self.lines();
+        defer self.shown_lines = l;
+        return l != self.shown_lines;
+    }
+
+    fn startOp(self: *I2c, op: Op, t: u64, periods: u64) void {
+        self.op = op;
+        self.op_at = t;
+        self.op_period = self.sclPeriod();
+        self.done_at = t + periods * self.op_period;
+    }
+
+    /// Starts on the command's byte (at `t`), with what the device answers to it; or, while it
+    /// stretches the clock, holds SCL low a period.
+    fn beginData(self: *I2c, t: u64) void {
+        const cmd = self.tx.peek().?;
+        const dev = self.device.?;
+        if (cmd & 0x100 != 0) {
+            self.read_byte = dev.read(cmd & 0x200 != 0) orelse return self.startOp(.stretch, t, 1);
+            // (It ACKs each byte but the last, before a STOP)
+            self.sda_bits = @as(u9, self.read_byte) << 1 | @intFromBool(cmd & 0x200 != 0);
+        } else {
+            self.acked = dev.write(@truncate(cmd)) orelse return self.startOp(.stretch, t, 1);
+            self.sda_bits = @as(u9, @as(u8, @truncate(cmd))) << 1 | @intFromBool(!self.acked);
+        }
+        self.startOp(.data, t, 9);
     }
 
     /// Starts on the next command, if there is one (at `t`).
     fn begin(self: *I2c, host: anytype, t: u64) void {
-        _ = host;
         if (!self.enabled() or !self.master()) return;
         const cmd = self.tx.peek() orelse return;
         const is_read = cmd & 0x100 != 0;
         // Reads wait for room for what they read
         if (is_read and self.device != null and self.rx.len == fifo_depth) return;
-        const period = self.sclPeriod();
+        self.raw |= activity;
         // A START (or RESTART: asked for, or as the direction changes) and the address first
         if (self.device == null or cmd & 0x400 != 0 or is_read != self.reading) {
-            self.op = .address;
-            self.done_at = t + 10 * period;
+            const addr: u7 = @truncate(self.tar);
+            self.found = host.i2cFind(self.instance, addr);
+            self.sda_bits = @as(u9, addr) << 2 | @as(u9, @intFromBool(is_read)) << 1 | @intFromBool(self.found == null);
+            self.startOp(.address, t, 10);
         } else {
-            self.op = .data;
-            self.done_at = t + 9 * period;
+            self.beginData(t);
         }
-        self.raw |= activity;
     }
 
     fn finish(self: *I2c, host: anytype, t: u64) void {
@@ -179,7 +258,7 @@ pub const I2c = struct {
                 const cmd = self.tx.peek().?;
                 const is_read = cmd & 0x100 != 0;
                 const addr: u7 = @truncate(self.tar);
-                const dev = host.i2cFind(self.instance, addr) orelse {
+                const dev = self.found orelse {
                     host.i2cLog(self.instance, .{ .no_device = .{ .addr = addr, .read = is_read } });
                     return self.abort(abrt_7b_addr_noack, t);
                 };
@@ -191,28 +270,22 @@ pub const I2c = struct {
                 self.device = dev;
                 self.reading = is_read;
                 // Then the command's own byte
-                self.op = .data;
-                self.done_at = t + 9 * self.sclPeriod();
+                self.beginData(t);
             },
+            // (The device asked again, as its stretching ends)
+            .stretch => self.beginData(t),
             .data => {
                 const cmd = self.tx.peek().?;
-                const dev = self.device.?;
                 const stop = cmd & 0x200 != 0;
                 if (cmd & 0x100 != 0) {
-                    // Held while the device stretches the clock
-                    const b = dev.read(stop) orelse return self.stretch(t);
-                    host.i2cLog(self.instance, .{ .byte = .{ .value = b } });
-                    if (!self.rx.push(b)) self.raw |= rx_over;
+                    host.i2cLog(self.instance, .{ .byte = .{ .value = self.read_byte } });
+                    if (!self.rx.push(self.read_byte)) self.raw |= rx_over;
                 } else {
-                    const ack = dev.write(@truncate(cmd)) orelse return self.stretch(t);
-                    host.i2cLog(self.instance, .{ .byte = .{ .value = @truncate(cmd), .ack = ack } });
-                    if (!ack) return self.abort(abrt_txdata_noack, t);
+                    host.i2cLog(self.instance, .{ .byte = .{ .value = @truncate(cmd), .ack = self.acked } });
+                    if (!self.acked) return self.abort(abrt_txdata_noack, t);
                 }
                 _ = self.tx.pop();
-                if (stop) {
-                    self.op = .stop;
-                    self.done_at = t + self.sclPeriod();
-                }
+                if (stop) self.startOp(.stop, t, 1);
             },
             .stop => {
                 if (self.device) |d| d.stop();
@@ -221,11 +294,6 @@ pub const I2c = struct {
                 host.i2cLog(self.instance, .stop);
             },
         }
-    }
-
-    fn stretch(self: *I2c, t: u64) void {
-        self.op = .data;
-        self.done_at = t + self.sclPeriod();
     }
 
     /// The transfer fails: the TX FIFO is flushed, and a STOP ends it.
@@ -238,8 +306,7 @@ pub const I2c = struct {
             self.raw |= stop_det;
             return;
         }
-        self.op = .stop;
-        self.done_at = t + self.sclPeriod();
+        self.startOp(.stop, t, 1);
     }
 
     // ---- As a slave, a device on the bus ------------------------------------------------------
@@ -388,7 +455,7 @@ pub const I2c = struct {
     }
 
     pub fn write(self: *I2c, host: anytype, now: u64, off: u32, val: u32) void {
-        self.run(host, now);
+        _ = self.run(host, now);
         switch (off) {
             0x00 => self.con = val & 0x7ff,
             0x04 => self.tar = val & 0xfff,
@@ -480,7 +547,7 @@ const Mem = struct {
 
 fn runUntil(c: *I2c, h: anytype, bit: u32) u64 {
     var t = c.cycle;
-    while (c.rawIntr() & bit == 0) : (t += 10) c.run(h, t);
+    while (c.rawIntr() & bit == 0) : (t += 10) _ = c.run(h, t);
     return t;
 }
 
@@ -504,6 +571,46 @@ test "a master writes to a device, then reads it back with a RESTART" {
     try std.testing.expectEqual(@as(u32, 0xaa), c.read(0x10));
     try std.testing.expectEqual(@as(u32, 0xbb), c.read(0x10));
     try std.testing.expect(c.peek(0x34) & restart_det != 0);
+}
+
+test "a master's SCL and SDA: a START, the address and R/W, each byte and its ACK, and a STOP" {
+    var m: Mem = .{};
+    const devs = [_]i2c_bus.Device{i2c_bus.Device.of(Mem, &m)};
+    var h: TestHost = .{ .devices = &devs };
+    var c: I2c = .{ .instance = 0 };
+    c.write(&h, 0, 0x04, 0x50);
+    c.write(&h, 0, 0x6c, 1);
+    try std.testing.expect(c.lineLevels(0).scl and c.lineLevels(0).sda);
+    c.write(&h, 0, 0x10, 0x200 | 0xa5);
+    // What is on the bus, as a logic analyser decodes it: bits as SCL rises; a START or STOP as
+    // SDA falls or rises while SCL is high
+    var bits: [32]u1 = undefined;
+    var n: usize = 0;
+    var starts: usize = 0;
+    var stops: usize = 0;
+    var last = c.lineLevels(0);
+    var changes: usize = 0;
+    var t: u64 = 0;
+    while (t < 40 * 30) : (t += 1) {
+        _ = c.run(&h, t);
+        const l = c.lineLevels(t);
+        if (l.scl != last.scl or l.sda != last.sda) changes += 1;
+        if (l.scl and !last.scl) {
+            bits[n] = @intFromBool(l.sda);
+            n += 1;
+        } else if (l.scl and last.scl and l.sda != last.sda) {
+            if (l.sda) stops += 1 else starts += 1;
+        }
+        last = l;
+    }
+    try std.testing.expectEqual(@as(usize, 1), starts);
+    try std.testing.expectEqual(@as(usize, 1), stops);
+    // 0x50 and W, ACKed; 0xa5, ACKed; (SCL rising, with SDA low, for the STOP)
+    try std.testing.expectEqualSlices(u1, &.{ 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0 }, bits[0..n]);
+    try std.testing.expect(c.lineLevels(t).scl and c.lineLevels(t).sda);
+    try std.testing.expectEqual(@as(u8, 0xa5), m.i2c_reg); // (its first byte: a register)
+    // (Its edges are each told of, by when it next runs to)
+    try std.testing.expect(changes > 2 * n);
 }
 
 test "an address no device ACKs aborts the transfer" {
@@ -531,7 +638,7 @@ test "a master writes to and reads a slave controller, which answers its read re
     m.write(&h, 0, 0x10, 0x42);
     m.write(&h, 0, 0x10, 0x100 | 0x200);
     var t: u64 = 0;
-    while (s.rawIntr() & rd_req == 0) : (t += 10) m.run(&h, t);
+    while (s.rawIntr() & rd_req == 0) : (t += 10) _ = m.run(&h, t);
     try std.testing.expect(s.rawIntr() & (start_det | restart_det | rx_full) == start_det | restart_det | rx_full);
     try std.testing.expectEqual(@as(u32, 0x42), s.read(0x10));
     // The slave's interrupt handler answers; the master, held meanwhile, goes on

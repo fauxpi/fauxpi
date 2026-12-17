@@ -523,6 +523,7 @@ pub fn Chip(comptime model: Model) type {
         pwm_pins: u64 = 0,
         /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
         i2c_sda: [2]u64 = @splat(0),
+        i2c_scl: [2]u64 = @splat(0),
         spi_lines: [2][4]u64 = @splat(@splat(0)),
         /// An SPI's CSn the firmware drives itself (a SIO pin where CSn goes, by its SCK), as the
         /// SDK's examples do; for each instance.
@@ -863,14 +864,15 @@ pub fn Chip(comptime model: Model) type {
         /// pin changes).
         fn busWake(self: *const Self) ?u64 {
             var at: ?u64 = null;
+            // (Each bit, if the pins are watched)
+            const edges = self.trace != null or self.log_pins;
+            // (The pins' log shows only the SIO's: I2C's edges are for the trace)
             for (self.i2c) |c| {
-                if (c.nextEvent()) |t| at = @min(at orelse t, t);
+                if (c.nextEvent(self.trace != null)) |t| at = @min(at orelse t, t);
             }
             for (self.spi) |c| {
                 if (c.nextEvent()) |t| at = @min(at orelse t, t);
             }
-            // (Each bit, if the pins are watched)
-            const edges = self.trace != null or self.log_pins;
             for (self.uart) |u| {
                 if (u.nextEvent(edges)) |t| at = @min(at orelse t, t);
             }
@@ -970,7 +972,9 @@ pub fn Chip(comptime model: Model) type {
             self.adc.run(self, self.cores[0].cycles);
             if (self.pins_dirty) self.spiSelects();
             if (self.pins_dirty and !self.console.to_stdout) self.spiLogSelects();
-            for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
+            for (&self.i2c) |*c| if (c.run(self, self.cores[0].cycles)) {
+                self.pins_dirty = true;
+            };
             for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
             for (&self.uart) |*u| if (u.active() and u.run(self.cores[0].cycles)) {
                 self.pins_dirty = true;
@@ -1090,6 +1094,7 @@ pub fn Chip(comptime model: Model) type {
             self.pio_pins = @splat(0);
             self.pwm_pins = 0;
             self.i2c_sda = @splat(0);
+            self.i2c_scl = @splat(0);
             self.spi_lines = @splat(@splat(0));
             self.spi_soft_csn = @splat(0);
             self.uart_lines = @splat(@splat(0));
@@ -1122,7 +1127,7 @@ pub fn Chip(comptime model: Model) type {
                     .pwm => self.pwm_pins |= bit,
                     .i2c => {
                         const l = i2c_mod.lineOf(pin);
-                        if (!l.scl) self.i2c_sda[l.instance] |= bit;
+                        if (l.scl) self.i2c_scl[l.instance] |= bit else self.i2c_sda[l.instance] |= bit;
                     },
                     .spi => {
                         const l = spi_mod.lineOf(pin);
@@ -1193,6 +1198,23 @@ pub fn Chip(comptime model: Model) type {
             return v;
         }
 
+        /// The pins a master I2C drives (`oe`), or those it drives high: its SCL and SDA, as its
+        /// bus is.
+        fn i2cOutputs(self: *Self, oe: bool) u64 {
+            var v: u64 = 0;
+            for (&self.i2c, self.i2c_scl, self.i2c_sda) |*c, scl, sda| {
+                if (!c.driving()) continue;
+                if (oe) {
+                    v |= scl | sda;
+                } else {
+                    const l = c.lineLevels(c.cycle);
+                    if (l.scl) v |= scl;
+                    if (l.sda) v |= sda;
+                }
+            }
+            return v;
+        }
+
         /// The level each pin's function drives it to (where it does).
         fn outputLevels(self: *Self) u64 {
             self.pinMasks();
@@ -1200,6 +1222,7 @@ pub fn Chip(comptime model: Model) type {
             for (0..cfg.num_pio) |n| levels |= self.pioOutputs(n, false);
             levels |= self.pwmOutputs(false);
             levels |= self.spiOutputs(false);
+            levels |= self.i2cOutputs(false);
             for (self.uart, self.uart_lines) |u, l| if (u.txLevel()) {
                 levels |= l[0];
             };
@@ -1283,6 +1306,7 @@ pub fn Chip(comptime model: Model) type {
             for (0..cfg.num_pio) |n| driven |= self.pioOutputs(n, true);
             driven |= self.pwmOutputs(true);
             driven |= self.spiOutputs(true);
+            driven |= self.i2cOutputs(true);
             for (self.uart_lines) |l| driven |= l[0];
             return self.oe_over.apply(driven) & pin_mask;
         }
@@ -3048,6 +3072,7 @@ test "what an I2C does on its bus is written for the window, a line a transfer" 
     const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
     defer chip.deinit();
     chip.captureConsole();
+    try chip.startTrace();
     chip.boot();
     std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
     chip.cores[0].r[15] = sram_base;
@@ -3066,6 +3091,22 @@ test "what an I2C does on its bus is written for the window, a line a transfer" 
     // Register 1 written, then two read back (a RESTART between), and a STOP
     for ([_]u32{ 0x01, 0x100, 0x300 }) |cmd| try chip.write32(0, i2c0 + 0x10, cmd);
     for (0..20_000) |_| chip.step();
+    // Its SDA and SCL went up and down for it, as the chip drove them, and are high again
+    const t = chip.trace.?;
+    var edges: [2]usize = @splat(0);
+    var last = t.initial.levels;
+    for (0..t.changes.len) |i| {
+        const c = t.changes.get(i);
+        for (&edges, [_]u6{ 4, 5 }) |*e, pin| if ((c.levels ^ last) >> pin & 1 != 0) {
+            e.* += 1;
+        };
+        last = c.levels;
+    }
+    // (SCL: a rise and fall each bit of the 4 bytes, and the RESTART's and STOP's)
+    try std.testing.expect(edges[1] >= 2 * 9 * 4);
+    try std.testing.expect(edges[0] >= 8);
+    try std.testing.expect(t.latest().outputs & 0x30 == 0x30);
+    try std.testing.expect(t.latest().levels & 0x30 == 0x30);
     // And nothing at 0x51
     try chip.write32(0, i2c0 + 0x6c, 0);
     try chip.write32(0, i2c0 + 0x04, 0x51);
