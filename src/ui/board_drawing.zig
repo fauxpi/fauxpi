@@ -115,6 +115,10 @@ pub const Look = struct {
     cpu_temperature_c: u8 = 42,
     /// The name of the card in (or to go in) the slot, if there is a card.
     sd_card_name: ?[]const u8 = null,
+    /// A microcontroller's chip shows its firmware (rather than its temperature): its name, or
+    /// (with none) a warning when the power is in or about to be.
+    microcontroller: bool = false,
+    firmware_name: ?[]const u8 = null,
 };
 
 pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
@@ -458,10 +462,14 @@ pub fn paintBoard(
             }
             const fg = if (part_hovered) t.primary else ink;
             drawPart(c, &part, pr, s, fg);
-            if (part.kind == .soc or part.kind == .soc_with_ram) {
-                const temp_c = look.cpu_temperature_c;
+            if ((part.kind == .soc or part.kind == .soc_with_ram) and look.microcontroller and look.firmware_name == null) {
+                if (status.power_connected or look.hovered == .power) drawWarning(c, pr, s);
+            } else if (part.kind == .soc or part.kind == .soc_with_ram) {
                 var temp_buf: [16]u8 = undefined;
-                const temp_str = std.fmt.bufPrint(&temp_buf, "{d}°C", .{temp_c}) catch "42°C";
+                const temp_str = if (look.microcontroller)
+                    look.firmware_name.?
+                else
+                    std.fmt.bufPrint(&temp_buf, "{d}°C", .{look.cpu_temperature_c}) catch "42°C";
                 var icon_sz = 4.2 * s;
                 var font_sz = 2.5 * s;
                 var gap = 0.6 * s;
@@ -486,7 +494,7 @@ pub fn paintBoard(
                 const group_h = icon_sz + gap + text_h;
                 const top_y = pr.y + (pr.h - group_h) * 0.5;
                 c.drawIcon(
-                    .thermostat,
+                    if (look.microcontroller) .memory else .thermostat,
                     @round(pr.x + (pr.w - icon_sz) * 0.5),
                     @round(top_y),
                     icon_sz,
@@ -1192,15 +1200,14 @@ pub fn drawSdCard(
 /// disconnected and the user is hovering over the power cable or power is connected.
 /// On boards with an underside microSD slot (`underside == true`), shifts right to clear the top-side DSI connector.
 pub fn drawSdSocketWarning(c: *Canvas, slot_r: Rect, s: f32, underside: bool) void {
-    const icon_sz = 8.0 * s;
     const dx: f32 = if (underside) 3.2 * s else 0.0;
-    c.drawIcon(
-        .priority_high,
-        slot_r.x + (slot_r.w - icon_sz) * 0.5 + dx,
-        slot_r.y + (slot_r.h - icon_sz) * 0.5,
-        icon_sz,
-        red,
-    );
+    drawWarning(c, .{ .x = slot_r.x + dx, .y = slot_r.y, .w = slot_r.w, .h = slot_r.h }, s);
+}
+
+/// Draws a red exclamation mark over `r`: what is missing there for the board to start.
+pub fn drawWarning(c: *Canvas, r: Rect, s: f32) void {
+    const icon_sz = 8.0 * s;
+    c.drawIcon(.priority_high, r.x + (r.w - icon_sz) * 0.5, r.y + (r.h - icon_sz) * 0.5, icon_sz, red);
 }
 
 /// Draws a bottom-facing plug and straight vertical cable (used for Mini HDMI and Power).

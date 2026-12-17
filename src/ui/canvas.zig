@@ -115,6 +115,7 @@ pub const Icon = enum {
     headphones,
     keyboard,
     lan,
+    memory,
     monitor,
     mouse,
     priority_high,

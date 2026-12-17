@@ -130,6 +130,8 @@ pub const Shell = struct {
     pin_drive: timeline.Drive = .{},
     /// What each card's buttons in the SD card menu and dialog act on.
     card_actions: [max_cards]CardAction = undefined,
+    /// What each firmware's buttons in the CPU's popup act on.
+    firmware_actions: [max_cards]FirmwareAction = undefined,
 
     const max_cards = 64;
 
@@ -298,6 +300,26 @@ pub const Shell = struct {
 
     pub fn chooseFirmware(sh: *Shell) void {
         sh.events.pick_firmware = true;
+    }
+
+    /// The Pico shown, if it is one.
+    fn pico(sh: *const Shell) ?rp2350.Board {
+        return board_state.picoBoard(sh.status.board_model);
+    }
+
+    /// Gives the Pico the firmware `idx` (of `BoardState.firmwares`), while it is off.
+    pub fn selectFirmware(sh: *Shell, idx: usize) void {
+        const b = sh.pico() orelse return;
+        if (sh.status.power_connected or idx >= sh.board.firmwares.items.len) return;
+        sh.board.setFirmwareName(b, sh.board.firmwares.items[idx].name());
+        sh.changed();
+    }
+
+    /// Takes away the firmware `idx` (and what it kept in its flash), while the Pico is off.
+    pub fn deleteFirmware(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected) return;
+        sh.board.deleteFirmware(idx);
+        sh.changed();
     }
 
     pub fn setNewCardName(sh: *Shell, text: []const u8) void {
@@ -494,6 +516,20 @@ const CardAction = struct {
 
     fn delete(a: *CardAction) void {
         if (a.shell.board.deleteSdCard(a.idx)) a.shell.sdCardChanged();
+    }
+};
+
+/// What a firmware's buttons act on: the firmware `idx`.
+const FirmwareAction = struct {
+    shell: *Shell,
+    idx: usize,
+
+    fn select(a: *FirmwareAction) void {
+        a.shell.selectFirmware(a.idx);
+    }
+
+    fn delete(a: *FirmwareAction) void {
+        a.shell.deleteFirmware(a.idx);
     }
 };
 
@@ -1225,6 +1261,8 @@ const BoardDiagram = struct {
             .cpu_selected = temperatureOpen(n),
             .cpu_temperature_c = sh.board.effectiveCpuTemperature(sh.status.*),
             .sd_card_name = if (sh.board.hasActiveSdCard()) sh.board.activeSdCardName() else null,
+            .microcontroller = sh.pico() != null,
+            .firmware_name = if (sh.pico()) |b| sh.board.firmwareName(b) else null,
         });
     }
 
@@ -1301,12 +1339,13 @@ const BoardDiagram = struct {
                 if (sh.board.sd_cards.items.len == 0) return sh.openSdManager();
                 openCardMenu(n, sh, where);
             },
-            .cpu => n.ui.openPopup(n, where, .of(sh, temperaturePopup)),
+            // A Pico's firmware is in its chip (its flash): a Raspberry Pi's CPU has its temperature
+            .cpu => n.ui.openPopup(n, where, if (sh.pico() != null) .of(sh, firmwarePopup) else .of(sh, temperaturePopup)),
             else => sh.toggle(target),
         }
     }
 
-    /// Whether the CPU's temperature popup (opened from `n`) is open.
+    /// Whether the CPU's popup (opened from `n`) is open.
     fn temperatureOpen(n: *const WidgetNode) bool {
         const m = n.ui.menu orelse return false;
         return m.owner == n and m.content == .popup;
@@ -1333,6 +1372,64 @@ fn openCardMenu(n: *WidgetNode, sh: *Shell, at: Point) void {
     items[count + 1] = .{ .label = "Manage Cards…", .pinned = true, .on_press = .of(sh, Shell.openSdManager) };
     // The menu copies the items, and their labels.
     n.ui.openMenu(n, at, items[0 .. count + 2]);
+}
+
+/// A Pico's firmware: the firmware there is for its chip, to choose from (or take away), and to
+/// load another from a UF2 file; while it is off.
+fn firmwarePopup(sh: *Shell, cx: *BuildContext) Widget {
+    const t = cx.theme();
+    const b = sh.board;
+    const powered = sh.status.power_connected;
+    const pico = sh.pico() orelse return cx.make(kete.SizedBox{});
+    const chosen = b.firmwareName(pico) orelse "";
+    var idx_buf: [Shell.max_cards]usize = undefined;
+    const shown = b.firmwaresFor(pico.model(), &idx_buf);
+    const items = cx.arena.alloc(Widget, shown.len + 3) catch return cx.make(kete.SizedBox{});
+    var n: usize = 0;
+    items[n] = cx.make(kete.Row{ .spacing = 8, .children = cx.makeAll(.{
+        kete.Icon{ .icon = .memory, .size = 16, .color = t.primary },
+        kete.Expanded{ .child = cx.make(kete.Text{ .text = "Firmware", .style = .{ .size = 13, .color = t.on_surface } }) },
+    }) });
+    n += 1;
+    const note: ?[]const u8 = if (powered)
+        "Power down the board to change its firmware"
+    else if (shown.len == 0)
+        "Load a UF2 file to give the board firmware"
+    else
+        null;
+    if (note) |text| {
+        items[n] = cx.make(kete.Text{ .text = text, .style = .{ .size = 11.5, .color = t.on_surface_variant } });
+        n += 1;
+    }
+    for (shown, 0..) |idx, i| {
+        sh.firmware_actions[i] = .{ .shell = sh, .idx = idx };
+        const action = &sh.firmware_actions[i];
+        const fw = &b.firmwares.items[idx];
+        items[n] = cx.make(kete.ListItem{
+            .headline = fw.name(),
+            .selected = std.mem.eql(u8, fw.name(), chosen),
+            .on_press = if (powered) null else .of(action, FirmwareAction.select),
+            .trailing = cx.make(kete.IconButton{ .icon = .delete, .on_press = if (powered) null else .of(action, FirmwareAction.delete) }),
+        }).withKey(idx);
+        n += 1;
+    }
+    items[n] = cx.make(kete.Padding{ .padding = .{ .top = 4 }, .child = cx.make(kete.Align{
+        .alignment = .center_left,
+        .height_factor = 1,
+        .child = cx.make(kete.OutlinedButton{ .label = "Load UF2…", .icon = .upload_file, .on_press = if (powered) null else .of(sh, Shell.chooseFirmware) }),
+    }) });
+    n += 1;
+    return cx.make(kete.RoundedBox{
+        .color = t.surface_container_highest,
+        .border_color = t.outline_variant,
+        .radius = .all(12),
+        .child = cx.make(kete.Padding{ .padding = .all(12), .child = cx.make(kete.SizedBox{ .width = 300, .child = cx.make(kete.Column{
+            .fill = false,
+            .cross_axis_alignment = .stretch,
+            .spacing = 4,
+            .children = items[0..n],
+        }) }) }),
+    });
 }
 
 /// The CPU's temperature, to set (as the guest reads it).
@@ -1377,7 +1474,7 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
 
     rows[n] = cx.make(kete.Text{
         .text = if (model.isMicrocontroller())
-            "Power down the board to set its model and load its firmware"
+            "Power down the board to set its model"
         else
             "Power down the board to set its model, serial number and MAC addresses",
         .style = .{ .size = 12.5, .color = t.on_surface_variant },
@@ -1401,16 +1498,6 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     n += 1;
 
     if (model.isMicrocontroller()) {
-        // Its firmware, written into its flash as the boot ROM does from its USB drive
-        rows[n] = settingRow(cx, "Firmware", b.firmwareName(board_state.picoBoard(model).?) orelse "Flash is empty", powered, cx.make(kete.SizedBox{
-            .width = field_width,
-            .child = cx.make(kete.OutlinedButton{
-                .label = "Load UF2…",
-                .icon = .upload_file,
-                .on_press = if (powered) null else .of(sh, Shell.chooseFirmware),
-            }),
-        }));
-        n += 1;
         if (model.hasWireless()) {
             rows[n] = wifiSecurityRow(cx, sh);
             n += 1;
@@ -2441,37 +2528,49 @@ test "the board's connectors say what they are" {
     try testing.expect(tw.ui.tooltip_root == null);
 }
 
-test "a Pico 2 is drawn, with its firmware in the settings and no Raspberry Pi identity" {
+test "a Pico 2 is drawn, with no Raspberry Pi identity" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
     tw.shell.settings_open = true;
     tw.status.board_model = .pico_2;
     tw.frame();
     const root = tw.ui.root.?;
-    try testing.expect(TestWindow.findText(root, "Firmware") != null);
-    try testing.expect(TestWindow.findText(root, "Flash is empty") != null);
     try testing.expect(TestWindow.findText(root, "Serial Number") == null);
     try testing.expect(TestWindow.findText(root, "DHCP Server") == null);
     // Its USB socket is where its power goes in
     try testing.expect(tw.targetPoint(.power) != null);
     try testing.expect(tw.targetPoint(.sd_card) == null);
-
-    tw.board.setFirmwareName(.pico_2, "blink.uf2");
-    tw.frame();
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
 }
 
-test "a Pico has its own firmware, apart from a Pico 2's" {
+test "a Pico's firmware is chosen in its chip's popup, from the firmware for its chip" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
-    tw.shell.settings_open = true;
-    tw.status.board_model = .pico;
-    tw.board.setFirmwareName(.pico_2, "blink2.uf2");
+    tw.status.board_model = .pico_2;
+    try tw.board.addFirmware(.rp2350, "blink");
+    try tw.board.addFirmware(.rp2350, "hello");
+    try tw.board.addFirmware(.rp2040, "blink_rp2040");
     tw.frame();
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "Flash is empty") != null);
-    tw.board.setFirmwareName(.pico, "blink.uf2");
+    tw.click(tw.targetPoint(.cpu).?);
+    try testing.expect(tw.ui.menu.?.content == .popup);
+    const popup = tw.ui.menu_root.?;
+    try testing.expect(TestWindow.findText(popup, "blink_rp2040") == null);
+    tw.click(TestWindow.centre(TestWindow.findText(popup, "hello").?));
+    try testing.expectEqualStrings("hello", tw.board.firmwareName(.pico_2).?);
+    try testing.expect(tw.board.firmwareName(.pico) == null);
+    // Another UF2 file, to load
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, "Load UF2…").?));
+    try testing.expect(tw.shell.events.pick_firmware);
+
+    // Not while it is powered
+    tw.status.power_connected = true;
     tw.frame();
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "blink.uf2") != null);
+    tw.shell.selectFirmware(0);
+    tw.shell.deleteFirmware(0);
+    try testing.expectEqualStrings("hello", tw.board.firmwareName(.pico_2).?);
+    try testing.expectEqual(@as(usize, 3), tw.board.firmwares.items.len);
+    tw.status.power_connected = false;
+    tw.shell.deleteFirmware(2); // (by name: blink, blink_rp2040, hello)
+    try testing.expect(tw.board.firmwareName(.pico_2) == null);
 }
 
 test "a Pico 2's serial console shows what it printed, and what is typed goes to it" {

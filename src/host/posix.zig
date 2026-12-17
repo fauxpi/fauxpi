@@ -591,10 +591,13 @@ pub fn resolveAppDataDir(buf: []u8, environ: std.process.Environ) ?[]const u8 {
     }
 }
 
-pub fn forEachQcow2File(
+/// Calls `callback` with the name (without `ext`) and path of each file in `dir_path` ending in
+/// `ext` (not hidden ones).
+pub fn forEachFileWithExtension(
     dir_path: []const u8,
+    comptime ext: []const u8,
     ctx: anytype,
-    comptime callback: fn (@TypeOf(ctx), card_name: []const u8, full_path: []const u8) void,
+    comptime callback: fn (@TypeOf(ctx), name: []const u8, full_path: []const u8) void,
 ) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return;
@@ -621,10 +624,10 @@ pub fn forEachQcow2File(
                 const reclen = std.mem.readInt(u16, dents_buf[at + 16 ..][0..2], .little);
                 const d_name = std.mem.sliceTo(dents_buf[at + 19 .. at + reclen], 0);
                 at += reclen;
-                if (d_name.len <= ".qcow2".len or d_name[0] == '.') continue;
-                if (!std.mem.endsWith(u8, d_name, ".qcow2")) continue;
+                if (d_name.len <= ext.len or d_name[0] == '.') continue;
+                if (!std.mem.endsWith(u8, d_name, ext)) continue;
 
-                const card_name = d_name[0 .. d_name.len - ".qcow2".len];
+                const card_name = d_name[0 .. d_name.len - ext.len];
                 var full_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const full_path = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ dir_path, d_name }) catch continue;
                 callback(ctx, card_name, full_path);
@@ -632,7 +635,7 @@ pub fn forEachQcow2File(
         }
     } else if (is_windows) {
         var pattern_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const pat = std.fmt.bufPrint(&pattern_buf, "{s}\\*.qcow2\x00", .{dir_path}) catch return;
+        const pat = std.fmt.bufPrint(&pattern_buf, "{s}\\*" ++ ext ++ "\x00", .{dir_path}) catch return;
         var find_data: WIN32_FIND_DATAA = undefined;
         const h_find = FindFirstFileA(@ptrCast(pat.ptr), &find_data);
         if (h_find == -1) return;
@@ -640,8 +643,8 @@ pub fn forEachQcow2File(
 
         while (true) {
             const d_name = std.mem.sliceTo(&find_data.cFileName, 0);
-            if (d_name.len > ".qcow2".len and d_name[0] != '.' and std.mem.endsWith(u8, d_name, ".qcow2")) {
-                const card_name = d_name[0 .. d_name.len - ".qcow2".len];
+            if (d_name.len > ext.len and d_name[0] != '.' and std.mem.endsWith(u8, d_name, ext)) {
+                const card_name = d_name[0 .. d_name.len - ext.len];
                 var full_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const full_path = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ dir_path, d_name }) catch "";
                 if (full_path.len > 0) {
@@ -655,15 +658,23 @@ pub fn forEachQcow2File(
         defer _ = std.c.closedir(dir_ptr);
         while (std.c.readdir(dir_ptr)) |ent| {
             const d_name = std.mem.sliceTo(&ent.name, 0);
-            if (d_name.len <= ".qcow2".len or d_name[0] == '.') continue;
-            if (!std.mem.endsWith(u8, d_name, ".qcow2")) continue;
+            if (d_name.len <= ext.len or d_name[0] == '.') continue;
+            if (!std.mem.endsWith(u8, d_name, ext)) continue;
 
-            const card_name = d_name[0 .. d_name.len - ".qcow2".len];
+            const card_name = d_name[0 .. d_name.len - ext.len];
             var full_buf: [std.fs.max_path_bytes]u8 = undefined;
             const full_path = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ dir_path, d_name }) catch continue;
             callback(ctx, card_name, full_path);
         }
     }
+}
+
+pub fn forEachQcow2File(
+    dir_path: []const u8,
+    ctx: anytype,
+    comptime callback: fn (@TypeOf(ctx), card_name: []const u8, full_path: []const u8) void,
+) void {
+    forEachFileWithExtension(dir_path, ".qcow2", ctx, callback);
 }
 
 pub fn pipeNonBlockCloexec(fds: *[2]fd_t) bool {
