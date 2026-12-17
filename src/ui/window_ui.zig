@@ -1487,6 +1487,19 @@ fn temperaturePopup(sh: *Shell, cx: *BuildContext) Widget {
 
 /// The board's settings: which board it is, its identity (set while it is
 /// off), its Wi-Fi network, and whether the network gives out addresses.
+/// The board's Wi-Fi MAC address, to set while it is off.
+fn wifiMacRow(cx: *BuildContext, sh: *Shell) Widget {
+    const powered = sh.status.power_connected;
+    var wifi_buf: [17]u8 = undefined;
+    return settingRow(cx, "Wireless MAC", "On-board Wi-Fi hardware address", powered, cx.make(kete.TextField{
+        .initial = cx.fmt("{s}", .{sh.board.wifiMacText(&wifi_buf)}),
+        .max_len = 17,
+        .width = field_width,
+        .enabled = !powered,
+        .on_changed = .of(sh, Shell.setWifiMac),
+    }).withKey(fieldKey(3, sh.board.identity_gen)));
+}
+
 fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     const t = cx.theme();
     const st = sh.status;
@@ -1497,8 +1510,10 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     var n: usize = 0;
 
     rows[n] = cx.make(kete.Text{
-        .text = if (model.isMicrocontroller())
-            "Power down the board to set its model"
+        .text = if (model.isMicrocontroller() and !model.hasWireless())
+            "Power down the board to set its model and serial number"
+        else if (model.isMicrocontroller())
+            "Power down the board to set its model, serial number and MAC address"
         else
             "Power down the board to set its model, serial number and MAC addresses",
         .style = .{ .size = 12.5, .color = t.on_surface_variant },
@@ -1521,17 +1536,9 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     }));
     n += 1;
 
-    if (model.isMicrocontroller()) {
-        if (model.hasWireless()) {
-            rows[n] = wifiSecurityRow(cx, sh);
-            n += 1;
-            rows[n] = dhcpRow(cx, sh);
-            n += 1;
-        }
-        return settingsBox(cx, rows[0..n]);
-    }
-
-    rows[n] = settingRow(cx, "Serial Number", "64-bit hex board ID", powered, cx.make(kete.TextField{
+    // (A Pico's is its chip's unique ID, or its flash's: the SDK's board ID, and its USB serial
+    // number)
+    rows[n] = settingRow(cx, "Serial Number", if (model.isMicrocontroller()) "64-bit hex unique board ID" else "64-bit hex board ID", powered, cx.make(kete.TextField{
         .initial = b.serialText(),
         .max_len = 16,
         .width = field_width,
@@ -1539,6 +1546,18 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
         .on_changed = .of(sh, Shell.setSerial),
     }).withKey(fieldKey(1, b.identity_gen)));
     n += 1;
+
+    if (model.isMicrocontroller()) {
+        if (model.hasWireless()) {
+            rows[n] = wifiMacRow(cx, sh);
+            n += 1;
+            rows[n] = wifiSecurityRow(cx, sh);
+            n += 1;
+            rows[n] = dhcpRow(cx, sh);
+            n += 1;
+        }
+        return settingsBox(cx, rows[0..n]);
+    }
 
     var mac_buf: [17]u8 = undefined;
     const external = model.usesExternalUsbHub();
@@ -1558,14 +1577,7 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     n += 1;
 
     if (model.hasWireless()) {
-        var wifi_buf: [17]u8 = undefined;
-        rows[n] = settingRow(cx, "Wireless MAC", "On-board Wi-Fi hardware address", powered, cx.make(kete.TextField{
-            .initial = cx.fmt("{s}", .{b.wifiMacText(&wifi_buf)}),
-            .max_len = 17,
-            .width = field_width,
-            .enabled = !powered,
-            .on_changed = .of(sh, Shell.setWifiMac),
-        }).withKey(fieldKey(3, b.identity_gen)));
+        rows[n] = wifiMacRow(cx, sh);
         n += 1;
 
         rows[n] = wifiSecurityRow(cx, sh);
@@ -2552,18 +2564,27 @@ test "the board's connectors say what they are" {
     try testing.expect(tw.ui.tooltip_root == null);
 }
 
-test "a Pico 2 is drawn, with no Raspberry Pi identity" {
+test "a Pico 2 is drawn, with its serial number and no MAC address" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
     tw.shell.settings_open = true;
     tw.status.board_model = .pico_2;
     tw.frame();
     const root = tw.ui.root.?;
-    try testing.expect(TestWindow.findText(root, "Serial Number") == null);
+    // Its serial number (its unique ID), and no MAC addresses or network
+    try testing.expect(TestWindow.findText(root, "Serial Number") != null);
+    try testing.expect(TestWindow.findText(root, "Wireless MAC") == null);
+    try testing.expect(TestWindow.findText(root, "Ethernet MAC") == null);
     try testing.expect(TestWindow.findText(root, "DHCP Server") == null);
     // Its USB socket is where its power goes in
     try testing.expect(tw.targetPoint(.power) != null);
     try testing.expect(tw.targetPoint(.sd_card) == null);
+
+    // A Pico 2 W has its Wi-Fi MAC address too
+    tw.status.board_model = .pico_2_w;
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Wireless MAC") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Ethernet MAC") == null);
 }
 
 test "a Pico's firmware is chosen in its chip's popup, from the firmware for its chip" {

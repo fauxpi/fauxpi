@@ -688,8 +688,9 @@ const PicoRun = struct {
                         chip.captureConsole(); // the window shows it
                         try chip.startTrace(); // and what its pins do
                         w.board.readPicoFlash(board, chip.flash);
+                        chip.setUniqueId(w.status.serial_u64);
                         if (board.hasWlan()) {
-                            const g = try cyw43_gspi.create(gpa, self.io, rp2350.Board.wlanMac());
+                            const g = try cyw43_gspi.create(gpa, self.io, w.status.wifi_mac_address);
                             self.wlan = g;
                             self.gpa = gpa;
                             var host_name_buf: [64]u8 = undefined;

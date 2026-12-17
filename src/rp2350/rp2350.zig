@@ -86,9 +86,10 @@ pub const Board = enum {
         return self == .pico_w or self == .pico_2_w;
     }
 
-    /// The Pico W's (and Pico 2 W's) Wi-Fi MAC address (Raspberry Pi's 28:cd:c1), from the chip's ID.
+    /// The Pico W's (and Pico 2 W's) Wi-Fi MAC address unless it is set (Raspberry Pi's 28:cd:c1,
+    /// from the default chip ID).
     pub fn wlanMac() [6]u8 {
-        return .{ 0x28, 0xcd, 0xc1, @truncate(chip_id_lo >> 16), @truncate(chip_id_lo >> 8), @truncate(chip_id_lo) };
+        return .{ 0x28, 0xcd, 0xc1, @truncate(default_unique_id >> 16), @truncate(default_unique_id >> 8), @truncate(default_unique_id) };
     }
 
     /// The board by its name (a `BoardModel`'s), if it is one of these.
@@ -126,9 +127,9 @@ const pad_iso: u32 = 0x100;
 const pad_ie: u32 = 0x40;
 const pad_pue: u32 = 0x8;
 const pad_pde: u32 = 0x4;
-/// The chip's unique ID (its USB serial number, and the board's ID, are made from it).
-const chip_id_lo: u32 = 0x4b5e_e1c7;
-const chip_id_hi: u32 = 0xfa0c_0001;
+/// A chip's unique ID, unless it is set (`Chip.setUniqueId`): the SDK's board ID, and its USB
+/// serial number, are made from it.
+pub const default_unique_id: u64 = 0xfa0c_0001_4b5e_e1c7;
 
 /// The chips: the RP2040 (the Pico's) and the RP2350 (the Pico 2's).
 pub const Model = enum { rp2040, rp2350 };
@@ -451,6 +452,9 @@ pub fn Chip(comptime model: Model) type {
         dividers: [2]Divider = @splat(.{}),
         /// The RP2040's flash interface (which the SDK drives itself, to read the flash's ID).
         ssi: Ssi = .{},
+        /// Its unique ID: the RP2350's, in its OTP; or the RP2040's flash's, which the SDK reads
+        /// as the board's.
+        unique_id: u64 = default_unique_id,
         rtc: Rtc = .{},
         trng: trng_mod.Trng = .{},
         /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
@@ -572,6 +576,12 @@ pub fn Chip(comptime model: Model) type {
         }
 
         /// Keeps what the Pico prints for a window to show (`console.take`), rather than printing it.
+        /// Sets its unique ID (the board's, as the SDK reads it: its USB serial number).
+        pub fn setUniqueId(self: *Self, id: u64) void {
+            self.unique_id = id;
+            self.ssi.unique_id = id;
+        }
+
         pub fn captureConsole(self: *Self) void {
             self.console.to_stdout = false;
         }
@@ -2231,7 +2241,7 @@ pub fn Chip(comptime model: Model) type {
                     // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
                     const out = core.r[0];
                     if (core.r[2] & 1 == 0 or core.r[1] < 4) return 0;
-                    const words = [4]u32{ 1, 1, chip_id_lo, chip_id_hi }; // what it gives, the package, the chip's ID
+                    const words = [4]u32{ 1, 1, @truncate(self.unique_id), @truncate(self.unique_id >> 32) }; // what it gives, the package, the chip's ID
                     for (words, 0..) |w, i| self.write32(0, out + @as(u32, @intCast(i)) * 4, w) catch return @bitCast(@as(i32, -4));
                     return 4;
                 },
@@ -2346,6 +2356,8 @@ pub const Timer = struct {
 /// byte by byte. The flash answers its unique ID command (RUID, 0x4b); everything else reads 0
 /// (its status registers: idle, nothing to wait for).
 pub const Ssi = struct {
+    /// The flash's unique ID (most significant byte first).
+    unique_id: u64 = default_unique_id,
     rx: [16]u8 = @splat(0),
     rx_count: u5 = 0,
     rx_head: u4 = 0,
@@ -2374,7 +2386,7 @@ pub const Ssi = struct {
             0x60 => {
                 const b: u8 = @truncate(v);
                 if (self.index == 0) self.command = b;
-                const reply: u8 = if (self.command == 0x4b and self.index >= 5 and self.index < 13) unique_id[self.index - 5] else 0;
+                const reply: u8 = if (self.command == 0x4b and self.index >= 5 and self.index < 13) @truncate(self.unique_id >> @intCast(8 * (12 - self.index))) else 0;
                 self.index += 1;
                 if (self.rx_count == 16) return;
                 self.rx[self.rx_head +% @as(u4, @truncate(self.rx_count))] = reply;
@@ -2389,8 +2401,6 @@ pub const Ssi = struct {
         _ = low;
         self.index = 0;
     }
-
-    const unique_id: [8]u8 = @bitCast(std.mem.nativeToBig(u64, @as(u64, chip_id_hi) << 32 | chip_id_lo));
 };
 
 /// The RP2040's SIO divider (each core has one): its result is ready at once (the SDK waits
@@ -2735,4 +2745,17 @@ test "a timer alarm fires its interrupt when its time comes" {
     try std.testing.expectEqual(@as(u32, 0), t.armed);
     t.write(0x3c, 1, 1, 0, 100); // clear it
     try std.testing.expectEqual(@as(u32, 0), t.intr);
+}
+
+test "the RP2040's flash answers its unique ID command with the chip's ID, as it is set" {
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.setUniqueId(0x0123_4567_89ab_cdef);
+    // RUID (0x4b), four dummy bytes, then the ID's eight bytes, most significant first
+    chip.ssi.select(true);
+    for (0..13) |i| chip.ssi.write(0x60, if (i == 0) 0x4b else 0);
+    var id: [13]u8 = undefined;
+    for (&id) |*b| b.* = @truncate(chip.ssi.read(0x60));
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }, id[5..]);
+    try std.testing.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), chip.unique_id);
 }
