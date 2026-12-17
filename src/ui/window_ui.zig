@@ -160,6 +160,12 @@ pub const Shell = struct {
     /// On a Raspberry Pi, a display (rather than a port's, the CPU's or a device's tab), or its
     /// pins, shown.
     pi_view: ?PiView = .display,
+    /// A display device's picture, for its tab: the `picture_device`th's, as it was at
+    /// `picture_gen`.
+    picture_pixels: [max_picture_pixels]u32 = undefined,
+    picture: ?kete.gfx.Image = null,
+    picture_device: usize = 0,
+    picture_gen: u32 = 0,
 
     const max_cards = 64;
     const max_inputs = 4;
@@ -176,6 +182,37 @@ pub const Shell = struct {
     pub const max_tabs = 3 + num_ports + 1 + board_state.max_pin_devices;
 
     pub const PiView = enum { display, pins };
+
+    /// The most pixels a display device's picture has.
+    const max_picture_pixels = blk: {
+        var most: usize = 0;
+        for (std.enums.values(pin_devices.Kind)) |k| if (k.picture()) |sz| {
+            most = @max(most, @as(usize, sz[0]) * sz[1]);
+        };
+        break :blk most;
+    };
+
+    /// The `i`th device's picture, drawn as it is now.
+    fn devicePicture(sh: *Shell, i: usize) ?*const kete.gfx.Image {
+        const d = &sh.attached().slice()[i];
+        const sz = d.kind().picture() orelse return null;
+        const w: u32 = sz[0];
+        const h: u32 = sz[1];
+        if (sh.picture) |*img| if (img.width == w and img.height == h) {
+            if (sh.picture_device == i and sh.picture_gen == d.shownGen()) return img;
+            d.render(sh.picture_pixels[0 .. w * h]);
+            img.changed();
+            sh.picture_device = i;
+            sh.picture_gen = d.shownGen();
+            return img;
+        };
+        d.render(sh.picture_pixels[0 .. w * h]);
+        sh.picture = .init(sh.picture_pixels[0 .. w * h], w, h);
+        sh.picture.?.nearest = true;
+        sh.picture_device = i;
+        sh.picture_gen = d.shownGen();
+        return &sh.picture.?;
+    }
 
     /// What the attach dialog has: the device it attaches (or changes), and its bus.
     pub const AttachForm = struct {
@@ -2008,8 +2045,12 @@ const attach_field_w = 220;
 fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
     const t = cx.theme();
     const d = &sh.attached().slice()[i];
-    var rows: [3 + Shell.max_inputs + 4]Widget = undefined;
+    var rows: [4 + Shell.max_inputs + 4]Widget = undefined;
     var n: usize = 0;
+    if (sh.devicePicture(i)) |img| {
+        rows[n] = cx.make(DevicePicture{ .image = img });
+        n += 1;
+    }
     const where = switch (d.bus.bus()) {
         .i2c => cx.fmt("On {s} at 0x{x}", .{ d.bus.label(), d.addr }),
         .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
@@ -2057,6 +2098,37 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
 }
 
 const device_label_w = 120;
+
+/// A display device's picture: as big as fits (by whole pixels, where it can be), in the middle,
+/// in its module's dark surround.
+const DevicePicture = struct {
+    image: *const kete.gfx.Image,
+
+    const max_h = 360;
+    const margin = 12;
+
+    fn scale(self: *const DevicePicture, w: f32) f32 {
+        const iw: f32 = @floatFromInt(self.image.width);
+        const ih: f32 = @floatFromInt(self.image.height);
+        const s = @min((w - 2 * margin) / iw, (max_h - 2 * margin) / ih);
+        return if (s >= 1) @floor(s) else @max(s, 0);
+    }
+
+    pub fn layout(self: *const DevicePicture, _: *WidgetNode, c: Constraints) Size {
+        const w = c.max_w;
+        return .{ .w = w, .h = @as(f32, @floatFromInt(self.image.height)) * self.scale(w) + 2 * margin };
+    }
+
+    pub fn paint(self: *const DevicePicture, n: *WidgetNode, p: *kete.Painter) void {
+        const s = self.scale(n.size.w);
+        const w = @as(f32, @floatFromInt(self.image.width)) * s;
+        const h = @as(f32, @floatFromInt(self.image.height)) * s;
+        const x = @floor((n.size.w - w) / 2);
+        const kc = p.canvas();
+        kc.fillRect(.{ .x = x - margin, .y = 0, .w = w + 2 * margin, .h = h + 2 * margin }, .{ .r = 0.11, .g = 0.118, .b = 0.133 });
+        kc.drawImage(self.image, .{ .x = x, .y = margin, .w = w, .h = h }, 1);
+    }
+};
 
 /// A microcontroller's CPU's tab: its temperature (as its sensor measures it, on the ADC's
 /// input 4), to set, and the sensor's voltage.
@@ -3572,4 +3644,28 @@ test "the HDMI monitor's resolution is set in a Raspberry Pi's settings, while i
     tw.status.board_model = .pico_2;
     tw.frame();
     try testing.expect(TestWindow.findText(tw.ui.root.?, "HDMI Resolution") == null);
+}
+
+test "a display device's tab shows its picture, as it changes" {
+    const tw = try TestWindow.create(1000, 700);
+    defer tw.destroy();
+    tw.status.board_model = .pi_zero_2_w;
+    tw.shell.sheet_open = false;
+    tw.board.devices(.bcm283x).add(.init(.ssd1306, .i2c1, .{}));
+    tw.shell.showAvailable(2);
+    tw.frame();
+    var pictures: std.ArrayList(*WidgetNode) = .empty;
+    defer pictures.deinit(testing.allocator);
+    try findAll(tw.ui.root.?, DevicePicture, &pictures);
+    try testing.expectEqual(@as(usize, 1), pictures.items.len);
+    try testing.expectEqual(@as(u32, 0xff080a0c), tw.shell.picture_pixels[0]);
+    // Lit, its top left pixel (as Linux and the Pico SDK's example set it up)
+    const m = &tw.board.devices(.bcm283x).slice()[0].model.ssd1306;
+    m.on = true;
+    m.seg_remap = true;
+    m.com_flip = true;
+    m.ram[0][0] = 1;
+    m.gen +%= 1;
+    tw.frame();
+    try testing.expect(tw.shell.picture_pixels[0] != 0xff080a0c);
 }

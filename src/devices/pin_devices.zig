@@ -4,6 +4,7 @@
 //! outputs). The window and the command line attach them the same way.
 const std = @import("std");
 const Bmp280 = @import("bmp280.zig").Bmp280;
+const ssd1306 = @import("ssd1306.zig");
 
 pub const Bus = enum {
     i2c,
@@ -111,16 +112,19 @@ pub const BusId = enum {
 /// A kind of device there is to attach to a bus.
 pub const Kind = enum {
     bmp280,
+    ssd1306,
 
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "BMP280",
+            .ssd1306 => "SSD1306",
         };
     }
 
     pub fn about(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "Temperature and pressure sensor",
+            .ssd1306 => "128 × 64 OLED display",
         };
     }
 
@@ -128,6 +132,15 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280 => &.{ .i2c, .spi },
+            .ssd1306 => &.{.i2c},
+        };
+    }
+
+    /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
+    pub fn picture(k: Kind) ?[2]u16 {
+        return switch (k) {
+            .bmp280 => null,
+            .ssd1306 => .{ ssd1306.width, ssd1306.height },
         };
     }
 
@@ -139,6 +152,7 @@ pub const Kind = enum {
     pub fn i2cAddresses(k: Kind) []const u7 {
         return switch (k) {
             .bmp280 => &.{ 0x76, 0x77 },
+            .ssd1306 => &.{ 0x3c, 0x3d },
         };
     }
 
@@ -146,6 +160,7 @@ pub const Kind = enum {
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
             .bmp280 => &bmp280_inputs,
+            .ssd1306 => &.{},
         };
     }
 
@@ -160,6 +175,7 @@ pub const Kind = enum {
 /// The device itself, as the chip sees it.
 pub const Model = union(Kind) {
     bmp280: Bmp280,
+    ssd1306: ssd1306.Ssd1306,
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`.
@@ -193,7 +209,7 @@ pub const PinDevice = struct {
     pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null, cs: ?u6 = null }) PinDevice {
         var d: PinDevice = .{
             .model = switch (kind_) {
-                .bmp280 => .{ .bmp280 = .{} },
+                inline else => |k| @unionInit(Model, @tagName(k), .{}),
             },
             .bus = bus,
             .addr = opts.addr orelse kind_.i2cAddresses()[0],
@@ -211,6 +227,7 @@ pub const PinDevice = struct {
     pub fn powerOn(self: *PinDevice) void {
         switch (self.model) {
             .bmp280 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .pascals = m.pascals, .i2c_addr = self.addr },
+            .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
         }
     }
 
@@ -218,10 +235,13 @@ pub const PinDevice = struct {
     pub fn attach(self: *PinDevice, chip: anytype) !void {
         self.powerOn();
         switch (self.model) {
-            .bmp280 => |*m| switch (self.bus.bus()) {
-                .i2c => try chip.attachI2c(m.i2cDevice(), self.bus.instance()),
-                .spi => try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs),
-                .uart => return error.NotOnUart,
+            inline else => |*m| {
+                const T = @TypeOf(m.*);
+                switch (self.bus.bus()) {
+                    .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
+                    .spi => if (@hasDecl(T, "spiDevice")) try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs) else return error.NotOnSpi,
+                    .uart => return error.NotOnUart,
+                }
             },
         }
     }
@@ -248,6 +268,18 @@ pub const PinDevice = struct {
                     std.fmt.bufPrint(text, "Temperature (×{d}), pressure (×{d})", .{ times(t), times(p) }) catch "" };
                 return buf[0..2];
             },
+            .ssd1306 => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (m.on) "On" else "Off" };
+                return buf[0..1];
+            },
+        }
+    }
+
+    /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
+    pub fn render(self: *const PinDevice, out: []u32) void {
+        switch (self.model) {
+            .bmp280 => {},
+            .ssd1306 => |*m| m.render(out),
         }
     }
 
@@ -255,6 +287,7 @@ pub const PinDevice = struct {
     pub fn shownGen(self: *const PinDevice) u32 {
         return switch (self.model) {
             .bmp280 => |*m| m.ctrl_meas,
+            .ssd1306 => |*m| m.gen,
         };
     }
 
