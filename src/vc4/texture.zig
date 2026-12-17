@@ -1,5 +1,5 @@
 const std = @import("std");
-const vc_bus = @import("../soc/vc_bus.zig");
+const vc_bus = @import("../bcm283x/vc_bus.zig");
 const format_mod = @import("format.zig");
 const Format = format_mod.Format;
 

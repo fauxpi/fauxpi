@@ -1,6 +1,6 @@
 const std = @import("std");
-const TouchDisplay = @import("touch_display.zig").TouchDisplay;
-const i2c_bus = @import("i2c_bus.zig");
+const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
+const i2c_bus = @import("../devices/i2c_bus.zig");
 
 /// BCM2835 Broadcom Serial Controller (`brcm,bcm2835-i2c`)
 /// Used for BSC0 (`0x20205000`), BSC1 (`0x20804000`), and BSC2 (`0x20805000` HDMI DDC).
@@ -356,7 +356,7 @@ test "BSC2 HDMI EDID read via I2C 0x50" {
 }
 
 test "BSC1 reads a BMP280's chip ID and calibration" {
-    var bmp = @import("bmp280.zig").Bmp280{};
+    var bmp = @import("../devices/bmp280.zig").Bmp280{};
     var bsc1 = BscController.init(false, 1280, 720);
     try bsc1.attach(bmp.i2cDevice());
 

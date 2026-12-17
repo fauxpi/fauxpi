@@ -1,5 +1,5 @@
 const std = @import("std");
-const audio_mod = @import("../soc/audio.zig");
+const audio_mod = @import("../bcm283x/audio.zig");
 
 /// VideoCore IV HDMI Controller (`brcm,bcm2835-hdmi`) at `0x20902000` (HDMI) and `0x20808000` (HD).
 pub const Hdmi = struct {

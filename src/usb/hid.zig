@@ -1,7 +1,7 @@
 const std = @import("std");
 const net_mod = @import("net.zig");
-const Lan7800 = @import("lan78xx.zig").Lan7800;
-const Lan9514 = @import("smsc95xx.zig").Lan9514;
+const Lan7800 = @import("../devices/lan78xx.zig").Lan7800;
+const Lan9514 = @import("../devices/smsc95xx.zig").Lan9514;
 
 /// USB Hub hardware topology variant:
 /// - `.external`: External 3-port USB 2.0 Hub with Ethernet (Pi Zero / Zero W / Zero 2 W / Model A+)
@@ -1625,8 +1625,8 @@ pub const UsbHidComposite = struct {
 };
 
 test {
-    _ = @import("lan78xx.zig");
-    _ = @import("smsc95xx.zig");
+    _ = @import("../devices/lan78xx.zig");
+    _ = @import("../devices/smsc95xx.zig");
 }
 
 test "USB HID mouse target tracking and HVS hotspot sync" {

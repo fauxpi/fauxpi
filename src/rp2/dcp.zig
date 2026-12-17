@@ -15,7 +15,7 @@
 //! under way, as an interrupt handler using doubles in the middle of another's would.
 
 const std = @import("std");
-const m33 = @import("../cpu/cortex_m33.zig");
+const m33 = @import("../cpu/cortex_m.zig");
 
 pub const Dcp = struct {
     /// The operands, as written: doubles, floats (in the low word of each), or integers.

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host_posix = @import("../host/posix.zig");
-const audio_mod = @import("../soc/audio.zig");
+const audio_mod = @import("../bcm283x/audio.zig");
 
 /// Non-blocking host audio output player for Linux, macOS, and Windows.
 /// - On Linux: spawns a background playback thread that drains 48 kHz stereo S16_LE PCM frames

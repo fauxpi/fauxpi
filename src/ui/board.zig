@@ -5,7 +5,7 @@
 //! outlines.
 
 const std = @import("std");
-const BoardClocks = @import("../soc/mailbox.zig").BoardClocks;
+const BoardClocks = @import("../bcm283x/mailbox.zig").BoardClocks;
 
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 

@@ -1,7 +1,7 @@
 //! Functional 16-lane SIMD simulator for the VideoCore IV QPU instruction set.
 
 const std = @import("std");
-const vc_bus = @import("../soc/vc_bus.zig");
+const vc_bus = @import("../bcm283x/vc_bus.zig");
 const qpu = @import("qpu.zig");
 const texture = @import("texture.zig");
 const pixel = @import("format.zig");

@@ -1,5 +1,5 @@
 const std = @import("std");
-const vc_bus = @import("../soc/vc_bus.zig");
+const vc_bus = @import("../bcm283x/vc_bus.zig");
 const UsbHidComposite = @import("hid.zig").UsbHidComposite;
 
 /// Synopsys DesignWare Hi-Speed USB 2.0 OTG Controller (`brcm,bcm2835-usb`) at `0x20980000`.

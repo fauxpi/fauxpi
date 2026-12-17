@@ -2,10 +2,10 @@
 //! serial port) on stdout and the GPIO pins' changes on stderr.
 
 const std = @import("std");
-const rp = @import("rp2350.zig");
-const Bmp280 = @import("../soc/bmp280.zig").Bmp280;
-const gspi = @import("../soc/cyw43_gspi.zig");
-const Cyw43430 = @import("../soc/cyw43430.zig").Cyw43430;
+const rp = @import("../rp2/rp2.zig");
+const Bmp280 = @import("../devices/bmp280.zig").Bmp280;
+const gspi = @import("../devices/cyw43_gspi.zig");
+const Cyw43430 = @import("../devices/cyw43430.zig").Cyw43430;
 
 pub const Board = rp.Board;
 

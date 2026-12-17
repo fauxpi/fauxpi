@@ -1,6 +1,6 @@
 const std = @import("std");
 const host_posix = @import("../host/posix.zig");
-pub const qcow2 = @import("qcow2.zig");
+pub const qcow2 = @import("../boot/qcow2.zig");
 
 /// BCM2835 SDHOST Controller (`brcm,bcm2835-sdhost`) at `0x20202000` (size `0x100`).
 /// Simulates the controller and an attached SDHC card backed by an image buffer or file.
@@ -676,7 +676,7 @@ pub const ArasanSdhci = struct {
     routed_to_sd_card: bool = false,
     /// True when GPIO 34..39 are muxed to ALT3 (`emmc_gpio34`), or by default on wireless boards when GPIO 48..53 are not ALT3
     routed_to_wifi: bool = true,
-    wifi: @import("cyw43430.zig").Cyw43430 = .{},
+    wifi: @import("../devices/cyw43430.zig").Cyw43430 = .{},
 
     regs: [SIZE / 4]u32 = initRegs(),
     int_status: u32 = 0,

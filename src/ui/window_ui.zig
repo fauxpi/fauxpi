@@ -15,17 +15,17 @@ const host_posix = @import("../host/posix.zig");
 const canvas_mod = @import("canvas.zig");
 const board = @import("board.zig");
 const board_state = @import("board_state.zig");
-const rp2350 = @import("../rp2350/rp2350.zig");
+const rp2 = @import("../rp2/rp2.zig");
 const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const SerialConsole = @import("serial_console.zig").SerialConsole;
-const SerialPort = rp2350.SerialPort;
+const SerialPort = rp2.SerialPort;
 const num_ports = std.enums.values(SerialPort).len;
 const timeline = @import("timeline.zig");
-const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
-const Gpio = @import("../soc/gpio.zig").Gpio;
+const SignalTrace = @import("signal_trace.zig").SignalTrace;
+const Gpio = @import("../bcm283x/gpio.zig").Gpio;
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
-const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
+const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
 
 const Widget = kete.Widget;
 const BuildContext = kete.BuildContext;
@@ -314,7 +314,7 @@ pub const Shell = struct {
     }
 
     /// The Pico shown, if it is one.
-    fn pico(sh: *const Shell) ?rp2350.Board {
+    fn pico(sh: *const Shell) ?rp2.Board {
         return board_state.picoBoard(sh.status.board_model);
     }
 
@@ -1032,10 +1032,10 @@ const PicoArea = struct {
 
 /// A Pico's pins, by their GPIO numbers (and its LED, on GP25; or the W boards', on none).
 fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
-    if (pin == rp2350.Board.wlan_led_signal) return .{ .name = "LED", .led = true, .wireless = true };
+    if (pin == rp2.Board.wlan_led_signal) return .{ .name = "LED", .led = true, .wireless = true };
     return .{
         .name = std.fmt.bufPrint(buf, "GP{d}", .{pin}) catch "",
-        .number = rp2350.Board.headerPin(pin),
+        .number = rp2.Board.headerPin(pin),
         .role = if (pin == 25) "LED" else "",
         .led = pin == 25,
     };
@@ -1043,8 +1043,8 @@ fn picoPinLabel(pin: u6, buf: []u8) timeline.PinLabel {
 
 /// The pins the timeline shows: those on the board's header, and its LED's.
 fn shownPins(model: BoardModel) u64 {
-    const b = board_state.picoBoard(model) orelse return rp2350.Board.header_pins;
-    return rp2350.Board.header_pins | @as(u64, 1) << b.ledSignal();
+    const b = board_state.picoBoard(model) orelse return rp2.Board.header_pins;
+    return rp2.Board.header_pins | @as(u64, 1) << b.ledSignal();
 }
 
 test "the timeline shows a Pico's header and LED, not the pins of its own parts" {
@@ -1055,7 +1055,7 @@ test "the timeline shows a Pico's header and LED, not the pins of its own parts"
     try testing.expectEqual(@as(u64, 0x8000_0000_1c7f_ffff), shownPins(.pico_w));
     try testing.expectEqual(@as(u64, 0x8000_0000_1c7f_ffff), shownPins(.pico_2_w));
     var buf: [16]u8 = undefined;
-    try testing.expectEqualStrings("LED", picoPinLabel(rp2350.Board.wlan_led_signal, &buf).name);
+    try testing.expectEqualStrings("LED", picoPinLabel(rp2.Board.wlan_led_signal, &buf).name);
     try testing.expectEqualStrings("LED", picoPinLabel(25, &buf).role);
 }
 
@@ -2942,7 +2942,7 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
 test {
     _ = @import("serial_console.zig");
     _ = @import("timeline.zig");
-    _ = @import("../soc/signal_trace.zig");
+    _ = @import("signal_trace.zig");
 }
 
 test "a Pico's pin set up for the ADC is shown as its input, with a slider that sets its voltage" {

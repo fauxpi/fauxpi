@@ -11,35 +11,35 @@ pub const vfp = @import("cpu/vfp.zig");
 pub const cp14 = @import("cpu/cp14.zig");
 pub const neon = @import("cpu/neon.zig");
 pub const decoder = @import("cpu/decoder.zig");
-pub const cortex_m33 = @import("cpu/cortex_m33.zig");
-pub const rp2350 = @import("rp2350/rp2350.zig");
-pub const rp2350_uf2 = @import("rp2350/uf2.zig");
-const rp2350_headless = @import("rp2350/headless.zig");
+pub const cortex_m = @import("cpu/cortex_m.zig");
+pub const rp2 = @import("rp2/rp2.zig");
+pub const rp2_uf2 = @import("rp2/uf2.zig");
+const headless = @import("app/headless.zig");
 pub const arm1176 = @import("cpu/arm1176.zig");
 pub const atomic_ram = @import("cpu/atomic_ram.zig");
 
-pub const intc = @import("soc/intc.zig");
-pub const local_intc = @import("soc/local_intc.zig");
-pub const timer = @import("soc/timer.zig");
-pub const mailbox = @import("soc/mailbox.zig");
-pub const cprman = @import("soc/cprman.zig");
-pub const pm = @import("soc/pm.zig");
-pub const gpio = @import("soc/gpio.zig");
-pub const uart = @import("soc/uart.zig");
-pub const dma = @import("soc/dma.zig");
-pub const qcow2 = @import("soc/qcow2.zig");
-pub const sdhost = @import("soc/sdhost.zig");
-pub const cyw43430 = @import("soc/cyw43430.zig");
-const cyw43_gspi = @import("soc/cyw43_gspi.zig");
-pub const wpa2 = @import("soc/wpa2.zig");
-pub const bluetooth = @import("soc/bluetooth.zig");
-pub const mphi = @import("soc/mphi.zig");
-pub const i2c = @import("soc/i2c.zig");
-pub const soc_audio = @import("soc/audio.zig");
-pub const bcm2835 = @import("soc/bcm2835.zig");
-pub const smp = @import("soc/smp.zig");
-pub const smi = @import("soc/smi.zig");
-pub const touch_display = @import("soc/touch_display.zig");
+pub const intc = @import("bcm283x/intc.zig");
+pub const local_intc = @import("bcm283x/local_intc.zig");
+pub const timer = @import("bcm283x/timer.zig");
+pub const mailbox = @import("bcm283x/mailbox.zig");
+pub const cprman = @import("bcm283x/cprman.zig");
+pub const pm = @import("bcm283x/pm.zig");
+pub const gpio = @import("bcm283x/gpio.zig");
+pub const uart = @import("bcm283x/uart.zig");
+pub const dma = @import("bcm283x/dma.zig");
+pub const qcow2 = @import("boot/qcow2.zig");
+pub const sdhost = @import("bcm283x/sdhost.zig");
+pub const cyw43430 = @import("devices/cyw43430.zig");
+const cyw43_gspi = @import("devices/cyw43_gspi.zig");
+pub const wpa2 = @import("devices/wpa2.zig");
+pub const bluetooth = @import("devices/bluetooth.zig");
+pub const mphi = @import("bcm283x/mphi.zig");
+pub const i2c = @import("bcm283x/i2c.zig");
+pub const soc_audio = @import("bcm283x/audio.zig");
+pub const bcm2835 = @import("bcm283x/bcm2835.zig");
+pub const smp = @import("bcm283x/smp.zig");
+pub const smi = @import("bcm283x/smi.zig");
+pub const touch_display = @import("devices/touch_display.zig");
 
 pub const hid = @import("usb/hid.zig");
 pub const usb_net = @import("usb/net.zig");
@@ -86,11 +86,11 @@ const CliOptions = struct {
     headless: bool = false,
     /// Run a Pico or Pico 2 (`pico_board`) with this firmware instead of a Raspberry Pi.
     pico_uf2: ?[]const u8 = null,
-    pico_board: rp2350_headless.Board = .pico_2,
+    pico_board: headless.Board = .pico_2,
     pico_wires: [8][]const u8 = undefined,
     pico_wire_count: usize = 0,
     /// Devices on the Pico's pins.
-    pico_devices: [8]rp2350_headless.PinDevice = undefined,
+    pico_devices: [8]headless.PinDevice = undefined,
     pico_device_count: usize = 0,
     max_steps: u64 = 0,
     sequential_cores: bool = false,
@@ -403,7 +403,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var host_name_buf: [64]u8 = undefined;
         const host_name = host_posix.hostName(&host_name_buf);
         const wifi = wifiSecurity(null, opts);
-        rp2350_headless.run(gpa, threaded.io(), .{
+        headless.run(gpa, threaded.io(), .{
             .board = opts.pico_board,
             .uf2_path = path,
             .max_steps = opts.max_steps,
@@ -623,8 +623,8 @@ fn stopOnSignals() void {
 /// A Pico or Pico 2 in the window: its chip runs, in step with the host's clock, while it has
 /// power.
 /// The board a headless run's flag names: --pico, --pico-w, --pico2 or --pico2-w.
-fn picoFlag(arg: []const u8) ?rp2350.Board {
-    const flags = [_]struct { []const u8, rp2350.Board }{
+fn picoFlag(arg: []const u8) ?rp2.Board {
+    const flags = [_]struct { []const u8, rp2.Board }{
         .{ "--pico", .pico },
         .{ "--pico-w", .pico_w },
         .{ "--pico2", .pico_2 },
@@ -637,8 +637,8 @@ fn picoFlag(arg: []const u8) ?rp2350.Board {
 const PicoRun = struct {
     chip: ?PicoChip = null,
     /// Which board `chip` is on, and (a Pico W's) its CYW43439, whose network goes through `io`.
-    board: rp2350.Board = .pico_2,
-    wlan: ?*rp2350.Gspi = null,
+    board: rp2.Board = .pico_2,
+    wlan: ?*rp2.Gspi = null,
     gpa: ?std.mem.Allocator = null,
     io: ?std.Io = null,
     opts: CliOptions = .{},
@@ -655,9 +655,9 @@ const PicoRun = struct {
 
     /// Powers the chip down; what its firmware wrote to its flash is kept (in `w`'s board), as
     /// a Pico's flash keeps it.
-    const PicoChip = union(rp2350.Model) {
-        rp2040: *rp2350.Rp2040,
-        rp2350: *rp2350.Rp2350,
+    const PicoChip = union(rp2.Model) {
+        rp2040: *rp2.Rp2040,
+        rp2350: *rp2.Rp2350,
     };
 
     fn stop(self: *PicoRun, w: ?*window.Window) void {
@@ -683,7 +683,7 @@ const PicoRun = struct {
             if (w.board.firmwareName(board) != null) {
                 switch (board.model()) {
                     inline else => |m| {
-                        const chip = try rp2350.Chip(m).init(gpa, board.flashSize());
+                        const chip = try rp2.Chip(m).init(gpa, board.flashSize());
                         chip.log_pins = false; // the LED shows it
                         chip.captureConsole(); // the window shows it
                         try chip.startTrace(); // and what its pins do
@@ -714,7 +714,7 @@ const PicoRun = struct {
         if (self.chip) |c| switch (c) {
             inline else => |chip| return self.frameWith(@TypeOf(chip.*), gpa, w, chip),
         };
-        return self.frameWith(rp2350.Rp2350, gpa, w, null);
+        return self.frameWith(rp2.Rp2350, gpa, w, null);
     }
 
     /// Runs the chip (if it has power) up to the host's time, and draws what it does.
@@ -764,10 +764,10 @@ const PicoRun = struct {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             chip.setAnalogInputs(w.shell.pin_drive.analog_mv);
             chip.temperature_c = @floatFromInt(w.board.effectiveCpuTemperature(w.status));
-            var available: [std.enums.values(rp2350.SerialPort).len]bool = undefined;
-            for (std.enums.values(rp2350.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
+            var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;
+            for (std.enums.values(rp2.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
             w.shell.setSerialAvailable(available);
-            for (std.enums.values(rp2350.SerialPort)) |port| {
+            for (std.enums.values(rp2.SerialPort)) |port| {
                 const out = chip.console.take(gpa, port);
                 defer gpa.free(out);
                 w.shell.serialPrinted(port, out);

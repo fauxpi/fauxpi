@@ -9,8 +9,8 @@ const kete = @import("kete");
 const portal = @import("portal.zig");
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
 const VirtualNetwork = @import("../usb/net.zig").VirtualNetwork;
-const Gpio = @import("../soc/gpio.zig").Gpio;
-const TouchDisplay = @import("../soc/touch_display.zig").TouchDisplay;
+const Gpio = @import("../bcm283x/gpio.zig").Gpio;
+const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
 const board_state = @import("../ui/board_state.zig");
 const window_ui = @import("../ui/window_ui.zig");
 

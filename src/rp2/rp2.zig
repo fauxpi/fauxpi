@@ -1,4 +1,4 @@
-//! The RP2350: two Cortex-M33 cores (`cpu/cortex_m33.zig`) and the chip around them, the bus the
+//! The RP2350: two Cortex-M33 cores (`cpu/cortex_m.zig`) and the chip around them, the bus the
 //! cores see. Its peripherals are modelled as far as the Pico SDK needs them; the others keep
 //! what is written to them, as plain registers, so code that only sets them up still runs.
 //!
@@ -6,7 +6,7 @@
 //! (`UDF`, see `hostCall`), which runs them here.
 
 const std = @import("std");
-const m33 = @import("../cpu/cortex_m33.zig");
+const m33 = @import("../cpu/cortex_m.zig");
 const uart_mod = @import("uart.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
@@ -21,12 +21,12 @@ const spi_mod = @import("spi.zig");
 const Interp = @import("interp.zig").Interp;
 const Rtc = @import("rtc.zig").Rtc;
 const trng_mod = @import("trng.zig");
-pub const Gspi = @import("../soc/cyw43_gspi.zig").Gspi;
+pub const Gspi = @import("../devices/cyw43_gspi.zig").Gspi;
 const rom_float = @import("rom_float.zig");
-pub const i2c_bus = @import("../soc/i2c_bus.zig");
-pub const spi_bus = @import("../soc/spi_bus.zig");
+pub const i2c_bus = @import("../devices/i2c_bus.zig");
+pub const spi_bus = @import("../devices/spi_bus.zig");
 const host_posix = @import("../host/posix.zig");
-const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
+const SignalTrace = @import("../ui/signal_trace.zig").SignalTrace;
 
 /// The boards with these chips: the Pico and Pico W (an RP2040), and the Pico 2 and Pico 2 W
 /// (an RP2350).
@@ -2725,7 +2725,7 @@ test {
     _ = @import("rom_float.zig");
     _ = @import("rtc.zig");
     _ = @import("trng.zig");
-    _ = @import("../soc/cyw43_gspi.zig");
+    _ = @import("../devices/cyw43_gspi.zig");
 }
 
 test "core 1 is launched through the FIFO, as the ROM does" {

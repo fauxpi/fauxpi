@@ -6,7 +6,7 @@
 const std = @import("std");
 const kete = @import("kete");
 const canvas_mod = @import("canvas.zig");
-const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
+const SignalTrace = @import("signal_trace.zig").SignalTrace;
 const board_drawing = @import("board_drawing.zig");
 
 const Canvas = canvas_mod.Canvas;

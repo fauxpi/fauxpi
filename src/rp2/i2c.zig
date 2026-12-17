@@ -8,7 +8,7 @@
 //! tells the host too, to show (`host.i2cLog(instance, event)`).
 
 const std = @import("std");
-const i2c_bus = @import("../soc/i2c_bus.zig");
+const i2c_bus = @import("../devices/i2c_bus.zig");
 
 pub const bases = [2]u32{ 0x4009_0000, 0x4009_8000 };
 /// I2C0_IRQ and I2C1_IRQ.

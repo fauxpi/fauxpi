@@ -1,5 +1,5 @@
 const std = @import("std");
-const net_mod = @import("net.zig");
+const net_mod = @import("../usb/net.zig");
 const onesComplementSum = @import("lan78xx.zig").onesComplementSum;
 
 /// SMSC (Microchip) LAN9514 USB 2.0 hub's 10/100 Ethernet controller with its internal PHY, as

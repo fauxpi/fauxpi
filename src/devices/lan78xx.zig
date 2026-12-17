@@ -1,5 +1,5 @@
 const std = @import("std");
-const net_mod = @import("net.zig");
+const net_mod = @import("../usb/net.zig");
 
 /// Microchip LAN7800 USB 2.0/3.0 to Gigabit Ethernet controller with its integrated LAN88xx PHY,
 /// as soldered onto the Raspberry Pi 3 Model B+ (inside the LAN7515 hub package).

@@ -538,7 +538,7 @@ const ClearColor = extern struct { r: f64, g: f64, b: f64, a: f64 };
 const ScissorRect = extern struct { x: u64, y: u64, width: u64, height: u64 };
 
 fn ramMask(len: usize) u32 {
-    return @import("../soc/vc_bus.zig").ramMask(len);
+    return @import("../bcm283x/vc_bus.zig").ramMask(len);
 }
 
 test "Metal renderer's structs are laid out as the shaders' are" {

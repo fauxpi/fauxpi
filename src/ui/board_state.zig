@@ -7,8 +7,8 @@
 const std = @import("std");
 const host_posix = @import("../host/posix.zig");
 const board = @import("board.zig");
-const rp2350 = @import("../rp2350/rp2350.zig");
-const qcow2_mod = @import("../soc/qcow2.zig");
+const rp2 = @import("../rp2/rp2.zig");
+const qcow2_mod = @import("../boot/qcow2.zig");
 
 pub const SdCardSize = qcow2_mod.SdCardSize;
 pub const Qcow2Disk = qcow2_mod.Qcow2Disk;
@@ -180,7 +180,7 @@ pub fn isValidWifiPassword(p: []const u8) bool {
     return true;
 }
 
-const pico_boards = std.enums.values(rp2350.Board);
+const pico_boards = std.enums.values(rp2.Board);
 const FirmwareName = struct { buf: [64]u8 = undefined, len: usize = 0 };
 
 /// A Pico's firmware: its own flash (made from a UF2 file, and kept with what the firmware writes
@@ -188,7 +188,7 @@ const FirmwareName = struct { buf: [64]u8 = undefined, len: usize = 0 };
 pub const Firmware = struct {
     name_buf: [64]u8 = undefined,
     name_len: usize = 0,
-    model: rp2350.Model,
+    model: rp2.Model,
 
     pub fn name(self: *const Firmware) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -203,7 +203,7 @@ pub fn firmwareNameOf(uf2_path: []const u8) []const u8 {
 }
 
 /// Its key in `settings.json` (the Pico 2's from before there was a Pico).
-fn firmwareKey(b: rp2350.Board) []const u8 {
+fn firmwareKey(b: rp2.Board) []const u8 {
     return switch (b) {
         .pico => "pico_1_firmware",
         .pico_w => "pico_w_firmware",
@@ -213,7 +213,7 @@ fn firmwareKey(b: rp2350.Board) []const u8 {
 }
 
 /// Where a Pico's flash was kept, in the data directory, before it had firmware to choose from.
-fn flashFile(b: rp2350.Board) []const u8 {
+fn flashFile(b: rp2.Board) []const u8 {
     return switch (b) {
         .pico => "pico-flash.bin",
         .pico_w => "pico-w-flash.bin",
@@ -223,8 +223,8 @@ fn flashFile(b: rp2350.Board) []const u8 {
 }
 
 /// The Pico board a board model is, if it is one.
-pub fn picoBoard(bm: BoardModel) ?rp2350.Board {
-    return rp2350.Board.fromName(@tagName(bm));
+pub fn picoBoard(bm: BoardModel) ?rp2.Board {
+    return rp2.Board.fromName(@tagName(bm));
 }
 
 /// The board's settings and SD cards: what the window shows of them, and
@@ -366,13 +366,13 @@ pub const BoardState = struct {
     }
 
     /// The name of the firmware a Pico has, if it has one.
-    pub fn firmwareName(self: *const BoardState, b: rp2350.Board) ?[]const u8 {
+    pub fn firmwareName(self: *const BoardState, b: rp2.Board) ?[]const u8 {
         const f = &self.firmware_names[@backingInt(b)];
         return if (f.len == 0) null else f.buf[0..f.len];
     }
 
     /// Gives a Pico the firmware named `name` (or, with "", none).
-    pub fn setFirmwareName(self: *BoardState, b: rp2350.Board, name: []const u8) void {
+    pub fn setFirmwareName(self: *BoardState, b: rp2.Board, name: []const u8) void {
         const f = &self.firmware_names[@backingInt(b)];
         const n = @min(name.len, f.buf.len);
         @memcpy(f.buf[0..n], name[0..n]);
@@ -380,7 +380,7 @@ pub const BoardState = struct {
     }
 
     /// The firmware there is for a chip: `firmwares`' indexes, in order of name.
-    pub fn firmwaresFor(self: *const BoardState, model: rp2350.Model, buf: []usize) []usize {
+    pub fn firmwaresFor(self: *const BoardState, model: rp2.Model, buf: []usize) []usize {
         var n: usize = 0;
         for (self.firmwares.items, 0..) |*fw, i| {
             if (fw.model != model or n == buf.len) continue;
@@ -390,7 +390,7 @@ pub const BoardState = struct {
         return buf[0..n];
     }
 
-    fn findFirmware(self: *const BoardState, model: rp2350.Model, name: []const u8) ?usize {
+    fn findFirmware(self: *const BoardState, model: rp2.Model, name: []const u8) ?usize {
         for (self.firmwares.items, 0..) |*fw, i| {
             if (fw.model == model and std.mem.eql(u8, fw.name(), name)) return i;
         }
@@ -398,7 +398,7 @@ pub const BoardState = struct {
     }
 
     /// Adds the firmware named `name` (if there is none), in order of name.
-    pub fn addFirmware(self: *BoardState, model: rp2350.Model, name: []const u8) !void {
+    pub fn addFirmware(self: *BoardState, model: rp2.Model, name: []const u8) !void {
         if (self.findFirmware(model, name) != null) return;
         var fw: Firmware = .{ .model = model };
         fw.name_len = @min(name.len, fw.name_buf.len);
@@ -420,13 +420,13 @@ pub const BoardState = struct {
     }
 
     /// Where a chip's firmware is kept: `$XDG_DATA_HOME/fauxpi/firmware/rp2040` (or `rp2350`).
-    fn firmwareDir(self: *const BoardState, model: rp2350.Model, buf: []u8) ?[]const u8 {
+    fn firmwareDir(self: *const BoardState, model: rp2.Model, buf: []u8) ?[]const u8 {
         if (self.data_dir_len == 0) return null;
         return std.fmt.bufPrint(buf, "{s}/firmware/{s}", .{ self.dataDir(), @tagName(model) }) catch null;
     }
 
     /// Where a firmware's flash is kept: `firmware/rp2040/<name>.bin`, say.
-    fn firmwarePath(self: *const BoardState, model: rp2350.Model, name: []const u8, buf: []u8) ?[]const u8 {
+    fn firmwarePath(self: *const BoardState, model: rp2.Model, name: []const u8, buf: []u8) ?[]const u8 {
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = self.firmwareDir(model, &dir_buf) orelse return null;
         return std.fmt.bufPrint(buf, "{s}/{s}.bin", .{ dir, name }) catch null;
@@ -435,13 +435,13 @@ pub const BoardState = struct {
     /// Finds the firmware kept in the data directory; and the flash each Pico had before there
     /// was firmware to choose from becomes firmware (named as its UF2 file was).
     fn loadFirmwares(self: *BoardState) void {
-        for (std.enums.values(rp2350.Model)) |model| {
+        for (std.enums.values(rp2.Model)) |model| {
             var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
             const dir = self.firmwareDir(model, &dir_buf) orelse return;
             ensureDirPathLinux(dir);
             const Found = struct {
                 state: *BoardState,
-                model: rp2350.Model,
+                model: rp2.Model,
                 fn add(f: *const @This(), name: []const u8, _: []const u8) void {
                     f.state.addFirmware(f.model, name) catch {};
                 }
@@ -466,12 +466,12 @@ pub const BoardState = struct {
     }
 
     /// Where a Pico's flash is kept: its firmware's (if it has one).
-    pub fn picoFlashPath(self: *const BoardState, b: rp2350.Board, buf: []u8) ?[]const u8 {
+    pub fn picoFlashPath(self: *const BoardState, b: rp2.Board, buf: []u8) ?[]const u8 {
         return self.firmwarePath(b.model(), self.firmwareName(b) orelse return null, buf);
     }
 
     /// Fills `flash` with what a Pico's flash holds; erased (all ones) where nothing was kept.
-    pub fn readPicoFlash(self: *const BoardState, b: rp2350.Board, flash: []u8) void {
+    pub fn readPicoFlash(self: *const BoardState, b: rp2.Board, flash: []u8) void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         readFlash(self.picoFlashPath(b, &path_buf), flash);
     }
@@ -492,7 +492,7 @@ pub const BoardState = struct {
     /// Writes the UF2 file at `uf2_path` into the flash of the firmware named as it is (made
     /// for it, erased, if there is none), as copying it to a Pico's USB drive (with BOOTSEL held)
     /// does: what is in it for the Pico's chip. The Pico then has that firmware.
-    pub fn loadFirmware(self: *BoardState, b: rp2350.Board, uf2_path: []const u8) !void {
+    pub fn loadFirmware(self: *BoardState, b: rp2.Board, uf2_path: []const u8) !void {
         const file = try readWholeFile(self.gpa, uf2_path, 16 * 1024 * 1024);
         defer self.gpa.free(file);
         const flash = try self.gpa.alloc(u8, b.flashSize());
@@ -502,14 +502,14 @@ pub const BoardState = struct {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = self.firmwarePath(b.model(), name, &path_buf) orelse return error.NoDataDir;
         readFlash(if (self.findFirmware(b.model(), name) != null) path else null, flash);
-        if (try rp2350.writeUf2(flash, file, b.model()) == 0) return error.NoFirmware;
+        if (try rp2.writeUf2(flash, file, b.model()) == 0) return error.NoFirmware;
         try writeFlash(path, flash);
         try self.addFirmware(b.model(), name);
         self.setFirmwareName(b, name);
     }
 
     /// Keeps what a Pico's flash holds (for its next power on), as its firmware's.
-    pub fn writePicoFlash(self: *const BoardState, b: rp2350.Board, flash: []const u8) !void {
+    pub fn writePicoFlash(self: *const BoardState, b: rp2.Board, flash: []const u8) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         try writeFlash(self.picoFlashPath(b, &path_buf) orelse return error.NoFirmware, flash);
     }
@@ -1941,7 +1941,7 @@ test "firmware is kept for the Picos to choose from, each with its own flash" {
     try testing.expectEqual(@as(usize, 1), b.firmwares.items.len);
     try testing.expectEqualStrings("blink", b.firmwareName(.pico_2).?);
     try testing.expect(b.firmwareName(.pico) == null);
-    const flash = try testing.allocator.alloc(u8, rp2350.Board.pico_2.flashSize());
+    const flash = try testing.allocator.alloc(u8, rp2.Board.pico_2.flashSize());
     defer testing.allocator.free(flash);
     b.readPicoFlash(.pico_2, flash);
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 0xff }, flash[0..4]);
