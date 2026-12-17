@@ -128,8 +128,10 @@ pub const Shell = struct {
     serial_chosen: bool = false,
     /// The ports there are to use (a UART with pins set up, USB once opened): only they have tabs.
     serial_available: [num_ports]bool = @splat(false),
-    /// A microcontroller's pins over time (while it runs), and what of them is shown.
+    /// A microcontroller's pins over time (while it runs; kept, inactive, once it is off), and
+    /// what of them is shown.
     trace: ?*const SignalTrace = null,
+    trace_active: bool = false,
     timeline_view: timeline.View = .{},
     /// What its inputs are driven to from outside (by the timeline's buttons).
     pin_drive: timeline.Drive = .{},
@@ -453,7 +455,7 @@ pub const Shell = struct {
 
     /// Opens the dialog to attach a device (while the board is off, if there is room for one).
     pub fn openAttach(sh: *Shell) void {
-        if (sh.status.power_connected or sh.board.pin_device_count == board_state.max_pin_devices) return;
+        if (!sh.canAttach()) return;
         const kind = std.enums.values(pin_devices.Kind)[0];
         sh.attach_form = .{ .kind = kind, .bus = .i2c0, .addr = 0 };
         var buf: [BusId.all.len]BusId = undefined;
@@ -530,10 +532,15 @@ pub const Shell = struct {
         sh.changed();
     }
 
+    /// Whether a device can be attached now: while the board is off, with room for one.
+    pub fn canAttach(sh: *const Shell) bool {
+        return !sh.status.power_connected and sh.board.pin_device_count < board_state.max_pin_devices;
+    }
+
     /// The `i`th device's box was pressed on the sheet: to change it (or, while the board is
-    /// on, see how it is attached).
+    /// on, see how it is attached); or the box to add one.
     pub fn pressDevice(sh: *Shell, i: usize) void {
-        sh.editDevice(i);
+        if (i == device_drawing.add_index) sh.openAttach() else sh.editDevice(i);
     }
 
     /// Why the `i`th device is warned of, if it is (written in `buf`): the firmware (running)
@@ -1285,10 +1292,7 @@ const PicoArea = struct {
         const sh = self.shell;
         const t = cx.theme();
         const v = &sh.timeline_view;
-        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.Align.center(cx.make(kete.Text{
-            .text = "Power on the board to see what its pins do",
-            .style = .{ .size = 14, .color = t.on_surface_variant },
-        })));
+        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .active = sh.trace_active, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.SizedBox{});
         // A choice of each port there is to use, in a small pill (as the pins' toggle)
         // (each attached bus's, USB's, and then each device's)
         const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
@@ -1524,27 +1528,18 @@ const Sheet = struct {
         n += 1;
         // The SD card (or a Pico's firmware) at the left, Settings in the middle, and the CPU's
         // temperature at the right
-        items[n] = cx.make(kete.Row{ .cross_axis_alignment = .center, .children = cx.makeAll(.{
-            kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = if (sh.pico() != null) firmwareButton(cx, sh) else sdCardButton(cx, sh) }) },
-            kete.OutlinedButton{
-                .label = "Settings",
-                .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
-                .on_press = .of(sh, Shell.toggleSettings),
-            },
-            kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_right, .height_factor = 1, .child = if (sh.pico() != null) cx.make(kete.Row{
-                .fill = false,
-                .spacing = 8,
-                .cross_axis_alignment = .center,
-                .children = cx.makeAll(.{
-                    kete.OutlinedButton{
-                        .label = "Device",
-                        .icon = .add,
-                        .on_press = if (sh.status.power_connected or sh.board.pin_device_count == board_state.max_pin_devices) null else .of(sh, Shell.openAttach),
-                    },
-                    TemperatureStepper{ .shell = sh },
-                }),
-            }) else cx.make(TemperatureStepper{ .shell = sh }) }) },
-        }) });
+        items[n] = cx.make(kete.Row{
+            .cross_axis_alignment = .center,
+            .children = cx.makeAll(.{
+                kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = if (sh.pico() != null) firmwareButton(cx, sh) else sdCardButton(cx, sh) }) },
+                kete.OutlinedButton{
+                    .label = "Settings",
+                    .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
+                    .on_press = .of(sh, Shell.toggleSettings),
+                },
+                kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_right, .height_factor = 1, .child = cx.make(TemperatureStepper{ .shell = sh }) }) },
+            }),
+        });
         n += 1;
         if (sh.settings_open) {
             items[n] = settingsPanel(cx, sh);
@@ -1767,18 +1762,19 @@ const BoardDiagram = struct {
         // The devices on a Pico's pins, by it
         if (sh.pico() == null) return;
         const d = sh.status.board_model.drawing();
-        const lay = device_drawing.layout(d, sh.board.pinDevices(), sh.bus_pins_used, &sh.font);
+        const lay = device_drawing.layout(d, sh.board.pinDevices(), sh.bus_pins_used, &sh.font, sh.canAttach());
         const tr = drawing.boardTransform(d, .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
         var warn: [device_drawing.max_boxes]bool = undefined;
         for (&warn, 0..) |*wb, i| wb.* = sh.deviceWarned(i);
         device_drawing.paint(&c, &lay, .{ .scale = tr.scale, .x = tr.x, .y = tr.y }, &theme, n.state(State).hovered_device, warn);
     }
 
-    /// The device (attached to a Pico's bus) whose box is at `pos`, and where it is.
+    /// The device (attached to a Pico's bus) whose box is at `pos` (or the box to add one,
+    /// `device_drawing.add_index`), and where it is.
     fn deviceAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?struct { index: usize, rect: board.Rect } {
         const sh = self.shell;
         if (sh.pico() == null) return null;
-        const lay = device_drawing.layout(sh.status.board_model.drawing(), sh.board.pinDevices(), sh.bus_pins_used, &sh.font);
+        const lay = device_drawing.layout(sh.status.board_model.drawing(), sh.board.pinDevices(), sh.bus_pins_used, &sh.font, sh.canAttach());
         const p = lay.at(self.toMm(n, pos)) orelse return null;
         return .{ .index = p.index, .rect = p.rect };
     }
@@ -1799,6 +1795,7 @@ const BoardDiagram = struct {
         const mm = self.toMm(n, pos);
         if (self.deviceAt(n, pos)) |dev| {
             const sh = self.shell;
+            if (dev.index == device_drawing.add_index) return .{ .text = "Attach a device to its buses", .rect = dev.rect };
             if (sh.deviceWarning(dev.index, &sh.bus_tip_buf)) |why| return .{ .text = why, .rect = dev.rect };
             return .{
                 .text = if (sh.status.power_connected) "Show how it is attached" else "Change or detach it",
@@ -3475,6 +3472,7 @@ test "a Pico's pin set up for the ADC is shown as its input, with a slider that 
     trace.record(.{ .at_us = 1000, .analog_mv = .{ 1200, SignalTrace.Change.no_mv, SignalTrace.Change.no_mv, SignalTrace.Change.no_mv } });
     trace.now_us = 2_000_000;
     tw.shell.trace = trace;
+    tw.shell.trace_active = true;
     tw.frame();
     const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
     const view = tl.widget.as(timeline.Timeline).?;
@@ -3505,6 +3503,20 @@ test "a Pico's pin set up for the ADC is shown as its input, with a slider that 
     tw.ui.pointerButton(start, .left, true);
     tw.ui.pointerButton(start, .left, false);
     try testing.expectEqual(@as(u16, 0), tw.shell.pin_drive.analog_mv[0]);
+
+    // Off, what it did still shows (its pins still active, or set to show), but it can't be
+    // set: there's no slider
+    tw.shell.trace_active = false;
+    tw.frame();
+    const off = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
+    const off_view = off.widget.as(timeline.Timeline).?;
+    try testing.expect(!off_view.active);
+    try testing.expectEqual(@as(u64, 1 << 26), off_view.shown());
+    try testing.expect(off_view.slider(off, 0) == null);
+    tw.ui.pointerMotion(mid);
+    tw.ui.pointerButton(mid, .left, true);
+    tw.ui.pointerButton(mid, .left, false);
+    try testing.expectEqual(@as(u16, 0), tw.shell.pin_drive.analog_mv[0]);
 }
 
 test "a Pico 2's active pins are drawn on a timeline, or all of them, and those always shown, but not those hidden" {
@@ -3525,6 +3537,7 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     }
     trace.now_us = 3_000_000;
     tw.shell.trace = trace;
+    tw.shell.trace_active = true;
     tw.frame();
     const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
     const view = tl.widget.as(timeline.Timeline).?;
@@ -3614,7 +3627,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     tw.frame();
     // Attached on I2C0, at its usual address; another at its other address
     for (0..2) |_| {
-        tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Device").?));
+        tw.click(tw.devicePoint(device_drawing.add_index).?);
         try testing.expect(TestWindow.findText(tw.ui.root.?, "Attach a Device") != null);
         tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Attach").?));
     }
@@ -3663,6 +3676,8 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     tw.frame();
     tw.shell.openAttach();
     try testing.expect(tw.shell.attach_form == null);
+    // (And there is no box to add one with)
+    try testing.expect(tw.devicePoint(device_drawing.add_index) == null);
     tw.click(tw.devicePoint(0).?);
     try testing.expect(tw.shell.attach_form != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "It can't be changed while the board is on") != null);

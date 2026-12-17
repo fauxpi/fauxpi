@@ -18,6 +18,9 @@ const PinDevice = pin_devices.PinDevice;
 const BusId = pin_devices.BusId;
 
 pub const max_boxes = 8;
+/// The index of the box to add a device with, drawn dotted where the next would go.
+pub const add_index = max_boxes;
+pub const add_label = "Add Device";
 const max_wires = 6;
 
 // Sizes, in board millimetres
@@ -69,7 +72,7 @@ pub const Placed = struct {
 };
 
 pub const Layout = struct {
-    boxes: [max_boxes]Placed = undefined,
+    boxes: [max_boxes + 1]Placed = undefined,
     count: usize = 0,
 
     pub fn placed(l: *const Layout) []const Placed {
@@ -107,8 +110,8 @@ fn padOf(b: *const board.Board, gpio: u6) ?Pad {
 }
 
 /// Where `devices` are drawn by board `b`, wired to `used` (the pins the firmware has each bus
-/// on, by `BusId`).
-pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.all.len]u64, font: *const Font) Layout {
+/// on, by `BusId`); and (`add`) the box to add another with.
+pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.all.len]u64, font: *const Font, add: bool) Layout {
     var l: Layout = .{};
     for (devices, 0..) |*d, i| {
         if (l.count == max_boxes) break;
@@ -199,6 +202,23 @@ pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.al
         }
     }
 
+    // The box to add one with, where the next goes: after the last along the top (with no wires
+    // yet, a device goes there), or at its left end
+    if (add) {
+        var right: ?f32 = null;
+        for (l.boxes[0..l.count]) |*p| {
+            if (p.top) right = @max(right orelse p.rect.x + p.rect.w, p.rect.x + p.rect.w);
+        }
+        const w = canvas_mod.measure(font, name_size, add_label) + name_size * 1.2 + 5;
+        l.boxes[l.count] = .{
+            .index = add_index,
+            .bus = .i2c0,
+            .top = true,
+            .rect = .{ .x = if (right) |r| r + box_space else 0, .y = -box_gap - box_h, .w = w, .h = box_h },
+        };
+        l.count += 1;
+    }
+
     // Each box's wires along it, and where they turn: those turning right (from the left) turn
     // nearer the box the further left they are, and those turning left the further right, so
     // none cross
@@ -279,6 +299,19 @@ pub fn paint(c: *Canvas, l: *const Layout, tr: Transform, theme: *const Theme, h
     for (l.placed()) |*p| {
         const r: Rect = .{ .x = tr.x + p.rect.x * s, .y = tr.y + p.rect.y * s, .w = p.rect.w * s, .h = p.rect.h * s };
         const lit = hovered == p.index;
+        if (p.index == add_index) {
+            // Dotted, with what it does in it
+            if (lit) c.fillRoundedRect(r, .all(0.8 * s), theme.surface_container_highest);
+            c.strokeDashedRect(r, if (lit) 1.5 else 1.25, @max(3, 0.8 * s), if (lit) theme.primary else theme.on_surface_variant);
+            const ns = name_size * s;
+            const text_w = c.measureText(ns, add_label);
+            const icon = ns * 1.1;
+            const x0 = r.x + (r.w - icon - 0.3 * s - text_w) / 2;
+            const colour = if (lit) theme.primary else theme.on_surface_variant;
+            c.drawIcon(.add, x0, r.y + (r.h - icon) / 2, icon, colour);
+            _ = c.drawText(ns, x0 + icon + 0.3 * s, r.y + r.h / 2 + ns * 0.36, add_label, colour);
+            continue;
+        }
         const warned = p.index < warn.len and warn[p.index];
         const colour = busColour(p.bus.bus());
         c.fillRoundedRect(r, .all(0.8 * s), if (lit) theme.surface_container_highest else theme.surface_container);
@@ -327,7 +360,7 @@ test "a device's box is over the pins the firmware has its bus on, on their side
         .init(.bmp280, .spi0, .{}),
         .init(.bmp280, .i2c1, .{}),
     };
-    const l = layout(&board.pico_2, &devices, used, &font);
+    const l = layout(&board.pico_2, &devices, used, &font, false);
     try testing.expectEqual(@as(usize, 3), l.count);
     const i2c = find(&l, 0);
     const spi = find(&l, 1);
@@ -362,7 +395,7 @@ test "an SPI device selected by a GPIO is wired to it, not the bus's chip select
     var used: [BusId.all.len]u64 = @splat(0);
     used[@backingInt(BusId.spi0)] = 0xf0000;
     const devices = [_]PinDevice{ .init(.bmp280, .spi0, .{}), .init(.bmp280, .spi0, .{ .cs = 20 }) };
-    const l = layout(&board.pico_2, &devices, used, &font);
+    const l = layout(&board.pico_2, &devices, used, &font, false);
     for ([_]usize{ 0, 1 }) |i| {
         const p = find(&l, i);
         try testing.expectEqual(@as(usize, 4), p.wire_count);
@@ -375,9 +408,23 @@ test "an SPI device selected by a GPIO is wired to it, not the bus's chip select
         try testing.expectEqual(want, cs.?);
     }
     // (Even with the bus not set up, it is wired to its own)
-    const off = layout(&board.pico_2, &devices, @splat(0), &font);
+    const off = layout(&board.pico_2, &devices, @splat(0), &font, false);
     try testing.expectEqual(@as(usize, 0), find(&off, 0).wire_count);
     try testing.expectEqual(@as(usize, 1), find(&off, 1).wire_count);
+}
+
+test "the box to add a device with goes where the next would: after the last along the top" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    const none = layout(&board.pico_2, &.{}, @splat(0), &font, true);
+    try testing.expectEqual(@as(usize, 1), none.count);
+    const first = find(&none, add_index);
+    try testing.expect(first.top);
+    try testing.expectEqual(@as(f32, 0), first.rect.x);
+    const devices = [_]PinDevice{ .init(.bmp280, .i2c0, .{}), .init(.bmp280, .i2c1, .{}) };
+    const two = layout(&board.pico_2, &devices, @splat(0), &font, true);
+    const add = find(&two, add_index);
+    for ([_]usize{ 0, 1 }) |i| try testing.expect(find(&two, i).rect.x + find(&two, i).rect.w < add.rect.x);
+    try testing.expectEqual(add_index, two.at(.{ add.rect.x + 1, add.rect.y + 1 }).?.index);
 }
 
 test "a wire from the board's other side goes round its end" {
@@ -386,7 +433,7 @@ test "a wire from the board's other side goes round its end" {
     var used: [BusId.all.len]u64 = @splat(0);
     used[@backingInt(BusId.spi0)] = 0xe0010;
     const devices = [_]PinDevice{.init(.bmp280, .spi0, .{})};
-    const l = layout(&board.pico, &devices, used, &font);
+    const l = layout(&board.pico, &devices, used, &font, false);
     const p = find(&l, 0);
     try testing.expect(!p.top);
     try testing.expectEqualStrings("RX", p.wires[0].label);

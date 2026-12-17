@@ -68,6 +68,7 @@ pub const ui_board_state = @import("ui/board_state.zig");
 pub const ui_board_drawing = @import("ui/board_drawing.zig");
 pub const ui_device_drawing = @import("ui/device_drawing.zig");
 pub const ui_window_ui = @import("ui/window_ui.zig");
+const SignalTrace = @import("ui/signal_trace.zig").SignalTrace;
 pub const window = @import("app/window.zig");
 pub const portal = @import("app/portal.zig");
 pub const app_audio = @import("app/audio.zig");
@@ -652,6 +653,10 @@ const PicoRun = struct {
     shown_serial: u32 = 0,
     /// The chip's time the timeline was last drawn at.
     shown_us: u64 = 0,
+    /// What the pins did: the chip's while it runs, and kept once it stops (to look back on).
+    trace: ?*SignalTrace = null,
+    trace_gpa: ?std.mem.Allocator = null,
+    shown_active: bool = false,
 
     /// How much the chip runs before the window is drawn and its events taken.
     const frame_ns: u64 = 16_666_667;
@@ -677,6 +682,13 @@ const PicoRun = struct {
         self.wlan = null;
     }
 
+    /// Powers the chip down, and lets what its pins did go.
+    fn deinit(self: *PicoRun, w: ?*window.Window) void {
+        self.stop(w);
+        if (self.trace) |t| self.trace_gpa.?.destroy(t);
+        self.trace = null;
+    }
+
     fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
         const powered = w.status.power_connected;
         const board = ui_board_state.picoBoard(w.status.board_model).?;
@@ -689,7 +701,11 @@ const PicoRun = struct {
                         const chip = try rp2.Chip(m).init(gpa, board.flashSize());
                         chip.log_pins = false; // the LED shows it
                         chip.captureConsole(); // the window shows it
-                        try chip.startTrace(); // and what its pins do
+                        if (self.trace == null) {
+                            self.trace = try gpa.create(SignalTrace);
+                            self.trace_gpa = gpa;
+                        }
+                        chip.useTrace(self.trace.?); // and what its pins do
                         w.board.readPicoFlash(board, chip.flash);
                         chip.setUniqueId(w.status.serial_u64);
                         for (w.board.pinDevices()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
@@ -751,16 +767,24 @@ const PicoRun = struct {
         // (It shows the host's time, so that it moves on smoothly as it follows the latest, though
         // the chip runs on in steps (asleep, to its next alarm); but no further than the chip
         // has got, if it falls behind or stops.)
-        const trace = if (chip_or_null) |chip| chip.trace else null;
-        if (trace) |t| {
-            const chip = chip_or_null.?;
-            const host_us = (monotonicNs() - self.start_ns) / 1000;
-            t.now_us = if (chip.stopped()) chip.nowUs() else @min(chip.nowUs(), host_us);
+        // (Off, what it did before, if anything, kept still: inactive)
+        if (self.trace == null) {
+            self.trace = try gpa.create(SignalTrace);
+            self.trace.?.* = .{};
+            self.trace_gpa = gpa;
         }
-        const trace_changed = w.shell.trace != trace;
+        const trace = self.trace.?;
+        if (chip_or_null) |chip| {
+            const host_us = (monotonicNs() - self.start_ns) / 1000;
+            trace.now_us = if (chip.stopped()) chip.nowUs() else @min(chip.nowUs(), host_us);
+        }
+        const active = chip_or_null != null;
+        const trace_changed = w.shell.trace != @as(?*const SignalTrace, trace) or self.shown_active != active;
         w.shell.trace = trace;
+        w.shell.trace_active = active;
+        self.shown_active = active;
         // The timeline moves on each frame, following the latest
-        const timeline_moved = if (trace) |t| t.now_us != self.shown_us else false;
+        const timeline_moved = trace.now_us != self.shown_us;
 
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
         // timeline's buttons drive them (and, off, it has no buses set up)
@@ -792,7 +816,7 @@ const PicoRun = struct {
         const led = if (chip_or_null) |chip| chip.ledOn() else false;
         if (w.ui_dirty or self.shown_power != powered or self.shown_led != led or self.shown_serial != w.shell.serialGen() or trace_changed or timeline_moved) {
             self.shown_serial = w.shell.serialGen();
-            if (trace) |t| self.shown_us = t.now_us;
+            self.shown_us = trace.now_us;
             w.status.display_active = false;
             w.status.act_led_on = led;
             w.status.pwr_led_on = powered;
@@ -968,7 +992,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     var rt_idle_no_deadline_since_ns: ?u64 = null;
 
     var pico: PicoRun = .{ .io = threaded.io(), .opts = opts };
-    defer pico.stop(wl_win);
+    defer pico.deinit(wl_win);
 
     while (true) {
         if (wl_win) |w| {

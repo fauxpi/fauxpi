@@ -428,6 +428,8 @@ pub fn Chip(comptime model: Model) type {
         console: Console = .{},
         /// What the pins did, and what was printed, over time (once `startTrace` is called).
         trace: ?*SignalTrace = null,
+        /// Whether `trace` is its own (from `startTrace`), not the window's (`useTrace`).
+        owns_trace: bool = false,
         uart: [2]uart_mod.Uart = @splat(.{}),
         timers: [2]Timer = .{ .{}, .{} },
         resets: u32 = cfg.resets_mask,
@@ -574,7 +576,7 @@ pub fn Chip(comptime model: Model) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.trace) |t| self.gpa.destroy(t);
+            if (self.trace) |t| if (self.owns_trace) self.gpa.destroy(t);
             for (&self.console.out) |*o| o.deinit(self.gpa);
             var it = self.plain.valueIterator();
             while (it.next()) |b| self.gpa.destroy(b.*);
@@ -600,8 +602,16 @@ pub fn Chip(comptime model: Model) type {
         pub fn startTrace(self: *Self) !void {
             if (self.trace != null) return;
             const t = try self.gpa.create(SignalTrace);
+            self.useTrace(t);
+            self.owns_trace = true;
+        }
+
+        /// Starts recording what the pins do, and what is printed, in `t` (cleared), which is
+        /// kept once the chip is gone (to show what it did).
+        pub fn useTrace(self: *Self, t: *SignalTrace) void {
             t.* = .{};
             self.trace = t;
+            self.owns_trace = false;
             self.pins_dirty = true;
             self.pin_masks_stale = true;
         }

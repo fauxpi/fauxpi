@@ -161,6 +161,9 @@ const number_w: f32 = 22;
 
 pub const Timeline = struct {
     trace: *const SignalTrace,
+    /// Whether the board runs (and its inputs can be driven); while not, what it did (if
+    /// anything) is shown still, dimmed.
+    active: bool = true,
     view: *View,
     /// What the inputs' buttons drive them to.
     drive: *Drive,
@@ -220,6 +223,12 @@ pub const Timeline = struct {
             _ = c.drawText(11, x + 3, ruler_h - 9, formatTime(&buf, mark, step), theme.on_surface_variant);
         }
         c.fillRect(.{ .x = 0, .y = ruler_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant);
+        if (!self.active) {
+            const off = "Off";
+            const off_x = plot.x + plot.w - c.measureText(11, off) / 2;
+            c.fillRect(.{ .x = off_x - 4, .y = 2, .w = c.measureText(11, off) + 8, .h = ruler_h - 4 }, theme.surface);
+            _ = c.drawText(11, off_x, ruler_h - 9, off, theme.on_surface_variant);
+        }
 
         // The toggle between the active pins and all
         SmallPills.draw(&c, theme, toggle_x, (ruler_h - toggle_h) / 2, &.{ "Active", "All" }, @intFromBool(self.view.all));
@@ -233,7 +242,7 @@ pub const Timeline = struct {
         // (As at the time it shows: the chip may have run a little past it)
         const latest = t.at(t.now_us);
         if (pins == 0) {
-            _ = c.drawText(text_size, 16, y + text_y + 4, "No pins are active", theme.on_surface_variant);
+            _ = c.drawText(text_size, 16, y + text_y + 4, if (self.active) "No pins are active" else "No pins were active", theme.on_surface_variant);
             y += row_h;
         }
         while (pins != 0) : (pins &= pins - 1) {
@@ -288,16 +297,16 @@ pub const Timeline = struct {
                 const mv = latest.analog_mv[ch];
                 var v_buf: [16]u8 = undefined;
                 const v_text = if (mv == SignalTrace.Change.no_mv) "–" else std.fmt.bufPrint(&v_buf, "{d:.2} V", .{@as(f32, @floatFromInt(mv)) / 1000}) catch "";
-                _ = c.drawText(11, end_label + 6, row.y + text_y - 1, v_text, theme.primary);
+                _ = c.drawText(11, end_label + 6, row.y + text_y - 1, v_text, if (self.active) theme.primary else theme.on_surface_variant);
                 const r = sliderRect(row.y);
                 const mid_y = r.y + r.h / 2;
-                c.fillRoundedRect(.{ .x = r.x, .y = mid_y - 1.5, .w = r.w, .h = 3 }, .all(1.5), theme.surface_container_highest);
-                if (ch < 3) {
+                if (self.active) c.fillRoundedRect(.{ .x = r.x, .y = mid_y - 1.5, .w = r.w, .h = 3 }, .all(1.5), theme.surface_container_highest);
+                if (ch < 3 and self.active) {
                     const kx = r.x + @as(f32, @floatFromInt(self.drive.analog_mv[ch])) / vref_mv * r.w;
                     c.fillRoundedRect(.{ .x = r.x, .y = mid_y - 1.5, .w = kx - r.x, .h = 3 }, .all(1.5), theme.primary);
                     c.fillCircle(.{ kx, mid_y }, slider_knob, theme.primary);
                 }
-            } else if (latest.inputs & bit != 0) {
+            } else if (latest.inputs & bit != 0 and self.active) {
                 // An input: buttons to drive it low or high (or, pressed again, let it go)
                 for ([_]bool{ false, true }, 0..) |high, k| {
                     const r = driveRect(row.y, k);
@@ -309,7 +318,7 @@ pub const Timeline = struct {
             } else if (role.len == 0 and !l.led) {
                 // Its level now (a labelled pin's row says enough)
                 const now_text: []const u8 = if (latest.defined & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
-                _ = c.drawText(text_size, level_x, row.y + text_y, now_text, theme.primary);
+                _ = c.drawText(text_size, level_x, row.y + text_y, now_text, if (self.active) theme.primary else theme.on_surface_variant);
             }
 
             // High and low over time (or the ADC's input's voltage)
@@ -317,7 +326,7 @@ pub const Timeline = struct {
             defer c.restoreClip(old);
             const hi_y = row.y + 5;
             const lo_y = row.y + row_h - 6;
-            const colour = theme.primary;
+            const colour = if (self.active) theme.primary else theme.on_surface_variant.withAlpha(0.6);
             if (adc) |ch| {
                 drawAnalog(&c, t, ch, plot, t0, t1, hi_y, lo_y, colour);
                 continue;
@@ -354,7 +363,7 @@ pub const Timeline = struct {
             }
         }
 
-        // Now
+        // Now (or, off, when it stopped: marked on the ruler)
         const now_x = plot.x + plot.w;
         c.fillRect(.{ .x = now_x, .y = ruler_h, .w = 1, .h = n.size.h - ruler_h }, theme.on_surface_variant.withAlpha(0.6));
     }
@@ -401,6 +410,7 @@ pub const Timeline = struct {
 
     /// Where the slider is of the ADC's input `ch`, if it shows.
     pub fn slider(self: *const Timeline, n: *const kete.WidgetNode, ch: u2) ?Rect {
+        if (!self.active) return null;
         var pins = self.shown();
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
@@ -420,7 +430,7 @@ pub const Timeline = struct {
     /// Where the button is that drives input `pin` low or `high`, if it is an input.
     pub fn driveButton(self: *const Timeline, n: *const kete.WidgetNode, pin: u6, high: bool) ?Rect {
         const bit = @as(u64, 1) << pin;
-        if (self.trace.at(self.trace.now_us).inputs & bit == 0) return null;
+        if (!self.active or self.trace.at(self.trace.now_us).inputs & bit == 0) return null;
         const y = self.rowY(n, self.shown(), pin) orelse return null;
         return driveRect(y, @intFromBool(high));
     }
