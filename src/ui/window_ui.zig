@@ -220,7 +220,6 @@ pub const Shell = struct {
                 sh.events.gpio_toggled = true;
             },
             .sd_connector, .sd_card => return sh.toggleSd(),
-            .firmware => return,
         }
         sh.changed();
     }
@@ -328,6 +327,16 @@ pub const Shell = struct {
         sh.renaming_firmware = null;
         sh.board.deleteFirmware(idx);
         sh.changed();
+    }
+
+    /// What the firmware's menu offers `i`: the firmware for the Pico's chip (by name), then (after
+    /// a divider) Manage Firmware.
+    pub fn pickFirmwareOption(sh: *Shell, i: usize) void {
+        const b = sh.pico() orelse return;
+        var idx_buf: [max_cards]usize = undefined;
+        const shown = sh.board.firmwaresFor(b.model(), &idx_buf);
+        if (i < shown.len) return sh.selectFirmware(shown[i]);
+        if (i == shown.len + 1) sh.openFirmwareManager();
     }
 
     pub fn openFirmwareManager(sh: *Shell) void {
@@ -1225,9 +1234,10 @@ const Sheet = struct {
             .child = if (sh.board_tip) |tip| cx.make(kete.Tooltip{ .text = tip.text, .child = cx.make(kete.SizedBox{}) }) else null,
         });
         n += 1;
-        // Settings in the middle, and the CPU's temperature at the right
+        // A Pico's firmware at the left, Settings in the middle, and the CPU's temperature at the
+        // right
         items[n] = cx.make(kete.Row{ .cross_axis_alignment = .center, .children = cx.makeAll(.{
-            kete.Expanded{ .child = cx.make(kete.SizedBox{}) },
+            kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = firmwareButton(cx, sh) }) },
             kete.OutlinedButton{
                 .label = "Settings",
                 .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
@@ -1452,6 +1462,7 @@ const BoardDiagram = struct {
             .font = &sh.font,
             .hovered = n.state(State).hovered,
             .sd_card_name = if (sh.board.hasActiveSdCard()) sh.board.activeSdCardName() else null,
+            .microcontroller = sh.pico() != null,
             .firmware_name = if (sh.pico()) |b| sh.board.firmwareName(b) else null,
         });
     }
@@ -1529,13 +1540,6 @@ const BoardDiagram = struct {
                 if (sh.board.sd_cards.items.len == 0) return sh.openSdManager();
                 openCardMenu(n, sh, where);
             },
-            // With no firmware, the dialog to load some; else the firmware to choose from
-            .firmware => {
-                var idx_buf: [Shell.max_cards]usize = undefined;
-                const pico = sh.pico() orelse return;
-                if (sh.board.firmwaresFor(pico.model(), &idx_buf).len == 0) return sh.openFirmwareManager();
-                openFirmwareMenu(n, sh, where);
-            },
             else => sh.toggle(target),
         }
     }
@@ -1563,31 +1567,33 @@ fn openCardMenu(n: *WidgetNode, sh: *Shell, at: Point) void {
     n.ui.openMenu(n, at, items[0 .. count + 2]);
 }
 
-/// The firmware for the Pico's chip to choose from (while it is off), and the dialog to manage
-/// it.
-fn openFirmwareMenu(n: *WidgetNode, sh: *Shell, at: Point) void {
-    const pico = sh.pico() orelse return;
+/// A Pico's firmware, at the left of the Settings button: a menu of the firmware for its chip to
+/// choose from (while it is off), and the dialog to manage it; with none, a button for the dialog
+/// (as the SD card slot is, with no cards).
+fn firmwareButton(cx: *BuildContext, sh: *Shell) Widget {
+    const pico = sh.pico() orelse return cx.make(kete.SizedBox{});
     const b = sh.board;
     const powered = sh.status.power_connected;
     var idx_buf: [Shell.max_cards]usize = undefined;
     const shown = b.firmwaresFor(pico.model(), &idx_buf);
-    var items: [Shell.max_cards + 2]kete.MenuItem = undefined;
+    if (shown.len == 0) return cx.make(kete.OutlinedButton{ .label = "No Firmware", .icon = .memory, .on_press = .of(sh, Shell.openFirmwareManager) });
+    const options = cx.arena.alloc(kete.MenuItem, shown.len + 2) catch return cx.make(kete.SizedBox{});
+    var selected: ?usize = null;
     for (shown, 0..) |idx, i| {
-        sh.firmware_actions[i] = .{ .shell = sh, .idx = idx };
         const name = b.firmwares.items[idx].name();
-        items[i] = .{
-            .label = name,
-            .kind = .radio,
-            .checked = std.mem.eql(u8, name, b.firmwareName(pico) orelse ""),
-            .enabled = !powered,
-            .on_press = .of(&sh.firmware_actions[i], FirmwareAction.select),
-        };
+        if (std.mem.eql(u8, name, b.firmwareName(pico) orelse "")) selected = i;
+        options[i] = .{ .label = cx.fmt("{s}", .{name}), .enabled = !powered };
     }
     // Managing it stays in view below the firmware, however much there is.
-    items[shown.len] = .{ .kind = .divider, .pinned = true };
-    items[shown.len + 1] = .{ .label = "Manage Firmware…", .pinned = true, .on_press = .of(sh, Shell.openFirmwareManager) };
-    // The menu copies the items, and their labels.
-    n.ui.openMenu(n, at, items[0 .. shown.len + 2]);
+    options[shown.len] = .{ .kind = .divider, .pinned = true };
+    options[shown.len + 1] = .{ .label = "Manage Firmware…", .pinned = true };
+    return cx.make(kete.DropdownMenu{
+        .options = options,
+        .selected = selected,
+        .placeholder = "No Firmware",
+        .icon = .memory,
+        .on_selected = .of(sh, Shell.pickFirmwareOption),
+    });
 }
 
 /// The Manage Firmware dialog: the firmware for the Pico's chip (to pick, rename or take away,
@@ -2795,13 +2801,13 @@ test "a Pico 2 is drawn, with its serial number and no MAC address" {
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Ethernet MAC") == null);
 }
 
-test "a Pico's firmware is chosen beside it, from the firmware for its chip, and managed as SD cards are" {
+test "a Pico's firmware is chosen in a menu left of Settings, from the firmware for its chip, and managed as SD cards are" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
     tw.status.board_model = .pico_2;
     tw.frame();
     // With none, the dialog to load some
-    tw.click(tw.targetPoint(.firmware).?);
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "No Firmware").?));
     try testing.expect(tw.shell.firmware_manage_open);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Add Firmware…").?));
     try testing.expect(tw.shell.events.pick_firmware);
@@ -2813,13 +2819,14 @@ test "a Pico's firmware is chosen beside it, from the firmware for its chip, and
     try tw.board.addFirmware(.rp2040, "blink_rp2040");
     tw.frame();
     // A menu of the firmware for its chip, and the dialog
-    tw.click(tw.targetPoint(.firmware).?);
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "No Firmware").?));
     try testing.expect(tw.ui.menu != null);
     try testing.expect(TestWindow.findText(tw.ui.menu_root.?, "blink_rp2040") == null);
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, "hello").?));
     try testing.expectEqualStrings("hello", tw.board.firmwareName(.pico_2).?);
     try testing.expect(tw.board.firmwareName(.pico) == null);
-    tw.click(tw.targetPoint(.firmware).?);
+    tw.frame();
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "hello").?));
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, "Manage Firmware…").?));
     try testing.expect(tw.shell.firmware_manage_open);
     // Renamed in it
@@ -2827,7 +2834,6 @@ test "a Pico's firmware is chosen beside it, from the firmware for its chip, and
     tw.shell.setFirmwareRenameName("hi");
     tw.shell.commitFirmwareRename();
     try testing.expectEqualStrings("hi", tw.board.firmwareName(.pico_2).?);
-
     tw.shell.closeFirmwareManager();
 
     // Not while it is powered
@@ -2840,6 +2846,11 @@ test "a Pico's firmware is chosen beside it, from the firmware for its chip, and
     tw.status.power_connected = false;
     tw.shell.deleteFirmware(2); // (blink, blink_rp2040, hi)
     try testing.expect(tw.board.firmwareName(.pico_2) == null);
+
+    // A Raspberry Pi has none
+    tw.status.board_model = .pi_3_b_plus;
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "No Firmware") == null);
 }
 
 test "a Pico 2's serial console shows what it printed, and what is typed goes to it" {
