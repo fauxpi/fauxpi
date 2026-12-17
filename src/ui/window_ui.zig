@@ -475,7 +475,7 @@ pub const Shell = struct {
         };
         for (buses) |b| {
             f.bus = b;
-            f.addr = f.kind.i2cAddresses()[0];
+            f.addr = f.kind.usualAddress();
             f.cs = null;
             switch (b.bus()) {
                 .i2c => for (f.kind.i2cAddresses()) |a| {
@@ -497,7 +497,7 @@ pub const Shell = struct {
             }
         }
         f.bus = buses[0];
-        f.addr = f.kind.i2cAddresses()[0];
+        f.addr = f.kind.usualAddress();
         f.cs = null;
     }
 

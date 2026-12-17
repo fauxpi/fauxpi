@@ -6,6 +6,7 @@ const std = @import("std");
 const Bmp280 = @import("bmp280.zig").Bmp280;
 const ssd1306 = @import("ssd1306.zig");
 const lcd1602 = @import("lcd1602.zig");
+const max7219 = @import("max7219.zig");
 
 pub const Bus = enum {
     i2c,
@@ -115,12 +116,14 @@ pub const Kind = enum {
     bmp280,
     ssd1306,
     lcd1602,
+    max7219,
 
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "BMP280",
             .ssd1306 => "SSD1306",
             .lcd1602 => "LCD1602",
+            .max7219 => "MAX7219",
         };
     }
 
@@ -129,6 +132,7 @@ pub const Kind = enum {
             .bmp280 => "Temperature and pressure sensor",
             .ssd1306 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
+            .max7219 => "32 × 8 LED matrix",
         };
     }
 
@@ -137,6 +141,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => &.{ .i2c, .spi },
             .ssd1306, .lcd1602 => &.{.i2c},
+            .max7219 => &.{.spi},
         };
     }
 
@@ -146,6 +151,7 @@ pub const Kind = enum {
             .bmp280 => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
+            .max7219 => .{ max7219.width, max7219.height },
         };
     }
 
@@ -160,14 +166,21 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
+            .max7219 => &.{},
         };
+    }
+
+    /// Its usual I2C address (0, if it isn't on I2C).
+    pub fn usualAddress(k: Kind) u7 {
+        const addrs = k.i2cAddresses();
+        return if (addrs.len > 0) addrs[0] else 0;
     }
 
     /// What can be set on it while it runs.
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
             .bmp280 => &bmp280_inputs,
-            .ssd1306, .lcd1602 => &.{},
+            .ssd1306, .lcd1602, .max7219 => &.{},
         };
     }
 
@@ -184,6 +197,7 @@ pub const Model = union(Kind) {
     bmp280: Bmp280,
     ssd1306: ssd1306.Ssd1306,
     lcd1602: lcd1602.Lcd1602,
+    max7219: max7219.Max7219,
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`.
@@ -220,7 +234,7 @@ pub const PinDevice = struct {
                 inline else => |k| @unionInit(Model, @tagName(k), .{}),
             },
             .bus = bus,
-            .addr = opts.addr orelse kind_.i2cAddresses()[0],
+            .addr = opts.addr orelse kind_.usualAddress(),
             .cs = if (bus.bus() == .spi) opts.cs else null,
         };
         d.powerOn();
@@ -237,6 +251,7 @@ pub const PinDevice = struct {
             .bmp280 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .pascals = m.pascals, .i2c_addr = self.addr },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .max7219 => |*m| m.* = .{},
         }
     }
 
@@ -286,6 +301,11 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Backlight", .value = if (m.port & 0x08 != 0) "On" else "Off" };
                 return buf[0..2];
             },
+            .max7219 => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (m.chips[0].test_mode) "Test" else if (m.chips[0].shutdown) "Shut down" else "On" };
+                buf[1] = .{ .label = "Intensity", .value = std.fmt.bufPrint(text, "{d} of 15", .{m.chips[0].intensity}) catch "" };
+                return buf[0..2];
+            },
         }
     }
 
@@ -295,6 +315,7 @@ pub const PinDevice = struct {
             .bmp280 => {},
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
+            .max7219 => |*m| m.render(out),
         }
     }
 
@@ -304,6 +325,7 @@ pub const PinDevice = struct {
             .bmp280 => |*m| m.ctrl_meas,
             .ssd1306 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
+            .max7219 => |*m| m.gen,
         };
     }
 
@@ -313,7 +335,7 @@ pub const PinDevice = struct {
         const name = @tagName(self.kind());
         const bus = @tagName(self.bus);
         if (self.cs) |cs| return std.fmt.bufPrint(buf, "{s}@{s},{d}", .{ name, bus, cs }) catch "";
-        if (self.bus.bus() == .i2c and self.addr != self.kind().i2cAddresses()[0])
+        if (self.bus.bus() == .i2c and self.addr != self.kind().usualAddress())
             return std.fmt.bufPrint(buf, "{s}@{s}/{x}", .{ name, bus, self.addr }) catch "";
         return std.fmt.bufPrint(buf, "{s}@{s}", .{ name, bus }) catch "";
     }

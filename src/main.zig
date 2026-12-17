@@ -237,7 +237,7 @@ fn printUsage(sandboxed: bool) void {
         \\                      Put a device (bmp280, ssd1306, lcd1602) on a Pico's I2C bus (i2c0 or i2c1), on the
         \\                      pins its firmware has it (at hex address <addr>, if not its usual)
         \\  --pico-spi <dev>@<bus>[,<cs>]
-        \\                      Put a device (bmp280) on a Pico's SPI bus (spi0 or spi1),
+        \\                      Put a device (bmp280, max7219) on a Pico's SPI bus (spi0 or spi1),
         \\                      selected by GPIO <cs> (if not the bus's chip select)
         \\
     );
