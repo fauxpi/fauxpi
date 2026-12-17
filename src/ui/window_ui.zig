@@ -558,6 +558,10 @@ pub const Shell = struct {
     pub fn dismissSnackbar(sh: *Shell) void {
         sh.board.dismissSnackbar();
     }
+
+    pub fn dismissFileError(sh: *Shell) void {
+        sh.board.dismissFileError();
+    }
 };
 
 /// What a card's buttons act on: the card `idx`.
@@ -624,6 +628,7 @@ pub const Root = struct {
         }
         if (sh.board.sd_manage_open) content = sdDialog(cx, sh, content);
         if (sh.firmware_manage_open) content = firmwareDialog(cx, sh, content);
+        if (sh.board.file_error) |*e| content = fileErrorDialog(cx, sh, e, content);
         return cx.make(Keyboard{ .shell = sh, .child = content });
     }
 };
@@ -1576,6 +1581,30 @@ fn firmwareButton(cx: *BuildContext, sh: *Shell) Widget {
 
 /// The Manage Firmware dialog: the firmware for the Pico's chip (to pick, rename or take away,
 /// while it is off), and a UF2 file to load as more.
+/// Why a file couldn't be chosen or read: what went wrong, what to try, and (in a box under,
+/// smaller) the details that would help find out why.
+fn fileErrorDialog(cx: *BuildContext, sh: *Shell, e: *const board_state.FileError, under: Widget) Widget {
+    const t = cx.theme();
+    const details = cx.make(kete.RoundedBox{
+        .color = t.surface,
+        .radius = .all(8),
+        .child = cx.make(kete.Padding{ .padding = .all(12), .child = cx.make(kete.Text{
+            .text = e.details(),
+            .style = .{ .size = 12, .color = t.on_surface_variant },
+        }) }),
+    });
+    return cx.make(kete.Dialog{
+        .icon = .error_outline,
+        .title = e.title(),
+        .description = e.text(),
+        .content = details,
+        .on_confirm = .of(sh, Shell.dismissFileError),
+        .on_dismiss = .of(sh, Shell.dismissFileError),
+        .width = 480,
+        .child = under,
+    });
+}
+
 fn firmwareDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     return cx.make(kete.Dialog{
         .title = "Manage Firmware",
@@ -3046,4 +3075,16 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     // And once more, shown while active: an input, so it shows
     tw.shell.timeline_view.cycle(15);
     try testing.expectEqual(@as(u64, 1 << 15), view.shown());
+}
+
+test "a file that couldn't be chosen or read says why, with its details, until dismissed" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.board.showFileError("Couldn't open a.uf2", "FauxPi couldn't read the file you chose.", "Opening /run/user/1000/doc/4f8a/a.uf2: ENOENT (No such file or directory)");
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Couldn't open a.uf2") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Opening /run/user/1000/doc/4f8a/a.uf2: ENOENT (No such file or directory)") != null);
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "OK").?));
+    try testing.expect(tw.board.file_error == null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Couldn't open a.uf2") == null);
 }

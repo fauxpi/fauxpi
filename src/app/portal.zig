@@ -74,25 +74,27 @@ pub const PortalFilePicker = struct {
         self.in_len = 0;
     }
 
-    pub fn open(self: *PortalFilePicker, environ: std.process.Environ, purpose: Purpose) void {
+    /// Opens the file chooser, to pick a file for `purpose`; or tells `win` why it couldn't
+    /// (`win.fileChooserFailed(title, text, details)`).
+    pub fn open(self: *PortalFilePicker, win: anytype, environ: std.process.Environ, purpose: Purpose) void {
         if (!is_linux) return;
         if (self.fd >= 0) return;
         self.purpose = purpose;
 
-        const fd = connectSessionBus(environ) catch return;
-        authenticateExternal(fd, linux.geteuid()) catch {
+        var detail_buf: [512]u8 = undefined;
+        var detail: std.Io.Writer = .fixed(&detail_buf);
+        const fd = connectSessionBus(environ, &detail) catch return portalUnreachable(win, detail.buffered());
+        authenticateExternal(fd, linux.geteuid(), &detail) catch {
             host_posix.close(fd);
-            return;
+            return portalUnreachable(win, detail.buffered());
         };
 
         var msg_buf: [512]u8 = undefined;
-        const hello_msg = buildHelloMessage(&msg_buf, hello_serial) catch {
+        const hello_msg = buildHelloMessage(&msg_buf, hello_serial) catch unreachable;
+        writeAllBlocking(fd, hello_msg) catch |err| {
             host_posix.close(fd);
-            return;
-        };
-        writeAllBlocking(fd, hello_msg) catch {
-            host_posix.close(fd);
-            return;
+            detail.print("Sending Hello to the D-Bus session bus: {s}", .{errText(err)}) catch {};
+            return portalUnreachable(win, detail.buffered());
         };
 
         self.fd = fd;
@@ -115,29 +117,38 @@ pub const PortalFilePicker = struct {
             );
             switch (linux.errno(rc)) {
                 .SUCCESS => {
-                    if (rc == 0) {
-                        self.close();
-                        return;
-                    }
+                    if (rc == 0) return self.lost(win, "The D-Bus session bus closed the connection", .{});
                     self.in_len += rc;
                 },
                 .INTR => continue,
                 .AGAIN => break,
-                else => {
-                    self.close();
-                    return;
+                else => |e| {
+                    var e_buf: [64]u8 = undefined;
+                    return self.lost(win, "Reading from the D-Bus session bus: {s}", .{errnoText(e, &e_buf)});
                 },
             }
         }
 
         while (true) {
-            const outcome = self.processNextMessage(win) catch {
-                self.close();
-                return;
+            const outcome = self.processNextMessage(win) catch |err| {
+                return self.lost(win, "A message from the D-Bus session bus couldn't be read ({s})", .{@errorName(err)});
             };
             if (!outcome) break;
             if (self.fd < 0) return;
         }
+        // (A message too long to keep)
+        if (self.in_len == self.in_buf.len) return self.lost(win, "A message from the D-Bus session bus was longer than {d} bytes", .{self.in_buf.len});
+    }
+
+    /// The file chooser can't go on: the connection to it was lost (`fmt`, `args` say how).
+    fn lost(self: *PortalFilePicker, win: anytype, comptime fmt: []const u8, args: anytype) void {
+        self.close();
+        var buf: [512]u8 = undefined;
+        win.fileChooserFailed(
+            "The file chooser stopped responding",
+            "FauxPi lost its connection to your desktop's file chooser before a file was chosen. Try again.",
+            std.fmt.bufPrint(&buf, fmt, args) catch fmt,
+        );
     }
 
     fn processNextMessage(self: *PortalFilePicker, win: anytype) Error!bool {
@@ -159,14 +170,33 @@ pub const PortalFilePicker = struct {
             .error_reply => {
                 if (parsed.reply_serial == hello_serial or parsed.reply_serial == open_file_serial) {
                     should_close = true;
+                    var buf: [512]u8 = undefined;
+                    const call = if (parsed.reply_serial == hello_serial) "org.freedesktop.DBus.Hello" else "org.freedesktop.portal.FileChooser.OpenFile";
+                    win.fileChooserFailed(
+                        "Couldn't open the file chooser",
+                        "Your desktop's file chooser (the XDG desktop portal) isn't available. Check that xdg-desktop-portal, and a portal for your desktop (such as xdg-desktop-portal-gnome or xdg-desktop-portal-kde), are installed and running.",
+                        std.fmt.bufPrint(&buf, "{s} failed: {s}: {s}", .{ call, parsed.error_name, errorMessage(parsed) }) catch call,
+                    );
                 }
             },
             .signal => {
                 if (std.mem.eql(u8, parsed.interface, "org.freedesktop.portal.Request") and
                     std.mem.eql(u8, parsed.member, "Response"))
                 {
-                    if (try parsePortalResponseBody(parsed.full_msg, parsed.body_start, &path_buf)) |decoded| {
-                        selected_path = decoded;
+                    var buf: [512]u8 = undefined;
+                    switch (try parsePortalResponseBody(parsed.full_msg, parsed.body_start, &path_buf)) {
+                        .chosen => |p| selected_path = p,
+                        .cancelled => {},
+                        .failed => |code| win.fileChooserFailed(
+                            "The file chooser failed",
+                            "Your desktop's file chooser ended with an error, so no file was chosen. Try again.",
+                            std.fmt.bufPrint(&buf, "org.freedesktop.portal.Request.Response: response {d} (0 is a file chosen, 1 cancelled)", .{code}) catch "",
+                        ),
+                        .no_file => |uri| win.fileChooserFailed(
+                            "The file chooser gave no file",
+                            "The file chooser closed without giving FauxPi a file on this computer that it can open.",
+                            if (uri.len == 0) "org.freedesktop.portal.Request.Response: no uris" else std.fmt.bufPrint(&buf, "org.freedesktop.portal.Request.Response: uris[0] is {s}, not a file:// URI", .{uri}) catch "",
+                        ),
                     }
                     should_close = true;
                 }
@@ -241,17 +271,29 @@ pub fn resolveSessionBusAddress(
     return .{ .path = p };
 }
 
-fn connectSessionBus(environ: std.process.Environ) Error!linux.fd_t {
+/// Connects to the session bus; or writes to `detail` why it couldn't.
+fn connectSessionBus(environ: std.process.Environ, detail: *std.Io.Writer) Error!linux.fd_t {
     const Environ = std.process.Environ;
     var path_buf: [256]u8 = undefined;
-    const bus_addr = try resolveSessionBusAddress(
+    const bus_addr = resolveSessionBusAddress(
         &path_buf,
         Environ.getPosix(environ, "DBUS_SESSION_BUS_ADDRESS"),
         Environ.getPosix(environ, "XDG_RUNTIME_DIR"),
-    );
+    ) catch |err| {
+        detail.print("No D-Bus session bus: DBUS_SESSION_BUS_ADDRESS is {s} and XDG_RUNTIME_DIR is {s} ({s})", .{
+            Environ.getPosix(environ, "DBUS_SESSION_BUS_ADDRESS") orelse "not set",
+            Environ.getPosix(environ, "XDG_RUNTIME_DIR") orelse "not set",
+            @errorName(err),
+        }) catch {};
+        return err;
+    };
+    var e_buf: [64]u8 = undefined;
 
     const sock_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(sock_rc) != .SUCCESS) return error.ConnectFailed;
+    if (linux.errno(sock_rc) != .SUCCESS) {
+        detail.print("socket(AF_UNIX): {s}", .{errnoText(linux.errno(sock_rc), &e_buf)}) catch {};
+        return error.ConnectFailed;
+    }
     const fd: linux.fd_t = @intCast(sock_rc);
     errdefer _ = linux.close(fd);
 
@@ -260,18 +302,29 @@ fn connectSessionBus(environ: std.process.Environ) Error!linux.fd_t {
 
     switch (bus_addr) {
         .path => |p| {
-            if (p.len >= addr.path.len) return error.ConnectFailed;
+            if (p.len >= addr.path.len) {
+                detail.print("The D-Bus session bus's path is too long: {s}", .{p}) catch {};
+                return error.ConnectFailed;
+            }
             @memcpy(addr.path[0..p.len], p);
         },
         .abstract => |a| {
-            if (a.len + 1 > addr.path.len) return error.ConnectFailed;
+            if (a.len + 1 > addr.path.len) {
+                detail.print("The D-Bus session bus's abstract name is too long: {s}", .{a}) catch {};
+                return error.ConnectFailed;
+            }
             addr.path[0] = 0;
             @memcpy(addr.path[1 .. 1 + a.len], a);
             addr_len = @intCast(2 + 1 + a.len);
         },
     }
 
-    if (linux.errno(linux.connect(fd, @ptrCast(&addr), addr_len)) != .SUCCESS) {
+    const rc = linux.connect(fd, @ptrCast(&addr), addr_len);
+    if (linux.errno(rc) != .SUCCESS) {
+        switch (bus_addr) {
+            .path => |p| detail.print("Connecting to the D-Bus session bus at {s}: {s}", .{ p, errnoText(linux.errno(rc), &e_buf) }) catch {},
+            .abstract => |a| detail.print("Connecting to the D-Bus session bus at @{s}: {s}", .{ a, errnoText(linux.errno(rc), &e_buf) }) catch {},
+        }
         return error.ConnectFailed;
     }
     return fd;
@@ -297,30 +350,121 @@ pub fn formatExternalAuthLine(buf: []u8, uid: u32) Error![]const u8 {
     return buf[0..total];
 }
 
-fn authenticateExternal(fd: linux.fd_t, uid: u32) Error!void {
+/// Authenticates as user `uid`; or writes to `detail` why it couldn't.
+fn authenticateExternal(fd: linux.fd_t, uid: u32, detail: *std.Io.Writer) Error!void {
     var auth_buf: [64]u8 = undefined;
     const auth_line = try formatExternalAuthLine(&auth_buf, uid);
-    try writeAllBlocking(fd, auth_line);
+    writeAllBlocking(fd, auth_line) catch |err| {
+        detail.print("Sending D-Bus authentication (EXTERNAL, uid {d}): {s}", .{ uid, errText(err) }) catch {};
+        return err;
+    };
 
+    var e_buf: [64]u8 = undefined;
     var reply_buf: [256]u8 = undefined;
     var reply_len: usize = 0;
     while (reply_len < reply_buf.len) {
         var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
         const prc = linux.poll(&pfd, 1, 1000);
-        if (linux.errno(prc) != .SUCCESS or prc == 0) return error.AuthFailed;
+        if (linux.errno(prc) != .SUCCESS) {
+            detail.print("Waiting for the D-Bus session bus to authenticate uid {d}: {s}", .{ uid, errnoText(linux.errno(prc), &e_buf) }) catch {};
+            return error.AuthFailed;
+        }
+        if (prc == 0) {
+            detail.print("The D-Bus session bus didn't answer authentication (EXTERNAL, uid {d}) within a second", .{uid}) catch {};
+            return error.AuthFailed;
+        }
 
         const rrc = linux.read(fd, reply_buf[reply_len..].ptr, reply_buf.len - reply_len);
-        if (linux.errno(rrc) != .SUCCESS or rrc == 0) return error.AuthFailed;
+        if (linux.errno(rrc) != .SUCCESS) {
+            detail.print("Reading the D-Bus session bus's answer to authentication: {s}", .{errnoText(linux.errno(rrc), &e_buf)}) catch {};
+            return error.AuthFailed;
+        }
+        if (rrc == 0) {
+            detail.print("The D-Bus session bus closed the connection during authentication (EXTERNAL, uid {d})", .{uid}) catch {};
+            return error.AuthFailed;
+        }
         reply_len += rrc;
 
         if (std.mem.indexOfScalar(u8, reply_buf[0..reply_len], '\n')) |nl| {
             const line = std.mem.trimEnd(u8, reply_buf[0..nl], "\r");
-            if (!std.mem.startsWith(u8, line, "OK ")) return error.AuthFailed;
-            try writeAllBlocking(fd, "BEGIN\r\n");
+            if (!std.mem.startsWith(u8, line, "OK ")) {
+                detail.print("The D-Bus session bus refused authentication (EXTERNAL, uid {d}): {s}", .{ uid, line }) catch {};
+                return error.AuthFailed;
+            }
+            writeAllBlocking(fd, "BEGIN\r\n") catch |err| {
+                detail.print("Sending BEGIN to the D-Bus session bus: {s}", .{errText(err)}) catch {};
+                return err;
+            };
             return;
         }
     }
+    detail.writeAll("The D-Bus session bus's answer to authentication was too long") catch {};
     return error.AuthFailed;
+}
+
+/// Tells `win` the file chooser couldn't be reached at all (`details` say why).
+fn portalUnreachable(win: anytype, details: []const u8) void {
+    win.fileChooserFailed(
+        "Couldn't open the file chooser",
+        "FauxPi couldn't reach your desktop's file chooser (the XDG desktop portal) over D-Bus.",
+        details,
+    );
+}
+
+/// What a write's error means.
+fn errText(err: Error) []const u8 {
+    return switch (err) {
+        error.ConnectFailed => "the connection was closed",
+        else => @errorName(err),
+    };
+}
+
+/// An errno as its name and what it means: `ENOENT (No such file or directory)`.
+pub fn errnoText(e: linux.E, buf: []u8) []const u8 {
+    const meaning: []const u8 = switch (e) {
+        .NOENT => "No such file or directory",
+        .ACCES => "Permission denied",
+        .PERM => "Operation not permitted",
+        .ISDIR => "Is a directory",
+        .NOTDIR => "Not a directory",
+        .IO => "Input/output error",
+        .CONNREFUSED => "Connection refused",
+        .CONNRESET => "Connection reset by peer",
+        .PIPE => "Broken pipe",
+        .NAMETOOLONG => "File name too long",
+        .LOOP => "Too many levels of symbolic links",
+        .NOTCONN => "Transport endpoint is not connected",
+        .TIMEDOUT => "Connection timed out",
+        .MFILE => "Too many open files",
+        else => "",
+    };
+    return (if (meaning.len == 0)
+        std.fmt.bufPrint(buf, "E{s}", .{@tagName(e)})
+    else
+        std.fmt.bufPrint(buf, "E{s} ({s})", .{ @tagName(e), meaning })) catch @tagName(e);
+}
+
+/// Why the file at `path` can't be opened to read, if it can't: `ENOENT (No such file or
+/// directory)`.
+pub fn whyUnreadable(path: []const u8, buf: []u8) ?[]const u8 {
+    if (!is_linux) return null;
+    var path_z: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= path_z.len) return "ENAMETOOLONG (File name too long)";
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const rc = linux.openat(linux.AT.FDCWD, path_z[0..path.len :0], .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const e = linux.errno(rc);
+    if (e == .SUCCESS) {
+        _ = linux.close(@intCast(rc));
+        return null;
+    }
+    return errnoText(e, buf);
+}
+
+/// Whether `path` is one the document portal shares (`/run/user/<uid>/doc/...`): where the
+/// file chooser's files are, under confinement.
+pub fn inDocumentPortal(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/run/user/") and std.mem.indexOf(u8, path, "/doc/") != null;
 }
 
 fn writeAllBlocking(fd: linux.fd_t, data: []const u8) Error!void {
@@ -610,6 +754,8 @@ pub const ParsedMessage = struct {
     path: []const u8,
     interface: []const u8,
     member: []const u8,
+    /// An error reply's name (`org.freedesktop.DBus.Error.ServiceUnknown`).
+    error_name: []const u8 = "",
     signature: []const u8,
     body_start: usize,
     total_len: usize,
@@ -662,6 +808,8 @@ pub fn parseMessage(buf: []const u8) Error!?ParsedMessage {
             res.interface = try readString(buf, &pos, fields_end);
         } else if (code == @backingInt(HeaderField.member) and std.mem.eql(u8, sig, "s")) {
             res.member = try readString(buf, &pos, fields_end);
+        } else if (code == @backingInt(HeaderField.error_name) and std.mem.eql(u8, sig, "s")) {
+            res.error_name = try readString(buf, &pos, fields_end);
         } else if (code == @backingInt(HeaderField.reply_serial) and std.mem.eql(u8, sig, "u")) {
             res.reply_serial = try readU32(buf, &pos, fields_end);
         } else if (code == @backingInt(HeaderField.signature) and std.mem.eql(u8, sig, "g")) {
@@ -675,18 +823,35 @@ pub fn parseMessage(buf: []const u8) Error!?ParsedMessage {
     return res;
 }
 
+/// An error reply's message: its body's first string, if it has one.
+fn errorMessage(m: ParsedMessage) []const u8 {
+    if (!std.mem.startsWith(u8, m.signature, "s")) return "(no message)";
+    var pos = m.body_start;
+    return readString(m.full_msg, &pos, m.full_msg.len) catch "(no message)";
+}
+
+/// What the file chooser answered: the file chosen (its path); cancelled; failed, with its
+/// response code; or no file it could give (`uri`, the first it gave, if any).
+pub const Response = union(enum) {
+    chosen: []const u8,
+    cancelled,
+    failed: u32,
+    no_file: []const u8,
+};
+
 /// Parses the `(ua{sv})` body of `org.freedesktop.portal.Request.Response` and decodes
-/// the first selected `"file://..."` URI into `out_path`. Returns `null` if cancelled.
+/// the first selected `"file://..."` URI into `out_path`.
 pub fn parsePortalResponseBody(
     full_msg: []const u8,
     body_start: usize,
     out_path: []u8,
-) Error!?[]const u8 {
+) Error!Response {
     const limit = full_msg.len;
     var pos = body_start;
 
     const response_code = try readU32(full_msg, &pos, limit);
-    if (response_code != 0) return null;
+    if (response_code == 1) return .cancelled;
+    if (response_code != 0) return .{ .failed = response_code };
 
     const dict_byte_len = try readU32(full_msg, &pos, limit);
     pos = std.mem.alignForward(usize, pos, 8);
@@ -704,7 +869,7 @@ pub fn parsePortalResponseBody(
             const uris_end = pos + uris_byte_len;
             if (pos < uris_end) {
                 const first_uri = try readString(full_msg, &pos, uris_end);
-                return try decodeFileUri(out_path, first_uri);
+                return .{ .chosen = decodeFileUri(out_path, first_uri) catch return .{ .no_file = first_uri } };
             }
             pos = uris_end;
         } else {
@@ -712,7 +877,7 @@ pub fn parsePortalResponseBody(
             try skipOneType(val_sig, &sig_idx, &pos, dict_end, full_msg);
         }
     }
-    return null;
+    return .{ .no_file = "" };
 }
 
 fn readU32(buf: []const u8, pos: *usize, limit: usize) Error!u32 {
@@ -911,6 +1076,114 @@ test "D-Bus OpenFile request and Response signal round-trip" {
     try std.testing.expectEqualStrings("Response", parsed_sig.member);
 
     var out_path: [256]u8 = undefined;
-    const chosen = (try parsePortalResponseBody(parsed_sig.full_msg, parsed_sig.body_start, &out_path)).?;
-    try std.testing.expectEqualStrings("/run/user/1000/doc/4f8a/raspios lite.img", chosen);
+    const chosen = try parsePortalResponseBody(parsed_sig.full_msg, parsed_sig.body_start, &out_path);
+    try std.testing.expectEqualStrings("/run/user/1000/doc/4f8a/raspios lite.img", chosen.chosen);
+}
+
+/// What a picker told its window: the failures it showed.
+const TestWin = struct {
+    title: [128]u8 = undefined,
+    title_len: usize = 0,
+    details: [512]u8 = undefined,
+    details_len: usize = 0,
+    chosen: bool = false,
+
+    pub fn fileChooserFailed(self: *TestWin, title: []const u8, _: []const u8, details: []const u8) void {
+        @memcpy(self.title[0..title.len], title);
+        self.title_len = title.len;
+        @memcpy(self.details[0..details.len], details);
+        self.details_len = details.len;
+    }
+
+    pub fn setChosenSdPath(self: *TestWin, _: []const u8) void {
+        self.chosen = true;
+    }
+
+    pub fn setChosenFirmwarePath(self: *TestWin, _: []const u8) void {
+        self.chosen = true;
+    }
+};
+
+/// A Request.Response signal answering with `code` and, if given, `uri`.
+fn testResponse(buf: []u8, code: u32, uri: ?[]const u8) ![]const u8 {
+    var b = try MessageBuilder.begin(buf, .signal, 0, 42);
+    try b.writeHeaderFieldString(.path, 'o', "/org/freedesktop/portal/desktop/request/1_99/fauxpi_sd");
+    try b.writeHeaderFieldString(.interface, 's', "org.freedesktop.portal.Request");
+    try b.writeHeaderFieldString(.member, 's', "Response");
+    try b.writeHeaderFieldString(.signature, 'g', "ua{sv}");
+    try b.finishHeader();
+    try b.writeU32(code);
+    const dict = try b.beginArray(8);
+    if (uri) |u| {
+        try b.padTo(8);
+        try b.writeString("uris");
+        try b.writeSignature("as");
+        const arr = try b.beginArray(4);
+        try b.writeString(u);
+        b.endArray(arr);
+    }
+    b.endArray(dict);
+    return b.finish();
+}
+
+test "the file chooser's answer: a file, cancelled, failed, or none it can open" {
+    var buf: [1024]u8 = undefined;
+    var out: [256]u8 = undefined;
+    for ([_]struct { code: u32, uri: ?[]const u8, want: std.meta.Tag(Response) }{
+        .{ .code = 0, .uri = "file:///home/me/a.uf2", .want = .chosen },
+        .{ .code = 1, .uri = null, .want = .cancelled },
+        .{ .code = 2, .uri = null, .want = .failed },
+        .{ .code = 0, .uri = null, .want = .no_file },
+        .{ .code = 0, .uri = "sftp://host/a.uf2", .want = .no_file },
+    }) |c| {
+        const msg = try testResponse(&buf, c.code, c.uri);
+        const parsed = (try parseMessage(msg)).?;
+        const r = try parsePortalResponseBody(parsed.full_msg, parsed.body_start, &out);
+        try std.testing.expectEqual(c.want, std.meta.activeTag(r));
+    }
+}
+
+test "the file chooser's failures are shown, with their details; cancelling isn't one" {
+    var buf: [1024]u8 = undefined;
+    // Cancelled: nothing shown
+    var picker: PortalFilePicker = .{ .state = .await_response };
+    var win: TestWin = .{};
+    var msg = try testResponse(&buf, 1, null);
+    @memcpy(picker.in_buf[0..msg.len], msg);
+    picker.in_len = msg.len;
+    _ = try picker.processNextMessage(&win);
+    try std.testing.expectEqual(@as(usize, 0), win.title_len);
+
+    // Failed: its response code
+    msg = try testResponse(&buf, 2, null);
+    @memcpy(picker.in_buf[0..msg.len], msg);
+    picker.in_len = msg.len;
+    _ = try picker.processNextMessage(&win);
+    try std.testing.expectEqualStrings("The file chooser failed", win.title[0..win.title_len]);
+    try std.testing.expect(std.mem.indexOf(u8, win.details[0..win.details_len], "response 2") != null);
+
+    // An error reply to OpenFile: its name and message
+    var b = try MessageBuilder.begin(&buf, .error_reply, 0, 7);
+    try b.writeHeaderFieldString(.error_name, 's', "org.freedesktop.DBus.Error.ServiceUnknown");
+    try b.padTo(8);
+    try b.writeByte(@backingInt(HeaderField.reply_serial));
+    try b.writeSignature("u");
+    try b.writeU32(open_file_serial);
+    try b.writeHeaderFieldString(.signature, 'g', "s");
+    try b.finishHeader();
+    try b.writeString("The name is not activatable");
+    msg = b.finish();
+    @memcpy(picker.in_buf[0..msg.len], msg);
+    picker.in_len = msg.len;
+    _ = try picker.processNextMessage(&win);
+    try std.testing.expectEqualStrings("Couldn't open the file chooser", win.title[0..win.title_len]);
+    try std.testing.expectEqualStrings("org.freedesktop.portal.FileChooser.OpenFile failed: org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable", win.details[0..win.details_len]);
+}
+
+test "why a file can't be read, and whether it is the document portal's" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("ENOENT (No such file or directory)", whyUnreadable("/nonexistent/fauxpi/a.uf2", &buf).?);
+    try std.testing.expect(whyUnreadable("/proc/self/stat", &buf) == null);
+    try std.testing.expect(inDocumentPortal("/run/user/1000/doc/4f8a/a.img"));
+    try std.testing.expect(!inDocumentPortal("/home/me/a.img"));
 }

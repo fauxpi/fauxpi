@@ -227,17 +227,51 @@ pub const Window = struct {
         if (ev.sd_in) self.sd_reconnected = true;
         if (ev.sd_out) self.sd_disconnected = true;
         if (ev.sd_chosen) self.sd_image_chosen = true;
-        if (ev.pick_image) self.picker.open(self.environ, .sd_image);
-        if (ev.pick_firmware) self.picker.open(self.environ, .firmware);
+        if (ev.pick_image) self.picker.open(self, self.environ, .sd_image);
+        if (ev.pick_firmware) self.picker.open(self, self.environ, .firmware);
         if (ev.gpio_toggled) self.fitGpioPanel();
         if (ev.board_changed) self.kwin.setTitle(self.status.board_model.windowTitle());
         if (ev.save) self.board.saveSettings(self.status) catch {};
     }
 
+    /// The file chooser couldn't give a file: shows why (`title`, `text`), and the `details`
+    /// (which go to stderr too).
+    pub fn fileChooserFailed(self: *Window, title: []const u8, text: []const u8, details: []const u8) void {
+        std.debug.print("fauxpi: {s}: {s}\n", .{ title, details });
+        self.board.showFileError(title, text, details);
+        self.compositeUi();
+    }
+
+    /// Whether the file chosen at `path` can be read; if not, shows why.
+    fn chosenReadable(self: *Window, path: []const u8) bool {
+        var e_buf: [64]u8 = undefined;
+        const why = portal.whyUnreadable(path, &e_buf) orelse return true;
+        self.fileOpenFailed(path, why);
+        return false;
+    }
+
+    /// The file chosen at `path` couldn't be read (`why`).
+    fn fileOpenFailed(self: *Window, path: []const u8, why: []const u8) void {
+        var title_buf: [128]u8 = undefined;
+        var details_buf: [768]u8 = undefined;
+        // (Under confinement, the file chooser's files come through the document portal,
+        // which may have stopped)
+        const text = if (portal.inDocumentPortal(path))
+            "Error accessing the document portal (xdg-document-portal)."
+        else
+            "FauxPi couldn't read the file you chose.";
+        self.fileChooserFailed(
+            std.fmt.bufPrint(&title_buf, "Couldn't open {s}", .{std.fs.path.basename(path)}) catch "Couldn't open the file",
+            text,
+            std.fmt.bufPrint(&details_buf, "Opening {s}: {s}", .{ path, why }) catch why,
+        );
+    }
+
     /// The image file picked (in the file chooser) to make an SD card from.
     pub fn setChosenSdPath(self: *Window, path: []const u8) void {
         if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
-        const fsize = board_state.Qcow2Disk.getFileSizeLinux(path) catch 0;
+        if (!self.chosenReadable(path)) return;
+        const fsize = board_state.Qcow2Disk.getFileSizeLinux(path) catch |err| return self.fileOpenFailed(path, @errorName(err));
         self.board.setPendingSdImageFile(path, fsize);
         self.compositeUi();
     }
@@ -246,12 +280,24 @@ pub const Window = struct {
     pub fn setChosenFirmwarePath(self: *Window, path: []const u8) void {
         if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
         const pico = board_state.picoBoard(self.status.board_model) orelse return;
+        if (!self.chosenReadable(path)) return;
         self.board.loadFirmware(pico, path) catch |err| {
-            self.board.showSnackbar(switch (err) {
-                error.NoFirmware => if (pico == .pico) "That UF2 file has no firmware for the Pico" else "That UF2 file has no firmware for the Pico 2",
-                error.FileTooBig => if (pico == .pico) "That file is too big to be a Pico's firmware" else "That file is too big to be a Pico 2's firmware",
-                else => "Couldn't load that UF2 file",
-            });
+            var details_buf: [768]u8 = undefined;
+            const chip = if (pico.model() == .rp2040) "RP2040" else "RP2350";
+            const details = std.fmt.bufPrint(&details_buf, "Loading {s} into the {s}'s flash: {s}", .{ path, chip, @errorName(err) }) catch @errorName(err);
+            switch (err) {
+                error.NoFirmware => self.fileChooserFailed(
+                    "That UF2 file has no firmware for this board",
+                    if (pico.model() == .rp2040) "It has nothing for the Pico's chip, the RP2040. It may have been built for another board (such as the Pico 2): check PICO_BOARD when building it." else "It has nothing for the Pico 2's chip, the RP2350. It may have been built for another board (such as the Pico): check PICO_BOARD when building it.",
+                    details,
+                ),
+                error.FileTooBig => self.fileChooserFailed(
+                    "That file is too big to be firmware",
+                    "A UF2 file of firmware is at most 16 MB. Check that you chose the .uf2 file the build made.",
+                    details,
+                ),
+                else => self.fileChooserFailed("Couldn't load that UF2 file", "FauxPi couldn't write it into the board's flash.", details),
+            }
         };
         self.board.saveSettings(self.status) catch {};
         self.compositeUi();

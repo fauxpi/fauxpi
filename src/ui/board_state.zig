@@ -288,6 +288,8 @@ pub const BoardState = struct {
     /// The message shown at the bottom of the window (a boot error), if any.
     snackbar_buf: [256]u8 = @splat(0),
     snackbar_len: usize = 0,
+    /// A file that couldn't be chosen or read, and why (shown until dismissed).
+    file_error: ?FileError = null,
 
     pub const AsyncSdCreateTask = struct {
         card_name_buf: [64]u8 = @splat(0),
@@ -1014,6 +1016,20 @@ pub const BoardState = struct {
         const n = @min(msg.len, self.snackbar_buf.len);
         @memcpy(self.snackbar_buf[0..n], msg[0..n]);
         self.snackbar_len = n;
+    }
+
+    /// Shows why a file couldn't be chosen or read: what went wrong (`title`), what it means
+    /// and what to try (`text`), and the details that would help find out why.
+    pub fn showFileError(self: *BoardState, title: []const u8, text: []const u8, details: []const u8) void {
+        var e: FileError = .{};
+        e.title_len = copyInto(&e.title_buf, title);
+        e.text_len = copyInto(&e.text_buf, text);
+        e.details_len = copyInto(&e.details_buf, details);
+        self.file_error = e;
+    }
+
+    pub fn dismissFileError(self: *BoardState) void {
+        self.file_error = null;
     }
 
     pub fn dismissSnackbar(self: *BoardState) void {
@@ -1976,4 +1992,33 @@ test "firmware is kept for the Picos to choose from, each with its own flash" {
     b.deleteFirmware(b.findFirmware(.rp2350, "hi_there").?);
     try testing.expect(b.firmwareName(.pico_2) == null);
     try testing.expectEqual(@as(usize, 1), b.firmwares.items.len);
+}
+
+/// Why a file couldn't be chosen or read (`BoardState.showFileError`).
+pub const FileError = struct {
+    title_buf: [128]u8 = undefined,
+    title_len: usize = 0,
+    text_buf: [384]u8 = undefined,
+    text_len: usize = 0,
+    details_buf: [768]u8 = undefined,
+    details_len: usize = 0,
+
+    pub fn title(e: *const FileError) []const u8 {
+        return e.title_buf[0..e.title_len];
+    }
+
+    pub fn text(e: *const FileError) []const u8 {
+        return e.text_buf[0..e.text_len];
+    }
+
+    pub fn details(e: *const FileError) []const u8 {
+        return e.details_buf[0..e.details_len];
+    }
+};
+
+/// Copies as much of `s` as fits into `buf`; how much.
+fn copyInto(buf: []u8, s: []const u8) usize {
+    const n = @min(s.len, buf.len);
+    @memcpy(buf[0..n], s[0..n]);
+    return n;
 }
