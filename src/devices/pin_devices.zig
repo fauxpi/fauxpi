@@ -1,0 +1,390 @@
+//! What can be attached to a microcontroller's buses: devices (as sensors), each on one of its
+//! buses (I2C, SPI or UART). A device is on whichever pins the firmware has
+//! its bus on, as it runs. What each is, what can be set on it (its inputs) and what it shows (its
+//! outputs). The window and the command line attach them the same way.
+const std = @import("std");
+const Bmp280 = @import("bmp280.zig").Bmp280;
+
+pub const Bus = enum {
+    i2c,
+    spi,
+    uart,
+};
+
+/// One of the RP2040's and RP2350's buses: their two UARTs, I2Cs and SPIs.
+pub const BusId = enum {
+    uart0,
+    uart1,
+    i2c0,
+    i2c1,
+    spi0,
+    spi1,
+
+    pub const all = std.enums.values(BusId);
+
+    pub fn bus(b: BusId) Bus {
+        return switch (b) {
+            .uart0, .uart1 => .uart,
+            .i2c0, .i2c1 => .i2c,
+            .spi0, .spi1 => .spi,
+        };
+    }
+
+    pub fn instance(b: BusId) u1 {
+        return switch (b) {
+            .uart0, .i2c0, .spi0 => 0,
+            .uart1, .i2c1, .spi1 => 1,
+        };
+    }
+
+    pub fn label(b: BusId) []const u8 {
+        return switch (b) {
+            .uart0 => "UART0",
+            .uart1 => "UART1",
+            .i2c0 => "I2C0",
+            .i2c1 => "I2C1",
+            .spi0 => "SPI0",
+            .spi1 => "SPI1",
+        };
+    }
+
+    pub fn fromName(text: []const u8) ?BusId {
+        for (all) |b| if (std.ascii.eqlIgnoreCase(text, @tagName(b))) return b;
+        return null;
+    }
+
+    /// What its line on `pin` is (its SDA, SCK, TX...), as the chip names them.
+    pub fn lineLabel(b: BusId, pin: u6) []const u8 {
+        return switch (b.bus()) {
+            .i2c => if (pin % 2 == 0) "SDA" else "SCL",
+            .spi => switch (pin % 4) {
+                0 => "RX",
+                1 => "CS",
+                2 => "SCK",
+                else => "TX",
+            },
+            // (And on the RP2350, a UART's TX and RX by its CTS and RTS)
+            .uart => if (pin % 2 == 0) "TX" else "RX",
+        };
+    }
+};
+
+/// A kind of device there is to attach to a bus.
+pub const Kind = enum {
+    bmp280,
+
+    pub fn name(k: Kind) []const u8 {
+        return switch (k) {
+            .bmp280 => "BMP280",
+        };
+    }
+
+    pub fn about(k: Kind) []const u8 {
+        return switch (k) {
+            .bmp280 => "Temperature and pressure sensor",
+        };
+    }
+
+    /// The buses it can be on.
+    pub fn buses(k: Kind) []const Bus {
+        return switch (k) {
+            .bmp280 => &.{ .i2c, .spi },
+        };
+    }
+
+    pub fn canBeOn(k: Kind, b: Bus) bool {
+        return std.mem.indexOfScalar(Bus, k.buses(), b) != null;
+    }
+
+    /// The I2C addresses it can be set to (by a pin of its own), the first its usual one.
+    pub fn i2cAddresses(k: Kind) []const u7 {
+        return switch (k) {
+            .bmp280 => &.{ 0x76, 0x77 },
+        };
+    }
+
+    /// What can be set on it while it runs.
+    pub fn inputs(k: Kind) []const Input {
+        return switch (k) {
+            .bmp280 => &bmp280_inputs,
+        };
+    }
+
+    pub fn fromName(text: []const u8) ?Kind {
+        inline for (comptime std.enums.values(Kind)) |k| {
+            if (std.ascii.eqlIgnoreCase(text, @tagName(k))) return k;
+        }
+        return null;
+    }
+};
+
+/// The device itself, as the chip sees it.
+pub const Model = union(Kind) {
+    bmp280: Bmp280,
+};
+
+/// Something to set on a device while it runs: a number, from `min` to `max`.
+pub const Input = struct {
+    label: []const u8,
+    unit: []const u8,
+    min: f32,
+    max: f32,
+    /// How many decimal places it is shown with (and set to).
+    decimals: u8,
+    get: *const fn (*const Model) f32,
+    set: *const fn (*Model, f32) void,
+};
+
+/// Something a device shows of what it is doing.
+pub const Output = struct {
+    label: []const u8,
+    value: []const u8,
+};
+
+/// A device on a bus.
+pub const PinDevice = struct {
+    model: Model,
+    bus: BusId,
+    /// Its address, on I2C.
+    addr: u7 = 0,
+
+    pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null }) PinDevice {
+        var d: PinDevice = .{
+            .model = switch (kind_) {
+                .bmp280 => .{ .bmp280 = .{} },
+            },
+            .bus = bus,
+            .addr = opts.addr orelse kind_.i2cAddresses()[0],
+        };
+        d.powerOn();
+        return d;
+    }
+
+    pub fn kind(self: *const PinDevice) Kind {
+        return std.meta.activeTag(self.model);
+    }
+
+    /// As it starts when powered: what has been set on it (its inputs) is kept.
+    pub fn powerOn(self: *PinDevice) void {
+        switch (self.model) {
+            .bmp280 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .pascals = m.pascals, .i2c_addr = self.addr },
+        }
+    }
+
+    /// Puts it on `chip`'s bus (as `powerOn` leaves it); `chip` keeps a pointer to it.
+    pub fn attach(self: *PinDevice, chip: anytype) !void {
+        self.powerOn();
+        switch (self.model) {
+            .bmp280 => |*m| switch (self.bus.bus()) {
+                .i2c => try chip.attachI2c(m.i2cDevice(), self.bus.instance()),
+                .spi => try chip.attachSpi(m.spiDevice(), self.bus.instance()),
+                .uart => return error.NotOnUart,
+            },
+        }
+    }
+
+    /// What it shows of what it is doing, in `buf` (its values written in `text`).
+    pub fn outputs(self: *const PinDevice, buf: *[4]Output, text: []u8) []Output {
+        switch (self.model) {
+            .bmp280 => |*m| {
+                buf[0] = .{ .label = "Mode", .value = switch (m.mode()) {
+                    0 => "Sleep",
+                    1, 2 => "Forced",
+                    3 => "Normal",
+                } };
+                // What it measures, and how many times over
+                const t: u3 = @truncate(m.ctrl_meas >> 5);
+                const p: u3 = @truncate(m.ctrl_meas >> 2);
+                buf[1] = .{ .label = "Measuring", .value = if (t == 0 and p == 0)
+                    "Nothing"
+                else if (p == 0)
+                    std.fmt.bufPrint(text, "Temperature (×{d})", .{times(t)}) catch ""
+                else if (t == 0)
+                    std.fmt.bufPrint(text, "Pressure (×{d})", .{times(p)}) catch ""
+                else
+                    std.fmt.bufPrint(text, "Temperature (×{d}), pressure (×{d})", .{ times(t), times(p) }) catch "" };
+                return buf[0..2];
+            },
+        }
+    }
+
+    /// Changes when what `outputs` shows does.
+    pub fn shownGen(self: *const PinDevice) u32 {
+        return switch (self.model) {
+            .bmp280 => |*m| m.ctrl_meas,
+        };
+    }
+
+    /// It, as `parse` reads it: "bmp280@i2c0" (at its usual address), "bmp280@i2c0/77" or
+    /// "bmp280@spi0".
+    pub fn format(self: *const PinDevice, buf: []u8) []const u8 {
+        const name = @tagName(self.kind());
+        const bus = @tagName(self.bus);
+        if (self.bus.bus() == .i2c and self.addr != self.kind().i2cAddresses()[0])
+            return std.fmt.bufPrint(buf, "{s}@{s}/{x}", .{ name, bus, self.addr }) catch "";
+        return std.fmt.bufPrint(buf, "{s}@{s}", .{ name, bus }) catch "";
+    }
+
+    /// Reads a device as `format` writes it; or (as the command line has had it) by a pin of its
+    /// bus: "bmp280@4" (I2C, its SDA pin) or "bmp280@18,17" (SPI, its SCK pin and chip select).
+    pub fn parse(spec: []const u8) !PinDevice {
+        const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.BadDevice;
+        const k = Kind.fromName(spec[0..at]) orelse return error.UnknownDevice;
+        var rest = spec[at + 1 ..];
+        var addr: ?u7 = null;
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            addr = std.fmt.parseInt(u7, rest[slash + 1 ..], 16) catch return error.BadDevice;
+            rest = rest[0..slash];
+        }
+        const bus: BusId = BusId.fromName(rest) orelse blk: {
+            var parts = std.mem.splitScalar(u8, rest, ',');
+            const pin = std.fmt.parseInt(u6, parts.next() orelse "", 10) catch return error.BadDevice;
+            if (parts.next()) |_| {
+                if (pin % 4 != 2) return error.BadDevice;
+                break :blk if (@as(u1, @truncate(pin / 8)) == 0) .spi0 else .spi1;
+            }
+            if (pin % 2 != 0) return error.BadDevice;
+            break :blk if (@as(u1, @truncate(pin / 2)) == 0) .i2c0 else .i2c1;
+        };
+        if (!k.canBeOn(bus.bus())) return error.BadDevice;
+        if (addr) |a| if (bus.bus() != .i2c or std.mem.indexOfScalar(u7, k.i2cAddresses(), a) == null) return error.BadDevice;
+        return .init(k, bus, .{ .addr = addr });
+    }
+};
+
+/// How many samples an oversampling setting takes (one of 1 to 5; more are 16).
+fn times(osrs: u3) u8 {
+    return @as(u8, 1) << @min(osrs - 1, 4);
+}
+
+const bmp280_inputs = [_]Input{
+    .{
+        .label = "Temperature",
+        .unit = "°C",
+        .min = -40,
+        .max = 85,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(m.bmp280.centi_celsius)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                m.bmp280.centi_celsius = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Pressure",
+        .unit = "hPa",
+        .min = 300,
+        .max = 1100,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(m.bmp280.pascals)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                m.bmp280.pascals = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+};
+
+/// What a device is called (on the sheet and in its tab): its name, numbered if there is more
+/// than one of it.
+pub fn label(devices: []const PinDevice, i: usize, buf: []u8) []const u8 {
+    const k = devices[i].kind();
+    var n: usize = 0;
+    var nth: usize = 0;
+    for (devices, 0..) |*d, j| {
+        if (d.kind() != k) continue;
+        n += 1;
+        if (j <= i) nth = n;
+    }
+    if (n == 1) return k.name();
+    return std.fmt.bufPrint(buf, "{s} {d}", .{ k.name(), nth }) catch k.name();
+}
+
+/// Why `devices` can't all be attached as they are, if they can't: two on an I2C bus at one
+/// address, or two on one UART or SPI (which has one chip select).
+pub fn clash(devices: []const PinDevice, buf: []u8) ?[]const u8 {
+    for (devices, 0..) |*d, i| for (devices[0..i], 0..) |*o, j| {
+        if (o.bus != d.bus) continue;
+        if (d.bus.bus() == .i2c and o.addr != d.addr) continue;
+        var name_buf: [16]u8 = undefined;
+        const name = label(devices, j, &name_buf);
+        return if (d.bus.bus() == .i2c)
+            std.fmt.bufPrint(buf, "{s} is at 0x{x} on {s}", .{ name, o.addr, d.bus.label() }) catch ""
+        else
+            std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "";
+    };
+    return null;
+}
+
+const testing = std.testing;
+
+test "a device is read as it is written, on its bus" {
+    var buf: [32]u8 = undefined;
+    const a = try PinDevice.parse("bmp280@i2c0");
+    try testing.expectEqual(BusId.i2c0, a.bus);
+    try testing.expectEqual(@as(u7, 0x76), a.addr);
+    try testing.expectEqualStrings("bmp280@i2c0", a.format(&buf));
+    const b = try PinDevice.parse("bmp280@i2c1/77");
+    try testing.expectEqualStrings("bmp280@i2c1/77", b.format(&buf));
+    const c = try PinDevice.parse("BMP280@spi1");
+    try testing.expectEqualStrings("bmp280@spi1", c.format(&buf));
+    // By a pin of its bus, as the command line has had it
+    try testing.expectEqual(BusId.i2c0, (try PinDevice.parse("bmp280@4")).bus);
+    try testing.expectEqual(BusId.i2c1, (try PinDevice.parse("bmp280@6/77")).bus);
+    try testing.expectEqual(BusId.spi0, (try PinDevice.parse("bmp280@18,17")).bus);
+    try testing.expectEqual(BusId.spi1, (try PinDevice.parse("bmp280@10,9")).bus);
+    try testing.expectError(error.UnknownDevice, PinDevice.parse("bme680@i2c0"));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@5"));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@uart0"));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@i2c0/50"));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@spi0/77"));
+}
+
+test "devices clash on an I2C address used twice, or a UART or SPI used twice" {
+    var buf: [64]u8 = undefined;
+    const a: PinDevice = .init(.bmp280, .i2c0, .{});
+    try testing.expect(clash(&.{ a, .init(.bmp280, .i2c0, .{ .addr = 0x77 }) }, &buf) == null);
+    try testing.expect(clash(&.{ a, .init(.bmp280, .i2c1, .{}) }, &buf) == null);
+    try testing.expectEqualStrings("BMP280 1 is at 0x76 on I2C0", clash(&.{ a, a }, &buf).?);
+    const s: PinDevice = .init(.bmp280, .spi0, .{});
+    try testing.expectEqualStrings("BMP280 1 is on SPI0", clash(&.{ s, s }, &buf).?);
+    try testing.expect(clash(&.{ .init(.bmp280, .spi1, .{}), s, a }, &buf) == null);
+}
+
+test "a device's inputs set what it measures; powering on keeps them" {
+    var d: PinDevice = .init(.bmp280, .i2c0, .{ .addr = 0x77 });
+    const temp = Kind.bmp280.inputs()[0];
+    temp.set(&d.model, 31.25);
+    try testing.expectEqual(@as(i32, 3130), d.model.bmp280.centi_celsius);
+    d.model.bmp280.ctrl_meas = 0x27;
+    d.powerOn();
+    try testing.expectEqual(@as(i32, 3130), d.model.bmp280.centi_celsius);
+    try testing.expectEqual(@as(u8, 0), d.model.bmp280.ctrl_meas);
+    try testing.expectEqual(@as(u7, 0x77), d.model.bmp280.i2c_addr);
+    var out: [4]Output = undefined;
+    var text: [64]u8 = undefined;
+    try testing.expectEqualStrings("Sleep", d.outputs(&out, &text)[0].value);
+    try testing.expectEqualStrings("Nothing", d.outputs(&out, &text)[1].value);
+    d.model.bmp280.ctrl_meas = 0x2f; // temperature ×1, pressure ×4, normal
+    try testing.expectEqualStrings("Normal", d.outputs(&out, &text)[0].value);
+    try testing.expectEqualStrings("Temperature (×1), pressure (×4)", d.outputs(&out, &text)[1].value);
+    d.model.bmp280.ctrl_meas = 0xb4 | 1; // temperature ×16, pressure ×16, forced
+    try testing.expectEqualStrings("Temperature (×16), pressure (×16)", d.outputs(&out, &text)[1].value);
+}
+
+test "devices are named by their kind, numbered if there is more than one" {
+    var buf: [16]u8 = undefined;
+    const one = [_]PinDevice{.init(.bmp280, .i2c0, .{})};
+    try testing.expectEqualStrings("BMP280", label(&one, 0, &buf));
+    const two = one ++ [_]PinDevice{.init(.bmp280, .i2c0, .{ .addr = 0x77 })};
+    try testing.expectEqualStrings("BMP280 2", label(&two, 1, &buf));
+}

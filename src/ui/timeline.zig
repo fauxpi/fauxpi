@@ -512,9 +512,21 @@ pub const SmallPills = struct {
 
     const label_size: f32 = 12;
 
-    /// Where choice `k` is, in a pill at `x`, `y`.
+    /// Where choice `k` is, in a pill at `x`, `y` (of choices no wider than its narrowest).
     pub fn segment(x: f32, y: f32, k: usize) Rect {
         return .{ .x = x + @as(f32, @floatFromInt(k)) * toggle_w, .y = y, .w = toggle_w, .h = toggle_h };
+    }
+
+    /// How wide a choice is: as wide as its label needs, or the narrowest.
+    fn width(font: *const canvas_mod.Font, label: []const u8) f32 {
+        return @max(toggle_w, @ceil(canvas_mod.measure(font, label_size, label)) + 12);
+    }
+
+    /// Where choice `k` of `labels` is, in a pill at `x`, `y`.
+    pub fn segmentOf(font: *const canvas_mod.Font, labels: []const []const u8, x: f32, y: f32, k: usize) Rect {
+        var sx = x;
+        for (labels[0..k]) |l| sx += width(font, l);
+        return .{ .x = sx, .y = y, .w = width(font, labels[k]), .h = toggle_h };
     }
 
     /// Draws a pill of `labels` at `x`, `y`, with `selected` filled.
@@ -523,7 +535,7 @@ pub const SmallPills = struct {
         const round = toggle_h / 2;
         const last = labels.len - 1;
         for (labels, 0..) |label, k| {
-            const seg = segment(x, y, k);
+            const seg = segmentOf(c.font, labels, x, y, k);
             const chosen = selected == k;
             if (chosen) c.fillRoundedRect(seg, .{
                 .tl = if (k == 0) round else 0,
@@ -534,16 +546,19 @@ pub const SmallPills = struct {
             _ = c.drawText(label_size, seg.x + (seg.w - c.measureText(label_size, label)) / 2, seg.y + 14, label, if (chosen) theme.on_surface else theme.on_surface_variant);
             if (k != 0) c.fillRect(.{ .x = seg.x - 0.5, .y = y, .w = 1, .h = toggle_h }, theme.outline);
         }
-        c.strokeRoundedRect(.{ .x = x, .y = y, .w = @as(f32, @floatFromInt(labels.len)) * toggle_w, .h = toggle_h }, .all(round), 1, theme.outline);
+        const end = segmentOf(c.font, labels, x, y, last);
+        c.strokeRoundedRect(.{ .x = x, .y = y, .w = end.x + end.w - x, .h = toggle_h }, .all(round), 1, theme.outline);
     }
 
     fn at(self: *const SmallPills, pos: kete.Point) ?usize {
-        for (0..self.labels.len) |k| if (segment(0, 0, k).contains(pos)) return k;
+        for (0..self.labels.len) |k| if (segmentOf(self.font, self.labels, 0, 0, k).contains(pos)) return k;
         return null;
     }
 
     pub fn layout(self: *const SmallPills, _: *kete.WidgetNode, c: kete.Constraints) kete.Size {
-        return c.constrain(.{ .w = @as(f32, @floatFromInt(self.labels.len)) * toggle_w, .h = toggle_h });
+        if (self.labels.len == 0) return c.constrain(.{ .w = 0, .h = toggle_h });
+        const end = segmentOf(self.font, self.labels, 0, 0, self.labels.len - 1);
+        return c.constrain(.{ .w = end.x + end.w, .h = toggle_h });
     }
 
     pub fn paint(self: *const SmallPills, n: *kete.WidgetNode, p: *kete.Painter) void {
@@ -693,4 +708,15 @@ test "the active pins are those whose level changes in view" {
     // Long after GP2 went high, only GP4 has changed in the last 32 s
     try std.testing.expectEqual(@as(u64, 1 << 4), activePins(&t, 30e6, 62e6));
     try std.testing.expectEqual(@as(u64, 0), activePins(&t, 60e6, 92e6));
+}
+
+test "a small pill's choices are as wide as the narrowest, unless their labels need more" {
+    const testing = std.testing;
+    const font = try canvas_mod.Font.init(canvas_mod.fira_ttf);
+    // (The timeline's toggle is drawn at fixed places: its labels fit)
+    for ([_][]const u8{ "Active", "All", "UART0", "UART1", "USB", "SPI0", "I2C1" }) |l| try testing.expectEqual(toggle_w, SmallPills.width(&font, l));
+    try testing.expect(SmallPills.width(&font, "BMP280 2") > toggle_w);
+    const labels = [_][]const u8{ "UART0", "BMP280 2", "USB" };
+    const r = SmallPills.segmentOf(&font, &labels, 0, 0, 2);
+    try testing.expectEqual(toggle_w + SmallPills.width(&font, "BMP280 2"), r.x);
 }

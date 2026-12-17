@@ -31,6 +31,7 @@ pub const qcow2 = @import("boot/qcow2.zig");
 pub const sdhost = @import("bcm283x/sdhost.zig");
 pub const cyw43430 = @import("devices/cyw43430.zig");
 const cyw43_gspi = @import("devices/cyw43_gspi.zig");
+pub const pin_devices = @import("devices/pin_devices.zig");
 pub const wpa2 = @import("devices/wpa2.zig");
 pub const bluetooth = @import("devices/bluetooth.zig");
 pub const mphi = @import("bcm283x/mphi.zig");
@@ -65,6 +66,7 @@ pub const ui_gpio_model = @import("ui/gpio_model.zig");
 pub const ui_canvas = @import("ui/canvas.zig");
 pub const ui_board_state = @import("ui/board_state.zig");
 pub const ui_board_drawing = @import("ui/board_drawing.zig");
+pub const ui_device_drawing = @import("ui/device_drawing.zig");
 pub const ui_window_ui = @import("ui/window_ui.zig");
 pub const window = @import("app/window.zig");
 pub const portal = @import("app/portal.zig");
@@ -223,11 +225,11 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico2 <file.uf2>  The same, on a Raspberry Pi Pico 2
         \\  --pico2-w <file.uf2> The same, on a Raspberry Pi Pico 2 W
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
-        \\  --pico-i2c <dev>@<sda>
-        \\                      Put a device (bmp280) on the Pico's I2C pins, SDA at GPIO <sda>
-        \\  --pico-spi <dev>@<sck>,<cs>
-        \\                      Put a device (bmp280) on the Pico's SPI pins, SCK at GPIO <sck>
-        \\                      and chip select at GPIO <cs>
+        \\  --pico-i2c <dev>@<bus>[/<addr>]
+        \\                      Put a device (bmp280) on a Pico's I2C bus (i2c0 or i2c1), on the
+        \\                      pins its firmware has it (at hex address <addr>, if not its usual)
+        \\  --pico-spi <dev>@<bus>
+        \\                      Put a device (bmp280) on a Pico's SPI bus (spi0 or spi1)
         \\
     );
     host_posix.writeStdout(
@@ -689,6 +691,7 @@ const PicoRun = struct {
                         try chip.startTrace(); // and what its pins do
                         w.board.readPicoFlash(board, chip.flash);
                         chip.setUniqueId(w.status.serial_u64);
+                        for (w.board.pinDevices()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
                         if (board.hasWlan()) {
                             const g = try cyw43_gspi.create(gpa, self.io, w.status.wifi_mac_address);
                             self.wlan = g;
@@ -759,11 +762,18 @@ const PicoRun = struct {
         const timeline_moved = if (trace) |t| t.now_us != self.shown_us else false;
 
         // Its serial console: what it printed, and what was typed to it; and its inputs, as the
-        // timeline's buttons drive them
+        // timeline's buttons drive them (and, off, it has no buses set up)
+        w.shell.bus_pins_used = @splat(0);
         if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             chip.setAnalogInputs(w.shell.pin_drive.analog_mv);
             chip.temperature_c = @floatFromInt(w.board.effectiveCpuTemperature(w.status));
+            // Where the firmware has each bus: where its devices are wired (or, with none, warned of)
+            for (pin_devices.BusId.all, &w.shell.bus_pins_used) |id, *used| used.* = chip.busPins(switch (id.bus()) {
+                .uart => .uart,
+                .i2c => .i2c,
+                .spi => .spi,
+            }, id.instance());
             var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;
             for (std.enums.values(rp2.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
             w.shell.setSerialAvailable(available);

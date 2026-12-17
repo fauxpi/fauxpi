@@ -1,0 +1,358 @@
+//! The devices attached to a microcontroller's buses, drawn beside its board: each a box with its
+//! name and its bus, wired (in its bus's colour) to the pins the firmware has that bus on as it
+//! runs; or, with the bus not set up, warned of. A box goes on the side of the board most of its
+//! pins are on, over them, its wires fanning out to it without crossing.
+const std = @import("std");
+const canvas_mod = @import("canvas.zig");
+const board = @import("board.zig");
+const pin_devices = @import("../devices/pin_devices.zig");
+const rp2 = @import("../rp2/rp2.zig");
+
+const Canvas = canvas_mod.Canvas;
+const Color = canvas_mod.Color;
+const Rect = canvas_mod.Rect;
+const Point = canvas_mod.Point;
+const Theme = canvas_mod.Theme;
+const Font = canvas_mod.Font;
+const PinDevice = pin_devices.PinDevice;
+const BusId = pin_devices.BusId;
+
+pub const max_boxes = 8;
+const max_wires = 6;
+
+// Sizes, in board millimetres
+const name_size: f32 = 2.2;
+const label_size: f32 = 1.4;
+const box_h: f32 = 6;
+/// How far a box is from the board's edge, and the gap between boxes side by side.
+const box_gap: f32 = 9;
+const box_space: f32 = 2.5;
+/// How far past the board's edge its pins' numbers go (the wires turn past them).
+const numbers_h: f32 = 2.8;
+/// Where wires from pins on the other side go round the board: past its left end.
+const around_x: f32 = -3;
+
+/// The colour a bus's wires are (the lighter of the pinout's colours for it).
+pub fn busColour(bus: pin_devices.Bus) Color {
+    return .rgb(switch (bus) {
+        .uart => 0x9d89ce,
+        .spi => 0xd83a94,
+        .i2c => 0x439ed6,
+    });
+}
+
+/// A device's box, and its wires.
+pub const Placed = struct {
+    /// The device's index.
+    index: usize,
+    bus: BusId,
+    rect: board.Rect,
+    top: bool,
+    name_buf: [16]u8 = undefined,
+    name_len: usize = 0,
+    wires: [max_wires]Wire = undefined,
+    wire_count: usize = 0,
+
+    pub fn name(p: *const Placed) []const u8 {
+        return p.name_buf[0..p.name_len];
+    }
+
+    /// From pin `pad` to the box at `x`, turning at `jog` (and from the board's other side, round
+    /// its end at `round_x`, from `out_y` past its pins' numbers).
+    pub const Wire = struct {
+        label: []const u8,
+        pad: [2]f32,
+        x: f32 = 0,
+        jog: f32 = 0,
+        around: ?struct { out_y: f32, round_x: f32 } = null,
+    };
+};
+
+pub const Layout = struct {
+    boxes: [max_boxes]Placed = undefined,
+    count: usize = 0,
+
+    pub fn placed(l: *const Layout) []const Placed {
+        return l.boxes[0..l.count];
+    }
+
+    /// The box at `mm`.
+    pub fn at(l: *const Layout, mm: [2]f32) ?*const Placed {
+        for (l.placed()) |*p| {
+            const r = p.rect;
+            if (mm[0] >= r.x and mm[0] <= r.x + r.w and mm[1] >= r.y and mm[1] <= r.y + r.h) return p;
+        }
+        return null;
+    }
+};
+
+const Pad = struct { at: [2]f32, top: bool };
+
+/// Where pin `gpio` is on board `b` (in millimetres), and whether on its top edge, if it is on its
+/// header.
+fn padOf(b: *const board.Board, gpio: u6) ?Pad {
+    const number = rp2.Board.headerPin(gpio) orelse return null;
+    for (b.parts) |p| {
+        const nums = p.numbers orelse continue;
+        const off = @as(i32, number) - nums.first;
+        if (@rem(off, nums.step) != 0) continue;
+        const col = @divTrunc(off, nums.step);
+        if (col < 0 or col >= p.pins[0]) continue;
+        return .{
+            .at = .{ p.rect.x + (@as(f32, @floatFromInt(col)) + 0.5) * 2.54, p.rect.y + p.rect.h / 2 },
+            .top = nums.side == .top,
+        };
+    }
+    return null;
+}
+
+/// Where `devices` are drawn by board `b`, wired to `used` (the pins the firmware has each bus
+/// on, by `BusId`).
+pub fn layout(b: *const board.Board, devices: []const PinDevice, used: [BusId.all.len]u64, font: *const Font) Layout {
+    var l: Layout = .{};
+    for (devices, 0..) |*d, i| {
+        if (l.count == max_boxes) break;
+        var p: Placed = .{ .index = i, .bus = d.bus, .top = true, .rect = undefined };
+        var name_buf: [16]u8 = undefined;
+        const nm = pin_devices.label(devices, i, &name_buf);
+        @memcpy(p.name_buf[0..nm.len], nm);
+        p.name_len = nm.len;
+
+        // Its bus's pins (on the header), and the side most are on
+        var pads: [max_wires]struct { pad: Pad, label: []const u8 } = undefined;
+        var n: usize = 0;
+        var m = used[@backingInt(d.bus)];
+        while (m != 0 and n < max_wires) {
+            const pin: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            const pd = padOf(b, pin) orelse continue;
+            pads[n] = .{ .pad = pd, .label = d.bus.lineLabel(pin) };
+            n += 1;
+        }
+        var on_top: usize = 0;
+        for (pads[0..n]) |pd| {
+            if (pd.pad.top) on_top += 1;
+        }
+        p.top = n == 0 or on_top * 2 >= n;
+
+        // Its wires: from the other side first (they come round the board's left end), then the
+        // rest from the left
+        var sum_x: f32 = 0;
+        var near: f32 = 0;
+        for (pads[0..n]) |pd| if (pd.pad.top != p.top) {
+            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at, .around = .{
+                .out_y = if (pd.pad.top) -numbers_h - 0.8 else b.height + numbers_h + 0.8,
+                .round_x = around_x - @as(f32, @floatFromInt(p.wire_count)) * 0.8,
+            } };
+            p.wire_count += 1;
+        };
+        const first_near = p.wire_count;
+        for (pads[0..n]) |pd| if (pd.pad.top == p.top) {
+            p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at };
+            p.wire_count += 1;
+            sum_x += pd.pad.at[0];
+            near += 1;
+        };
+        std.mem.sort(Placed.Wire, p.wires[first_near..p.wire_count], {}, struct {
+            fn lt(_: void, a: Placed.Wire, c: Placed.Wire) bool {
+                return a.pad[0] < c.pad[0];
+            }
+        }.lt);
+
+        // Wide enough for its name and bus, and for its wires' labels side by side
+        var pitch: f32 = 3.6;
+        for (p.wires[0..p.wire_count]) |w| pitch = @max(pitch, canvas_mod.measure(font, label_size, w.label) + 1.4);
+        const title_w = canvas_mod.measure(font, name_size, p.name()) + 1.2 + canvas_mod.measure(font, label_size, d.bus.label());
+        const w = @max(title_w + 4, @as(f32, @floatFromInt(p.wire_count)) * pitch + 1);
+        // Over its pins; with none, along the board from its left end
+        const centre = if (near > 0) sum_x / near else w / 2;
+        p.rect = .{ .x = centre - w / 2, .y = if (p.top) -box_gap - box_h else b.height + box_gap, .w = w, .h = box_h };
+        l.boxes[l.count] = p;
+        l.count += 1;
+    }
+
+    // Side by side, along each edge, in order (moved along to not overlap)
+    std.mem.sort(Placed, l.boxes[0..l.count], {}, struct {
+        fn lt(_: void, a: Placed, c: Placed) bool {
+            return a.rect.x + a.rect.w / 2 < c.rect.x + c.rect.w / 2;
+        }
+    }.lt);
+    for ([_]bool{ true, false }) |top| {
+        var right: ?f32 = null;
+        for (l.boxes[0..l.count]) |*p| {
+            if (p.top != top) continue;
+            if (right) |r| p.rect.x = @max(p.rect.x, r + box_space);
+            right = p.rect.x + p.rect.w;
+        }
+    }
+
+    // Each box's wires along it, and where they turn: those turning right (from the left) turn
+    // nearer the box the further left they are, and those turning left the further right, so
+    // none cross
+    for (l.boxes[0..l.count]) |*p| {
+        if (p.wire_count == 0) continue;
+        const n: f32 = @floatFromInt(p.wire_count);
+        const pitch = (p.rect.w - 1) / n;
+        for (p.wires[0..p.wire_count], 0..) |*w, k| w.x = p.rect.x + 0.5 + (@as(f32, @floatFromInt(k)) + 0.5) * pitch;
+        const edge = if (p.top) p.rect.y + p.rect.h else p.rect.y;
+        const pins_edge = if (p.top) -numbers_h else b.height + numbers_h;
+        var rights: usize = 0;
+        var lefts: usize = 0;
+        for (p.wires[0..p.wire_count]) |w| {
+            if (w.around != null or w.x > w.pad[0] + 0.01) rights += 1 else if (w.x < w.pad[0] - 0.01) lefts += 1;
+        }
+        const levels: f32 = @floatFromInt(@max(rights, lefts) + 1);
+        var r_k: usize = 0;
+        for (p.wires[0..p.wire_count]) |*w| {
+            if (w.around != null or w.x > w.pad[0] + 0.01) {
+                w.jog = edge + (pins_edge - edge) * (@as(f32, @floatFromInt(r_k)) + 1) / levels;
+                r_k += 1;
+            }
+        }
+        var l_k: usize = 0;
+        var k = p.wire_count;
+        while (k > 0) {
+            k -= 1;
+            const w = &p.wires[k];
+            if (w.around == null and w.x < w.pad[0] - 0.01) {
+                w.jog = edge + (pins_edge - edge) * (@as(f32, @floatFromInt(l_k)) + 1) / levels;
+                l_k += 1;
+            } else if (w.around == null and w.x <= w.pad[0] + 0.01) {
+                w.jog = edge;
+            }
+        }
+    }
+    return l;
+}
+
+/// Where the board's drawing is: its millimetres' scale, and where its origin is.
+pub const Transform = struct { scale: f32, x: f32, y: f32 };
+
+/// Draws `l`'s boxes and wires, the box of device `hovered` highlighted, and a warning on those
+/// `warn` has (whose bus the firmware hasn't set up).
+pub fn paint(c: *Canvas, l: *const Layout, tr: Transform, theme: *const Theme, hovered: ?usize, warn: [max_boxes]bool) void {
+    const s = tr.scale;
+    const map = struct {
+        fn f(t: Transform, pt: [2]f32) Point {
+            return .{ t.x + pt[0] * t.scale, t.y + pt[1] * t.scale };
+        }
+    }.f;
+    const wire_w = @max(1.25, 0.35 * s);
+    // The wires, under the boxes
+    for (l.placed()) |*p| {
+        const colour = busColour(p.bus.bus());
+        const edge = if (p.top) p.rect.y + p.rect.h else p.rect.y;
+        for (p.wires[0..p.wire_count]) |w| {
+            var pts: [7]Point = undefined;
+            var n: usize = 0;
+            pts[n] = map(tr, w.pad);
+            n += 1;
+            if (w.around) |a| {
+                pts[n] = map(tr, .{ w.pad[0], a.out_y });
+                pts[n + 1] = map(tr, .{ a.round_x, a.out_y });
+                pts[n + 2] = map(tr, .{ a.round_x, w.jog });
+                n += 3;
+            } else {
+                pts[n] = map(tr, .{ w.pad[0], w.jog });
+                n += 1;
+            }
+            pts[n] = map(tr, .{ w.x, w.jog });
+            pts[n + 1] = map(tr, .{ w.x, edge });
+            n += 2;
+            c.strokePolyline(pts[0..n], false, wire_w, colour);
+            c.fillCircle(pts[0], @max(1.5, 0.55 * s), colour);
+        }
+    }
+    for (l.placed()) |*p| {
+        const r: Rect = .{ .x = tr.x + p.rect.x * s, .y = tr.y + p.rect.y * s, .w = p.rect.w * s, .h = p.rect.h * s };
+        const lit = hovered == p.index;
+        const warned = p.index < warn.len and warn[p.index];
+        const colour = busColour(p.bus.bus());
+        c.fillRoundedRect(r, .all(0.8 * s), if (lit) theme.surface_container_highest else theme.surface_container);
+        c.strokeRoundedRect(r, .all(0.8 * s), if (lit or warned) 1.75 else 1.25, if (lit) theme.primary else if (warned) theme.@"error" else colour);
+        // Its name and bus (in its colour), away from its wires, and their labels by them
+        const ns = name_size * s;
+        const ls = label_size * s;
+        const name_w = c.measureText(ns, p.name());
+        const bus_w = c.measureText(ls, p.bus.label());
+        const title_w = name_w + 1.2 * s + bus_w;
+        const base = if (p.wire_count == 0) r.y + r.h / 2 + ns * 0.36 else if (p.top) r.y + r.h * 0.42 + ns * 0.36 else r.y + r.h * 0.62 + ns * 0.36;
+        const x0 = r.x + (r.w - title_w) / 2;
+        _ = c.drawText(ns, x0, base, p.name(), theme.on_surface);
+        _ = c.drawText(ls, x0 + name_w + 1.2 * s, base, p.bus.label(), colour);
+        const label_base = if (p.top) r.y + r.h - 0.6 * s else r.y + 0.6 * s + ls * 0.8;
+        for (p.wires[0..p.wire_count]) |w| {
+            const x = tr.x + w.x * s;
+            _ = c.drawText(ls, x - c.measureText(ls, w.label) / 2, label_base, w.label, theme.on_surface_variant);
+        }
+        // A warning on its corner, away from the board
+        if (warned) {
+            const size = 2.6 * s;
+            const x = r.x + r.w - size * 0.6;
+            const y = if (p.top) r.y - size * 0.4 else r.y + r.h - size * 0.6;
+            c.fillCircle(.{ x + size / 2, y + size / 2 }, size * 0.55, theme.surface_container);
+            c.drawIcon(.warning, x, y, size, theme.@"error");
+        }
+    }
+}
+
+const testing = std.testing;
+
+fn find(l: *const Layout, index: usize) *const Placed {
+    for (l.placed()) |*p| if (p.index == index) return p;
+    unreachable;
+}
+
+test "a device's box is over the pins the firmware has its bus on, on their side, its wires in their order" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    // I2C0 on GP4 and GP5 (the top edge's pins 6 and 7); SPI0 on GP16 to GP19 (the bottom's)
+    var used: [BusId.all.len]u64 = @splat(0);
+    used[@backingInt(BusId.i2c0)] = 0x30;
+    used[@backingInt(BusId.spi0)] = 0xf0000;
+    const devices = [_]PinDevice{
+        .init(.bmp280, .i2c0, .{}),
+        .init(.bmp280, .spi0, .{}),
+        .init(.bmp280, .i2c1, .{}),
+    };
+    const l = layout(&board.pico_2, &devices, used, &font);
+    try testing.expectEqual(@as(usize, 3), l.count);
+    const i2c = find(&l, 0);
+    const spi = find(&l, 1);
+    try testing.expect(i2c.top);
+    try testing.expect(!spi.top);
+    try testing.expectEqualStrings("BMP280 1", i2c.name());
+    try testing.expect(i2c.rect.y + i2c.rect.h < 0);
+    try testing.expect(spi.rect.y > board.pico_2.height);
+    // GP5's pad is left of GP4's (the top edge is numbered from the right): SCL then SDA
+    try testing.expectEqual(@as(usize, 2), i2c.wire_count);
+    try testing.expectEqualStrings("SCL", i2c.wires[0].label);
+    try testing.expectEqualStrings("SDA", i2c.wires[1].label);
+    try testing.expect(i2c.wires[0].x < i2c.wires[1].x);
+    const mid = (i2c.wires[0].pad[0] + i2c.wires[1].pad[0]) / 2;
+    try testing.expectApproxEqAbs(mid, i2c.rect.x + i2c.rect.w / 2, 0.01);
+    // SPI's four: RX, CS, SCK and TX
+    try testing.expectEqual(@as(usize, 4), spi.wire_count);
+    try testing.expectEqualStrings("RX", spi.wires[0].label);
+    try testing.expectEqualStrings("CS", spi.wires[1].label);
+    // On a bus not set up: no wires
+    try testing.expectEqual(@as(usize, 0), find(&l, 2).wire_count);
+    try testing.expectEqual(@as(usize, 1), l.at(.{ spi.rect.x + 1, spi.rect.y + 1 }).?.index);
+    try testing.expect(l.at(.{ 25, 10 }) == null);
+    // Boxes side by side don't overlap
+    const other = find(&l, 2);
+    try testing.expect(other.rect.x + other.rect.w <= i2c.rect.x or other.rect.x >= i2c.rect.x + i2c.rect.w);
+}
+
+test "a wire from the board's other side goes round its end" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    // SPI0 on GP17 to GP19, its RX on GP4 (on the top edge)
+    var used: [BusId.all.len]u64 = @splat(0);
+    used[@backingInt(BusId.spi0)] = 0xe0010;
+    const devices = [_]PinDevice{.init(.bmp280, .spi0, .{})};
+    const l = layout(&board.pico, &devices, used, &font);
+    const p = find(&l, 0);
+    try testing.expect(!p.top);
+    try testing.expectEqualStrings("RX", p.wires[0].label);
+    try testing.expect(p.wires[0].around.?.round_x < 0);
+    for (p.wires[1..p.wire_count]) |w| try testing.expect(w.around == null);
+}

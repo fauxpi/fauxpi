@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const rp = @import("../rp2/rp2.zig");
-const Bmp280 = @import("../devices/bmp280.zig").Bmp280;
+const pin_devices = @import("../devices/pin_devices.zig");
 const gspi = @import("../devices/cyw43_gspi.zig");
 const Cyw43430 = @import("../devices/cyw43430.zig").Cyw43430;
 
@@ -64,24 +64,17 @@ fn runChip(comptime Chip: type, gpa: std.mem.Allocator, io: std.Io, opts: Option
         const b = std.fmt.parseInt(u6, it.next() orelse "", 10) catch return error.BadWire;
         try chip.addWire(a, b);
     }
-    var bmp280s: [8]Bmp280 = undefined;
+    var devices: [8]pin_devices.PinDevice = undefined;
     for (opts.devices, 0..) |dev, i| {
-        const spec = dev.spec;
-        const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.BadDevice;
-        const device = spec[0..at];
-        if (!std.mem.eql(u8, device, "bmp280")) {
-            std.debug.print("{s}: unknown device (expected bmp280)\n", .{device});
+        devices[i] = pin_devices.PinDevice.parse(dev.spec) catch |err| {
+            std.debug.print("{s}: {s} (expected a device, as bmp280, and its bus or pins)\n", .{ dev.spec, @errorName(err) });
+            return error.BadDevice;
+        };
+        if ((devices[i].bus.bus() == .spi) != dev.spi) {
+            std.debug.print("{s}: not on {s}\n", .{ dev.spec, if (dev.spi) "SPI" else "I2C" });
             return error.BadDevice;
         }
-        bmp280s[i] = .{};
-        var pins = std.mem.splitScalar(u8, spec[at + 1 ..], ',');
-        const a = std.fmt.parseInt(u6, pins.next() orelse "", 10) catch return error.BadDevice;
-        if (!dev.spi) {
-            try chip.attachI2c(bmp280s[i].i2cDevice(), a);
-        } else {
-            const cs = std.fmt.parseInt(u6, pins.next() orelse "", 10) catch return error.BadDevice;
-            try chip.attachSpi(bmp280s[i].spiDevice(), a, cs);
-        }
+        try devices[i].attach(chip);
     }
     chip.boot();
 

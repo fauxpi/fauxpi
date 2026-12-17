@@ -57,7 +57,7 @@ pub const Bmp280 = struct {
         self.adc_p = skipped;
     }
 
-    fn mode(self: *const Bmp280) u2 {
+    pub fn mode(self: *const Bmp280) u2 {
         return @truncate(self.ctrl_meas);
     }
 

@@ -13,6 +13,11 @@ pub const fira_ttf = kete.font.default_font_data;
 
 pub const Point = [2]f32;
 
+/// How wide `str` is at `size` in `font` (as `Canvas.measureText`, without a canvas).
+pub fn measure(font: *const Font, size: f32, str: []const u8) f32 {
+    return kete.font.measure(.{ .font = font, .size = size }, str);
+}
+
 pub const Color = struct {
     r: f32,
     g: f32,
@@ -126,6 +131,7 @@ pub const Icon = enum {
     usb,
     visibility,
     visibility_off,
+    warning,
 
     fn toKete(icon: Icon) kete.IconName {
         return switch (icon) {

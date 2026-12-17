@@ -625,6 +625,32 @@ pub fn Chip(comptime model: Model) type {
             };
         }
 
+        /// The pins the firmware has a bus on (an SPI's with its chip select, its CSn or the SDK's
+        /// GPIO by its SCK), as a mask of GPIOs.
+        pub fn busPins(self: *Self, bus: enum { uart, i2c, spi }, instance: u1) u64 {
+            self.pinMasks();
+            return switch (bus) {
+                .uart => self.uart_lines[instance][0] | self.uart_lines[instance][1],
+                .spi => blk: {
+                    const l = self.spi_lines[instance];
+                    break :blk l[0] | l[1] | l[2] | l[3] | self.spi_soft_csn[instance];
+                },
+                .i2c => blk: {
+                    var m: u64 = 0;
+                    for (0..cfg.num_gpios) |pin| {
+                        if (self.function(pin) == .i2c and i2c_mod.lineOf(pin).instance == instance) m |= @as(u64, 1) << @intCast(pin);
+                    }
+                    break :blk m;
+                },
+            };
+        }
+
+        /// The pins UART `i`'s TX and RX are on (masks of GPIOs).
+        pub fn uartPins(self: *Self, i: u1) struct { tx: u64, rx: u64 } {
+            self.pinMasks();
+            return .{ .tx = self.uart_lines[i][0], .rx = self.uart_lines[i][1] };
+        }
+
         /// What is typed on `port` (the USB serial port's, if it is open).
         pub fn typeInput(self: *Self, port: SerialPort, bytes: []const u8) void {
             const i: usize = switch (port) {
@@ -1397,20 +1423,22 @@ pub fn Chip(comptime model: Model) type {
 
         // ---- I2C and SPI devices ------------------------------------------------------------------
 
-        pub const AttachedI2c = struct { device: i2c_bus.Device, sda: u6 };
-        pub const AttachedSpi = struct { device: spi_bus.Device, sck: u6, cs: u6, selected: bool = false };
+        pub const AttachedI2c = struct { device: i2c_bus.Device, instance: u1 };
+        pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, selected: bool = false };
 
-        /// Puts an I2C device on the bus at pin `sda` (with SCL on the next pin).
-        pub fn attachI2c(self: *Self, device: i2c_bus.Device, sda: u6) !void {
+        /// Puts an I2C device on I2C `instance`'s bus, on whichever pins the firmware has it.
+        pub fn attachI2c(self: *Self, device: i2c_bus.Device, instance: u1) !void {
             if (self.i2c_device_count == self.i2c_devices.len) return error.TooManyDevices;
-            self.i2c_devices[self.i2c_device_count] = .{ .device = device, .sda = sda };
+            self.i2c_devices[self.i2c_device_count] = .{ .device = device, .instance = instance };
             self.i2c_device_count += 1;
         }
 
-        /// Puts an SPI device on the bus at pin `sck`, selected by pin `cs` (low).
-        pub fn attachSpi(self: *Self, device: spi_bus.Device, sck: u6, cs: u6) !void {
+        /// Puts an SPI device on SPI `instance`'s bus, on whichever pins the firmware has it:
+        /// selected by its chip select as the firmware drives it (its CSn, or the SDK's GPIO by its
+        /// SCK), or always, with neither.
+        pub fn attachSpi(self: *Self, device: spi_bus.Device, instance: u1) !void {
             if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
-            self.spi_devices[self.spi_device_count] = .{ .device = device, .sck = sck, .cs = cs };
+            self.spi_devices[self.spi_device_count] = .{ .device = device, .instance = instance };
             self.spi_device_count += 1;
         }
 
@@ -1441,7 +1469,7 @@ pub fn Chip(comptime model: Model) type {
             const sda = self.i2c_sda[instance];
             if (sda == 0) return null;
             for (self.i2c_devices[0..self.i2c_device_count]) |d| {
-                if (self.joinedAny(d.sda, sda) and d.device.acks(addr)) return d.device;
+                if (d.instance == instance and d.device.acks(addr)) return d.device;
             }
             const other = &self.i2c[instance ^ 1];
             var m = self.i2c_sda[instance ^ 1];
@@ -1458,7 +1486,8 @@ pub fn Chip(comptime model: Model) type {
             if (self.spi_device_count == 0) return;
             const levels = self.pinLevels();
             for (self.spi_devices[0..self.spi_device_count]) |*d| {
-                const sel = levels & (@as(u64, 1) << d.cs) == 0;
+                const csn = self.spi_lines[d.instance][@backingInt(spi_mod.Line.csn)] | self.spi_soft_csn[d.instance];
+                const sel = csn == 0 or levels & csn != csn;
                 if (sel == d.selected) continue;
                 d.selected = sel;
                 d.device.select(sel);
@@ -1544,7 +1573,7 @@ pub fn Chip(comptime model: Model) type {
             self.spiSelects();
             const l = self.spi_lines[instance];
             for (self.spi_devices[0..self.spi_device_count]) |d| {
-                if (d.selected and self.joinedAny(d.sck, l[@backingInt(spi_mod.Line.sck)])) return d.device.transfer(out, n);
+                if (d.selected and d.instance == instance and l[@backingInt(spi_mod.Line.sck)] != 0) return d.device.transfer(out, n);
             }
             var rx = l[@backingInt(spi_mod.Line.rx)];
             while (rx != 0) {
@@ -3025,7 +3054,7 @@ test "what an I2C does on its bus is written for the window, a line a transfer" 
     var mem: Mem = .{};
     mem.regs[1] = 0xab;
     mem.regs[2] = 0xcd;
-    try chip.attachI2c(i2c_bus.Device.of(Mem, &mem), 4);
+    try chip.attachI2c(i2c_bus.Device.of(Mem, &mem), 0);
     // GP4 and GP5: I2C0's SDA and SCL
     for ([_]u32{ 4, 5 }) |pin| try chip.write32(0, Rp2040.cfg.io_bank0 + pin * 8 + 4, 3);
     chip.update();
@@ -3046,4 +3075,20 @@ test "what an I2C does on its bus is written for the window, a line a transfer" 
     const out = chip.console.take(std.testing.allocator, .i2c0);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("50 W 01  50 R AB CD\n51 W NACK\n", out);
+}
+
+test "the pins the firmware has each bus on: a UART's, an I2C's, and an SPI's" {
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+    // GP0 and GP1 UART0 (function 2), GP8 and GP9 I2C0 (3), GP16 to GP19 SPI0 (1)
+    for ([_]u32{ 0, 1 }) |pin| try chip.write32(0, Rp2040.cfg.io_bank0 + pin * 8 + 4, 2);
+    for ([_]u32{ 8, 9 }) |pin| try chip.write32(0, Rp2040.cfg.io_bank0 + pin * 8 + 4, 3);
+    for ([_]u32{ 16, 17, 18, 19 }) |pin| try chip.write32(0, Rp2040.cfg.io_bank0 + pin * 8 + 4, 1);
+    chip.update();
+    try std.testing.expectEqual(@as(u64, 0x3), chip.busPins(.uart, 0));
+    try std.testing.expectEqual(@as(u64, 0), chip.busPins(.uart, 1));
+    try std.testing.expectEqual(@as(u64, 0x300), chip.busPins(.i2c, 0));
+    try std.testing.expectEqual(@as(u64, 0xf0000), chip.busPins(.spi, 0));
+    try std.testing.expectEqual(@as(u64, 0x3), chip.uartPins(0).tx | chip.uartPins(0).rx);
 }
