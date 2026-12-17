@@ -50,6 +50,8 @@ pub const Kind = enum {
     button,
     /// Flash memory.
     flash,
+    /// A debug port (SWD): its pads, in a row (`Part.pins`).
+    debug,
 };
 
 pub const Part = struct {
@@ -243,56 +245,63 @@ fn numbered(p: Part, n: Numbering) Part {
 
 const pico_holes = [_][2]f32{ .{ 2, 4.8 }, .{ 2, 16.2 }, .{ 49, 4.8 }, .{ 49, 16.2 } };
 
+// (Where the Pico series' pinout diagrams have their parts: their flash, beside their BOOTSEL
+// button, by their LED at the USB socket's end)
+
+/// The debug pads (SWD) at the end away from the USB socket, castellated as its pins are.
+const pico_debug_pads = castellated(1.2, 10.5, 1, 3);
+
 pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
-    castellated(1.4, 10.5, 1, 3),
-    chip(.soc, 22, 10.5, 7),
-    at(.flash, 34, 7, 5, 4),
-    at(.button, 37, 14.5, 4, 4.5),
-    at(.act_led, 44.5, 5.5, 1.8, 1.2),
+    pico_debug_pads,
+    chip(.soc, 25, 10.5, 7),
+    at(.flash, 31.9, 6.3, 3, 2),
+    at(.button, 39, 7, 4.5, 3.4),
+    chip(.pmic, 40.1, 13.4, 2.5),
+    at(.act_led, 46.2, 4.8, 0.8, 1.6),
     facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
 } };
 
-/// The Pico: the Pico 2's layout, with its RP2040 (7 mm square too) a little nearer the middle.
+/// The Pico: the Pico 2's layout, near enough.
 pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
     pico_bottom_pins,
-    castellated(1.4, 10.5, 1, 3),
-    chip(.soc, 24, 10.5, 7),
-    at(.flash, 35.5, 6.5, 5, 4),
-    at(.button, 38, 14.5, 4, 4.5),
-    at(.act_led, 44.5, 5.5, 1.8, 1.2),
+    pico_debug_pads,
+    chip(.soc, 25.5, 10.5, 7),
+    at(.flash, 32.4, 6.65, 3, 2),
+    at(.button, 39.5, 6.9, 4, 3.1),
+    chip(.pmic, 40.6, 13.4, 2.5),
+    at(.act_led, 46.7, 4.7, 1, 1.5),
     facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
 } };
 
-/// The Pico W: the Pico's, with its CYW43439 (under its can) and antenna at the end away from
-/// its USB socket, and its debug pads moved in from there to the middle.
-pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
-    pico_top_pins,
-    pico_bottom_pins,
-    at(.antenna, 4.5, 10.5, 5, 13),
-    at(.wireless_can, 14, 10.5, 9, 10),
-    chip(.soc, 26, 10.5, 7),
-    at(.flash, 35.5, 6.5, 5, 4),
-    at(.button, 38, 14.5, 4, 4.5),
-    at(.act_led, 44.5, 5.5, 1.8, 1.2),
-    facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
-} };
+/// The Pico W: its CYW43439 (under its can) towards the end away from its USB socket (and its
+/// antenna, just board, past it), and its debug port (SWD) in front of the can.
+pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &pico_w_parts };
 
-/// The Pico 2 W: the Pico 2's, with the Pico W's CYW43439 and antenna, and its debug pads in
-/// the middle.
-pub const pico_2_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
+const pico_w_parts = [_]Part{
     pico_top_pins,
     pico_bottom_pins,
-    at(.antenna, 4.5, 10.5, 5, 13),
-    at(.wireless_can, 14, 10.5, 9, 10),
-    chip(.soc, 25, 10.5, 7),
-    at(.flash, 34.5, 6.5, 5, 4),
-    at(.button, 37.5, 14.5, 4, 4.5),
-    at(.act_led, 44.5, 5.5, 1.8, 1.2),
+    at(.wireless_can, 13.1, 10.6, 10.1, 11.1),
+    debugPort(19.75, 13.7, 3),
+    chip(.soc, 27.1, 10.9, 7),
+    at(.flash, 34, 7.05, 2, 3),
+    at(.button, 39.4, 7.05, 4, 3.1),
+    at(.pmic, 40.5, 13.1, 2.5, 3.3),
+    at(.act_led, 46.5, 4.8, 1, 1.5),
     facing(at(.power, 49.6, 10.5, 5.6, 8), .right),
-} };
+};
+
+/// The Pico 2 W: laid out as the Pico W is.
+pub const pico_2_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &pico_w_parts };
+
+/// A debug port of `pads` pads, across the board at (`cx`, `cy`).
+fn debugPort(cx: f32, cy: f32, pads: u8) Part {
+    var p = at(.debug, cx, cy, 2.2, @as(f32, @floatFromInt(pads)) * 2.6);
+    p.pins = .{ 1, pads };
+    return p;
+}
 
 pub const BoardModel = enum {
     pi_1_a_plus,

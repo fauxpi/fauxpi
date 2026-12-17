@@ -395,6 +395,9 @@ pub fn namedAt(drawing: *const board.Board, pt: [2]f32) ?Named {
             .wireless, .wireless_can => "Wi-Fi and Bluetooth",
             .pmic => "Power management",
             .flash => "Flash memory",
+            .debug => "Debug (SWD)",
+            // (Three pads by themselves, at the Pico's end, are its debug pads)
+            .castellated => if (p.pins[1] == 3) "Debug (SWD)" else continue,
             .camera => "Camera (CSI)",
             else => continue,
         };
@@ -775,8 +778,26 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             };
         },
         .button => {
-            c.strokeRoundedRect(r, .all(0.4 * s), line_w, ink);
-            c.strokeCircle(.{ r.x + r.w * 0.5, r.y + r.h * 0.5 }, @min(r.w, r.h) * 0.3, line_w, ink);
+            // A tactile switch: its body, with a tab at each corner, and its plunger
+            c.strokeRect(r, line_w, ink);
+            const tab = @min(r.w, r.h) * 0.18;
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |k| {
+                c.fillRect(.{ .x = r.x + k[0] * (r.w - tab), .y = r.y + k[1] * (r.h - tab), .w = tab, .h = tab }, ink.withAlpha(0.6));
+            }
+            const inset = @min(r.w, r.h) * 0.22;
+            c.strokeRoundedRect(.{ .x = r.x + inset, .y = r.y + inset, .w = r.w - 2 * inset, .h = r.h - 2 * inset }, .all(0.5 * s), line_w, ink);
+        },
+        .debug => {
+            // Its pads (holes, with no header fitted), along it in an outline
+            c.strokeRoundedRect(r, .all(0.3 * s), line_w, ink);
+            const n: f32 = @floatFromInt(@max(1, part.pins[1]));
+            const pitch = r.h / n;
+            for (0..part.pins[1]) |i| {
+                const center: Point = .{ r.x + r.w / 2, r.y + (@as(f32, @floatFromInt(i)) + 0.5) * pitch };
+                const pad = @min(r.w, pitch) * 0.3;
+                c.strokeRoundedRect(.{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.2 * s), line_w, ink);
+                c.fillCircle(center, @max(0.75, pad * 0.55), ink);
+            }
         },
         .act_led, .pwr_led => ledOutline(c, r, s, ink),
     }
