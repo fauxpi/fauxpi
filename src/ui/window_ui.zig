@@ -2941,9 +2941,9 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     const view = tl.widget.as(timeline.Timeline).?;
     const tl_at = tl.position();
 
-    // At first, the active pins: GP2 and the LED (not GP15, which stays high)
-    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 25)), view.shown());
-    try testing.expect(view.driveButton(tl, 15, false) == null);
+    // At first, the active pins: GP2, the LED, and GP15, an input (though it stays high)
+    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 15) | (1 << 25)), view.shown());
+    try testing.expect(view.driveButton(tl, 15, false) != null);
 
     // Showing all: every pin on the header, and the LED; a pin's eye shows it always
     const all = timeline.Timeline.toggleRect(1);
@@ -2995,12 +2995,13 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     var buf: [4]u8 = undefined;
     try testing.expectEqualStrings("x", tw.shell.serial().takeInput(&buf));
 
-    // Long after, nothing changes: none are active, but the one always shown
+    // Long after, nothing changes: only the input is active (and always shown)
     trace.now_us = 100_000_000;
     try testing.expectEqual(@as(u64, 1 << 15), view.shown());
-    // Its eye pressed twice more: back to shown while active
+    // Its eye pressed once more hides it, input though it is
     tw.shell.timeline_view.cycle(15);
-    tw.shell.timeline_view.cycle(15);
-    try testing.expectEqual(timeline.View.Shown.active, tw.shell.timeline_view.shownWhen(15));
     try testing.expectEqual(@as(u64, 0), view.shown());
+    // And once more, shown while active: an input, so it shows
+    tw.shell.timeline_view.cycle(15);
+    try testing.expectEqual(@as(u64, 1 << 15), view.shown());
 }

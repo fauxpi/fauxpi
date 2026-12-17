@@ -1,7 +1,7 @@
 //! A board's pins on a timeline, as a logic analyser shows them: a row for each pin, high or
 //! low over time, under a ruler of the board's time. It
 //! follows the latest; the wheel scrolls through its rows. It shows the pins that are active
-//! (whose level changes in it), or all of them; and any always shown, but none hidden.
+//! (whose level changes in it, and the inputs), or all of them; and any always shown, but none hidden.
 
 const std = @import("std");
 const kete = @import("kete");
@@ -438,12 +438,12 @@ pub const Timeline = struct {
 };
 
 /// The pins whose level (or whether it is driven) changes between `t0` and `t1`: whose rows
-/// would show more than a flat line.
+/// would show more than a flat line; and the inputs (which may be driven from here).
 fn activePins(t: *const SignalTrace, t0: f64, t1: f64) u64 {
     const start: u64 = @intFromFloat(@max(t0, 0));
     const end: u64 = @intFromFloat(@max(t1, 0));
     var state = t.at(start);
-    var active: u64 = 0;
+    var active: u64 = t.at(t.now_us).inputs;
     var i = t.firstAfter(start);
     while (i < t.changes.len) : (i += 1) {
         const ch = t.changes.get(i);
