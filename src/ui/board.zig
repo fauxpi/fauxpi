@@ -249,7 +249,7 @@ const pico_holes = [_][2]f32{ .{ 2, 4.8 }, .{ 2, 16.2 }, .{ 49, 4.8 }, .{ 49, 16
 // button, by their LED at the USB socket's end)
 
 /// The debug pads (SWD) at the end away from the USB socket, castellated as its pins are.
-const pico_debug_pads = castellated(1.2, 10.5, 1, 3);
+const pico_debug_pads = castellated(1.4, 10.5, 1, 3);
 
 pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
     pico_top_pins,
@@ -551,6 +551,8 @@ test "every part is on or at the edge of its board" {
     for (BoardModel.all) |bm| {
         const b = forModel(bm);
         for (b.parts) |p| {
+            // Pads along an edge are on the board (or the edge's outline would be broken)
+            if (p.kind == .castellated) try testing.expect(p.rect.x >= 0 and p.rect.y >= 0 and p.rect.x + p.rect.w <= b.width and p.rect.y + p.rect.h <= b.height);
             try testing.expect(p.rect.x + p.rect.w > 0 and p.rect.x < b.width);
             try testing.expect(p.rect.y + p.rect.h > 0 and p.rect.y < b.height);
             try testing.expect(p.rect.x >= -18 and p.rect.x + p.rect.w <= b.width + 3);
