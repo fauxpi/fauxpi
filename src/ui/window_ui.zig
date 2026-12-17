@@ -2918,6 +2918,50 @@ test {
     _ = @import("../soc/signal_trace.zig");
 }
 
+test "a Pico's pin set up for the ADC is shown as its input, with a slider that sets its voltage" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pico;
+    tw.shell.sheet_open = false;
+    const trace = try testing.allocator.create(SignalTrace);
+    defer testing.allocator.destroy(trace);
+    trace.* = .{};
+    trace.roles[26] = .{ .bus = .adc, .line = 0 };
+    trace.record(.{ .at_us = 1000, .analog_mv = .{ 1200, SignalTrace.Change.no_mv, SignalTrace.Change.no_mv, SignalTrace.Change.no_mv } });
+    trace.now_us = 2_000_000;
+    tw.shell.trace = trace;
+    tw.frame();
+    const tl = TestWindow.findIn(tw.ui.root.?, timeline.Timeline).?;
+    const view = tl.widget.as(timeline.Timeline).?;
+    const tl_at = tl.position();
+
+    // Active, though it doesn't change: it may be set from here
+    try testing.expectEqual(@as(u64, 1 << 26), view.shown());
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("ADC0", trace.roles[26].name(&buf));
+    const r = view.slider(tl, 0).?;
+    try testing.expect(view.slider(tl, 1) == null);
+
+    // At first, 0 V
+    try testing.expectEqual(@as(u16, 0), tw.shell.pin_drive.analog_mv[0]);
+    // Pressed halfway along: 1.65 V; dragged to its end: 3.3 V
+    const mid: Point = .{ tl_at[0] + r.x + r.w / 2, tl_at[1] + r.y + r.h / 2 };
+    tw.ui.pointerMotion(mid);
+    tw.ui.pointerButton(mid, .left, true);
+    try testing.expectEqual(@as(u16, 1650), tw.shell.pin_drive.analog_mv[0]);
+    tw.ui.pointerMotion(.{ mid[0] + 500, mid[1] + 40 });
+    try testing.expectEqual(@as(u16, 3300), tw.shell.pin_drive.analog_mv[0]);
+    tw.ui.pointerButton(.{ mid[0] + 500, mid[1] + 40 }, .left, false);
+    tw.ui.pointerMotion(mid);
+    try testing.expectEqual(@as(u16, 3300), tw.shell.pin_drive.analog_mv[0]);
+    // And back down to 0 V, at its start (it never floats)
+    const start: Point = .{ tl_at[0] + r.x - 4, mid[1] };
+    tw.ui.pointerMotion(start);
+    tw.ui.pointerButton(start, .left, true);
+    tw.ui.pointerButton(start, .left, false);
+    try testing.expectEqual(@as(u16, 0), tw.shell.pin_drive.analog_mv[0]);
+}
+
 test "a Pico 2's active pins are drawn on a timeline, or all of them, and those always shown, but not those hidden" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();

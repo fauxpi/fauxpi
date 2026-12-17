@@ -16,13 +16,13 @@ pub const SignalTrace = struct {
     roles: [64]Role = @splat(.{}),
 
     /// The bus a pin is set up for, and which of its lines it is (as the Pico's pinout names
-    /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA").
+    /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA"); or the ADC's input it is ("ADC0").
     pub const Role = struct {
         bus: Bus = .none,
         instance: u1 = 0,
         line: u2 = 0,
 
-        pub const Bus = enum(u2) { none, uart, spi, i2c };
+        pub const Bus = enum(u3) { none, uart, spi, i2c, adc };
 
         /// Whether it is on the pin the Pico's SDK has for it by default (as the Pico's pinout
         /// marks them): UART0 on GP0 and GP1, I2C0 on GP4 and GP5, SPI0 on GP16 to GP19.
@@ -33,12 +33,15 @@ pub const SignalTrace = struct {
                 .uart => pin == r.line,
                 .i2c => pin == 4 + @as(u6, r.line),
                 .spi => pin == 16 + @as(u6, r.line),
+                // (Its inputs are on their pins only)
+                .adc => true,
             };
         }
 
         pub fn name(r: Role, buf: []u8) []const u8 {
             const bus, const lines = switch (r.bus) {
                 .none => return "",
+                .adc => return std.fmt.bufPrint(buf, "ADC{d}", .{r.line}) catch "",
                 .uart => .{ "UART", [4][]const u8{ "TX", "RX", "CTS", "RTS" } },
                 .spi => .{ "SPI", [4][]const u8{ "RX", "CSn", "SCK", "TX" } },
                 .i2c => .{ "I2C", [4][]const u8{ "SDA", "SCL", "", "" } },
@@ -55,10 +58,15 @@ pub const SignalTrace = struct {
         /// The pins the board drives, and the inputs it reads (that may be driven from outside).
         outputs: u64 = 0,
         inputs: u64 = 0,
+        /// The voltages on the ADC's inputs (0 to 3), in millivolts, where they are its: `no_mv`
+        /// where nothing sets one (or the pin is not the ADC's).
+        analog_mv: [4]u16 = @splat(no_mv),
+
+        pub const no_mv: u16 = 0xffff;
 
         fn same(a: Change, b: Change) bool {
             return a.levels & a.defined == b.levels & b.defined and a.defined == b.defined and
-                a.outputs == b.outputs and a.inputs == b.inputs;
+                a.outputs == b.outputs and a.inputs == b.inputs and std.mem.eql(u16, &a.analog_mv, &b.analog_mv);
         }
     };
 

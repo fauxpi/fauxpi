@@ -377,13 +377,54 @@ pub fn namedAt(drawing: *const board.Board, pt: [2]f32) ?Named {
             .micro_sd => "Micro-SD card slot",
             .debug => "Debug (SWD)",
             // (Three pads by themselves, at the Pico's end, are its debug pads)
-            .castellated => if (p.pins[1] == 3) "Debug (SWD)" else continue,
+            .castellated => if (p.pins[1] == 3) "Debug (SWD)" else {
+                // A pin, named as the Pico's pinout names it
+                const n = p.numbers orelse continue;
+                const cols: f32 = @floatFromInt(p.pins[0]);
+                const pitch = p.rect.w / cols;
+                const k: i32 = @intFromFloat(@floor((pt[0] - p.rect.x) / pitch));
+                const number = @as(i32, n.first) + @as(i32, n.step) * k;
+                if (number < 1 or number > pico_pin_names.len) continue;
+                return .{ .text = pico_pin_names[@intCast(number - 1)], .rect = .{ .x = p.rect.x + @as(f32, @floatFromInt(k)) * pitch, .y = p.rect.y, .w = pitch, .h = p.rect.h } };
+            },
             .camera => "Camera (CSI)",
             else => continue,
         };
         return .{ .text = text, .rect = p.rect };
     }
     return null;
+}
+
+/// The Pico's pins (1 to 40), as its pinout names them: the same on all four.
+const pico_pin_names = [40][]const u8{
+    "GP0",         "GP1",         "GND",  "GP2",         "GP3",      "GP4",      "GP5",    "GND", "GP6",  "GP7",
+    "GP8",         "GP9",         "GND",  "GP10",        "GP11",     "GP12",     "GP13",   "GND", "GP14", "GP15",
+    "GP16",        "GP17",        "GND",  "GP18",        "GP19",     "GP20",     "GP21",   "GND", "GP22", "RUN",
+    "GP26 (ADC0)", "GP27 (ADC1)", "AGND", "GP28 (ADC2)", "ADC_VREF", "3V3(OUT)", "3V3_EN", "GND", "VSYS", "VBUS",
+};
+
+test "a Pico's pins are named as its pinout names them" {
+    for ([_]board.BoardModel{ .pico, .pico_w, .pico_2, .pico_2_w }) |model| {
+        const b = model.drawing();
+        var named: [40]bool = @splat(false);
+        for (b.parts) |p| {
+            const n = p.numbers orelse continue;
+            const pitch = p.rect.w / @as(f32, @floatFromInt(p.pins[0]));
+            for (0..p.pins[0]) |k| {
+                const at: [2]f32 = .{ p.rect.x + (@as(f32, @floatFromInt(k)) + 0.5) * pitch, p.rect.y + p.rect.h / 2 };
+                const number: usize = @intCast(@as(i32, n.first) + @as(i32, n.step) * @as(i32, @intCast(k)));
+                const got = namedAt(b, at).?;
+                try std.testing.expectEqualStrings(pico_pin_names[number - 1], got.text);
+                try std.testing.expect(rectContainsMm(got.rect, at));
+                named[number - 1] = true;
+            }
+        }
+        for (named) |nd| try std.testing.expect(nd);
+        // (Pin 1 is GP0, at the USB socket's end of the top edge; 33 is AGND, and 35 ADC_VREF)
+        try std.testing.expectEqualStrings("GP0", pico_pin_names[0]);
+        try std.testing.expectEqualStrings("AGND", pico_pin_names[32]);
+        try std.testing.expectEqualStrings("ADC_VREF", pico_pin_names[34]);
+    }
 }
 
 test "every board's processor is named, though it does nothing pressed" {

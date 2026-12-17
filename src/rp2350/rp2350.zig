@@ -101,6 +101,8 @@ pub const Board = enum {
 /// The Pico's and Pico 2's VSYS on USB power (VBUS, less its Schottky diode's drop), which it divides by 3 on
 /// to GPIO29 (ADC3).
 pub const pico_vsys_mv = 4700;
+/// The Pico's 3.3 V supply (and the ADC's reference, ADC_VREF, from it).
+const pico_3v3_mv = 3300;
 
 /// Writes a UF2 file's blocks for an RP2350's Arm cores into `flash` (as the boot ROM does with
 /// a file copied to its USB drive). How many bytes it wrote.
@@ -846,13 +848,61 @@ pub fn Chip(comptime model: Model) type {
         pub fn adcInput(self: *Self, ch: u4) u16 {
             // The sensor: 706 mV at 27°C, 1.721 mV less each degree warmer
             if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(@intFromFloat(@round(@max(0, 706 - (self.temperature_c - 27) * 1.721)))) else 0;
-            const bit = @as(u64, 1) << (26 + @as(u6, ch));
+            return adc_mod.fromMillivolts(self.inputMv(@intCast(ch)) orelse 0);
+        }
+
+        /// The first of the ADC's input pins (its channel 0's): GP26, in the package the Picos
+        /// have (QFN-60).
+        const adc_first_pin: u6 = 26;
+
+        /// The voltage on the ADC's input `ch`: what the board (or the timeline) sets there if
+        /// the pin is not driven, else its level; none if it floats.
+        fn inputMv(self: *Self, ch: u2) ?u32 {
+            const bit = @as(u64, 1) << (adc_first_pin + ch);
             const driven = self.drivenPins();
             const o = self.outside(driven, self.outputLevels() & driven);
             if ((driven | o.mask) & bit == 0) {
-                if (self.analog_mv[ch]) |mv| return adc_mod.fromMillivolts(mv);
+                if (self.analog_mv[ch]) |mv| return mv;
             }
-            return if (self.pinLevels() & bit != 0) 4095 else 0;
+            if (self.definedPins() & bit == 0) return null;
+            return if (self.pinLevels() & bit != 0) pico_3v3_mv else 0;
+        }
+
+        /// The ADC's input `pin` is, if it is set up for it (as `adc_gpio_init` does): no
+        /// function, no pulls, and its input off (its digital side, which would draw current
+        /// between levels).
+        fn adcChannel(self: *Self, pin: usize) ?u2 {
+            if (pin < adc_first_pin or pin >= adc_first_pin + 4) return null;
+            const pad = self.pads[1 + pin];
+            if (pad & (pad_pue | pad_pde | pad_ie) != 0) return null;
+            if (self.function(pin) != .null) return null;
+            return @intCast(pin - adc_first_pin);
+        }
+
+        /// Sets the voltages on the ADC's inputs 0 to 2 (the Pico's header's: GP26 to GP28), in
+        /// millivolts, as a potentiometer on them would.
+        pub fn setAnalogInputs(self: *Self, mv: [3]u16) void {
+            var changed = false;
+            for (mv, 0..) |v, ch| {
+                const now: ?u32 = v;
+                if (now != self.analog_mv[ch]) {
+                    self.analog_mv[ch] = now;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            self.pins_dirty = true;
+            self.update();
+        }
+
+        /// The voltages on the ADC's input pins, for the trace (where they are its).
+        fn analogMv(self: *Self) [4]u16 {
+            var out: [4]u16 = @splat(SignalTrace.Change.no_mv);
+            for (0..4) |ch| {
+                if (self.adcChannel(adc_first_pin + ch) == null) continue;
+                if (self.inputMv(@intCast(ch))) |mv| out[ch] = @intCast(@min(mv, 0xfffe));
+            }
+            return out;
         }
 
         /// When the timers' next alarm is due (or now, if the USB host has something to do).
@@ -1028,7 +1078,7 @@ pub fn Chip(comptime model: Model) type {
                     .uart_aux => .{ .bus = .uart, .instance = uart_mod.instanceOf(pin), .line = @intCast((pin + 2) % 4) },
                     .spi => .{ .bus = .spi, .instance = spi_mod.lineOf(pin).instance, .line = @intCast(pin % 4) },
                     .i2c => .{ .bus = .i2c, .instance = i2c_mod.lineOf(pin).instance, .line = @intCast(pin % 2) },
-                    else => .{},
+                    else => if (self.adcChannel(pin)) |ch| .{ .bus = .adc, .line = ch } else .{},
                 };
                 switch (self.function(pin)) {
                     .sio => self.sio_pins |= bit,
@@ -1211,7 +1261,7 @@ pub fn Chip(comptime model: Model) type {
                 const led: u64 = 1 << Board.wlan_led_signal;
                 const wlan_led: u64 = if (self.wlan) |g| (if (g.powered) led else 0) else 0;
                 const led_level: u64 = if (self.wlan != null and self.ledOn()) led else 0;
-                t.record(.{ .at_us = at_us, .levels = self.pinLevels() | led_level, .defined = self.definedPins() | wlan_led, .outputs = self.drivenPins() | wlan_led, .inputs = self.inputPins() });
+                t.record(.{ .at_us = at_us, .levels = self.pinLevels() | led_level, .defined = self.definedPins() | wlan_led, .outputs = self.drivenPins() | wlan_led, .inputs = self.inputPins(), .analog_mv = self.analogMv() });
             }
         }
 
@@ -2869,4 +2919,34 @@ test "a core polling a UART until its FIFO has room skips ahead to when it has, 
     // And the 64 past the FIFO's 32 at the baud rate: a frame (86 us) each
     const us = chip.nowUs() - start;
     try std.testing.expect(us >= 63 * 85 and us <= 65 * 87);
+}
+
+test "a pin set up for the ADC is its input, named for it, and reads the voltage set on it" {
+    inline for (.{ Rp2040, Rp2350 }) |Chip_| {
+        const chip = try Chip_.init(std.testing.allocator, 64 * 1024);
+        defer chip.deinit();
+        try chip.startTrace();
+        chip.boot();
+        // As adc_gpio_init(26) has it: no function, no pulls, its input off
+        const io = Chip_.cfg.io_bank0;
+        try chip.write32(0, io + 26 * 8 + 4, 0x1f);
+        try chip.write32(0, Chip_.cfg.pads + 4 * (1 + 26), 0);
+        chip.update();
+        var buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("ADC0", chip.trace.?.roles[26].name(&buf));
+        try std.testing.expectEqualStrings("", chip.trace.?.roles[27].name(&buf)); // (as it was reset)
+        // Floating, then 1.65 V: half the reference
+        try std.testing.expectEqual(@as(u16, 0), chip.adcInput(0));
+        try std.testing.expectEqual(SignalTrace.Change.no_mv, chip.trace.?.latest().analog_mv[0]);
+        chip.setAnalogInputs(.{ 1650, 0, 0 });
+        try std.testing.expectEqual(@as(u16, 2048), chip.adcInput(0));
+        try std.testing.expectEqual(@as(u16, 1650), chip.trace.?.latest().analog_mv[0]);
+        // Driven as an output, it reads its level
+        try chip.write32(0, io + 26 * 8 + 4, 5); // SIO
+        chip.gpio_oe |= 1 << 26;
+        chip.pins_dirty = true;
+        chip.update();
+        try std.testing.expectEqual(@as(u16, 0), chip.adcInput(0));
+        try std.testing.expectEqualStrings("", chip.trace.?.roles[26].name(&buf));
+    }
 }

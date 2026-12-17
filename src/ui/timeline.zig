@@ -19,6 +19,11 @@ pub const header_w: f32 = 180;
 const drive_w: f32 = 24;
 const drive_h: f32 = 18;
 const drive_x: f32 = header_w - 2 * drive_w - 12;
+/// An ADC input's slider, which sets its voltage: where its buttons would be.
+const slider_w: f32 = 2 * drive_w + 4;
+const slider_knob: f32 = 6;
+/// The ADC's reference (ADC_VREF): the most it reads.
+const vref_mv: f32 = 3300;
 /// (Over the names: its toggle between the active pins and all.)
 pub const ruler_h: f32 = 28;
 /// The toggle's segments: their size, and where the first is.
@@ -47,6 +52,8 @@ pub const View = struct {
     /// they are.
     pinned: u64 = 0,
     hidden: u64 = 0,
+    /// The ADC input whose slider is being dragged.
+    sliding: ?u2 = null,
     /// How far down its rows it has scrolled.
     rows_y: f32 = 0,
 
@@ -79,10 +86,12 @@ pub const View = struct {
 };
 
 /// The levels driven on the board's inputs from outside, as switches on them would: `mask`'s
-/// pins, at `levels`.
+/// pins, at `levels`; and the voltages on the ADC's inputs 0 to 2, as potentiometers on them
+/// would set.
 pub const Drive = struct {
     mask: u64 = 0,
     levels: u64 = 0,
+    analog_mv: [3]u16 = @splat(0),
 
     /// Whether `pin` is driven to `high`.
     pub fn drives(d: *const Drive, pin: u6, high: bool) bool {
@@ -132,6 +141,7 @@ const Box = struct {
             .uart => if (sdk) 0x613da5 else 0x9d89ce,
             .spi => if (sdk) 0xa22c6f else 0xd83a94,
             .i2c => if (sdk) 0x1d6089 else 0x439ed6,
+            .adc => 0x2e7d32,
         }) };
     }
 
@@ -281,7 +291,22 @@ pub const Timeline = struct {
                 const on = latest.defined & latest.levels & bit != 0;
                 board_drawing.drawLed(&c, led, s, theme.on_surface_variant, if (on) board_drawing.act_led_colour else null);
             }
-            if (latest.inputs & bit != 0) {
+            const adc: ?u2 = if (t.roles[pin].bus == .adc) t.roles[pin].line else null;
+            if (adc) |ch| {
+                // The ADC's input: its voltage now (if it has one), and a slider for it
+                const mv = latest.analog_mv[ch];
+                var v_buf: [16]u8 = undefined;
+                const v_text = if (mv == SignalTrace.Change.no_mv) "–" else std.fmt.bufPrint(&v_buf, "{d:.2} V", .{@as(f32, @floatFromInt(mv)) / 1000}) catch "";
+                _ = c.drawText(11, end_label + 6, row.y + text_y - 1, v_text, theme.primary);
+                const r = sliderRect(row.y);
+                const mid_y = r.y + r.h / 2;
+                c.fillRoundedRect(.{ .x = r.x, .y = mid_y - 1.5, .w = r.w, .h = 3 }, .all(1.5), theme.surface_container_highest);
+                if (ch < 3) {
+                    const kx = r.x + @as(f32, @floatFromInt(self.drive.analog_mv[ch])) / vref_mv * r.w;
+                    c.fillRoundedRect(.{ .x = r.x, .y = mid_y - 1.5, .w = kx - r.x, .h = 3 }, .all(1.5), theme.primary);
+                    c.fillCircle(.{ kx, mid_y }, slider_knob, theme.primary);
+                }
+            } else if (latest.inputs & bit != 0) {
                 // An input: buttons to drive it low or high (or, pressed again, let it go)
                 for ([_]bool{ false, true }, 0..) |high, k| {
                     const r = driveRect(row.y, k);
@@ -296,12 +321,16 @@ pub const Timeline = struct {
                 _ = c.drawText(text_size, level_x, row.y + text_y, now_text, theme.primary);
             }
 
-            // High and low over time
+            // High and low over time (or the ADC's input's voltage)
             const old = c.clipTo(plot);
             defer c.restoreClip(old);
             const hi_y = row.y + 5;
             const lo_y = row.y + row_h - 6;
             const colour = theme.primary;
+            if (adc) |ch| {
+                drawAnalog(&c, t, ch, plot, t0, t1, hi_y, lo_y, colour);
+                continue;
+            }
             const start_us: u64 = @intFromFloat(@max(t0, 0));
             var state = t.at(start_us);
             var x = @max(plot.x, xOf(plot, t0, 0));
@@ -366,6 +395,32 @@ pub const Timeline = struct {
         return .{ .x = drive_x + @as(f32, @floatFromInt(k)) * (drive_w + 4), .y = row_y + (row_h - drive_h) / 2, .w = drive_w, .h = drive_h };
     }
 
+    /// The slider of the ADC input in the row at `row_y`.
+    fn sliderRect(row_y: f32) Rect {
+        return .{ .x = drive_x + slider_knob, .y = row_y, .w = slider_w - 2 * slider_knob, .h = row_h };
+    }
+
+    /// The voltage at `x` along a slider.
+    fn sliderMv(x: f32) u16 {
+        const r = sliderRect(0);
+        const f = std.math.clamp((x - r.x) / r.w, 0, 1);
+        // (In steps of 10 mV)
+        return @intFromFloat(@round(f * vref_mv / 10) * 10);
+    }
+
+    /// Where the slider is of the ADC's input `ch`, if it shows.
+    pub fn slider(self: *const Timeline, n: *const kete.WidgetNode, ch: u2) ?Rect {
+        var pins = self.shown();
+        while (pins != 0) : (pins &= pins - 1) {
+            const pin: u6 = @intCast(@ctz(pins));
+            const role = self.trace.roles[pin];
+            if (role.bus != .adc or role.line != ch) continue;
+            const y = self.rowY(n, self.shown(), pin) orelse return null;
+            return sliderRect(y);
+        }
+        return null;
+    }
+
     /// The eye of the pin in the row at `row_y`.
     fn pinRect(row_y: f32) Rect {
         return .{ .x = pin_x, .y = row_y + (row_h - pin_icon) / 2, .w = pin_icon, .h = pin_icon };
@@ -388,7 +443,7 @@ pub const Timeline = struct {
         return .{ .x = r.x - 4, .y = r.y - 4, .w = r.w + 8, .h = r.h + 8 };
     }
 
-    const Press = union(enum) { drive: struct { pin: u6, high: bool }, pin: u6, which: usize };
+    const Press = union(enum) { drive: struct { pin: u6, high: bool }, pin: u6, which: usize, slide: u2 };
 
     /// What is at `pos`: the toggle between the active pins and all, an input's button, or a
     /// pin's eye.
@@ -402,6 +457,12 @@ pub const Timeline = struct {
                 if (r.contains(pos)) return .{ .drive = .{ .pin = pin, .high = high } };
             }
             if (self.pinButton(n, pin)) |r| if (r.contains(pos)) return .{ .pin = pin };
+        }
+        for (0..3) |ch| {
+            const r = self.slider(n, @intCast(ch)) orelse continue;
+            // (Pressed at its ends' knobs too)
+            const grab: Rect = .{ .x = r.x - slider_knob, .y = r.y, .w = r.w + 2 * slider_knob, .h = r.h };
+            if (grab.contains(pos)) return .{ .slide = @intCast(ch) };
         }
         return null;
     }
@@ -419,7 +480,20 @@ pub const Timeline = struct {
                     .drive => |d| self.drive.toggle(d.pin, d.high),
                     .pin => |pin| v.cycle(pin),
                     .which => |k| v.choose(k),
+                    // Dragged to set its voltage
+                    .slide => |ch| {
+                        self.drive.analog_mv[ch] = sliderMv(pr.pos[0]);
+                        v.sliding = ch;
+                    },
                 }
+            },
+            .motion => |pos| {
+                const ch = v.sliding orelse return false;
+                self.drive.analog_mv[ch] = sliderMv(pos[0]);
+            },
+            .release => {
+                if (v.sliding == null) return false;
+                v.sliding = null;
             },
             .scroll => |sc| {
                 // Up and down through the rows
@@ -444,6 +518,10 @@ fn activePins(t: *const SignalTrace, t0: f64, t1: f64) u64 {
     const end: u64 = @intFromFloat(@max(t1, 0));
     var state = t.at(start);
     var active: u64 = t.at(t.now_us).inputs;
+    // (And the ADC's inputs, which may be set from here)
+    for (t.roles, 0..) |r, pin| {
+        if (r.bus == .adc) active |= @as(u64, 1) << @intCast(pin);
+    }
     var i = t.firstAfter(start);
     while (i < t.changes.len) : (i += 1) {
         const ch = t.changes.get(i);
@@ -452,6 +530,45 @@ fn activePins(t: *const SignalTrace, t0: f64, t1: f64) u64 {
         state = ch.*;
     }
     return active;
+}
+
+/// Draws the voltage on the ADC's input `ch` over time, between `lo_y` (0 V) and `hi_y` (its
+/// reference); or, where none is set, a faint line between.
+fn drawAnalog(c: *Canvas, t: *const SignalTrace, ch: u2, plot: Rect, t0: f64, t1: f64, hi_y: f32, lo_y: f32, colour: Color) void {
+    const xOf = struct {
+        fn f(pl: Rect, start: f64, at: f64) f32 {
+            return pl.x + @as(f32, @floatCast((at - start) / span_us)) * pl.w;
+        }
+    }.f;
+    const start_us: u64 = @intFromFloat(@max(t0, 0));
+    var mv = t.at(start_us).analog_mv[ch];
+    var x = @max(plot.x, xOf(plot, t0, 0));
+    var i = t.firstAfter(start_us);
+    var prev_y: ?f32 = null;
+    while (true) : (i += 1) {
+        const next: ?*const SignalTrace.Change = if (i < t.changes.len) t.changes.get(i) else null;
+        if (next) |ch_| if (ch_.analog_mv[ch] == mv) continue;
+        const at = if (next) |ch_| @as(f64, @floatFromInt(ch_.at_us)) else t1;
+        const last = next == null or at > t1;
+        const x_end = @min(xOf(plot, t0, @min(at, t1)), plot.x + plot.w);
+        if (x_end > x) {
+            if (mv == SignalTrace.Change.no_mv) {
+                c.fillRect(.{ .x = x, .y = (hi_y + lo_y) / 2, .w = x_end - x, .h = 1 }, colour.withAlpha(0.35));
+                prev_y = null;
+            } else {
+                const f = @min(@as(f32, @floatFromInt(mv)) / vref_mv, 1);
+                const y = lo_y - f * (lo_y - hi_y);
+                c.fillRect(.{ .x = x, .y = y, .w = x_end - x, .h = lo_y - y }, colour.withAlpha(0.15));
+                c.fillRect(.{ .x = x, .y = y, .w = x_end - x, .h = 1.5 }, colour);
+                // (Joined to where it was)
+                if (prev_y) |py| c.fillRect(.{ .x = x, .y = @min(py, y), .w = 1.5, .h = @abs(py - y) + 1.5 }, colour);
+                prev_y = y;
+            }
+        }
+        if (last) break;
+        mv = next.?.analog_mv[ch];
+        x = @max(x, x_end);
+    }
 }
 
 /// Draws a pin's level from `x0` to `x1`: high or low, shaded under high; or, while it is not
