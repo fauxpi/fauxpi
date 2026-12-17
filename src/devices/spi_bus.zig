@@ -33,3 +33,33 @@ pub const Device = struct {
         return .{ .ptr = p, .vtable = &Gen.vtable };
     }
 };
+
+/// A device's own pins, besides its bus's: wired to the chip's GPIOs, which it reads (as a
+/// display's D/C pin) or drives (as its BUSY pin).
+pub const Pins = struct {
+    ctx: *anyopaque,
+    level_fn: *const fn (ctx: *anyopaque, pin: u6) bool,
+    drive_fn: *const fn (ctx: *anyopaque, pin: u6, level: ?bool) void,
+
+    /// Whether GPIO `pin` is high.
+    pub fn level(self: Pins, pin: u6) bool {
+        return self.level_fn(self.ctx, pin);
+    }
+    /// Drives GPIO `pin` high or low (or, null, lets it go).
+    pub fn drive(self: Pins, pin: u6, l: ?bool) void {
+        self.drive_fn(self.ctx, pin, l);
+    }
+
+    /// A chip's, which has `devicePinLevel(pin)` and `driveDevicePin(pin, level)` methods.
+    pub fn of(comptime T: type, p: *T) Pins {
+        const Gen = struct {
+            fn levelFn(ctx: *anyopaque, pin: u6) bool {
+                return T.devicePinLevel(@ptrCast(@alignCast(ctx)), pin);
+            }
+            fn driveFn(ctx: *anyopaque, pin: u6, l: ?bool) void {
+                T.driveDevicePin(@ptrCast(@alignCast(ctx)), pin, l);
+            }
+        };
+        return .{ .ctx = p, .level_fn = Gen.levelFn, .drive_fn = Gen.driveFn };
+    }
+};

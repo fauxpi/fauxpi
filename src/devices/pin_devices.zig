@@ -7,6 +7,7 @@ const Bmp280 = @import("bmp280.zig").Bmp280;
 const ssd1306 = @import("ssd1306.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
+const ssd1680 = @import("ssd1680.zig");
 
 pub const Bus = enum {
     i2c,
@@ -32,6 +33,21 @@ pub const Chip = enum {
         return switch (c) {
             .rp2 => null,
             .bcm283x => if (bus == .spi0) 8 else if (bus == .spi1) 18 else null,
+        };
+    }
+
+    /// The GPIO a device's `line` is wired to when it isn't given one: as Waveshare's e-paper
+    /// boards for each have it.
+    pub fn defaultLine(c: Chip, line: Line) u6 {
+        return switch (c) {
+            .rp2 => switch (line) {
+                .dc => 8,
+                .busy => 13,
+            },
+            .bcm283x => switch (line) {
+                .dc => 25,
+                .busy => 24,
+            },
         };
     }
 
@@ -111,12 +127,35 @@ pub const BusId = enum {
     }
 };
 
+/// A pin of a device's own, besides its bus's, wired to a GPIO.
+pub const Line = enum {
+    /// A display's data or command pin, which the chip drives.
+    dc,
+    /// A display's BUSY pin, which it drives (high while busy).
+    busy,
+
+    pub fn label(l: Line) []const u8 {
+        return switch (l) {
+            .dc => "DC",
+            .busy => "BUSY",
+        };
+    }
+
+    pub fn about(l: Line) []const u8 {
+        return switch (l) {
+            .dc => "Whether it is sent data or a command",
+            .busy => "High while it is busy",
+        };
+    }
+};
+
 /// A kind of device there is to attach to a bus.
 pub const Kind = enum {
     bmp280,
     ssd1306,
     lcd1602,
     max7219,
+    ssd1680,
 
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
@@ -124,6 +163,7 @@ pub const Kind = enum {
             .ssd1306 => "SSD1306",
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
+            .ssd1680 => "SSD1680",
         };
     }
 
@@ -133,6 +173,7 @@ pub const Kind = enum {
             .ssd1306 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
+            .ssd1680 => "2.13-inch e-paper display",
         };
     }
 
@@ -141,7 +182,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => &.{ .i2c, .spi },
             .ssd1306, .lcd1602 => &.{.i2c},
-            .max7219 => &.{.spi},
+            .max7219, .ssd1680 => &.{.spi},
         };
     }
 
@@ -152,6 +193,7 @@ pub const Kind = enum {
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
+            .ssd1680 => .{ ssd1680.width, ssd1680.height },
         };
     }
 
@@ -166,7 +208,15 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .max7219 => &.{},
+            .max7219, .ssd1680 => &.{},
+        };
+    }
+
+    /// Its pins of its own, besides its bus's.
+    pub fn lines(k: Kind) []const Line {
+        return switch (k) {
+            .ssd1680 => &.{ .dc, .busy },
+            else => &.{},
         };
     }
 
@@ -180,7 +230,7 @@ pub const Kind = enum {
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
             .bmp280 => &bmp280_inputs,
-            .ssd1306, .lcd1602, .max7219 => &.{},
+            .ssd1306, .lcd1602, .max7219, .ssd1680 => &.{},
         };
     }
 
@@ -198,6 +248,7 @@ pub const Model = union(Kind) {
     ssd1306: ssd1306.Ssd1306,
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
+    ssd1680: ssd1680.Ssd1680,
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`.
@@ -227,6 +278,16 @@ pub const PinDevice = struct {
     /// On SPI, the GPIO that selects it; or null, the bus's own chip select (its CSn, or the
     /// GPIO the SDK drives by its SCK), wherever the firmware has it.
     cs: ?u6 = null,
+    /// The GPIOs its own pins (`kind().lines()`, by `Line`) are wired to; or null, where the
+    /// chip has them by default (`Chip.defaultLine`).
+    lines: [line_count]?u6 = @splat(null),
+
+    const line_count = std.enums.values(Line).len;
+
+    /// The GPIO its `line` is wired to, on `chip`.
+    pub fn linePin(self: *const PinDevice, chip: Chip, line: Line) u6 {
+        return self.lines[@backingInt(line)] orelse chip.defaultLine(line);
+    }
 
     pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null, cs: ?u6 = null }) PinDevice {
         var d: PinDevice = .{
@@ -252,6 +313,7 @@ pub const PinDevice = struct {
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
+            .ssd1680 => |*m| m.powerOn(),
         }
     }
 
@@ -261,6 +323,10 @@ pub const PinDevice = struct {
         switch (self.model) {
             inline else => |*m| {
                 const T = @TypeOf(m.*);
+                if (@hasDecl(T, "wire")) {
+                    const c: Chip = if (@hasField(@TypeOf(chip.*), "bsc0")) .bcm283x else .rp2;
+                    m.wire(chip.devicePins(), self.linePin(c, .dc), self.linePin(c, .busy));
+                }
                 switch (self.bus.bus()) {
                     .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
                     .spi => if (@hasDecl(T, "spiDevice")) try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs) else return error.NotOnSpi,
@@ -306,6 +372,11 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Intensity", .value = std.fmt.bufPrint(text, "{d} of 15", .{m.chips[0].intensity}) catch "" };
                 return buf[0..2];
             },
+            .ssd1680 => |*m| {
+                buf[0] = .{ .label = "Updates", .value = std.fmt.bufPrint(text, "{d}", .{m.updates}) catch "" };
+                buf[1] = .{ .label = "Mode", .value = if (m.asleep) "Deep sleep" else "Awake" };
+                return buf[0..2];
+            },
         }
     }
 
@@ -316,6 +387,7 @@ pub const PinDevice = struct {
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
+            .ssd1680 => |*m| m.render(out),
         }
     }
 
@@ -326,18 +398,25 @@ pub const PinDevice = struct {
             .ssd1306 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
+            .ssd1680 => |*m| m.gen,
         };
     }
 
     /// It, as `parse` reads it: "bmp280@i2c0" (at its usual address), "bmp280@i2c0/77",
-    /// "bmp280@spi0" (on its chip select) or "bmp280@spi0,17" (selected by GPIO 17).
+    /// "bmp280@spi0" (on its chip select) or "bmp280@spi0,17" (selected by GPIO 17); and its own
+    /// pins where they aren't the chip's usual ones: "ssd1680@spi1,dc6,busy7".
     pub fn format(self: *const PinDevice, buf: []u8) []const u8 {
-        const name = @tagName(self.kind());
-        const bus = @tagName(self.bus);
-        if (self.cs) |cs| return std.fmt.bufPrint(buf, "{s}@{s},{d}", .{ name, bus, cs }) catch "";
-        if (self.bus.bus() == .i2c and self.addr != self.kind().usualAddress())
-            return std.fmt.bufPrint(buf, "{s}@{s}/{x}", .{ name, bus, self.addr }) catch "";
-        return std.fmt.bufPrint(buf, "{s}@{s}", .{ name, bus }) catch "";
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{s}@{s}", .{ @tagName(self.kind()), @tagName(self.bus) }) catch return "";
+        if (self.cs) |cs| {
+            w.print(",{d}", .{cs}) catch return "";
+        } else if (self.bus.bus() == .i2c and self.addr != self.kind().usualAddress()) {
+            w.print("/{x}", .{self.addr}) catch return "";
+        }
+        for (std.enums.values(Line)) |l| if (self.lines[@backingInt(l)]) |pin| {
+            w.print(",{s}{d}", .{ @tagName(l), pin }) catch return "";
+        };
+        return w.buffered();
     }
 
     /// Reads a device as `format` writes it; or (as the command line has had it) by a pin of its
@@ -352,9 +431,21 @@ pub const PinDevice = struct {
             rest = rest[0..slash];
         }
         var cs: ?u6 = null;
+        var lines: [line_count]?u6 = @splat(null);
         if (std.mem.indexOfScalar(u8, rest, ',')) |comma| {
-            cs = std.fmt.parseInt(u6, rest[comma + 1 ..], 10) catch return error.BadDevice;
-            if (cs.? >= 48) return error.BadDevice;
+            var it = std.mem.splitScalar(u8, rest[comma + 1 ..], ',');
+            while (it.next()) |item| {
+                const l: ?Line = for (std.enums.values(Line)) |l| {
+                    if (std.mem.startsWith(u8, item, @tagName(l))) break l;
+                } else null;
+                const num = item[if (l) |x| @tagName(x).len else 0..];
+                const pin = std.fmt.parseInt(u6, num, 10) catch return error.BadDevice;
+                if (pin >= 48) return error.BadDevice;
+                if (l) |x| {
+                    if (std.mem.indexOfScalar(Line, k.lines(), x) == null) return error.BadDevice;
+                    lines[@backingInt(x)] = pin;
+                } else if (cs == null) cs = pin else return error.BadDevice;
+            }
             rest = rest[0..comma];
         }
         const bus: BusId = BusId.fromName(rest) orelse blk: {
@@ -369,7 +460,9 @@ pub const PinDevice = struct {
         if (!k.canBeOn(bus.bus())) return error.BadDevice;
         if (addr) |a| if (bus.bus() != .i2c or std.mem.indexOfScalar(u7, k.i2cAddresses(), a) == null) return error.BadDevice;
         if (cs != null and bus.bus() != .spi) return error.BadDevice;
-        return .init(k, bus, .{ .addr = addr, .cs = cs });
+        var d: PinDevice = .init(k, bus, .{ .addr = addr, .cs = cs });
+        d.lines = lines;
+        return d;
     }
 };
 
@@ -430,22 +523,36 @@ pub fn label(devices: []const PinDevice, i: usize, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s} {d}", .{ k.name(), nth }) catch k.name();
 }
 
-/// Why `devices` can't all be attached as they are, if they can't: two on an I2C bus at one
-/// address, two on an SPI bus with one chip select, or two on a UART.
-pub fn clash(devices: []const PinDevice, buf: []u8) ?[]const u8 {
+/// Why `devices` can't all be attached as they are (to `chip`), if they can't: two on an I2C
+/// bus at one address, two on an SPI bus with one chip select, two on a UART, or two with a
+/// GPIO of their own (or one's own another's chip select).
+pub fn clash(chip: Chip, devices: []const PinDevice, buf: []u8) ?[]const u8 {
     for (devices, 0..) |*d, i| for (devices[0..i], 0..) |*o, j| {
+        var name_buf: [16]u8 = undefined;
+        const name = label(devices, j, &name_buf);
+        var pin_buf: [8]u8 = undefined;
+        // Their own pins
+        for (d.kind().lines()) |dl| {
+            const pin = d.linePin(chip, dl);
+            for (o.kind().lines()) |ol| if (o.linePin(chip, ol) == pin) {
+                return std.fmt.bufPrint(buf, "{s}'s {s} is {s}", .{ name, ol.label(), chip.pinName(pin, &pin_buf) }) catch "";
+            };
+            if (o.cs == pin) return std.fmt.bufPrint(buf, "{s} is selected by {s}", .{ name, chip.pinName(pin, &pin_buf) }) catch "";
+        }
+        if (d.cs) |cs| for (o.kind().lines()) |ol| if (o.linePin(chip, ol) == cs) {
+            return std.fmt.bufPrint(buf, "{s}'s {s} is {s}", .{ name, ol.label(), chip.pinName(cs, &pin_buf) }) catch "";
+        };
+
         if (o.bus != d.bus) continue;
         switch (d.bus.bus()) {
             .i2c => if (o.addr != d.addr) continue,
             .spi => if (!std.meta.eql(o.cs, d.cs)) continue,
             .uart => {},
         }
-        var name_buf: [16]u8 = undefined;
-        const name = label(devices, j, &name_buf);
         return switch (d.bus.bus()) {
             .i2c => std.fmt.bufPrint(buf, "{s} is at 0x{x} on {s}", .{ name, o.addr, d.bus.label() }) catch "",
             .spi => if (d.cs) |cs|
-                std.fmt.bufPrint(buf, "{s} is selected by GP{d}", .{ name, cs }) catch ""
+                std.fmt.bufPrint(buf, "{s} is selected by {s}", .{ name, chip.pinName(cs, &pin_buf) }) catch ""
             else
                 std.fmt.bufPrint(buf, "{s} is on {s}'s chip select", .{ name, d.bus.label() }) catch "",
             .uart => std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "",
@@ -481,20 +588,33 @@ test "a device is read as it is written, on its bus" {
     try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@uart0"));
     try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@i2c0/50"));
     try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@spi0/77"));
+    // A device's own pins, where they aren't the chip's usual ones
+    const e2 = try PinDevice.parse("ssd1680@spi1,dc6,busy7");
+    try testing.expectEqual(@as(?u6, 6), e2.lines[@backingInt(Line.dc)]);
+    try testing.expectEqual(@as(u6, 7), e2.linePin(.rp2, .busy));
+    try testing.expectEqualStrings("ssd1680@spi1,dc6,busy7", e2.format(&buf));
+    const e3 = try PinDevice.parse("ssd1680@spi0,20,busy7");
+    try testing.expectEqual(@as(u6, 8), e3.linePin(.rp2, .dc));
+    try testing.expectEqualStrings("ssd1680@spi0,20,busy7", e3.format(&buf));
+    try testing.expectError(error.BadDevice, PinDevice.parse("bmp280@spi0,dc6"));
 }
 
 test "devices clash on an I2C address used twice, or an SPI chip select" {
     var buf: [64]u8 = undefined;
     const a: PinDevice = .init(.bmp280, .i2c0, .{});
-    try testing.expect(clash(&.{ a, .init(.bmp280, .i2c0, .{ .addr = 0x77 }) }, &buf) == null);
-    try testing.expect(clash(&.{ a, .init(.bmp280, .i2c1, .{}) }, &buf) == null);
-    try testing.expectEqualStrings("BMP280 1 is at 0x76 on I2C0", clash(&.{ a, a }, &buf).?);
+    try testing.expect(clash(.rp2, &.{ a, .init(.bmp280, .i2c0, .{ .addr = 0x77 }) }, &buf) == null);
+    try testing.expect(clash(.rp2, &.{ a, .init(.bmp280, .i2c1, .{}) }, &buf) == null);
+    try testing.expectEqualStrings("BMP280 1 is at 0x76 on I2C0", clash(.rp2, &.{ a, a }, &buf).?);
     const s: PinDevice = .init(.bmp280, .spi0, .{});
-    try testing.expectEqualStrings("BMP280 1 is on SPI0's chip select", clash(&.{ s, s }, &buf).?);
+    try testing.expectEqualStrings("BMP280 1 is on SPI0's chip select", clash(.rp2, &.{ s, s }, &buf).?);
     const g: PinDevice = .init(.bmp280, .spi0, .{ .cs = 20 });
-    try testing.expect(clash(&.{ s, g, .init(.bmp280, .spi0, .{ .cs = 21 }) }, &buf) == null);
-    try testing.expectEqualStrings("BMP280 2 is selected by GP20", clash(&.{ s, g, g }, &buf).?);
-    try testing.expect(clash(&.{ .init(.bmp280, .spi1, .{}), s, a }, &buf) == null);
+    try testing.expect(clash(.rp2, &.{ s, g, .init(.bmp280, .spi0, .{ .cs = 21 }) }, &buf) == null);
+    try testing.expectEqualStrings("BMP280 2 is selected by GP20", clash(.rp2, &.{ s, g, g }, &buf).?);
+    try testing.expect(clash(.rp2, &.{ .init(.bmp280, .spi1, .{}), s, a }, &buf) == null);
+    // A device's own pins, and another's
+    const e: PinDevice = .init(.ssd1680, .spi1, .{});
+    try testing.expectEqualStrings("SSD1680 1's DC is GP8", clash(.rp2, &.{ e, e }, &buf).?);
+    try testing.expectEqualStrings("SSD1680's BUSY is GPIO24", clash(.bcm283x, &.{ e, .init(.bmp280, .spi0, .{ .cs = 24 }) }, &buf).?);
 }
 
 test "a device's inputs set what it measures; powering on keeps them" {

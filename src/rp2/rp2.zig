@@ -513,6 +513,10 @@ pub fn Chip(comptime model: Model) type {
         /// The pins the board drives: the Pico 2's VBUS sense, GPIO24, high (it is on USB power).
         board_mask: u64 = 1 << 24,
         board_levels: u64 = 1 << 24,
+        /// Pins devices drive (as a display's BUSY pin), at `device_levels`: over anything else
+        /// outside.
+        device_mask: u64 = 0,
+        device_levels: u64 = 0,
         /// The Pico W's CYW43439, on its gSPI pins (`attachWlan`), and what it drives its data
         /// pin to; when its network was last polled.
         wlan: ?*Gspi = null,
@@ -1262,6 +1266,8 @@ pub fn Chip(comptime model: Model) type {
                 .mask = self.gpio_ext_mask | self.board_mask,
                 .levels = (self.gpio_ext & self.gpio_ext_mask) | (self.board_levels & self.board_mask & ~self.gpio_ext_mask),
             };
+            o.mask |= self.device_mask;
+            o.levels = (o.levels & ~self.device_mask) | (self.device_levels & self.device_mask);
             if (self.wlan_drive) |d| {
                 o.mask |= 1 << wl_data;
                 o.levels = if (d) o.levels | 1 << wl_data else o.levels & ~@as(u64, 1 << wl_data);
@@ -1421,6 +1427,26 @@ pub fn Chip(comptime model: Model) type {
 
         /// Drives `mask`'s pins from outside to `levels` (as a button or switch on them would), and
         /// lets go of the others.
+        /// For a device: whether GPIO `pin` is high.
+        pub fn devicePinLevel(self: *Self, pin: u6) bool {
+            return self.pinLevels() >> pin & 1 != 0;
+        }
+
+        /// For a device: drives GPIO `pin` high or low (or, null, lets it go).
+        pub fn driveDevicePin(self: *Self, pin: u6, level: ?bool) void {
+            const bit = @as(u64, 1) << pin;
+            if (level) |l| {
+                self.device_mask |= bit;
+                self.device_levels = if (l) self.device_levels | bit else self.device_levels & ~bit;
+            } else self.device_mask &= ~bit;
+            self.pins_dirty = true;
+        }
+
+        /// The GPIOs, for a device's own pins.
+        pub fn devicePins(self: *Self) spi_bus.Pins {
+            return .of(Self, self);
+        }
+
         pub fn driveInputs(self: *Self, mask: u64, levels: u64) void {
             if (mask == self.gpio_ext_mask and levels & mask == self.gpio_ext & self.gpio_ext_mask) return;
             self.gpio_ext_mask = mask;
@@ -3150,4 +3176,44 @@ test "the pins the firmware has each bus on: a UART's, an I2C's, and an SPI's" {
     try std.testing.expectEqual(@as(u64, 0x300), chip.busPins(.i2c, 0));
     try std.testing.expectEqual(@as(u64, 0xf0000), chip.busPins(.spi, 0));
     try std.testing.expectEqual(@as(u64, 0x3), chip.uartPins(0).tx | chip.uartPins(0).rx);
+}
+
+test "a display reads its D/C pin from a GPIO, and drives its BUSY pin" {
+    const pin_devices = @import("../devices/pin_devices.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    var d: pin_devices.PinDevice = .init(.ssd1680, .spi1, .{ .cs = 9 });
+    try d.attach(chip);
+    chip.boot();
+    std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
+    chip.cores[0].r[15] = sram_base;
+    // As Waveshare's Pico e-paper board has it: GP10 and GP11 SPI1's; GP9 (CS), GP8 (D/C) and
+    // GP13 (BUSY) the SIO's
+    for ([_]u32{ 10, 11 }) |pin| try chip.write32(0, Rp2350.cfg.io_bank0 + pin * 8 + 4, 1);
+    for ([_]u32{ 8, 9, 13 }) |pin| try chip.write32(0, Rp2350.cfg.io_bank0 + pin * 8 + 4, 5);
+    try chip.write32(0, 0xd000_0018, 1 << 9); // GPIO_OUT_SET: CS high
+    try chip.write32(0, 0xd000_0038, (1 << 8) | (1 << 9)); // GPIO_OE_SET
+    // BUSY low, though pulled up
+    try chip.write32(0, Rp2350.cfg.pads + 4 + 13 * 4, 0x48); // IE, PUE
+    chip.update();
+    try std.testing.expect(chip.pinLevels() & (1 << 13) == 0);
+    const spi1 = Rp2350.cfg.spi[1];
+    try chip.write32(0, spi1 + 0x00, 7); // CR0: 8 bits
+    try chip.write32(0, spi1 + 0x10, 2); // CPSR: 2
+    try chip.write32(0, spi1 + 0x04, 2); // CR1: SSE
+    const send = struct {
+        fn f(c: *Rp2350, is_data: bool, b: u8) !void {
+            try c.write32(0, if (is_data) 0xd000_0018 else 0xd000_0020, 1 << 8);
+            try c.write32(0, 0xd000_0020, 1 << 9);
+            try c.write32(0, spi1 + 0x08, b);
+            for (0..100) |_| c.step();
+            try c.write32(0, 0xd000_0018, 1 << 9);
+            c.step();
+        }
+    }.f;
+    try send(chip, false, 0x24);
+    try send(chip, true, 0x00);
+    try send(chip, false, 0x20);
+    try std.testing.expectEqual(@as(u32, 1), d.model.ssd1680.updates);
+    try std.testing.expect(d.model.ssd1680.black(0, 121));
 }

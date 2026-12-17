@@ -814,12 +814,12 @@ pub const BoardState = struct {
         }
 
         // The devices on a Pico's buses and a Raspberry Pi's: `,\n  "pico_devices": ["bmp280@i2c0", ...]`
-        var devices_buf: [2 * (max_pin_devices * 32 + 32)]u8 = undefined;
+        var devices_buf: [2 * (max_pin_devices * 40 + 32)]u8 = undefined;
         var devices_len: usize = 0;
         for (&self.device_lists, [_][]const u8{ "pico_devices", "pi_devices" }) |*list, key| {
             devices_len += (std.fmt.bufPrint(devices_buf[devices_len..], ",\n  \"{s}\": [", .{key}) catch unreachable).len;
             for (list.items[0..list.len], 0..) |*d, i| {
-                var spec_buf: [32]u8 = undefined;
+                var spec_buf: [36]u8 = undefined;
                 devices_len += (std.fmt.bufPrint(devices_buf[devices_len..], "{s}\"{s}\"", .{ if (i == 0) "" else ", ", d.format(&spec_buf) }) catch unreachable).len;
             }
             devices_buf[devices_len] = ']';
@@ -963,13 +963,13 @@ pub const BoardState = struct {
         inline for (comptime pico_boards) |b| {
             if (@field(cfg, firmwareKey(b))) |name| self.setFirmwareName(b, name);
         }
-        for (&self.device_lists, [_]?[]const []const u8{ cfg.pico_devices, cfg.pi_devices }) |*list, specs| {
+        for (&self.device_lists, [_]?[]const []const u8{ cfg.pico_devices, cfg.pi_devices }, [_]pin_devices.Chip{ .rp2, .bcm283x }) |*list, specs, chip| {
             list.len = 0;
             for (specs orelse &.{}) |spec| {
                 if (list.len == max_pin_devices) break;
                 list.items[list.len] = PinDevice.parse(spec) catch continue;
                 var why: [64]u8 = undefined;
-                if (pin_devices.clash(list.items[0 .. list.len + 1], &why) == null) list.len += 1;
+                if (pin_devices.clash(chip, list.items[0 .. list.len + 1], &why) == null) list.len += 1;
             }
         }
 

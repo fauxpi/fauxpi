@@ -224,6 +224,8 @@ pub const Shell = struct {
         addr: u7,
         /// On SPI, the GPIO that selects it (or null, the bus's chip select).
         cs: ?u6 = null,
+        /// The GPIOs its own pins are wired to (or null, the chip's usual ones).
+        lines: [std.enums.values(pin_devices.Line).len]?u6 = @splat(null),
     };
 
     /// A device's input, as a slider sets it.
@@ -417,6 +419,7 @@ pub const Shell = struct {
         }
         const f = sh.attach_form orelse return devices[0..n];
         var d: PinDevice = .init(f.kind, f.bus, .{ .addr = f.addr, .cs = f.cs });
+        d.lines = f.lines;
         if (f.editing) |i| {
             if (devices[i].kind() == f.kind) d.model = devices[i].model;
             d.powerOn();
@@ -432,7 +435,7 @@ pub const Shell = struct {
     pub fn attachClash(sh: *Shell, buf: []u8) ?[]const u8 {
         if (sh.attach_form == null) return null;
         var devices: [board_state.max_pin_devices]PinDevice = undefined;
-        return pin_devices.clash(sh.proposed(&devices), buf);
+        return pin_devices.clash(sh.chip(), sh.proposed(&devices), buf);
     }
 
     /// The buses a device of kind `k` can be on.
@@ -516,7 +519,7 @@ pub const Shell = struct {
         const devices = sh.attached().slice();
         if (i >= devices.len) return;
         const d = &devices[i];
-        sh.attach_form = .{ .editing = i, .kind = d.kind(), .bus = d.bus, .addr = d.addr, .cs = d.cs };
+        sh.attach_form = .{ .editing = i, .kind = d.kind(), .bus = d.bus, .addr = d.addr, .cs = d.cs, .lines = d.lines };
     }
 
     pub fn cancelAttach(sh: *Shell) void {
@@ -529,6 +532,7 @@ pub const Shell = struct {
         const kinds = std.enums.values(pin_devices.Kind);
         if (idx >= kinds.len or kinds[idx] == f.kind) return;
         f.kind = kinds[idx];
+        f.lines = @splat(null);
         var buf: [BusId.all.len]BusId = undefined;
         sh.placeAttach(busesFor(f.kind, &buf));
     }
@@ -555,6 +559,39 @@ pub const Shell = struct {
         var buf: [49]?u6 = undefined;
         const choices = sh.csChoices(f.bus, &buf);
         if (idx < choices.len) f.cs = choices[idx];
+    }
+
+    /// The GPIOs a device's `line` can be wired to: first (null) the chip's usual one, then the
+    /// rest of its header's.
+    pub fn lineChoices(sh: *const Shell, line: pin_devices.Line, buf: *[49]?u6) []?u6 {
+        buf[0] = null;
+        var n: usize = 1;
+        var m: u64 = switch (sh.chip()) {
+            .rp2 => rp2.Board.header_pins,
+            .bcm283x => Gpio.HEADER_PIN_MASK,
+        };
+        m &= ~(@as(u64, 1) << sh.chip().defaultLine(line));
+        while (m != 0) : (m &= m - 1) {
+            buf[n] = @intCast(@ctz(m));
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn setAttachLine(sh: *Shell, line: pin_devices.Line, idx: usize) void {
+        if (sh.status.power_connected) return;
+        const f = &(sh.attach_form orelse return);
+        var buf: [49]?u6 = undefined;
+        const choices = sh.lineChoices(line, &buf);
+        if (idx < choices.len) f.lines[@backingInt(line)] = choices[idx];
+    }
+
+    fn lineSetter(comptime line: pin_devices.Line) fn (*Shell, usize) void {
+        return struct {
+            fn f(sh: *Shell, idx: usize) void {
+                sh.setAttachLine(line, idx);
+            }
+        }.f;
     }
 
     /// Attaches the dialog's device (or changes the one it is of, keeping what was set on it).
@@ -1944,7 +1981,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     const f = sh.attach_form.?;
     // (While the board is on, it shows how the device is attached: it can't be changed)
     const running = sh.status.power_connected;
-    var rows: [6]Widget = undefined;
+    var rows: [6 + std.enums.values(pin_devices.Line).len]Widget = undefined;
     var n: usize = 0;
 
     const kinds = std.enums.values(pin_devices.Kind);
@@ -2004,6 +2041,23 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         n += 1;
     }
 
+    // Its own pins: which GPIOs they are wired to
+    inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, f.kind.lines(), l) != null) {
+        var line_buf: [49]?u6 = undefined;
+        const choices = sh.lineChoices(l, &line_buf);
+        const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
+        for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse sh.chip().defaultLine(l), cx.arena.alloc(u8, 8) catch return under)}) };
+        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{l.label()}), l.about(), false, cx.make(kete.DropdownMenu{
+            .options = line_options,
+            .selected = for (choices, 0..) |c, i| {
+                if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
+            } else null,
+            .on_selected = if (running) null else .of(sh, Shell.lineSetter(l)),
+            .width = attach_field_w,
+        }));
+        n += 1;
+    };
+
     var why_buf: [64]u8 = undefined;
     const why = if (running) null else sh.attachClash(&why_buf);
     if (running) {
@@ -2056,7 +2110,13 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
         .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
         .uart => cx.fmt("On {s}", .{d.bus.label()}),
     };
-    rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}: {s}", .{ d.kind().about(), where }), .style = .{ .size = 13, .color = t.on_surface_variant } });
+    // (And where its own pins are)
+    var own: []const u8 = "";
+    for (d.kind().lines()) |l| {
+        const pin = d.linePin(sh.chip(), l);
+        own = cx.fmt("{s}, {s} on {s}", .{ own, l.label(), sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) });
+    }
+    rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}: {s}{s}", .{ d.kind().about(), where, own }), .style = .{ .size = 13, .color = t.on_surface_variant } });
     n += 1;
     if (d.kind().inputs().len > 0) {
         rows[n] = deviceHeading(cx, "Inputs");

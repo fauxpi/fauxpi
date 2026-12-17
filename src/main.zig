@@ -234,11 +234,13 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico2-w <file.uf2> The same, on a Raspberry Pi Pico 2 W
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<bus>[/<addr>]
-        \\                      Put a device (bmp280, ssd1306, lcd1602) on a Pico's I2C bus (i2c0 or i2c1), on the
-        \\                      pins its firmware has it (at hex address <addr>, if not its usual)
-        \\  --pico-spi <dev>@<bus>[,<cs>]
-        \\                      Put a device (bmp280, max7219) on a Pico's SPI bus (spi0 or spi1),
-        \\                      selected by GPIO <cs> (if not the bus's chip select)
+        \\                      Put a device (bmp280, ssd1306, lcd1602) on a Pico's I2C bus (i2c0
+        \\                      or i2c1), on the pins its firmware has it (at hex address <addr>,
+        \\                      if not its usual)
+        \\  --pico-spi <dev>@<bus>[,<cs>][,dc<n>][,busy<n>]
+        \\                      Put a device (bmp280, max7219, ssd1680) on a Pico's SPI bus (spi0
+        \\                      or spi1), selected by GPIO <cs> (if not the bus's chip select); a
+        \\                      display's D/C and BUSY pins on GPIO <n> (if not GP8 and GP13)
         \\
     );
     host_posix.writeStdout(

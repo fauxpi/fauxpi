@@ -419,6 +419,21 @@ pub const Bcm2835 = struct {
     /// The GPIOs that are each SPI's first chip select (its CE0), on the header.
     pub const spi_ce0 = [2]u6{ 8, 18 };
 
+    /// For a device on the header: whether GPIO `pin` is high.
+    pub fn devicePinLevel(self: *Bcm2835, pin: u6) bool {
+        return self.gpio.getPinLevel(pin);
+    }
+
+    /// For a device on the header: drives GPIO `pin` (or, null, lets it go).
+    pub fn driveDevicePin(self: *Bcm2835, pin: u6, level: ?bool) void {
+        self.gpio.driveDevicePin(pin, level);
+    }
+
+    /// The header's GPIOs, for a device's own pins.
+    pub fn devicePins(self: *Bcm2835) spi_bus.Pins {
+        return .of(Bcm2835, self);
+    }
+
     /// Puts an I2C device on I2C `instance`'s bus (BSC0 or BSC1), on the header.
     pub fn attachI2c(self: *Bcm2835, device: i2c_bus.Device, instance: u1) !void {
         try (if (instance == 0) &self.bsc0 else &self.bsc1).attach(device);
@@ -1886,4 +1901,40 @@ test "what the header's I2C and SPI carry is kept as text, a line a transfer" {
     soc.write32(bsc1 + 0x0c, 0x3c);
     soc.write32(bsc1 + 0x00, C.C_I2CEN | C.C_ST);
     try std.testing.expectEqualStrings("76 W D0\n76 R 58\n3C W NACK\n", soc.bsc1.log_text.take());
+}
+
+test "a display on the header reads its D/C pin from a GPIO, and drives its BUSY pin" {
+    const pin_devices = @import("../devices/pin_devices.zig");
+    const ram = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(ram);
+    var soc_val = Bcm2835.init(ram, 1280, 720);
+    const soc = &soc_val;
+    var d: pin_devices.PinDevice = .init(.ssd1680, .spi0, .{});
+    try d.attach(soc);
+    const gpio = gpio_mod.Gpio.BASE_ADDR;
+    const spi = spi_mod.Spi0.BASE_ADDR;
+    // BUSY (GPIO24) low, though pulled up
+    soc.write32(gpio + 0x94, 2);
+    soc.write32(gpio + 0x98, 1 << 24);
+    soc.write32(gpio + 0x98, 0);
+    try std.testing.expect(soc.read32(gpio + 0x34) & (1 << 24) == 0);
+    // SPI0 (CE0 its own), GPIO25 (D/C) an output
+    soc.write32(gpio + 0x00, (4 << 24) | (4 << 27));
+    soc.write32(gpio + 0x04, (4 << 0) | (4 << 3));
+    soc.write32(gpio + 0x08, 1 << 15);
+    const send = struct {
+        fn f(s: *Bcm2835, is_data: bool, b: u8) void {
+            s.write32(gpio + @as(u32, if (is_data) 0x1c else 0x28), 1 << 25);
+            s.write32(spi, spi_mod.Spi0.CS_TA);
+            s.write32(spi + 4, b);
+            s.write32(spi, 0);
+        }
+    }.f;
+    // A black byte at the RAM's start, then the display updated
+    send(soc, false, 0x24);
+    send(soc, true, 0x00);
+    send(soc, false, 0x20);
+    const e = &d.model.ssd1680;
+    try std.testing.expectEqual(@as(u32, 1), e.updates);
+    try std.testing.expect(e.black(0, 121));
 }

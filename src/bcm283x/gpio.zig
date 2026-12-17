@@ -65,6 +65,10 @@ pub const Gpio = struct {
     ext_level: u64 = (1 << 2) | (1 << 3),
     /// Mask of pins driven by external hardware (GPIO 46 and BCM2837 GPIO 28 HDMI HPD)
     ext_mask: u64 = (1 << 46) | (1 << 28),
+    /// Pins driven by devices on the header (as a display's BUSY pin), at `dev_level`: over
+    /// anything else outside.
+    dev_mask: u64 = 0,
+    dev_level: u64 = 0,
 
     /// Event detect status and edge/level enables
     gpeds: u64 = 0,
@@ -149,7 +153,7 @@ pub const Gpio = struct {
         t.record(.{
             .at_us = if (self.clock_us) |c| c.* else 0,
             .levels = (self.effectiveLevels() | idle_high) & HEADER_PIN_MASK,
-            .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask) & HEADER_PIN_MASK),
+            .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask | self.dev_mask) & HEADER_PIN_MASK),
             .outputs = outputs,
             .inputs = inputs,
         });
@@ -211,7 +215,8 @@ pub const Gpio = struct {
                 out_mask |= (@as(u64, 1) << @intCast(p));
             }
         }
-        const input_levels = (self.pull_up_mask & ~self.ext_mask) | (self.ext_level & self.ext_mask);
+        const outside = self.ext_mask | self.dev_mask;
+        const input_levels = (self.pull_up_mask & ~outside) | (self.ext_level & self.ext_mask & ~self.dev_mask) | (self.dev_level & self.dev_mask);
         return (self.out_level & out_mask) | (input_levels & ~out_mask);
     }
 
@@ -302,6 +307,19 @@ pub const Gpio = struct {
                 self.out_level |= bit;
             },
         }
+        self.updateEdgeEvents(prev, self.effectiveLevels());
+        self.changed();
+    }
+
+    /// A device on the header drives GPIO `pin` high or low (or, null, lets it go).
+    pub fn driveDevicePin(self: *Gpio, pin: u6, level: ?bool) void {
+        if (pin >= 54) return;
+        const prev = self.effectiveLevels();
+        const bit = @as(u64, 1) << pin;
+        if (level) |l| {
+            self.dev_mask |= bit;
+            self.dev_level = if (l) self.dev_level | bit else self.dev_level & ~bit;
+        } else self.dev_mask &= ~bit;
         self.updateEdgeEvents(prev, self.effectiveLevels());
         self.changed();
     }
