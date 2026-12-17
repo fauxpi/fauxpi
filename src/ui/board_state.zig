@@ -16,6 +16,9 @@ const PinDevice = pin_devices.PinDevice;
 /// bus).
 pub const max_pin_devices = 8;
 
+/// The HDMI monitor's resolutions to choose from (as its EDID offers them).
+pub const hdmi_resolutions = [_][2]u16{ .{ 640, 480 }, .{ 800, 600 }, .{ 1024, 768 }, .{ 1280, 720 }, .{ 1280, 1024 }, .{ 1920, 1080 } };
+
 /// The devices attached to a board's buses.
 pub const DeviceList = struct {
     items: [max_pin_devices]PinDevice = undefined,
@@ -328,6 +331,9 @@ pub const BoardState = struct {
     /// The devices on a Pico's buses (the same on each Pico), and on a Raspberry Pi's (on its
     /// header, the same on each), by `pin_devices.Chip`: attached while it is off.
     device_lists: [2]DeviceList = .{ .{}, .{} },
+    /// The HDMI monitor's resolution, as set (the command line's `--hdmi-size` overrides it,
+    /// unsaved, in `SystemStatus.hdmi_width` and `hdmi_height`).
+    hdmi_size: [2]u16 = .{ 1280, 720 },
 
     pub const AsyncSdCreateTask = struct {
         card_name_buf: [64]u8 = @splat(0),
@@ -737,6 +743,7 @@ pub const BoardState = struct {
         hdmi_connected: ?bool = null,
         dsi_connected: ?bool = null,
         shown_display: ?[]const u8 = null,
+        hdmi_resolution: ?[]const u8 = null,
         audio_connected: ?bool = null,
         usb_hub_connected: ?bool = null,
         usb_keyboard_connected: ?bool = null,
@@ -835,6 +842,7 @@ pub const BoardState = struct {
             \\  "hdmi_connected": {},
             \\  "dsi_connected": {},
             \\  "shown_display": "{s}",
+            \\  "hdmi_resolution": "{d}x{d}",
             \\  "audio_connected": {},
             \\  "usb_hub_connected": {},
             \\  "usb_keyboard_connected": {},
@@ -857,6 +865,8 @@ pub const BoardState = struct {
                 status.hdmi_connected,
                 status.dsi_connected,
                 status.shown_display.id(),
+                self.hdmi_size[0],
+                self.hdmi_size[1],
                 status.audio_connected,
                 status.usb_hub_connected,
                 status.usb_keyboard_connected,
@@ -926,6 +936,13 @@ pub const BoardState = struct {
         if (cfg.dhcp_enabled) |v| status.dhcp_enabled = v;
         if (cfg.hdmi_connected) |v| status.hdmi_connected = v;
         if (cfg.dsi_connected) |v| status.dsi_connected = v;
+        if (cfg.hdmi_resolution) |v| for (hdmi_resolutions) |r| {
+            var buf: [16]u8 = undefined;
+            if (!std.mem.eql(u8, v, std.fmt.bufPrint(&buf, "{d}x{d}", .{ r[0], r[1] }) catch "")) continue;
+            self.hdmi_size = r;
+            status.hdmi_width = r[0];
+            status.hdmi_height = r[1];
+        };
         if (cfg.shown_display) |v| {
             if (DisplayOutput.fromId(v)) |o| status.shown_display = o;
         }
@@ -1782,6 +1799,7 @@ test "the settings, and the card images, are kept in the data directory" {
         status.hdmi_connected = false;
         status.dsi_connected = true;
         status.shown_display = .dsi;
+        b.hdmi_size = .{ 1024, 768 };
         b.selected_sd_card_idx = 0;
         // The devices on a Pico's pins: one on I2C at its other address, one on SPI
         b.devices(.rp2).add(.init(.bmp280, .i2c0, .{ .addr = 0x77 }));
@@ -1816,6 +1834,8 @@ test "the settings, and the card images, are kept in the data directory" {
     try testing.expect(!status.hdmi_connected);
     try testing.expect(status.dsi_connected);
     try testing.expectEqual(DisplayOutput.dsi, status.shown_display);
+    try testing.expectEqual([2]u16{ 1024, 768 }, b.hdmi_size);
+    try testing.expectEqual(@as(u16, 1024), status.hdmi_width);
 
     try testing.expectEqual(@as(usize, 2), b.sd_cards.items.len);
     try testing.expectEqualStrings("Card 1", b.activeSdCardName());

@@ -83,6 +83,8 @@ pub const Events = struct {
     pick_firmware: bool = false,
     /// Another board was chosen: the window's title changes.
     board_changed: bool = false,
+    /// The HDMI monitor's resolution was set: its picture changes size.
+    hdmi_resized: bool = false,
 };
 
 /// What the window's widgets show and change: the board, its status and
@@ -721,6 +723,17 @@ pub const Shell = struct {
     pub fn setDhcp(sh: *Shell, on: bool) void {
         sh.status.dhcp_enabled = on;
         if (sh.hid) |h| h.net.dhcp_enabled = on;
+        sh.changed();
+    }
+
+    /// Sets the HDMI monitor's resolution (the `idx`th of them), while the board is off.
+    pub fn setHdmiResolution(sh: *Shell, idx: usize) void {
+        if (sh.status.power_connected or idx >= board_state.hdmi_resolutions.len) return;
+        const r = board_state.hdmi_resolutions[idx];
+        sh.board.hdmi_size = r;
+        sh.status.hdmi_width = r[0];
+        sh.status.hdmi_height = r[1];
+        sh.events.hdmi_resized = true;
         sh.changed();
     }
 
@@ -2173,7 +2186,7 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     const b = sh.board;
     const powered = st.power_connected;
     const model = st.board_model;
-    var rows: [9]Widget = undefined;
+    var rows: [10]Widget = undefined;
     var n: usize = 0;
 
     // (Only while it is powered, when they can't be)
@@ -2184,7 +2197,7 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
             else if (model.isMicrocontroller())
                 "Power down the board to set its model, serial number and MAC address"
             else
-                "Power down the board to set its model, serial number and MAC addresses",
+                "Power down the board to set its model, serial number, MAC addresses and HDMI resolution",
             .style = .{ .size = 12.5, .color = t.on_surface_variant },
         });
         n += 1;
@@ -2255,6 +2268,22 @@ fn settingsPanel(cx: *BuildContext, sh: *Shell) Widget {
     }
 
     rows[n] = dhcpRow(cx, sh);
+    n += 1;
+
+    // The HDMI monitor's resolution (set by the command line's `--hdmi-size`, if it isn't one
+    // of these)
+    var res_options: [board_state.hdmi_resolutions.len]kete.MenuItem = undefined;
+    var res_idx: ?usize = null;
+    for (board_state.hdmi_resolutions, 0..) |r, i| {
+        res_options[i] = .{ .label = cx.fmt("{d} × {d}", .{ r[0], r[1] }) };
+        if (r[0] == st.hdmi_width and r[1] == st.hdmi_height) res_idx = i;
+    }
+    rows[n] = settingRow(cx, "HDMI Resolution", "The monitor's, from the next boot", powered, cx.make(kete.DropdownMenu{
+        .options = &res_options,
+        .selected = res_idx,
+        .on_selected = if (powered) null else .of(sh, Shell.setHdmiResolution),
+        .width = field_width,
+    }));
     n += 1;
 
     return settingsBox(cx, rows[0..n]);
@@ -3520,4 +3549,27 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     tw.shell.bus_pins_used = @splat(0);
     tw.status.power_connected = false;
     try testing.expect(!tw.shell.deviceWarned(0));
+}
+
+test "the HDMI monitor's resolution is set in a Raspberry Pi's settings, while it is off" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    tw.status.board_model = .pi_zero_2_w;
+    tw.shell.settings_open = true;
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "HDMI Resolution") != null);
+    tw.shell.setHdmiResolution(5);
+    try testing.expectEqual(@as(u16, 1920), tw.status.hdmi_width);
+    try testing.expectEqual(@as(u16, 1080), tw.status.hdmi_height);
+    try testing.expectEqual([2]u16{ 1920, 1080 }, tw.board.hdmi_size);
+    try testing.expect(tw.shell.events.hdmi_resized);
+    // Not while it is on
+    tw.status.power_connected = true;
+    tw.shell.setHdmiResolution(0);
+    try testing.expectEqual(@as(u16, 1920), tw.status.hdmi_width);
+    // A Pico has no HDMI
+    tw.status.power_connected = false;
+    tw.status.board_model = .pico_2;
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "HDMI Resolution") == null);
 }

@@ -53,8 +53,8 @@ pub const Window = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         environ: std.process.Environ,
-        display_width: u32,
-        display_height: u32,
+        /// The HDMI monitor's resolution, if not as set (the command line's `--hdmi-size`).
+        hdmi_size: ?[2]u16,
         hid: *UsbHidComposite,
         gpio: *Gpio,
         touch: *TouchDisplay,
@@ -62,9 +62,6 @@ pub const Window = struct {
         var board = try board_state.BoardState.init(gpa);
         errdefer board.deinit();
 
-        const hdmi_fb = try gpa.alloc(u32, @as(usize, display_width) * @as(usize, display_height));
-        errdefer gpa.free(hdmi_fb);
-        @memset(hdmi_fb, 0xFF101418);
         const dsi_w: u32 = touch.model.width();
         const dsi_h: u32 = touch.model.height();
         const dsi_fb = try gpa.alloc(u32, @as(usize, dsi_w) * dsi_h);
@@ -75,10 +72,17 @@ pub const Window = struct {
             .serial_u64 = board.parsedSerial(),
             .mac_address = board.parsedMac(),
             .wifi_mac_address = board.parsedWifiMac(),
-            .hdmi_width = @intCast(display_width),
-            .hdmi_height = @intCast(display_height),
         };
         board.configureXdgStorage(environ, &status);
+        if (hdmi_size) |sz| {
+            status.hdmi_width = sz[0];
+            status.hdmi_height = sz[1];
+        }
+        const display_width: u32 = status.hdmi_width;
+        const display_height: u32 = status.hdmi_height;
+        const hdmi_fb = try gpa.alloc(u32, @as(usize, display_width) * @as(usize, display_height));
+        errdefer gpa.free(hdmi_fb);
+        @memset(hdmi_fb, 0xFF101418);
 
         gpio.setExternalPin(46, !status.hdmi_connected);
         hid.setHubKind(status.board_model.hubKind());
@@ -125,11 +129,7 @@ pub const Window = struct {
         );
         win.shell.hid = hid;
         win.shell.touch = touch;
-        if (display_width <= kete.gfx.Image.max_size and display_height <= kete.gfx.Image.max_size) {
-            win.shell.hdmi.image = .init(win.hdmi_fb, display_width, display_height);
-            // Each of the guest's pixels a sharp square, as a monitor shows it.
-            win.shell.hdmi.image.?.nearest = true;
-        }
+        win.useHdmiFb();
         win.shell.dsi.image = .init(win.dsi_fb, dsi_w, dsi_h);
         win.shell.dsi.image.?.nearest = true;
         win.kwin = try app.openWindow(.{
@@ -230,6 +230,7 @@ pub const Window = struct {
         if (ev.pick_image) self.picker.open(self, self.environ, .sd_image);
         if (ev.pick_firmware) self.picker.open(self, self.environ, .firmware);
         if (ev.board_changed) self.kwin.setTitle(self.status.board_model.windowTitle());
+        if (ev.hdmi_resized) self.resizeHdmi();
         if (ev.save) self.board.saveSettings(self.status) catch {};
     }
 
@@ -313,6 +314,35 @@ pub const Window = struct {
                 self.board.saveSettings(self.status) catch {};
             },
         }
+    }
+
+    /// Shows `hdmi_fb` as the HDMI monitor's picture.
+    fn useHdmiFb(self: *Window) void {
+        const w = self.display_width;
+        const h = self.display_height;
+        self.shell.hdmi = .{ .width = w, .height = h, .fb = self.hdmi_fb, .gen = self.shell.hdmi.gen +% 1 };
+        if (w <= kete.gfx.Image.max_size and h <= kete.gfx.Image.max_size) {
+            self.shell.hdmi.image = .init(self.hdmi_fb, w, h);
+            // Each of the guest's pixels a sharp square, as a monitor shows it.
+            self.shell.hdmi.image.?.nearest = true;
+        }
+    }
+
+    /// The HDMI monitor's resolution was set (while the board is off): its picture is that
+    /// size, and the window grows or shrinks to fit it (unless it is maximized). The board
+    /// takes it when it next boots.
+    fn resizeHdmi(self: *Window) void {
+        const w: u32 = self.status.hdmi_width;
+        const h: u32 = self.status.hdmi_height;
+        if (w == self.display_width and h == self.display_height) return;
+        const fb = self.gpa.alloc(u32, @as(usize, w) * h) catch return;
+        @memset(fb, 0xFF101418);
+        self.gpa.free(self.hdmi_fb);
+        self.hdmi_fb = fb;
+        self.display_width = w;
+        self.display_height = h;
+        self.useHdmiFb();
+        if (!self.kwin.isMaximized()) self.kwin.setSize(w, h + window_ui.title_bar_height + window_ui.tabs_bar_height);
     }
 
     /// Makes the board a `bm` (from the command line), keeping its identity.

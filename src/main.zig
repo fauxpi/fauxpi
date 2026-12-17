@@ -88,6 +88,8 @@ const CliOptions = struct {
     i2c_bmp280: bool = false,
     /// In the window, what a Pi's UARTs send goes to stdout too (it always does headless).
     uart_stdout: bool = false,
+    /// `--hdmi-size` was given: in the window, it overrides the HDMI resolution set (unsaved).
+    hdmi_size_given: bool = false,
     headless: bool = false,
     /// Run a Pico or Pico 2 (`pico_board`) with this firmware instead of a Raspberry Pi.
     pico_uf2: ?[]const u8 = null,
@@ -211,7 +213,8 @@ fn printUsage(sandboxed: bool) void {
     host_posix.writeStdout(
         \\  --power             Start with the 5V power supply connected
         \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), pico-2
-        \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720)
+        \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720; in the window,
+        \\                      overriding the board settings)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
         \\  --i2c-bmp280        Plug a BMP280 sensor into the I2C1 pins (GPIO2 and 3), at 0x76
         \\  --uart-stdout       Also write what a Pi's UART0 and UART1 send to stdout (the window
@@ -327,6 +330,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             };
             opts.width = sz.width;
             opts.height = sz.height;
+            opts.hdmi_size_given = true;
         } else if (std.mem.eql(u8, arg, "--wifi-security")) {
             const v = args.next() orelse {
                 printUsage(sandboxed);
@@ -453,6 +457,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 fn loadGuestBoot(
     gpa: std.mem.Allocator,
     opts: CliOptions,
+    /// The HDMI monitor's resolution.
+    hdmi_size: [2]u16,
     ram: []u8,
     soc: *Bcm2835,
     sd_qcow2: ?*qcow2.Qcow2Disk,
@@ -468,7 +474,7 @@ fn loadGuestBoot(
     soc.usb.hid.net.deinit();
     soc.sdhci.wifi.deinit();
     @memset(ram[0..@min(board_model.ramBytes(), ram.len)], 0);
-    soc.initInPlace(ram, opts.width, opts.height);
+    soc.initInPlace(ram, hdmi_size[0], hdmi_size[1]);
     soc.usb.hid.net.io = net_io;
     soc.sdhci.wifi.net.io = net_io;
     soc.mailbox.fb_allocated = true;
@@ -1004,7 +1010,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     defer if (wl_win) |w| w.destroy();
 
     if (!opts.headless) {
-        wl_win = try window.Window.create(gpa, threaded.io(), environ, opts.width, opts.height, &soc.usb.hid, &soc.gpio, &soc.touch_display);
+        wl_win = try window.Window.create(gpa, threaded.io(), environ, if (opts.hdmi_size_given) .{ opts.width, opts.height } else null, &soc.usb.hid, &soc.gpio, &soc.touch_display);
         wl_win.?.wifi_net = &soc.sdhci.wifi.net;
         wl_win.?.status.power_connected = opts.power;
         // What the UARTs send is the window's to show (and stdout's, if asked)
@@ -1053,7 +1059,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             &(headless_qcow2.?)
         else
             null;
-        if (loadGuestBoot(gpa, opts, ram, soc, active_qcow2, if (initial_sd) sd_image_buf else null, bm, serial, mac, wifi_mac)) |boot_res| {
+        if (loadGuestBoot(gpa, opts, if (wl_win) |w| .{ w.status.hdmi_width, w.status.hdmi_height } else .{ opts.width, opts.height }, ram, soc, active_qcow2, if (initial_sd) sd_image_buf else null, bm, serial, mac, wifi_mac)) |boot_res| {
             if (wl_win) |w| {
                 syncWindowPeripheralsToSoc(w, soc);
                 try pi_win.booted(w, soc);
@@ -1152,7 +1158,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 const active_sd = if (w.status.sd_connected) sd_image_buf else null;
                 if (active_qcow2 != null or active_sd != null) {
                     if (host_audio) |ha| ha.setPaused(true);
-                    if (loadGuestBoot(gpa, opts, ram, soc, active_qcow2, active_sd, w.status.board_model, w.status.serial_u64, w.status.mac_address, w.status.wifi_mac_address)) |reboot_res| {
+                    if (loadGuestBoot(gpa, opts, .{ w.status.hdmi_width, w.status.hdmi_height }, ram, soc, active_qcow2, active_sd, w.status.board_model, w.status.serial_u64, w.status.mac_address, w.status.wifi_mac_address)) |reboot_res| {
                         syncWindowPeripheralsToSoc(w, soc);
                         try pi_win.booted(w, soc);
                         resetCpusForBoard(cpus, &num_cores, w.status.board_model, reboot_res);
