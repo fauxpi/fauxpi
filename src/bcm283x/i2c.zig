@@ -1,6 +1,7 @@
 const std = @import("std");
 const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
 const i2c_bus = @import("../devices/i2c_bus.zig");
+const bus_log = @import("../devices/bus_log.zig");
 
 /// BCM2835 Broadcom Serial Controller (`brcm,bcm2835-i2c`)
 /// Used for BSC0 (`0x20205000`), BSC1 (`0x20804000`), and BSC2 (`0x20805000` HDMI DDC).
@@ -40,6 +41,12 @@ pub const BscController = struct {
     devices: [4]i2c_bus.Device = undefined,
     on_header: bool = true,
     device_count: usize = 0,
+    /// What it does on the header's bus, kept as text for the window.
+    logging: bool = false,
+    log: bus_log.I2cLog = .{},
+    log_text: bus_log.Text = .{},
+    /// Whether the transfer under way is logged (on the header, until its STOP).
+    log_open: bool = false,
     /// The device the transfer under way is with.
     current: ?i2c_bus.Device = null,
     edid: [256]u8 = buildHdmiEdid(1280, 720),
@@ -94,6 +101,7 @@ pub const BscController = struct {
                 if (self.rx_remaining > 0) if (self.current) |d| {
                     self.rx_remaining -= 1;
                     const b = d.read(self.rx_remaining == 0) orelse 0xff;
+                    self.logEvent(.{ .byte = .{ .value = b } });
                     if (self.rx_remaining == 0) self.endTransfer();
                     break :blk b;
                 };
@@ -133,7 +141,8 @@ pub const BscController = struct {
             0x10 => { // FIFO write
                 const byte: u8 = @truncate(val);
                 if (self.tx_remaining > 0 and self.current != null) {
-                    _ = self.current.?.write(byte);
+                    const ack = self.current.?.write(byte) orelse true;
+                    self.logEvent(.{ .byte = .{ .value = byte, .ack = ack } });
                 } else if (self.has_hdmi_edid) {
                     if (self.slave_addr == 0x50) {
                         self.edid_offset = byte;
@@ -166,13 +175,28 @@ pub const BscController = struct {
         const device = self.find(addr);
         const valid_slave = (self.has_hdmi_edid and (self.slave_addr == 0x50 or self.slave_addr == 0x30)) or
             device != null;
+        const is_read = (self.c & C_READ) != 0;
+        // (On the header, but not the Touch Display's chips, on a bus of their own)
+        const on_display = if (self.display) |d| d.acks(addr) else false;
+        const logged = self.logging and self.on_header and !on_display and !self.has_hdmi_edid;
         if (!valid_slave) {
+            if (logged) self.log.add(.{ .no_device = .{ .addr = addr, .read = is_read } }, &self.log_text);
             self.s |= S_ERR | S_DONE;
             return;
+        }
+        if (logged) {
+            self.log.add(.{ .start = .{ .addr = addr, .read = is_read } }, &self.log_text);
+            self.log_open = true;
         }
 
         if (self.dlen == 0) {
             self.s |= S_DONE;
+            if (device) |d| {
+                d.start(addr, is_read);
+                d.stop();
+            }
+            self.logEvent(.stop);
+            self.log_open = false;
             return;
         }
 
@@ -210,6 +234,12 @@ pub const BscController = struct {
     fn endTransfer(self: *BscController) void {
         if (self.current) |d| d.stop();
         self.current = null;
+        self.logEvent(.stop);
+        self.log_open = false;
+    }
+
+    fn logEvent(self: *BscController, ev: bus_log.I2cEvent) void {
+        if (self.log_open) self.log.add(ev, &self.log_text);
     }
 
     /// Generates a 256-byte EDID (Block 0: EDID 1.3 + Detailed Timing Descriptor for `width`x`height`@60Hz,

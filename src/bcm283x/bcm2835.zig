@@ -21,6 +21,7 @@ const touch_display_mod = @import("../devices/touch_display.zig");
 const bmp280_mod = @import("../devices/bmp280.zig");
 const i2c_bus = @import("../devices/i2c_bus.zig");
 const spi_bus = @import("../devices/spi_bus.zig");
+const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
@@ -91,6 +92,12 @@ pub const Bcm2835 = struct {
     /// The devices on SPI0 and SPI1 (on the header), each selected by a GPIO.
     spi_devices: [8]AttachedSpi = undefined,
     spi_device_count: usize = 0,
+    /// What SPI0 and SPI1 send and get back, kept as text for the window (`logBuses`).
+    spi_logging: bool = false,
+    spi_log: [2]bus_log.SpiLog = @splat(.{}),
+    spi_text: [2]bus_log.Text = @splat(.{}),
+    /// Whether each SPI's chip select (a CE, or a device's GPIO) was held low.
+    spi_was_selected: [2]bool = @splat(false),
     dsi_connected: bool = false,
     /// The output the firmware's framebuffer is on: the Touch Display when it is plugged in at
     /// boot (as `display_default_lcd=1`, the firmware's default, has it), else HDMI.
@@ -162,6 +169,7 @@ pub const Bcm2835 = struct {
         self.i2s = .{};
         self.spi0 = .{};
         self.spi_device_count = 0;
+        self.spi_logging = false;
         self.smi = .{};
         self.mphi = .{};
         self.smp = .{};
@@ -451,7 +459,8 @@ pub const Bcm2835 = struct {
         };
     }
 
-    /// Tells SPI devices their chip selects' levels, where they changed.
+    /// Tells SPI devices their chip selects' levels, where they changed (and the log, where
+    /// an SPI's transfer ended).
     fn spiSelects(self: *Bcm2835) void {
         for (self.spi_devices[0..self.spi_device_count]) |*d| {
             const sel = self.spiSelectLow(d.instance, d.cs);
@@ -459,6 +468,48 @@ pub const Bcm2835 = struct {
             d.selected = sel;
             d.device.select(sel);
         }
+        if (!self.spi_logging) return;
+        for (0..2) |i| {
+            const instance: u1 = @intCast(i);
+            const sel = self.spiSelectDriven(instance);
+            if (self.spi_was_selected[i] and !sel) self.spi_log[i].deselected(&self.spi_text[i]);
+            self.spi_was_selected[i] = sel;
+        }
+    }
+
+    /// Whether any of SPI `instance`'s chip selects (its CEs, or its devices' GPIOs) is driven
+    /// low: by the SPI, or as an output.
+    fn spiSelectDriven(self: *const Bcm2835, instance: u1) bool {
+        const ces: []const u6 = if (instance == 0) &.{ 8, 7 } else &.{ 18, 17, 16 };
+        for (ces) |pin| if (self.spiPinDrivenLow(instance, pin)) return true;
+        for (self.spi_devices[0..self.spi_device_count]) |d| {
+            if (d.instance == instance and self.spiPinDrivenLow(instance, d.cs)) return true;
+        }
+        return false;
+    }
+
+    fn spiPinDrivenLow(self: *const Bcm2835, instance: u1, pin: u6) bool {
+        const role = self.gpio.roleOf(pin);
+        if (role.bus == .spi and role.instance == instance and role.line == 1) return self.spiSelectLow(instance, pin);
+        return self.gpio.getPinFunction(pin) == .output and !self.gpio.getPinLevel(pin);
+    }
+
+    /// Keeps what the header's I2C and SPI buses carry, as text for the window (until the next
+    /// boot).
+    pub fn logBuses(self: *Bcm2835) void {
+        self.spi_logging = true;
+        self.spi_log = @splat(.{});
+        self.spi_text = @splat(.{});
+        self.spi_was_selected = @splat(false);
+        for ([_]*i2c_mod.BscController{ &self.bsc0, &self.bsc1 }) |b| {
+            b.logging = true;
+            b.log = .{};
+            b.log_text = .{};
+        }
+        const e0: spi_mod.Exchange = .{ .ctx = self, .instance = 0, .f = spiExchange };
+        const e1: spi_mod.Exchange = .{ .ctx = self, .instance = 1, .f = spiExchange };
+        self.spi0.exchange = e0;
+        self.aux_uart.spi1.exchange = e1;
     }
 
     /// A frame SPI `instance` sends: to the device it selects (if one is), which sends back what
@@ -466,10 +517,11 @@ pub const Bcm2835 = struct {
     fn spiExchange(ctx: *anyopaque, instance: u1, out: u16, bits: u5) u16 {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
         self.spiSelects();
-        for (self.spi_devices[0..self.spi_device_count]) |d| {
-            if (d.selected and d.instance == instance) return d.device.transfer(out, bits);
-        }
-        return 0;
+        const in: u16 = for (self.spi_devices[0..self.spi_device_count]) |d| {
+            if (d.selected and d.instance == instance) break d.device.transfer(out, bits);
+        } else 0;
+        if (self.spi_logging) self.spi_log[instance].frame(out, in, bits, false, &self.spi_text[instance]);
+        return in;
     }
 
     /// Plugs a BMP280 sensor into the I2C1 pins (at 0x76), or takes it out.
@@ -1791,4 +1843,47 @@ test "devices on the header: SPI by its chip select (a GPIO or the SPI's), I2C o
     try std.testing.expect(!probe(soc, bsc1));
     soc.write32(gpio + 0x00, (4 << 24) | (4 << 27) | (4 << 6) | (4 << 9));
     try std.testing.expect(probe(soc, bsc1));
+}
+
+test "what the header's I2C and SPI carry is kept as text, a line a transfer" {
+    const ram = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(ram);
+    var soc_val = Bcm2835.init(ram, 1280, 720);
+    const soc = &soc_val;
+    var spi_dev = bmp280_mod.Bmp280{};
+    var i2c_dev = bmp280_mod.Bmp280{};
+    try soc.attachSpi(spi_dev.spiDevice(), 0, null);
+    try soc.attachI2c(i2c_dev.i2cDevice(), 1);
+    soc.logBuses();
+    const gpio = gpio_mod.Gpio.BASE_ADDR;
+    const spi = spi_mod.Spi0.BASE_ADDR;
+
+    // SPI0, its chip select GPIO8 (an output) held low for the transfer
+    soc.write32(gpio + 0x1c, 1 << 8);
+    soc.write32(gpio + 0x00, (1 << 24) | (4 << 27));
+    soc.write32(gpio + 0x04, (4 << 0) | (4 << 3));
+    soc.write32(gpio + 0x28, 1 << 8);
+    soc.write32(spi, spi_mod.Spi0.CS_TA | spi_mod.Spi0.CS_CLEAR_RX);
+    soc.write32(spi + 4, 0xd0);
+    soc.write32(spi + 4, 0);
+    soc.write32(spi, 0);
+    try std.testing.expectEqualStrings("", soc.spi_text[0].take());
+    soc.write32(gpio + 0x1c, 1 << 8);
+    try std.testing.expectEqualStrings("TX D0 00  RX FF 58\n\n", soc.spi_text[0].take());
+
+    // I2C1 on GPIO2 and 3: a register's address written, then read; and an address no device
+    // answers
+    soc.write32(gpio + 0x00, (1 << 24) | (4 << 27) | (4 << 6) | (4 << 9));
+    const C = i2c_mod.BscController;
+    const bsc1 = C.BSC1_BASE;
+    soc.write32(bsc1 + 0x0c, 0x76);
+    soc.write32(bsc1 + 0x08, 1);
+    soc.write32(bsc1 + 0x00, C.C_I2CEN | C.C_ST);
+    soc.write32(bsc1 + 0x10, 0xd0);
+    soc.write32(bsc1 + 0x08, 1);
+    soc.write32(bsc1 + 0x00, C.C_I2CEN | C.C_ST | C.C_READ);
+    try std.testing.expectEqual(@as(u32, bmp280_mod.chip_id), soc.read32(bsc1 + 0x10));
+    soc.write32(bsc1 + 0x0c, 0x3c);
+    soc.write32(bsc1 + 0x00, C.C_I2CEN | C.C_ST);
+    try std.testing.expectEqualStrings("76 W D0\n76 R 58\n3C W NACK\n", soc.bsc1.log_text.take());
 }

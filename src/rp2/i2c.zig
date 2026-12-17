@@ -68,12 +68,7 @@ const Op = enum { address, data, stretch, stop };
 
 /// What a master did on its bus: a START (or RESTART) to an address that a device ACKed, or that
 /// none did; a byte written (and whether it was ACKed) or read; a STOP.
-pub const LogEvent = union(enum) {
-    start: struct { addr: u7, read: bool },
-    no_device: struct { addr: u7, read: bool },
-    byte: struct { value: u8, ack: bool = true },
-    stop,
-};
+pub const LogEvent = @import("../devices/bus_log.zig").I2cEvent;
 
 pub const I2c = struct {
     instance: u1,

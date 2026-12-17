@@ -881,6 +881,7 @@ const PiWindow = struct {
         soc.gpio.trace = self.trace;
         soc.gpio.clock_us = &soc.timer.counter;
         soc.gpio.record();
+        soc.logBuses();
         for (&w.shell.serials) |*sc| sc.clear();
         w.shell.timeline_view.rows_y = 0;
         for (w.board.devices(.bcm283x).slice()) |*d| d.attach(soc) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
@@ -928,6 +929,17 @@ const PiWindow = struct {
             available[@backingInt(rp2.SerialPort.uart1)] = soc.aux_uart.console.sent or sh.bus_pins_used[@backingInt(pin_devices.BusId.uart1)] != 0;
             sh.serialPrinted(.uart0, soc.uart0.console.take());
             sh.serialPrinted(.uart1, soc.aux_uart.console.take());
+            // What the header's buses carry (each, once it is set up on its pins, or has)
+            const texts = [_]struct { rp2.SerialPort, pin_devices.BusId, *@import("devices/bus_log.zig").Text }{
+                .{ .spi0, .spi0, &soc.spi_text[0] },
+                .{ .spi1, .spi1, &soc.spi_text[1] },
+                .{ .i2c0, .i2c0, &soc.bsc0.log_text },
+                .{ .i2c1, .i2c1, &soc.bsc1.log_text },
+            };
+            for (texts) |t| {
+                available[@backingInt(t[0])] = t[2].sent or sh.bus_pins_used[@backingInt(t[1])] != 0;
+                sh.serialPrinted(t[0], t[2].take());
+            }
             var in_buf: [64]u8 = undefined;
             for (sh.serials[@backingInt(rp2.SerialPort.uart0)].takeInput(in_buf[0..soc.uart0.rxSpace()])) |b| soc.uart0.pushRx(b);
             for (sh.serials[@backingInt(rp2.SerialPort.uart1)].takeInput(in_buf[0..soc.aux_uart.rxSpace()])) |b| soc.aux_uart.pushRx(b);

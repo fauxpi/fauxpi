@@ -19,6 +19,7 @@ const adc_mod = @import("adc.zig");
 pub const sensorMillivolts = adc_mod.sensorMillivolts;
 const i2c_mod = @import("i2c.zig");
 const spi_mod = @import("spi.zig");
+const bus_log = @import("../devices/bus_log.zig");
 const Interp = @import("interp.zig").Interp;
 const Rtc = @import("rtc.zig").Rtc;
 const trng_mod = @import("trng.zig");
@@ -1553,64 +1554,25 @@ pub fn Chip(comptime model: Model) type {
             }
         }
 
+        /// Where a bus's log goes: its tab's console.
+        const LogSink = struct {
+            chip: *Self,
+            port: SerialPort,
+            pub fn write(sink: LogSink, bytes: []const u8) void {
+                sink.chip.consoleWrite(sink.port, bytes);
+            }
+        };
+
         /// For the window: a frame an SPI sent, and what came back; `last`, if no more are queued.
         pub fn spiFrame(self: *Self, instance: u1, out: u16, in: u16, bits: u5, last: bool) void {
             if (self.console.to_stdout) return;
-            const log = &self.spi_log[instance];
-            log.out[log.n] = out;
-            log.in[log.n] = in;
-            log.n += 1;
-            log.bits = bits;
-            log.since_select = true;
-            if (log.n == log.out.len or last) self.spiLogLine(instance);
+            self.spi_log[instance].frame(out, in, bits, last, LogSink{ .chip = self, .port = if (instance == 0) .spi0 else .spi1 });
         }
 
-        /// Writes the frames kept as a line: `TX 03 00 10 00  RX FF FF FF FF`.
-        fn spiLogLine(self: *Self, instance: u1) void {
-            const log = &self.spi_log[instance];
-            if (log.n == 0) return;
-            var buf: [2 * 8 * 5 + 16]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&buf);
-            const digits: usize = (@as(usize, log.bits) + 3) / 4;
-            for ([_][]const u16{ log.out[0..log.n], log.in[0..log.n] }, [_][]const u8{ "TX", "  RX" }) |frames, label| {
-                w.writeAll(label) catch {};
-                for (frames) |f| w.print(" {X:0>[1]}", .{ f, digits }) catch {};
-            }
-            w.writeAll("\n") catch {};
-            log.n = 0;
-            self.consoleWrite(if (instance == 0) .spi0 else .spi1, w.buffered());
-        }
-
-        /// For the window: what an I2C did on its bus, a line a transfer (from START to STOP):
-        /// `48 W 00  48 R 0B 80`, each address with R or W, and what was written or read; NACK
-        /// where nothing answered.
+        /// For the window: what an I2C did on its bus.
         pub fn i2cLog(self: *Self, instance: u1, ev: i2c_mod.LogEvent) void {
             if (self.console.to_stdout) return;
-            const log = &self.i2c_log[instance];
-            var buf: [16]u8 = undefined;
-            const text = switch (ev) {
-                .start => |s| std.fmt.bufPrint(&buf, "{s}{X:0>2} {s}", .{ if (log.len == 0) "" else "  ", s.addr, if (s.read) "R" else "W" }),
-                .no_device => |s| std.fmt.bufPrint(&buf, "{s}{X:0>2} {s} NACK", .{ if (log.len == 0) "" else "  ", s.addr, if (s.read) "R" else "W" }),
-                .byte => |b| std.fmt.bufPrint(&buf, " {X:0>2}{s}", .{ b.value, if (b.ack) "" else " NACK" }),
-                .stop => "",
-            } catch "";
-            // (A long one goes on over lines)
-            if (log.len + text.len > log.line.len) self.i2cLogLine(instance);
-            @memcpy(log.line[log.len..][0..text.len], text);
-            log.len += text.len;
-            // (Nothing answered and there was no START: there is no STOP either)
-            if (ev == .stop or ev == .no_device) self.i2cLogLine(instance);
-        }
-
-        fn i2cLogLine(self: *Self, instance: u1) void {
-            const log = &self.i2c_log[instance];
-            if (log.len == 0) return;
-            if (log.len < log.line.len) {
-                log.line[log.len] = '\n';
-                log.len += 1;
-            }
-            self.consoleWrite(if (instance == 0) .i2c0 else .i2c1, log.line[0..log.len]);
-            log.len = 0;
+            self.i2c_log[instance].add(ev, LogSink{ .chip = self, .port = if (instance == 0) .i2c0 else .i2c1 });
         }
 
         /// A blank line where an SPI's CSn went high (its transfer ended), if it sent anything.
@@ -1618,10 +1580,8 @@ pub fn Chip(comptime model: Model) type {
             const levels = self.pinLevels();
             for (&self.spi_log, 0..) |*log, i| {
                 const csn = self.spi_lines[i][@backingInt(spi_mod.Line.csn)] | self.spi_soft_csn[i];
-                if (csn == 0 or !log.since_select or levels & csn != csn) continue;
-                self.spiLogLine(@intCast(i));
-                log.since_select = false;
-                self.consoleWrite(if (i == 0) .spi0 else .spi1, "\n");
+                if (csn == 0 or levels & csn != csn) continue;
+                log.deselected(LogSink{ .chip = self, .port = if (i == 0) .spi0 else .spi1 });
             }
         }
 
@@ -2498,21 +2458,8 @@ pub fn Chip(comptime model: Model) type {
 /// back) the SPIs.
 pub const SerialPort = enum { uart0, uart1, usb, spi0, spi1, i2c0, i2c1 };
 
-/// What an I2C did on its bus as a master, kept until its STOP ends the line.
-const I2cLog = struct {
-    line: [128]u8 = undefined,
-    len: usize = 0,
-};
-
-/// The frames an SPI sent and got back, kept until a line of them is written.
-const SpiLog = struct {
-    out: [8]u16 = undefined,
-    in: [8]u16 = undefined,
-    n: u4 = 0,
-    bits: u5 = 8,
-    /// Whether it sent anything since its CSn last went high.
-    since_select: bool = false,
-};
+const I2cLog = bus_log.I2cLog;
+const SpiLog = bus_log.SpiLog;
 
 /// What the Pico prints, on its UARTs and its USB serial port: on stdout, or kept for a window
 /// to show (`captureConsole`), each port's apart.
