@@ -888,26 +888,16 @@ const DisplayArea = struct {
 };
 
 /// A microcontroller's area, where a computer's display would be: its pins on a timeline (with
-/// a choice, over their names, of which it shows), and under, its serial consoles (with a tab
+/// a toggle, over their names, of which it shows), and under, its serial consoles (with a tab
 /// for each).
 const PicoArea = struct {
     shell: *Shell,
-
-    const which_options = [_]kete.MenuItem{ .{ .label = "Active" }, .{ .label = "All" } };
 
     pub fn build(self: *const PicoArea, cx: *BuildContext) Widget {
         const sh = self.shell;
         const t = cx.theme();
         const v = &sh.timeline_view;
-        const plot = if (sh.trace) |trace| cx.make(kete.Overlay{ .children = cx.makeAll(.{
-            timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) },
-            kete.Align{ .alignment = .top_left, .child = cx.make(kete.Padding{ .padding = .{ .left = 8, .top = (timeline.ruler_h - kete.DropdownMenu.height) / 2 }, .child = cx.make(kete.DropdownMenu{
-                .options = &which_options,
-                .selected = @intFromBool(v.all),
-                .on_selected = .of(v, timeline.View.choose),
-                .width = timeline.header_w - 16,
-            }) }) },
-        }) }) else cx.make(kete.Align.center(cx.make(kete.Text{
+        const plot = if (sh.trace) |trace| cx.make(timeline.Timeline{ .trace = trace, .view = v, .drive = &sh.pin_drive, .font = &sh.font, .label = picoPinLabel, .pins = shownPins(sh.status.board_model) }) else cx.make(kete.Align.center(cx.make(kete.Text{
             .text = "Power on the board to see what its pins do",
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
@@ -2558,9 +2548,8 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
     try testing.expect(view.driveButton(tl, 15, false) == null);
 
     // Showing all: every pin on the header, and the LED; a pin's toggle pins it
-    tw.click(TestWindow.centre(TestWindow.findIn(tw.ui.root.?, kete.DropdownMenu).?));
-    tw.frame();
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.menu_root.?, "All").?));
+    const all = timeline.Timeline.toggleRect(1);
+    tw.click(.{ tl_at[0] + all.x + all.w / 2, tl_at[1] + all.y + all.h / 2 });
     tw.frame();
     try testing.expect(tw.shell.timeline_view.all);
     try testing.expectEqual(@as(u64, 0x1e7f_ffff), view.shown());
@@ -2584,7 +2573,9 @@ test "a Pico 2's active pins are drawn on a timeline, or all of them, and those 
 
     // Back to the active ones: GP15 shows too, pinned; its 0 button drives it low, and pressed
     // again lets it go; what is typed still goes to the console
-    tw.shell.timeline_view.choose(0);
+    const active = timeline.Timeline.toggleRect(0);
+    tw.click(.{ tl_at[0] + active.x + active.w / 2, tl_at[1] + active.y + active.h / 2 });
+    try testing.expect(!tw.shell.timeline_view.all);
     tw.frame();
     try testing.expectEqual(@as(u64, (1 << 2) | (1 << 15) | (1 << 25)), view.shown());
     const zero = view.driveButton(tl, 15, false).?;

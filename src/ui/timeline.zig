@@ -19,8 +19,12 @@ pub const header_w: f32 = 180;
 const drive_w: f32 = 24;
 const drive_h: f32 = 18;
 const drive_x: f32 = header_w - 2 * drive_w - 12;
-/// (As tall as a button: the choice of which pins it shows is over it, by the names.)
-pub const ruler_h: f32 = 48;
+/// (Over the names: its toggle between the active pins and all.)
+pub const ruler_h: f32 = 28;
+/// The toggle's segments: their size, and where the first is.
+const toggle_w: f32 = 52;
+const toggle_h: f32 = 20;
+const toggle_x: f32 = 10;
 const row_h: f32 = 24;
 /// Where a row's text sits in it (its baseline).
 const text_y: f32 = 16;
@@ -144,6 +148,18 @@ pub const Timeline = struct {
         }
         c.fillRect(.{ .x = 0, .y = ruler_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant);
 
+        // The toggle between the active pins and all: a pill (as kete's), small
+        const whole: Rect = .{ .x = toggle_x, .y = (ruler_h - toggle_h) / 2, .w = 2 * toggle_w, .h = toggle_h };
+        const round = toggle_h / 2;
+        for ([_][]const u8{ "Active", "All" }, 0..) |label, k| {
+            const seg = toggleRect(k);
+            const selected = self.view.all == (k == 1);
+            if (selected) c.fillRoundedRect(seg, if (k == 0) .{ .tl = round, .bl = round } else .{ .tr = round, .br = round }, theme.secondary_container);
+            _ = c.drawText(12, seg.x + (seg.w - c.measureText(12, label)) / 2, seg.y + 14, label, if (selected) theme.on_surface else theme.on_surface_variant);
+        }
+        c.strokeRoundedRect(whole, .all(round), 1, theme.outline);
+        c.fillRect(.{ .x = toggle_x + toggle_w - 0.5, .y = whole.y, .w = 1, .h = toggle_h }, theme.outline);
+
         // The rows, scrolled under the ruler
         const rows_clip = c.clipTo(.{ .x = 0, .y = ruler_h, .w = n.size.w, .h = @max(n.size.h - ruler_h, 0) });
         defer c.restoreClip(rows_clip);
@@ -265,6 +281,11 @@ pub const Timeline = struct {
         return if (y < ruler_h or y + row_h > n.size.h) null else y;
     }
 
+    /// The toggle's segment for the active pins (0), or all (1).
+    pub fn toggleRect(k: usize) Rect {
+        return .{ .x = toggle_x + @as(f32, @floatFromInt(k)) * toggle_w, .y = (ruler_h - toggle_h) / 2, .w = toggle_w, .h = toggle_h };
+    }
+
     /// The button that drives the input in the row at `row_y` low (0) or high (1).
     fn driveRect(row_y: f32, k: usize) Rect {
         return .{ .x = drive_x + @as(f32, @floatFromInt(k)) * (drive_w + 4), .y = row_y + (row_h - drive_h) / 2, .w = drive_w, .h = drive_h };
@@ -292,10 +313,12 @@ pub const Timeline = struct {
         return .{ .x = r.x - 4, .y = r.y - 4, .w = r.w + 8, .h = r.h + 8 };
     }
 
-    const Press = union(enum) { drive: struct { pin: u6, high: bool }, pin: u6 };
+    const Press = union(enum) { drive: struct { pin: u6, high: bool }, pin: u6, which: usize };
 
-    /// What is at `pos`: an input's button, or a pin's toggle.
+    /// What is at `pos`: the toggle between the active pins and all, an input's button, or a
+    /// pin's toggle.
     fn pressAt(self: *const Timeline, n: *const kete.WidgetNode, pos: kete.Point) ?Press {
+        for (0..2) |k| if (toggleRect(k).contains(pos)) return .{ .which = k };
         var pins = self.shown();
         while (pins != 0) : (pins &= pins - 1) {
             const pin: u6 = @intCast(@ctz(pins));
@@ -320,6 +343,7 @@ pub const Timeline = struct {
                 switch (self.pressAt(n, pr.pos) orelse return false) {
                     .drive => |d| self.drive.toggle(d.pin, d.high),
                     .pin => |pin| v.pinned ^= @as(u64, 1) << pin,
+                    .which => |k| v.choose(k),
                 }
             },
             .scroll => |sc| {
