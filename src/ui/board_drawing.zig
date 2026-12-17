@@ -39,7 +39,6 @@ pub const InteractiveTarget = enum {
     usb_keyboard,
     usb_mouse,
     ethernet,
-    cpu,
     /// A microcontroller's firmware (beside it).
     firmware,
 };
@@ -113,8 +112,6 @@ pub const Look = struct {
     font: *const Font,
     hovered: ?InteractiveTarget = null,
     /// The CPU is picked (its temperature is being set).
-    cpu_selected: bool = false,
-    cpu_temperature_c: u8 = 42,
     /// The name of the card in (or to go in) the slot, if there is a card.
     sd_card_name: ?[]const u8 = null,
     /// A microcontroller's firmware (beside it): its name, if it has any.
@@ -344,9 +341,6 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32, sd_connected: bool) ?Hit {
                     if (rectContainsMm(eth_hit, pt)) return .{ .target = .ethernet, .rect = eth_hit };
                 }
             },
-            .soc, .soc_with_ram => {
-                if (!p.underside and rectContainsMm(p.rect, pt)) return .{ .target = .cpu, .rect = p.rect };
-            },
             .firmware => if (rectContainsMm(p.rect, pt)) return .{ .target = .firmware, .rect = p.rect },
             else => {},
         }
@@ -380,7 +374,6 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         .usb_keyboard => "USB keyboard",
         .usb_mouse => "USB mouse",
         .ethernet => "Ethernet",
-        .cpu => "Processor",
         .firmware => "Firmware",
     };
 }
@@ -449,7 +442,6 @@ pub fn paintBoard(
             },
             .ethernet => !hl.has_external_hub and look.hovered == .ethernet,
             .gpio, .gpio_holes => look.hovered == .gpio,
-            .soc, .soc_with_ram => !part.underside and (look.hovered == .cpu or look.cpu_selected),
             else => false,
         };
         const pr = map(tr, part.rect);
@@ -469,46 +461,6 @@ pub fn paintBoard(
                 const missing = look.firmware_name == null and (status.power_connected or look.hovered == .power);
                 drawFirmware(c, pr, s, ink, t.primary, t.surface, look.hovered == .firmware, look.firmware_name, missing);
                 if (missing) drawWarning(c, pr, s);
-            } else if (part.kind == .soc or part.kind == .soc_with_ram) {
-                var temp_buf: [16]u8 = undefined;
-                const temp_str = std.fmt.bufPrint(&temp_buf, "{d}°C", .{look.cpu_temperature_c}) catch "42°C";
-                var icon_sz = 4.2 * s;
-                var font_sz = 2.5 * s;
-                var gap = 0.6 * s;
-                const inset = if (part.lidded) 3.2 * s else 2.0 * s;
-                // Smaller on a small chip (the Pico's), to fit inside it
-                const max_h = pr.h - inset;
-                const natural_h = icon_sz + gap + (canvas_mod.Style{ .font = look.font, .size = font_sz }).ascent();
-                if (natural_h > max_h and max_h > 0) {
-                    const k = max_h / natural_h;
-                    icon_sz *= k;
-                    font_sz *= k;
-                    gap *= k;
-                }
-                const max_tw = @max(@min(4.0 * s, pr.w * 0.6), pr.w - inset);
-                var tw = c.measureText(font_sz, temp_str);
-                if (tw > max_tw and tw > 0) {
-                    font_sz *= max_tw / tw;
-                    tw = c.measureText(font_sz, temp_str);
-                }
-                const style: canvas_mod.Style = .{ .font = look.font, .size = font_sz };
-                const text_h = style.ascent();
-                const group_h = icon_sz + gap + text_h;
-                const top_y = pr.y + (pr.h - group_h) * 0.5;
-                c.drawIcon(
-                    .thermostat,
-                    @round(pr.x + (pr.w - icon_sz) * 0.5),
-                    @round(top_y),
-                    icon_sz,
-                    fg,
-                );
-                _ = c.drawText(
-                    font_sz,
-                    @round(pr.x + (pr.w - tw) * 0.5),
-                    @round(top_y + icon_sz + gap + text_h),
-                    temp_str,
-                    fg,
-                );
             }
         }
         if (part_hovered) {
@@ -2002,16 +1954,15 @@ test "every board offers its connectors, and what is plugged into them" {
             }
         }
         if (model.isMicrocontroller()) {
-            // Its USB socket, for power, its chip, and its firmware beside it: none of a
-            // computer's connectors
+            // Its USB socket, for power, and its firmware beside it: none of a computer's
+            // connectors
             var expected: std.EnumSet(InteractiveTarget) = .empty;
             expected.insert(.power);
-            expected.insert(.cpu);
             expected.insert(.firmware);
             try std.testing.expect(found.eql(expected));
             continue;
         }
-        for ([_]InteractiveTarget{ .sd_connector, .sd_card, .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet, .cpu }) |t| {
+        for ([_]InteractiveTarget{ .sd_connector, .sd_card, .gpio, .hdmi, .power, .usb_keyboard, .usb_mouse, .ethernet }) |t| {
             if (!found.contains(t)) {
                 std.debug.print("{s} has no {s}\n", .{ @tagName(model), @tagName(t) });
                 return error.TestUnexpectedResult;

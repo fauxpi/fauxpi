@@ -102,6 +102,7 @@ pub const Radii = struct {
 
 /// Material Icons, by kete's names for them.
 pub const Icon = enum {
+    add,
     bolt,
     check,
     close,
@@ -120,6 +121,7 @@ pub const Icon = enum {
     mouse,
     priority_high,
     push_pin,
+    remove,
     thermostat,
     touch_app,
     usb,
