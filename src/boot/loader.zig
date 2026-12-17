@@ -240,6 +240,12 @@ pub const BootResult = struct {
     /// `enable_uart=1` with the mini UART as the primary UART: the firmware fixes the VPU core clock,
     /// which the mini UART's baud rate follows, at 250 MHz.
     core_clock_fixed: bool = false,
+    /// The primary UART is enabled (`enable_uart`, on by default where it is the PL011, off where
+    /// it is the mini UART): the firmware has put it on GPIO14 and GPIO15, the PL011 on ALT0 or
+    /// the mini UART on ALT5. (Raspberry Pi's device trees leave those pins to it.)
+    uart_pins: ?UartPins = null,
+
+    pub const UartPins = enum { pl011, mini };
 };
 
 /// The device tree the firmware loads for each board (unless config.txt names one with `device_tree=`).
@@ -748,6 +754,9 @@ pub fn loadDirectWithOverlays(
         .dtb_size = patched_dtb.len,
         .initrd_size = initrd_len,
         .core_clock_fixed = (start.enable_uart orelse false) and tree.serial0IsMiniUart(),
+        .uart_pins = if (tree.serial0IsMiniUart())
+            (if (start.enable_uart orelse false) .mini else null)
+        else if (start.enable_uart orelse true) .pl011 else null,
     };
 }
 

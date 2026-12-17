@@ -515,6 +515,8 @@ fn loadGuestBoot(
 
     soc.mailbox.setBoardClocks(board_model.clocks());
     if (boot_res.core_clock_fixed) soc.mailbox.fixCoreClock(250_000_000);
+    // (As the firmware leaves them)
+    if (boot_res.uart_pins) |u| for ([_]u6{ 14, 15 }) |pin| soc.gpio.setPinFunction(pin, if (u == .pl011) .alt0 else .alt5);
 
     const wifi_mac_opt: ?[6]u8 = if (board_model.hasWireless()) wifi_mac_address else null;
     _ = try loader.applyBoardConfigToRamDtb(
