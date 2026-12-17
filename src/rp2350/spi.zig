@@ -107,6 +107,7 @@ pub const Spi = struct {
         const out = self.shifting.? & mask;
         const in = if (self.cr1 & 1 != 0) out else host.spiTransfer(self.instance, out, self.bits()) & mask;
         self.shifting = null;
+        if (@hasDecl(@TypeOf(host.*), "spiFrame")) host.spiFrame(self.instance, out, in, self.bits(), self.tx.len == 0);
         if (!self.rx.push(in)) self.ris |= ror;
         self.idle_from = self.done_at;
     }

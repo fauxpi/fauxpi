@@ -505,6 +505,11 @@ pub fn Chip(comptime model: Model) type {
         /// I2C's SDA pins, and SPI's pins (RX, CSn, SCK, TX), for each instance.
         i2c_sda: [2]u64 = @splat(0),
         spi_lines: [2][4]u64 = @splat(@splat(0)),
+        /// An SPI's CSn the firmware drives itself (a SIO pin where CSn goes, by its SCK), as the
+        /// SDK's examples do; for each instance.
+        spi_soft_csn: [2]u64 = @splat(0),
+        /// What each SPI sent and got back, for the window (`captureConsole`).
+        spi_log: [2]SpiLog = @splat(.{}),
         /// UART's pins: TX and RX, for each instance.
         uart_lines: [2][2]u64 = @splat(@splat(0)),
         pulled_up: u64 = 0,
@@ -582,6 +587,8 @@ pub fn Chip(comptime model: Model) type {
                 .uart0 => self.uart_lines[0][0] | self.uart_lines[0][1] != 0,
                 .uart1 => self.uart_lines[1][0] | self.uart_lines[1][1] != 0,
                 .usb => self.usb.serialOpen(),
+                .spi0 => self.spi_lines[0][@backingInt(spi_mod.Line.sck)] != 0,
+                .spi1 => self.spi_lines[1][@backingInt(spi_mod.Line.sck)] != 0,
             };
         }
 
@@ -591,6 +598,7 @@ pub fn Chip(comptime model: Model) type {
                 .usb => return self.usb.queueInput(bytes),
                 .uart0 => 0,
                 .uart1 => 1,
+                .spi0, .spi1 => return,
             };
             _ = self.uart[i].receive(self.cores[0].cycles, bytes);
             self.pins_dirty = true;
@@ -810,6 +818,7 @@ pub fn Chip(comptime model: Model) type {
             self.dma.run(self, self.cores[0].cycles);
             self.adc.run(self, self.cores[0].cycles);
             if (self.pins_dirty) self.spiSelects();
+            if (self.pins_dirty and !self.console.to_stdout) self.spiLogSelects();
             for (&self.i2c) |*c| c.run(self, self.cores[0].cycles);
             for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
             for (&self.uart) |*u| if (u.active() and u.run(self.cores[0].cycles)) {
@@ -931,6 +940,7 @@ pub fn Chip(comptime model: Model) type {
             self.pwm_pins = 0;
             self.i2c_sda = @splat(0);
             self.spi_lines = @splat(@splat(0));
+            self.spi_soft_csn = @splat(0);
             self.uart_lines = @splat(@splat(0));
             self.pulled_up = 0;
             self.pulled_down = 0;
@@ -976,6 +986,13 @@ pub fn Chip(comptime model: Model) type {
                 if (pad & pad_pue != 0) self.pulled_up |= bit;
                 if (pad & pad_pde != 0) self.pulled_down |= bit;
                 if (pad & pad_ie != 0 and pad & pad_iso == 0) self.inputs_enabled |= bit;
+            }
+            // An SPI's CSn the firmware drives itself, as the SDK's examples do, by the SPI's SCK
+            for (0..cfg.num_gpios) |pin| {
+                if (pin % 4 != 1 or pin + 1 >= cfg.num_gpios or self.function(pin) != .sio or self.function(pin + 1) != .spi) continue;
+                const instance = spi_mod.lineOf(pin).instance;
+                self.spi_soft_csn[instance] |= @as(u64, 1) << @intCast(pin);
+                if (self.trace) |t| t.roles[pin] = .{ .bus = .spi, .instance = instance, .line = @backingInt(spi_mod.Line.csn) };
             }
         }
 
@@ -1099,7 +1116,6 @@ pub fn Chip(comptime model: Model) type {
             var inputs = self.sio_pins & ~self.gpio_oe;
             for (0..cfg.num_pio) |n| inputs |= self.pio_pins[n] & ~self.pioOutputs(n, true);
             inputs |= self.pwm_pins & ~self.pwmOutputs(true);
-            for (self.spi_lines) |l| inputs |= l[@backingInt(spi_mod.Line.rx)];
             return inputs;
         }
 
@@ -1321,6 +1337,46 @@ pub fn Chip(comptime model: Model) type {
                 if (sel == d.selected) continue;
                 d.selected = sel;
                 d.device.select(sel);
+            }
+        }
+
+        /// For the window: a frame an SPI sent, and what came back; `last`, if no more are queued.
+        pub fn spiFrame(self: *Self, instance: u1, out: u16, in: u16, bits: u5, last: bool) void {
+            if (self.console.to_stdout) return;
+            const log = &self.spi_log[instance];
+            log.out[log.n] = out;
+            log.in[log.n] = in;
+            log.n += 1;
+            log.bits = bits;
+            log.since_select = true;
+            if (log.n == log.out.len or last) self.spiLogLine(instance);
+        }
+
+        /// Writes the frames kept as a line: `TX 03 00 10 00  RX FF FF FF FF`.
+        fn spiLogLine(self: *Self, instance: u1) void {
+            const log = &self.spi_log[instance];
+            if (log.n == 0) return;
+            var buf: [2 * 8 * 5 + 16]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            const digits: usize = (@as(usize, log.bits) + 3) / 4;
+            for ([_][]const u16{ log.out[0..log.n], log.in[0..log.n] }, [_][]const u8{ "TX", "  RX" }) |frames, label| {
+                w.writeAll(label) catch {};
+                for (frames) |f| w.print(" {X:0>[1]}", .{ f, digits }) catch {};
+            }
+            w.writeAll("\n") catch {};
+            log.n = 0;
+            self.consoleWrite(if (instance == 0) .spi0 else .spi1, w.buffered());
+        }
+
+        /// A blank line where an SPI's CSn went high (its transfer ended), if it sent anything.
+        fn spiLogSelects(self: *Self) void {
+            const levels = self.pinLevels();
+            for (&self.spi_log, 0..) |*log, i| {
+                const csn = self.spi_lines[i][@backingInt(spi_mod.Line.csn)] | self.spi_soft_csn[i];
+                if (csn == 0 or !log.since_select or levels & csn != csn) continue;
+                self.spiLogLine(@intCast(i));
+                log.since_select = false;
+                self.consoleWrite(if (i == 0) .spi0 else .spi1, "\n");
             }
         }
 
@@ -2182,13 +2238,25 @@ pub fn Chip(comptime model: Model) type {
 }
 
 /// The Pico's serial ports.
-pub const SerialPort = enum { uart0, uart1, usb };
+/// Where the window's console reads: the UARTs, the USB serial port, and (what they sent and got
+/// back) the SPIs.
+pub const SerialPort = enum { uart0, uart1, usb, spi0, spi1 };
+
+/// The frames an SPI sent and got back, kept until a line of them is written.
+const SpiLog = struct {
+    out: [8]u16 = undefined,
+    in: [8]u16 = undefined,
+    n: u4 = 0,
+    bits: u5 = 8,
+    /// Whether it sent anything since its CSn last went high.
+    since_select: bool = false,
+};
 
 /// What the Pico prints, on its UARTs and its USB serial port: on stdout, or kept for a window
 /// to show (`captureConsole`), each port's apart.
 pub const Console = struct {
     to_stdout: bool = true,
-    out: [3]std.ArrayListUnmanaged(u8) = @splat(.empty),
+    out: [std.enums.values(SerialPort).len]std.ArrayListUnmanaged(u8) = @splat(.empty),
 
     /// The most kept, before the oldest goes.
     const max_kept = 1024 * 1024;
@@ -2609,6 +2677,44 @@ test "a UART sends a frame on its TX pin, bit by bit, and what is typed comes in
     for (0..400) |_| chip.step();
     try std.testing.expect(chip.pinLevels() & 0b10 != 0);
     try std.testing.expectEqual(@as(u32, 'z'), try chip.read32(0, uart0) & 0xff);
+}
+
+test "what an SPI sends and gets back is written for the window, a line a transfer, and its pins are labelled" {
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.captureConsole();
+    try chip.startTrace();
+    chip.boot();
+    std.mem.writeInt(u16, chip.sram[0..2], 0xe7fe, .little); // B .
+    chip.cores[0].r[15] = sram_base;
+    const spi0 = Rp2350.cfg.spi[0];
+    // As the SDK's spi_flash example has it: GP16, GP18 and GP19 SPI0's, and GP17 (CSn) the SIO's
+    for ([_]u32{ 16, 18, 19 }) |pin| try chip.write32(0, Rp2350.cfg.io_bank0 + pin * 8 + 4, 1);
+    try chip.write32(0, Rp2350.cfg.io_bank0 + 17 * 8 + 4, 5);
+    try chip.write32(0, 0xd000_0018, 1 << 17); // GPIO_OUT_SET: CSn high
+    try chip.write32(0, 0xd000_0038, 1 << 17); // GPIO_OE_SET
+    try chip.write32(0, spi0 + 0x00, 7); // CR0: 8 bits
+    try chip.write32(0, spi0 + 0x10, 2); // CPSR: 2
+    try chip.write32(0, spi0 + 0x04, 2); // CR1: SSE
+    chip.update();
+    try std.testing.expect(chip.serialAvailable(.spi0));
+    try std.testing.expect(!chip.serialAvailable(.spi1));
+    var role_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("SPI0 RX", chip.trace.?.roles[16].name(&role_buf));
+    try std.testing.expectEqualStrings("SPI0 CSn", chip.trace.?.roles[17].name(&role_buf));
+    try std.testing.expectEqualStrings("SPI0 SCK", chip.trace.?.roles[18].name(&role_buf));
+    // RX is a device's to drive (not its buttons')
+    try std.testing.expect(chip.inputPins() & (1 << 16) == 0);
+
+    try chip.write32(0, 0xd000_0020, 1 << 17); // GPIO_OUT_CLR: CSn low
+    try chip.write32(0, spi0 + 0x08, 0x9f);
+    try chip.write32(0, spi0 + 0x08, 0x00);
+    for (0..400) |_| chip.step();
+    try chip.write32(0, 0xd000_0018, 1 << 17); // CSn high: the transfer ends
+    chip.step();
+    const out = chip.console.take(std.testing.allocator, .spi0);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("TX 9F 00  RX 00 00\n\n", out);
 }
 
 test "a timer alarm fires its interrupt when its time comes" {

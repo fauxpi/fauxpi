@@ -26,12 +26,21 @@ pub const SerialConsole = struct {
     }
 
     /// Adds what was printed (carriage returns are dropped, a terminal's new lines being enough).
+    /// Scrolled back, the view stays where it is.
     pub fn append(self: *SerialConsole, bytes: []const u8) void {
         for (bytes) |b| {
             if (b == '\r') continue;
             self.add(b, false);
+            if (b == '\n' and self.scroll != 0) self.scroll += 1;
         }
         if (bytes.len != 0) self.gen +%= 1;
+    }
+
+    /// Scrolls back (or, by a negative number, forward) `lines`: no further back than shows the
+    /// first line at the top of a view `fit` lines tall.
+    pub fn scrollBy(self: *SerialConsole, lines: isize, fit: usize) void {
+        const max = self.lineCount() -| fit;
+        self.scroll = @intCast(std.math.clamp(@as(isize, @intCast(self.scroll)) + lines, 0, @as(isize, @intCast(max))));
     }
 
     fn add(self: *SerialConsole, b: u8, typed: bool) void {
@@ -130,6 +139,20 @@ pub const SerialConsole = struct {
         return std.mem.count(u8, self.text[0..self.len], "\n") + 1;
     }
 };
+
+test "scrolled back, the console stays put as more is printed, and goes no further back than its first line" {
+    var c: SerialConsole = .{};
+    c.append("1\n2\n3\n4\n5");
+    var buf: [2][]const u8 = undefined;
+    c.scrollBy(10, 2);
+    try std.testing.expectEqual(@as(usize, 3), c.scroll);
+    try std.testing.expectEqualStrings("1", c.lastLines(&buf)[0]);
+    try std.testing.expectEqualStrings("2", c.lastLines(&buf)[1]);
+    c.scrollBy(-1, 2);
+    c.append("\n6\n7");
+    try std.testing.expectEqualStrings("2", c.lastLines(&buf)[0]);
+    try std.testing.expectEqualStrings("3", c.lastLines(&buf)[1]);
+}
 
 test "the console keeps lines, and scrolls back through them" {
     var c: SerialConsole = .{};

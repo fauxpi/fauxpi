@@ -20,6 +20,7 @@ const drawing = @import("board_drawing.zig");
 const gpio_model = @import("gpio_model.zig");
 const SerialConsole = @import("serial_console.zig").SerialConsole;
 const SerialPort = rp2350.SerialPort;
+const num_ports = std.enums.values(SerialPort).len;
 const timeline = @import("timeline.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
 const Gpio = @import("../soc/gpio.zig").Gpio;
@@ -117,12 +118,12 @@ pub const Shell = struct {
     events: Events = .{},
     /// A microcontroller's serial consoles (UART0's, UART1's and USB's), which its display area
     /// shows, and the one it shows.
-    serials: [3]SerialConsole = @splat(.{}),
+    serials: [num_ports]SerialConsole = @splat(.{}),
     serial_port: SerialPort = .uart0,
     /// Whether one was chosen (rather than the first that printed, which it shows until then).
     serial_chosen: bool = false,
     /// The ports there are to use (a UART with pins set up, USB once opened): only they have tabs.
-    serial_available: [3]bool = @splat(false),
+    serial_available: [num_ports]bool = @splat(false),
     /// A microcontroller's pins over time (while it runs), and what of them is shown.
     trace: ?*const SignalTrace = null,
     timeline_view: timeline.View = .{},
@@ -436,7 +437,7 @@ pub const Shell = struct {
 
     /// Notes which ports there are to use. If the one shown is not, it shows another that is
     /// (one that printed, if any did).
-    pub fn setSerialAvailable(sh: *Shell, available: [3]bool) void {
+    pub fn setSerialAvailable(sh: *Shell, available: [num_ports]bool) void {
         sh.serial_available = available;
         if (available[@intFromEnum(sh.serial_port)]) return;
         var pick: ?usize = null;
@@ -472,6 +473,23 @@ pub const Shell = struct {
 
     pub fn showUsb(sh: *Shell) void {
         sh.chooseSerial(.usb);
+    }
+
+    pub fn showSpi0(sh: *Shell) void {
+        sh.chooseSerial(.spi0);
+    }
+
+    pub fn showSpi1(sh: *Shell) void {
+        sh.chooseSerial(.spi1);
+    }
+
+    /// Whether what is typed goes to the port shown (not an SPI's, which only shows what it sent
+    /// and got back).
+    fn serialTypable(sh: *const Shell) bool {
+        return switch (sh.serial_port) {
+            .uart0, .uart1, .usb => true,
+            .spi0, .spi1 => false,
+        };
     }
 
     pub fn showHdmi(sh: *Shell) void {
@@ -606,7 +624,7 @@ const Keyboard = struct {
                 }
                 if (sh.status.board_model.isMicrocontroller()) {
                     // To its serial console, as a terminal sends keys
-                    if (!k.pressed or k.isModifier()) return true;
+                    if (!k.pressed or k.isModifier() or !sh.serialTypable()) return true;
                     var buf: [4]u8 = undefined;
                     const ctrl_letter: ?u8 = if (k.ctrl) letterOf(k.key) else null;
                     sh.serial().send(SerialConsole.keyBytes(&buf, k.char, ctrl_letter, switch (k.key) {
@@ -938,9 +956,9 @@ const PicoArea = struct {
             .style = .{ .size = 14, .color = t.on_surface_variant },
         })));
         // A tab for each port there is to use
-        const labels = [3][]const u8{ "UART0", "UART1", "USB" };
-        const presses = [3]kete.Callback{ .of(sh, Shell.showUart0), .of(sh, Shell.showUart1), .of(sh, Shell.showUsb) };
-        var pills: [3]Widget = undefined;
+        const labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1" };
+        const presses = [num_ports]kete.Callback{ .of(sh, Shell.showUart0), .of(sh, Shell.showUart1), .of(sh, Shell.showUsb), .of(sh, Shell.showSpi0), .of(sh, Shell.showSpi1) };
+        var pills: [num_ports]Widget = undefined;
         var count: usize = 0;
         const shown = std.mem.count(bool, &sh.serial_available, &.{true});
         for (sh.serial_available, 0..) |available, i| {
@@ -1016,9 +1034,7 @@ const ConsoleArea = struct {
             else => return false,
         };
         const lines: isize = @intFromFloat(@round(sc.dy / serial_line_h));
-        const max = sh.serial().lineCount() -| 1;
-        const up: isize = @as(isize, @intCast(sh.serial().scroll)) - (if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines);
-        sh.serial().scroll = @intCast(std.math.clamp(up, 0, @as(isize, @intCast(max))));
+        sh.serial().scrollBy(-(if (lines == 0) (if (sc.dy > 0) @as(isize, 1) else -1) else lines), consoleFit(n.size.h));
         n.ui.needs_frame = true;
         return true;
     }
@@ -1026,24 +1042,31 @@ const ConsoleArea = struct {
 
 const serial_text_size: f32 = 14;
 const serial_line_h: f32 = 20;
+/// Round the console's panel, and round its text in it.
+const console_pad: f32 = 16;
+const console_inset: f32 = 10;
+
+/// How many lines the console shows, in an area `h` tall.
+fn consoleFit(h: f32) usize {
+    return @intFromFloat(@max(@floor((h - 2 * (console_pad + console_inset)) / serial_line_h), 1));
+}
 
 /// A microcontroller's serial console: what it printed, from the top (the latest at the bottom,
 /// once it is full), on a dark panel (as a terminal is); empty, just its cursor.
 fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void {
     const area: Rect = .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h };
     c.fillRect(area, theme.surface);
-    const pad: f32 = 16;
-    const panel = area.outset(-pad);
+    const panel = area.outset(-console_pad);
     if (panel.w <= 0 or panel.h <= 0) return;
     c.fillRect(panel, Color.rgb(0x0c0c0c));
     c.strokeRect(panel, 1.0, theme.outline_variant);
-    const inner = panel.outset(-10);
+    const inner = panel.outset(-console_inset);
     const old = c.clipTo(panel);
     defer c.restoreClip(old);
 
     const text_color = Color.rgb(0xd0d0d0);
     var buf: [256][]const u8 = undefined;
-    const fit: usize = @intFromFloat(@max(@floor(inner.h / serial_line_h), 1));
+    const fit = consoleFit(n.size.h);
     const lines = sh.serial().lastLines(buf[0..@min(fit, buf.len)]);
     // From the top, as a terminal fills (it has no more lines than fit)
     var y = inner.y + serial_text_size;
@@ -1060,7 +1083,7 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
             at = to;
         }
         // A block cursor after the line being printed, where what is typed goes
-        if (i == lines.len - 1 and sh.serial().scroll == 0)
+        if (i == lines.len - 1 and sh.serial().scroll == 0 and sh.serialTypable())
             c.fillRect(.{ .x = end + 1, .y = y - serial_text_size + 1, .w = serial_text_size * 0.55, .h = serial_text_size + 2 }, text_color);
         y += serial_line_h;
     }
@@ -2583,16 +2606,16 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") == null);
     // Tabs for the ports set up (UART0, and USB once opened), not UART1; it shows the first to
     // print
-    tw.shell.setSerialAvailable(.{ true, false, true });
+    tw.shell.setSerialAvailable(.{ true, false, true, false, false });
     tw.shell.serialPrinted(.usb, "Hello, world!\r\n");
     tw.frame();
     try testing.expectEqual(SerialPort.usb, tw.shell.serial_port);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "UART0") != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "UART1") == null);
     // USB closed, it shows UART0
-    tw.shell.setSerialAvailable(.{ true, false, false });
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false });
     try testing.expectEqual(SerialPort.uart0, tw.shell.serial_port);
-    tw.shell.setSerialAvailable(.{ true, true, true });
+    tw.shell.setSerialAvailable(.{ true, true, true, true, false });
     tw.shell.serial_port = .usb;
     tw.frame();
     // The console's dark panel is drawn
@@ -2611,6 +2634,12 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("hi\r", tw.shell.serials[@intFromEnum(SerialPort.uart1)].takeInput(&buf));
     try testing.expectEqual(@as(usize, 0), tw.shell.serials[@intFromEnum(SerialPort.usb)].input_len);
+
+    // An SPI's tab shows what it sent and got back: nothing is typed to it
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "SPI0").?));
+    try testing.expectEqual(SerialPort.spi0, tw.shell.serial_port);
+    typeText(tw, "x");
+    try testing.expectEqual(@as(usize, 0), tw.shell.serial().input_len);
 }
 
 test {
