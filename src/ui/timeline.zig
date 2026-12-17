@@ -1,7 +1,7 @@
 //! A board's pins on a timeline, as a logic analyser shows them: a row for each pin, high or
 //! low over time, under a ruler of the board's time. It
 //! follows the latest; the wheel scrolls through its rows. It shows the pins that are active
-//! (whose level changes in it), or all of them; and any pinned to it.
+//! (whose level changes in it), or all of them; and any always shown, but none hidden.
 
 const std = @import("std");
 const kete = @import("kete");
@@ -33,7 +33,7 @@ const text_size: f32 = 13;
 const level_x: f32 = header_w - 18;
 /// The LED's size: pixels a millimetre.
 const led_scale: f32 = 6;
-/// A pin's toggle, which pins it: its size, and where it is.
+/// A pin's eye, which shows it while active, always, or never: its size, and where it is.
 const pin_icon: f32 = 16;
 const pin_x: f32 = 8;
 /// How long across it shows (32 s: it moves slowly enough to read as it follows the latest).
@@ -41,12 +41,35 @@ const span_us: f64 = 32e6;
 
 /// What it shows.
 pub const View = struct {
-    /// All the pins, or only the active ones (and the pinned).
+    /// All the pins, or only the active ones (and those always shown, but not those hidden).
     all: bool = false,
-    /// The pins it shows even when they are not active.
+    /// The pins it shows even when they are not active, and those it doesn't show even when
+    /// they are.
     pinned: u64 = 0,
+    hidden: u64 = 0,
     /// How far down its rows it has scrolled.
     rows_y: f32 = 0,
+
+    /// Whether `pin` is shown while active (the default), always, or never.
+    pub const Shown = enum { active, always, never };
+
+    pub fn shownWhen(v: *const View, pin: u6) Shown {
+        const bit = @as(u64, 1) << pin;
+        return if (v.pinned & bit != 0) .always else if (v.hidden & bit != 0) .never else .active;
+    }
+
+    /// `pin`'s eye pressed: shown while active, then always, then never, then while active.
+    pub fn cycle(v: *View, pin: u6) void {
+        const bit = @as(u64, 1) << pin;
+        switch (v.shownWhen(pin)) {
+            .active => v.pinned |= bit,
+            .always => {
+                v.pinned &= ~bit;
+                v.hidden |= bit;
+            },
+            .never => v.hidden &= ~bit,
+        }
+    }
 
     /// Shows the active pins (0) or all (1).
     pub fn choose(v: *View, which: usize) void {
@@ -155,11 +178,12 @@ pub const Timeline = struct {
         return .{ t1 - span_us, t1 };
     }
 
-    /// Its rows: all the pins, or the active and the pinned.
+    /// Its rows: all the pins (to set when each shows), or the active and those always shown,
+    /// but not those hidden.
     pub fn shown(self: *const Timeline) u64 {
         if (self.view.all) return self.pins;
         const t0, const t1 = self.window();
-        return (activePins(self.trace, t0, t1) | self.view.pinned) & self.pins;
+        return (activePins(self.trace, t0, t1) | self.view.pinned) & ~self.view.hidden & self.pins;
     }
 
     pub fn paint(self: *const Timeline, n: *kete.WidgetNode, p: *kete.Painter) void {
@@ -220,12 +244,15 @@ pub const Timeline = struct {
             if (row.y + row_h < ruler_h) continue;
             c.fillRect(.{ .x = 0, .y = row.y + row_h - 1, .w = n.size.w, .h = 1 }, theme.outline_variant.withAlpha(0.4));
 
-            // Its pin (showing all), its name, and its level now
+            // Its eye (showing all): grey, shown while active; white, always; closed, never
             var name_x: f32 = 12;
             if (self.view.all) {
-                const pinned = self.view.pinned & bit != 0;
                 const r = pinRect(row.y);
-                c.drawIcon(.push_pin, r.x, r.y, pin_icon, if (pinned) theme.primary else theme.on_surface_variant.withAlpha(0.35));
+                switch (self.view.shownWhen(pin)) {
+                    .active => c.drawIcon(.visibility, r.x, r.y, pin_icon, theme.on_surface_variant.withAlpha(0.45)),
+                    .always => c.drawIcon(.visibility, r.x, r.y, pin_icon, theme.on_surface),
+                    .never => c.drawIcon(.visibility_off, r.x, r.y, pin_icon, theme.on_surface_variant.withAlpha(0.45)),
+                }
                 name_x = r.x + r.w + 6;
             }
             // As the Pico's pinout has it: its header pin's number, and what it is set up as (a
@@ -339,7 +366,7 @@ pub const Timeline = struct {
         return .{ .x = drive_x + @as(f32, @floatFromInt(k)) * (drive_w + 4), .y = row_y + (row_h - drive_h) / 2, .w = drive_w, .h = drive_h };
     }
 
-    /// The toggle that pins the pin in the row at `row_y`.
+    /// The eye of the pin in the row at `row_y`.
     fn pinRect(row_y: f32) Rect {
         return .{ .x = pin_x, .y = row_y + (row_h - pin_icon) / 2, .w = pin_icon, .h = pin_icon };
     }
@@ -352,7 +379,7 @@ pub const Timeline = struct {
         return driveRect(y, @intFromBool(high));
     }
 
-    /// Where the toggle is that pins `pin`, while it shows all of them.
+    /// Where `pin`'s eye is, while it shows all of them.
     pub fn pinButton(self: *const Timeline, n: *const kete.WidgetNode, pin: u6) ?Rect {
         if (!self.view.all) return null;
         const y = self.rowY(n, self.shown(), pin) orelse return null;
@@ -364,7 +391,7 @@ pub const Timeline = struct {
     const Press = union(enum) { drive: struct { pin: u6, high: bool }, pin: u6, which: usize };
 
     /// What is at `pos`: the toggle between the active pins and all, an input's button, or a
-    /// pin's toggle.
+    /// pin's eye.
     fn pressAt(self: *const Timeline, n: *const kete.WidgetNode, pos: kete.Point) ?Press {
         for (0..2) |k| if (toggleRect(k).contains(pos)) return .{ .which = k };
         var pins = self.shown();
@@ -390,7 +417,7 @@ pub const Timeline = struct {
                 if (pr.button != .left) return false;
                 switch (self.pressAt(n, pr.pos) orelse return false) {
                     .drive => |d| self.drive.toggle(d.pin, d.high),
-                    .pin => |pin| v.pinned ^= @as(u64, 1) << pin,
+                    .pin => |pin| v.cycle(pin),
                     .which => |k| v.choose(k),
                 }
             },

@@ -120,11 +120,12 @@ pub const Icon = enum {
     monitor,
     mouse,
     priority_high,
-    push_pin,
     remove,
     thermostat,
     touch_app,
     usb,
+    visibility,
+    visibility_off,
 
     fn toKete(icon: Icon) kete.IconName {
         return switch (icon) {
