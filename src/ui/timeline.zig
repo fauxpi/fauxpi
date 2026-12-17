@@ -97,7 +97,7 @@ const Box = struct {
     bg: Color,
     fg: Color = Color.rgb(0xffffff),
 
-    const number: Box = .{ .bg = Color.rgb(0xdadcd9), .fg = Color.rgb(0x363a44) };
+    const number: Box = .{ .bg = board_drawing.pin_number_bg, .fg = board_drawing.pin_number_fg };
     const gpio: Box = .{ .bg = Color.rgb(0x7ac943) };
     const wireless: Box = .{ .bg = Color.rgb(0xfcee21), .fg = Color.rgb(0x363a44) };
 

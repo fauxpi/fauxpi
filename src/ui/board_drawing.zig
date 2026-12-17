@@ -462,6 +462,7 @@ pub fn paintBoard(
             }
             const fg = if (part_hovered) t.primary else ink;
             drawPart(c, &part, pr, s, fg);
+            if (part.numbers) |nums| drawPinNumbers(c, pr, s, part.pins[0], nums);
             if ((part.kind == .soc or part.kind == .soc_with_ram) and look.microcontroller and look.firmware_name == null) {
                 if (status.power_connected or look.hovered == .power) drawWarning(c, pr, s);
             } else if (part.kind == .soc or part.kind == .soc_with_ram) {
@@ -798,6 +799,26 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             c.strokeCircle(.{ r.x + r.w * 0.5, r.y + r.h * 0.5 }, @min(r.w, r.h) * 0.3, line_w, ink);
         },
         .act_led, .pwr_led => ledOutline(c, r, s, ink),
+    }
+}
+
+/// The boxes the Pico's pinout numbers its pins in: their colour, and their text's.
+pub const pin_number_bg = Color.rgb(0xdadcd9);
+pub const pin_number_fg = Color.rgb(0x363a44);
+
+/// A row of `count` pins' numbers (in `r`, at `s` pixels a millimetre), faint, just past the
+/// row's edge.
+fn drawPinNumbers(c: *Canvas, r: Rect, s: f32, count: u8, nums: board.Numbering) void {
+    const pitch = 2.54 * s;
+    const size = 1.1 * s;
+    // (The board's edge is past the pads' row)
+    const y = if (nums.side == .top) r.y - 0.34 * s - 0.9 * s else r.y + r.h + 0.34 * s + 0.9 * s;
+    for (0..count) |i| {
+        const num: i32 = @as(i32, nums.first) + @as(i32, nums.step) * @as(i32, @intCast(i));
+        var buf: [4]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{num}) catch "";
+        const cx = r.x + (@as(f32, @floatFromInt(i)) + 0.5) * pitch;
+        _ = c.drawText(size, cx - c.measureText(size, text) / 2, y + size * 0.36, text, pin_number_bg.withAlpha(0.45));
     }
 }
 

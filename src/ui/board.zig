@@ -64,7 +64,13 @@ pub const Part = struct {
     faces: ?Edge = null,
     /// A header's pins: columns and rows.
     pins: [2]u8 = .{ 0, 0 },
+    /// For a row of pins: their numbers, shown beside them.
+    numbers: ?Numbering = null,
 };
+
+/// A row of pins' numbers: the first's (the leftmost's), what each next adds, and the edge of the
+/// row they are shown past.
+pub const Numbering = struct { first: u8, step: i8, side: Edge };
 
 pub const Edge = enum { top, bottom, left, right };
 
@@ -224,11 +230,22 @@ fn castellated(cx: f32, cy: f32, cols: u8, rows: u8) Part {
     return p;
 }
 
+/// The Pico's header pins, along its top edge (1 to 20, from its USB socket) and bottom edge (21
+/// to 40, to its USB socket), numbered by them.
+const pico_top_pins = numbered(castellated(25.5, 1.61, 20, 1), .{ .first = 20, .step = -1, .side = .top });
+const pico_bottom_pins = numbered(castellated(25.5, 19.39, 20, 1), .{ .first = 21, .step = 1, .side = .bottom });
+
+fn numbered(p: Part, n: Numbering) Part {
+    var q = p;
+    q.numbers = n;
+    return q;
+}
+
 const pico_holes = [_][2]f32{ .{ 2, 4.8 }, .{ 2, 16.2 }, .{ 49, 4.8 }, .{ 49, 16.2 } };
 
 pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
-    castellated(25.5, 1.61, 20, 1),
-    castellated(25.5, 19.39, 20, 1),
+    pico_top_pins,
+    pico_bottom_pins,
     castellated(1.4, 10.5, 1, 3),
     chip(.soc, 22, 10.5, 7),
     at(.flash, 34, 7, 5, 4),
@@ -239,8 +256,8 @@ pub const pico_2: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diame
 
 /// The Pico: the Pico 2's layout, with its RP2040 (7 mm square too) a little nearer the middle.
 pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
-    castellated(25.5, 1.61, 20, 1),
-    castellated(25.5, 19.39, 20, 1),
+    pico_top_pins,
+    pico_bottom_pins,
     castellated(1.4, 10.5, 1, 3),
     chip(.soc, 24, 10.5, 7),
     at(.flash, 35.5, 6.5, 5, 4),
@@ -252,8 +269,8 @@ pub const pico: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diamete
 /// The Pico W: the Pico's, with its CYW43439 (under its can) and antenna at the end away from
 /// its USB socket, and its debug pads moved in from there to the middle.
 pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
-    castellated(25.5, 1.61, 20, 1),
-    castellated(25.5, 19.39, 20, 1),
+    pico_top_pins,
+    pico_bottom_pins,
     at(.antenna, 4.5, 10.5, 5, 13),
     at(.wireless_can, 14, 10.5, 9, 10),
     chip(.soc, 26, 10.5, 7),
@@ -266,8 +283,8 @@ pub const pico_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diame
 /// The Pico 2 W: the Pico 2's, with the Pico W's CYW43439 and antenna, and its debug pads in
 /// the middle.
 pub const pico_2_w: Board = .{ .width = 51, .height = 21, .corner = 1, .hole_diameter = 2.1, .holes = &pico_holes, .parts = &.{
-    castellated(25.5, 1.61, 20, 1),
-    castellated(25.5, 19.39, 20, 1),
+    pico_top_pins,
+    pico_bottom_pins,
     at(.antenna, 4.5, 10.5, 5, 13),
     at(.wireless_can, 14, 10.5, 9, 10),
     chip(.soc, 25, 10.5, 7),
