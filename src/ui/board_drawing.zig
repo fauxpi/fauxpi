@@ -452,13 +452,9 @@ pub fn paintBoard(
                 fillOverhangingPart(c, &part, pr, s, t.surface, t.on_surface.withAlpha(0.04));
             }
             if (part.kind == .act_led and status.power_connected and status.act_led_on) {
-                const led_col = Color.rgb(0x22E55E);
-                c.fillRoundedRect(pr.outset(1.0 * s), .all(0.9 * s), led_col.withAlpha(0.36));
-                c.fillRoundedRect(pr, .all(0.25 * s), led_col);
+                ledLight(c, pr, s, act_led_colour);
             } else if (part.kind == .pwr_led and status.power_connected and status.pwr_led_on) {
-                const led_col = Color.rgb(0xF83B3B);
-                c.fillRoundedRect(pr.outset(1.0 * s), .all(0.9 * s), led_col.withAlpha(0.36));
-                c.fillRoundedRect(pr, .all(0.25 * s), led_col);
+                ledLight(c, pr, s, pwr_led_colour);
             }
             const fg = if (part_hovered) t.primary else ink;
             drawPart(c, &part, pr, s, fg);
@@ -793,17 +789,35 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             c.strokeRoundedRect(r, .all(0.4 * s), line_w, ink);
             c.strokeCircle(.{ r.x + r.w * 0.5, r.y + r.h * 0.5 }, @min(r.w, r.h) * 0.3, line_w, ink);
         },
-        .act_led, .pwr_led => {
-            c.strokeRoundedRect(r, .all(0.25 * s), line_w, ink);
-            const lens: Rect = .{
-                .x = r.x + r.w * 0.25,
-                .y = r.y + r.h * 0.2,
-                .w = r.w * 0.5,
-                .h = r.h * 0.6,
-            };
-            c.strokeRoundedRect(lens, .all(0.15 * s), line_w, ink.withAlpha(0.75));
-        },
+        .act_led, .pwr_led => ledOutline(c, r, s, ink),
     }
+}
+
+/// The activity LED's colour lit, and the power LED's.
+pub const act_led_colour = Color.rgb(0x22E55E);
+pub const pwr_led_colour = Color.rgb(0xF83B3B);
+
+/// An LED in `r` (at `s` pixels a millimetre), as the boards' drawings have it: its outline and
+/// lens, lit in `lit` (with its glow) if it is on.
+pub fn drawLed(c: *Canvas, r: Rect, s: f32, ink: Color, lit: ?Color) void {
+    if (lit) |colour| ledLight(c, r, s, colour);
+    ledOutline(c, r, s, ink);
+}
+
+fn ledLight(c: *Canvas, r: Rect, s: f32, colour: Color) void {
+    c.fillRoundedRect(r.outset(1.0 * s), .all(0.9 * s), colour.withAlpha(0.36));
+    c.fillRoundedRect(r, .all(0.25 * s), colour);
+}
+
+fn ledOutline(c: *Canvas, r: Rect, s: f32, ink: Color) void {
+    c.strokeRoundedRect(r, .all(0.25 * s), line_w, ink);
+    const lens: Rect = .{
+        .x = r.x + r.w * 0.25,
+        .y = r.y + r.h * 0.2,
+        .w = r.w * 0.5,
+        .h = r.h * 0.6,
+    };
+    c.strokeRoundedRect(lens, .all(0.15 * s), line_w, ink.withAlpha(0.75));
 }
 
 /// The Touch Display's flat ribbon cable (in board millimetres): from the display connector

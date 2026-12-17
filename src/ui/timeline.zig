@@ -7,6 +7,7 @@ const std = @import("std");
 const kete = @import("kete");
 const canvas_mod = @import("canvas.zig");
 const SignalTrace = @import("../soc/signal_trace.zig").SignalTrace;
+const board_drawing = @import("board_drawing.zig");
 
 const Canvas = canvas_mod.Canvas;
 const Color = canvas_mod.Color;
@@ -24,6 +25,10 @@ const row_h: f32 = 24;
 /// Where a row's text sits in it (its baseline).
 const text_y: f32 = 16;
 const text_size: f32 = 13;
+/// Where a pin's level shows (or the LED).
+const level_x: f32 = header_w - 18;
+/// The LED's size: pixels a millimetre.
+const led_scale: f32 = 6;
 /// A pin's toggle, which pins it: its size, and where it is.
 const pin_icon: f32 = 16;
 const pin_x: f32 = 8;
@@ -175,18 +180,15 @@ pub const Timeline = struct {
             var bus_buf: [16]u8 = undefined;
             const bus = t.roles[pin].name(&bus_buf);
             const role = if (bus.len != 0) bus else l.role;
-            const end_role = if (role.len != 0) c.drawText(11, end_name + 6, row.y + text_y, role, theme.on_surface_variant) else end_name;
+            if (role.len != 0) _ = c.drawText(11, end_name + 6, row.y + text_y, role, theme.on_surface_variant);
             if (l.led) {
-                // The LED, square as on the board, lit (with its glow, as the board's drawing
-                // has it) or not
-                const led: Rect = .{ .x = end_role + 8, .y = row.y + (row_h - 8) / 2, .w = 8, .h = 8 };
-                if (latest.defined & latest.levels & bit != 0) {
-                    const lit = Color.rgb(0x22E55E);
-                    c.fillRoundedRect(led.outset(2.5), .all(3), lit.withAlpha(0.36));
-                    c.fillRoundedRect(led, .all(1), lit);
-                } else {
-                    c.strokeRoundedRect(led, .all(1), 1, theme.on_surface_variant.withAlpha(0.6));
-                }
+                // The LED, as the board's drawing has it (1.8 by 1.2 mm), lit or not: where the
+                // others have their level
+                const s = led_scale;
+                const centre_x = level_x + c.measureText(text_size, "0") / 2;
+                const led: Rect = .{ .x = centre_x - 0.9 * s, .y = row.y + (row_h - 1.2 * s) / 2, .w = 1.8 * s, .h = 1.2 * s };
+                const on = latest.defined & latest.levels & bit != 0;
+                board_drawing.drawLed(&c, led, s, theme.on_surface_variant, if (on) board_drawing.act_led_colour else null);
             }
             if (latest.inputs & bit != 0) {
                 // An input: buttons to drive it low or high (or, pressed again, let it go)
@@ -200,7 +202,7 @@ pub const Timeline = struct {
             } else if (role.len == 0 and !l.led) {
                 // Its level now (a labelled pin's row says enough)
                 const now_text: []const u8 = if (latest.defined & bit == 0) "–" else if (latest.levels & bit != 0) "1" else "0";
-                _ = c.drawText(text_size, header_w - 18, row.y + text_y, now_text, theme.primary);
+                _ = c.drawText(text_size, level_x, row.y + text_y, now_text, theme.primary);
             }
 
             // High and low over time
