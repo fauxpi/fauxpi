@@ -5,6 +5,7 @@
 const std = @import("std");
 const Bmp280 = @import("bmp280.zig").Bmp280;
 const ssd1306 = @import("ssd1306.zig");
+const lcd1602 = @import("lcd1602.zig");
 
 pub const Bus = enum {
     i2c,
@@ -113,11 +114,13 @@ pub const BusId = enum {
 pub const Kind = enum {
     bmp280,
     ssd1306,
+    lcd1602,
 
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "BMP280",
             .ssd1306 => "SSD1306",
+            .lcd1602 => "LCD1602",
         };
     }
 
@@ -125,6 +128,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => "Temperature and pressure sensor",
             .ssd1306 => "128 × 64 OLED display",
+            .lcd1602 => "16 × 2 character LCD",
         };
     }
 
@@ -132,7 +136,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280 => &.{ .i2c, .spi },
-            .ssd1306 => &.{.i2c},
+            .ssd1306, .lcd1602 => &.{.i2c},
         };
     }
 
@@ -141,6 +145,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
+            .lcd1602 => .{ lcd1602.width, lcd1602.height },
         };
     }
 
@@ -153,6 +158,8 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => &.{ 0x76, 0x77 },
             .ssd1306 => &.{ 0x3c, 0x3d },
+            // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
+            .lcd1602 => &.{ 0x27, 0x3f },
         };
     }
 
@@ -160,7 +167,7 @@ pub const Kind = enum {
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
             .bmp280 => &bmp280_inputs,
-            .ssd1306 => &.{},
+            .ssd1306, .lcd1602 => &.{},
         };
     }
 
@@ -176,6 +183,7 @@ pub const Kind = enum {
 pub const Model = union(Kind) {
     bmp280: Bmp280,
     ssd1306: ssd1306.Ssd1306,
+    lcd1602: lcd1602.Lcd1602,
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`.
@@ -228,6 +236,7 @@ pub const PinDevice = struct {
         switch (self.model) {
             .bmp280 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .pascals = m.pascals, .i2c_addr = self.addr },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
         }
     }
 
@@ -272,6 +281,11 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Display", .value = if (m.on) "On" else "Off" };
                 return buf[0..1];
             },
+            .lcd1602 => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (m.display_on) "On" else "Off" };
+                buf[1] = .{ .label = "Backlight", .value = if (m.port & 0x08 != 0) "On" else "Off" };
+                return buf[0..2];
+            },
         }
     }
 
@@ -280,6 +294,7 @@ pub const PinDevice = struct {
         switch (self.model) {
             .bmp280 => {},
             .ssd1306 => |*m| m.render(out),
+            .lcd1602 => |*m| m.render(out),
         }
     }
 
@@ -288,6 +303,7 @@ pub const PinDevice = struct {
         return switch (self.model) {
             .bmp280 => |*m| m.ctrl_meas,
             .ssd1306 => |*m| m.gen,
+            .lcd1602 => |*m| m.gen,
         };
     }
 

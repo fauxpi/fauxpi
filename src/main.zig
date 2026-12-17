@@ -234,7 +234,7 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico2-w <file.uf2> The same, on a Raspberry Pi Pico 2 W
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<bus>[/<addr>]
-        \\                      Put a device (bmp280, ssd1306) on a Pico's I2C bus (i2c0 or i2c1), on the
+        \\                      Put a device (bmp280, ssd1306, lcd1602) on a Pico's I2C bus (i2c0 or i2c1), on the
         \\                      pins its firmware has it (at hex address <addr>, if not its usual)
         \\  --pico-spi <dev>@<bus>[,<cs>]
         \\                      Put a device (bmp280) on a Pico's SPI bus (spi0 or spi1),
