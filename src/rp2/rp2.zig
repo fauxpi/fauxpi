@@ -16,6 +16,7 @@ const pio_mod = @import("pio.zig");
 const dma_mod = @import("dma.zig");
 const pwm_mod = @import("pwm.zig");
 const adc_mod = @import("adc.zig");
+pub const sensorMillivolts = adc_mod.sensorMillivolts;
 const i2c_mod = @import("i2c.zig");
 const spi_mod = @import("spi.zig");
 const Interp = @import("interp.zig").Interp;
@@ -889,11 +890,15 @@ pub fn Chip(comptime model: Model) type {
             return at;
         }
 
+        /// Whether the firmware has turned on the temperature sensor (the ADC's input 4).
+        pub fn temperatureSensorOn(self: *const Self) bool {
+            return self.adc.cs & 2 != 0;
+        }
+
         /// For the ADC: the level on input `ch` (0 to 4095). A pin driven (by the chip, or from
         /// outside) reads as 0 or 3.3 V; else what the board connects to it, else its pull.
         pub fn adcInput(self: *Self, ch: u4) u16 {
-            // The sensor: 706 mV at 27°C, 1.721 mV less each degree warmer
-            if (ch == 4) return if (self.adc.cs & 2 != 0) adc_mod.fromMillivolts(@intFromFloat(@round(@max(0, 706 - (self.temperature_c - 27) * 1.721)))) else 0;
+            if (ch == 4) return if (self.temperatureSensorOn()) adc_mod.fromMillivolts(adc_mod.sensorMillivolts(self.temperature_c)) else 0;
             return adc_mod.fromMillivolts(self.inputMv(@intCast(ch)) orelse 0);
         }
 

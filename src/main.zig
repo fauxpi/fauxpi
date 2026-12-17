@@ -790,6 +790,7 @@ const PicoRun = struct {
         // timeline's buttons drive them (and, off, it has no buses set up)
         w.shell.bus_pins_used = @splat(0);
         w.shell.pins_driven = 0;
+        w.shell.cpu_available = false;
         if (chip_or_null) |chip| {
             chip.driveInputs(w.shell.pin_drive.mask, w.shell.pin_drive.levels);
             chip.setAnalogInputs(w.shell.pin_drive.analog_mv);
@@ -803,6 +804,7 @@ const PicoRun = struct {
             w.shell.pins_driven = chip.drivenPins();
             var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;
             for (std.enums.values(rp2.SerialPort), &available) |port, *a| a.* = chip.serialAvailable(port);
+            w.shell.cpu_available = chip.temperatureSensorOn();
             w.shell.setSerialAvailable(available);
             for (std.enums.values(rp2.SerialPort)) |port| {
                 const out = chip.console.take(gpa, port);

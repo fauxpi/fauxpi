@@ -209,6 +209,12 @@ pub const Adc = struct {
     }
 };
 
+/// The temperature sensor's voltage at `celsius`, in millivolts: 706 mV at 27°C, 1.721 mV less
+/// each degree warmer.
+pub fn sensorMillivolts(celsius: f32) u16 {
+    return @intFromFloat(@round(@max(0, 706 - (celsius - 27) * 1.721)));
+}
+
 /// The level (0 to 4095) of `mv` millivolts, against the 3.3 V reference.
 pub fn fromMillivolts(mv: u32) u16 {
     return @intCast(@min(4095, mv * 4096 / 3300));

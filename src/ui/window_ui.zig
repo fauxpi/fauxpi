@@ -149,6 +149,10 @@ pub const Shell = struct {
     attach_form: ?AttachForm = null,
     /// The device whose tab is shown (its inputs and outputs) in place of a port's.
     device_tab: ?usize = null,
+    /// Whether the CPU's tab is there (the firmware has turned on its temperature sensor), and
+    /// shown in place of a port's.
+    cpu_available: bool = false,
+    cpu_tab: bool = false,
     /// The pins the firmware has each bus on (as the chip reports them; none while it is off):
     /// where the devices on them are wired, and (with none) warned of.
     bus_pins_used: [BusId.all.len]u64 = @splat(0),
@@ -163,11 +167,13 @@ pub const Shell = struct {
     const max_cards = 64;
     const max_inputs = 4;
 
-    /// A tab under the pins: a port's (a bus's, or USB's), or a device's.
+    /// A tab under the pins: a port's (a bus's, or USB's), the CPU's, or a device's.
     pub const Tab = union(enum) {
         port: SerialPort,
+        cpu,
         device: usize,
     };
+    pub const max_tabs = num_ports + 1 + board_state.max_pin_devices;
 
     /// What the attach dialog has: the device it attaches (or changes), and its bus.
     pub const AttachForm = struct {
@@ -748,6 +754,10 @@ pub const Shell = struct {
 
     /// Shows a tab that is there, if the one shown isn't.
     fn pickTab(sh: *Shell) void {
+        if (sh.cpu_tab) {
+            if (sh.cpu_available) return;
+            sh.cpu_tab = false;
+        }
         if (sh.device_tab) |d| {
             if (d < sh.board.pin_device_count) return;
             sh.device_tab = null;
@@ -758,15 +768,21 @@ pub const Shell = struct {
             if (!sh.portShown(@fromBackingInt(@intCast(i)))) continue;
             if (pick == null or (c.len != 0 and sh.serials[pick.?].len == 0)) pick = i;
         }
-        if (pick) |i| sh.serial_port = @fromBackingInt(@intCast(i)) else if (sh.board.pin_device_count > 0) sh.device_tab = 0;
+        if (pick) |i| sh.serial_port = @fromBackingInt(@intCast(i)) else if (sh.cpu_available) {
+            sh.cpu_tab = true;
+        } else if (sh.board.pin_device_count > 0) sh.device_tab = 0;
     }
 
-    /// The tabs: each port's there is (in the ports' order), then each device's.
-    pub fn tabs(sh: *const Shell, buf: *[num_ports + board_state.max_pin_devices]Tab) []Tab {
+    /// The tabs: each port's there is (in the ports' order), the CPU's, then each device's.
+    pub fn tabs(sh: *const Shell, buf: *[max_tabs]Tab) []Tab {
         var n: usize = 0;
         for (std.enums.values(SerialPort)) |port| {
             if (!sh.portShown(port)) continue;
             buf[n] = .{ .port = port };
+            n += 1;
+        }
+        if (sh.cpu_available) {
+            buf[n] = .cpu;
             n += 1;
         }
         for (0..sh.board.pin_device_count) |i| {
@@ -778,6 +794,7 @@ pub const Shell = struct {
 
     /// The tab shown, if it is there.
     pub fn shownTab(sh: *const Shell) ?Tab {
+        if (sh.cpu_tab) return if (sh.cpu_available) .cpu else null;
         if (sh.device_tab) |d| return if (d < sh.board.pin_device_count) .{ .device = d } else null;
         return if (sh.portShown(sh.serial_port)) .{ .port = sh.serial_port } else null;
     }
@@ -793,6 +810,7 @@ pub const Shell = struct {
         for (sh.serial_available, 0..) |a, i| {
             if (a) g +%= @as(u32, 1) << @intCast(24 + i);
         }
+        if (sh.cpu_available) g +%= 1 << 31;
         return g;
     }
 
@@ -800,16 +818,24 @@ pub const Shell = struct {
         sh.serial_port = port;
         sh.serial_chosen = true;
         sh.device_tab = null;
+        sh.cpu_tab = false;
     }
 
     /// Shows the `k`th of the tabs.
     fn showAvailable(sh: *Shell, k: usize) void {
-        var buf: [num_ports + board_state.max_pin_devices]Tab = undefined;
+        var buf: [max_tabs]Tab = undefined;
         const ts = sh.tabs(&buf);
         if (k >= ts.len) return;
         switch (ts[k]) {
             .port => |p| sh.chooseSerial(p),
-            .device => |d| sh.device_tab = d,
+            .cpu => {
+                sh.cpu_tab = true;
+                sh.device_tab = null;
+            },
+            .device => |d| {
+                sh.device_tab = d;
+                sh.cpu_tab = false;
+            },
         }
     }
 
@@ -1297,7 +1323,7 @@ const PicoArea = struct {
         // (each attached bus's, USB's, and then each device's)
         const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
         sh.pickTab();
-        var tab_buf: [num_ports + board_state.max_pin_devices]Shell.Tab = undefined;
+        var tab_buf: [Shell.max_tabs]Shell.Tab = undefined;
         const tabs = sh.tabs(&tab_buf);
         const labels = cx.arena.alloc([]const u8, tabs.len) catch return cx.make(kete.SizedBox{});
         const shown = sh.shownTab();
@@ -1306,6 +1332,7 @@ const PicoArea = struct {
             if (shown != null and std.meta.eql(shown.?, tab)) selected = i;
             labels[i] = switch (tab) {
                 .port => |port| all_labels[@backingInt(port)],
+                .cpu => "CPU",
                 .device => |d| blk: {
                     const buf = cx.arena.alloc(u8, 16) catch return cx.make(kete.SizedBox{});
                     break :blk pin_devices.label(sh.board.pinDevices(), d, buf);
@@ -1316,6 +1343,7 @@ const PicoArea = struct {
         const ports = cx.make(timeline.SmallPills{ .labels = labels[0..count], .selected = selected, .on_select = .of(sh, Shell.showAvailable), .font = &sh.font });
         const console = cx.make(kete.Expanded{ .flex = 2, .child = if (shown) |tab| switch (tab) {
             .device => |d| devicePanel(cx, sh, d),
+            .cpu => cpuPanel(cx, sh),
             .port => cx.make(ConsoleArea{ .shell = sh }),
         } else cx.make(ConsoleArea{ .shell = sh }) });
         const column = if (count == 0) cx.makeAll(.{ kete.Expanded{ .flex = 3, .child = plot }, console }) else cx.makeAll(.{
@@ -1526,8 +1554,7 @@ const Sheet = struct {
             .child = if (sh.board_tip) |tip| cx.make(kete.Tooltip{ .text = tip.text, .child = cx.make(kete.SizedBox{}) }) else null,
         });
         n += 1;
-        // The SD card (or a Pico's firmware) at the left, Settings in the middle, and the CPU's
-        // temperature at the right
+        // The SD card (or a Pico's firmware) at the left, and Settings in the middle
         items[n] = cx.make(kete.Row{
             .cross_axis_alignment = .center,
             .children = cx.makeAll(.{
@@ -1537,7 +1564,7 @@ const Sheet = struct {
                     .trailing_icon = if (sh.settings_open) .expand_less else .expand_more,
                     .on_press = .of(sh, Shell.toggleSettings),
                 },
-                kete.Expanded{ .child = cx.make(kete.Align{ .alignment = .center_right, .height_factor = 1, .child = cx.make(TemperatureStepper{ .shell = sh }) }) },
+                kete.Expanded{ .child = cx.make(kete.SizedBox{}) },
             }),
         });
         n += 1;
@@ -1579,129 +1606,8 @@ const Sheet = struct {
     }
 };
 
-/// The board, drawn with what is plugged into it: pressing a connector or a
-/// peripheral plugs it in or pulls it out, the SD card offers the card images,
-/// and the CPU its temperature.
-/// The CPU's temperature (as the guest reads it), in a pill as tall as a button: a degree down
-/// at its left, up at its right, and on and on (faster and faster) while one is held.
-const TemperatureStepper = struct {
-    shell: *Shell,
-
-    /// As tall as a button (kete's are 40), with a button at each end as wide.
-    pub const height = 40;
-    const width = 132;
-    const end_w = height;
-    pub const first_delay_ns = 400 * std.time.ns_per_ms;
-    const first_interval_ns = 150 * std.time.ns_per_ms;
-    pub const min_interval_ns = 20 * std.time.ns_per_ms;
-
-    /// An end held down: which way it steps, and when it steps next.
-    pub const Hold = struct {
-        dir: i8,
-        next_ns: u64,
-        interval_ns: u64 = first_interval_ns,
-
-        /// How many steps are due by `now_ns`; each sooner after the last than that one was.
-        pub fn due(h: *Hold, now_ns: u64) u32 {
-            var k: u32 = 0;
-            while (now_ns >= h.next_ns) : (k += 1) {
-                h.next_ns += h.interval_ns;
-                h.interval_ns = @max(min_interval_ns, h.interval_ns * 4 / 5);
-            }
-            return k;
-        }
-    };
-
-    pub const State = struct {
-        /// The end the pointer is over (-1 or 1), or 0.
-        hovered: i8 = 0,
-        hold: ?Hold = null,
-    };
-
-    pub fn layout(_: *const TemperatureStepper, _: *WidgetNode, c: Constraints) Size {
-        return c.constrain(.{ .w = width, .h = height });
-    }
-
-    fn endAt(n: *WidgetNode, pos: Point) i8 {
-        if (pos[1] < 0 or pos[1] > n.size.h) return 0;
-        if (pos[0] >= 0 and pos[0] < end_w) return -1;
-        if (pos[0] > n.size.w - end_w and pos[0] <= n.size.w) return 1;
-        return 0;
-    }
-
-    fn step(self: *const TemperatureStepper, dir: i8, k: u32) void {
-        const sh = self.shell;
-        const now: i32 = sh.board.effectiveCpuTemperature(sh.status.*);
-        sh.setCpuTemperature(@floatFromInt(std.math.clamp(now + dir * @as(i32, @intCast(@min(k, 100))), 0, 100)));
-    }
-
-    pub fn cursor(_: *const TemperatureStepper, n: *WidgetNode, pos: Point) ?kete.PointerCursor {
-        return if (endAt(n, pos) != 0) .pointer else .default;
-    }
-
-    pub fn event(self: *const TemperatureStepper, n: *WidgetNode, e: kete.Event) bool {
-        const st = n.state(State);
-        switch (e) {
-            .motion => |pos| {
-                const end = endAt(n, pos);
-                if (end != st.hovered) {
-                    st.hovered = end;
-                    n.ui.needs_frame = true;
-                }
-            },
-            .leave => if (st.hovered != 0) {
-                st.hovered = 0;
-                n.ui.needs_frame = true;
-            },
-            .press => |pr| {
-                const end = endAt(n, pr.pos);
-                if (pr.button != .left or end == 0) return false;
-                self.step(end, 1);
-                st.hold = .{ .dir = end, .next_ns = n.ui.now_ns + first_delay_ns };
-                n.ui.needs_frame = true;
-            },
-            .release => |r| {
-                if (r.button != .left) return false;
-                st.hold = null;
-                n.ui.needs_frame = true;
-            },
-            else => return false,
-        }
-        return true;
-    }
-
-    pub fn paint(self: *const TemperatureStepper, n: *WidgetNode, p: *kete.Painter) void {
-        const sh = self.shell;
-        const st = n.state(State);
-        // Held: the steps due, and a frame to take the next
-        if (st.hold) |*h| {
-            const k = h.due(n.ui.now_ns);
-            if (k > 0) self.step(h.dir, k);
-            n.ui.needs_frame = true;
-        }
-        const t = Theme.fromKete(n.theme());
-        var c: Canvas = .{ .painter = p, .font = &sh.font };
-        const w = n.size.w;
-        const h = n.size.h;
-        const r = h / 2;
-        const pressed: i8 = if (st.hold) |hd| hd.dir else 0;
-        for ([_]i8{ -1, 1 }) |end| {
-            const tint: ?Color = if (pressed == end) t.on_surface.withAlpha(0.12) else if (st.hovered == end) t.on_surface.withAlpha(0.08) else null;
-            const x: f32 = if (end < 0) 0 else w - end_w;
-            if (tint) |col| c.fillRoundedRect(.{ .x = x, .y = 0, .w = end_w, .h = h }, if (end < 0) .{ .tl = r, .bl = r } else .{ .tr = r, .br = r }, col);
-            const icon_sz = 18;
-            c.drawIcon(if (end < 0) .remove else .add, x + (end_w - icon_sz) / 2, (h - icon_sz) / 2, icon_sz, t.primary);
-        }
-        c.strokeRoundedRect(.{ .x = 0, .y = 0, .w = w, .h = h }, .all(r), 1, t.outline);
-        c.fillRect(.{ .x = end_w - 0.5, .y = 0, .w = 1, .h = h }, t.outline);
-        c.fillRect(.{ .x = w - end_w - 0.5, .y = 0, .w = 1, .h = h }, t.outline);
-        var buf: [8]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "{d}°C", .{sh.board.effectiveCpuTemperature(sh.status.*)}) catch "";
-        const size = 14;
-        _ = c.drawText(size, @round((w - c.measureText(size, label)) / 2), @round(h / 2 + size * 0.36), label, t.on_surface);
-    }
-};
-
+/// The board, drawn with what is plugged into it: pressing a connector or a peripheral plugs it
+/// in or pulls it out, and the SD card offers the card images.
 const BoardDiagram = struct {
     shell: *Shell,
     /// The tooltip for what the pointer is over (`Shell.board_tip`), laid over it.
@@ -2100,6 +2006,31 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
 }
 
 const device_label_w = 120;
+
+/// A microcontroller's CPU's tab: its temperature (as its sensor measures it, on the ADC's
+/// input 4), to set, and the sensor's voltage.
+fn cpuPanel(cx: *BuildContext, sh: *Shell) Widget {
+    const t = cx.theme();
+    const c = sh.board.effectiveCpuTemperature(sh.status.*);
+    const mv = rp2.sensorMillivolts(@floatFromInt(c));
+    return cx.make(kete.ScrollView{ .child = cx.make(kete.Padding{
+        .padding = .{ .left = 16, .right = 16, .top = 8, .bottom = 16 },
+        .child = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = cx.makeAll(.{
+            kete.Text{ .text = "Its temperature sensor, on the ADC's input 4", .style = .{ .size = 13, .color = t.on_surface_variant } },
+            deviceHeading(cx, "Inputs"),
+            kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Temperature", .style = .{ .size = 14, .color = t.on_surface } }) },
+                kete.Expanded{ .child = cx.make(kete.Slider{ .value = @floatFromInt(c), .min = 0, .max = 100, .on_changed = .of(sh, Shell.setCpuTemperature) }) },
+                kete.SizedBox{ .width = 96, .child = cx.make(kete.Text{ .text = cx.fmt("{d} °C", .{c}), .style = .{ .size = 14, .color = t.on_surface } }) },
+            }) },
+            deviceHeading(cx, "Outputs"),
+            kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = "Sensor", .style = .{ .size = 14, .color = t.on_surface_variant } }) },
+                kete.Text{ .text = cx.fmt("{d:.3} V", .{@as(f32, @floatFromInt(mv)) / 1000}), .style = .{ .size = 14, .color = t.on_surface } },
+            }) },
+        }) }),
+    }) });
+}
 
 fn deviceHeading(cx: *BuildContext, title: []const u8) Widget {
     return cx.make(kete.Padding{ .padding = .{ .top = 4 }, .child = cx.make(kete.Text{ .text = title, .style = .{ .size = 13, .color = cx.theme().primary } }) });
@@ -3103,41 +3034,31 @@ test "the settings scroll in a sheet that doesn't fit" {
     try testing.expect(sw.position()[1] + sw.size.h <= sheet.position()[1] + sheet.size.h);
 }
 
-test "the CPU's temperature is stepped by its pill, a degree a press, and faster the longer it is held" {
-    const tw = try TestWindow.create(1280, 1100);
+test "a Pico's CPU has a tab once its temperature sensor is on, which sets its temperature" {
+    const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.status.power_connected = true;
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
     tw.frame();
-    const n = tw.find(TemperatureStepper).?;
-    try testing.expectEqual(@as(f32, TemperatureStepper.height), n.size.h);
-    const at = n.position();
-    const minus: Point = .{ at[0] + 10, at[1] + n.size.h / 2 };
-    const plus: Point = .{ at[0] + n.size.w - 10, at[1] + n.size.h / 2 };
-    tw.click(plus);
-    try testing.expectEqual(@as(u8, 43), tw.board.effectiveCpuTemperature(tw.status));
-    tw.click(minus);
-    tw.click(minus);
-    try testing.expectEqual(@as(u8, 41), tw.status.cpu_temperature_c);
-
-    // Held: a step at once, then more after a pause, each sooner than the last
-    var hold: TemperatureStepper.Hold = .{ .dir = 1, .next_ns = TemperatureStepper.first_delay_ns };
-    try testing.expectEqual(@as(u32, 0), hold.due(TemperatureStepper.first_delay_ns - 1));
-    var steps: u32 = 0;
-    var last_gap: u64 = std.math.maxInt(u64);
-    var t: u64 = TemperatureStepper.first_delay_ns;
-    var prev = t;
-    while (steps < 20) : (t += 1_000_000) {
-        const k = hold.due(t);
-        if (k == 0) continue;
-        if (steps > 0) {
-            const gap = t - prev;
-            if (steps > 1) try testing.expect(gap <= last_gap);
-            last_gap = gap;
-        }
-        steps += k;
-        prev = t;
-    }
-    try testing.expect(last_gap <= TemperatureStepper.min_interval_ns + 1_000_000);
-    try testing.expect(t < 2 * std.time.ns_per_s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"UART0"}), tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?.labels);
+    tw.shell.cpu_available = true;
+    tw.frame();
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "UART0", "CPU" }), tw.find(timeline.SmallPills).?.widget.as(timeline.SmallPills).?.labels);
+    tw.shell.showAvailable(1);
+    tw.frame();
+    try testing.expect(tw.shell.shownTab().? == .cpu);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "42 °C") != null);
+    // (706 mV at 27°C, 1.721 mV less each degree warmer)
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "0.680 V") != null);
+    tw.shell.setCpuTemperature(60);
+    tw.frame();
+    try testing.expectEqual(@as(u8, 60), tw.board.effectiveCpuTemperature(tw.status));
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "60 °C") != null);
+    // The sensor off, it goes, and a port's is shown
+    tw.shell.cpu_available = false;
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
+    try testing.expectEqual(Shell.Tab{ .port = .uart0 }, tw.shell.shownTab().?);
 }
 
 test "the GPIO panel lights the outputs, and its switches set the inputs" {
