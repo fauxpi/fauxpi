@@ -423,14 +423,14 @@ pub const Shell = struct {
 
     /// The serial console it shows.
     pub fn serial(sh: *Shell) *SerialConsole {
-        return &sh.serials[@intFromEnum(sh.serial_port)];
+        return &sh.serials[@backingInt(sh.serial_port)];
     }
 
     /// Adds what was printed on `port`; showing it, if it is the first to print (and none was
     /// chosen).
     pub fn serialPrinted(sh: *Shell, port: SerialPort, bytes: []const u8) void {
         if (bytes.len == 0) return;
-        const i = @intFromEnum(port);
+        const i = @backingInt(port);
         if (!sh.serial_chosen and sh.serial().len == 0 and sh.serial_available[i]) sh.serial_port = port;
         sh.serials[i].append(bytes);
     }
@@ -439,18 +439,18 @@ pub const Shell = struct {
     /// (one that printed, if any did).
     pub fn setSerialAvailable(sh: *Shell, available: [num_ports]bool) void {
         sh.serial_available = available;
-        if (available[@intFromEnum(sh.serial_port)]) return;
+        if (available[@backingInt(sh.serial_port)]) return;
         var pick: ?usize = null;
         for (available, sh.serials, 0..) |a, c, i| {
             if (!a) continue;
             if (pick == null or (c.len != 0 and sh.serials[pick.?].len == 0)) pick = i;
         }
-        if (pick) |i| sh.serial_port = @enumFromInt(i);
+        if (pick) |i| sh.serial_port = @fromBackingInt(@intCast(i));
     }
 
     /// Changes when what it shows of the serial consoles does.
     pub fn serialGen(sh: *const Shell) u32 {
-        var g: u32 = @intFromEnum(sh.serial_port);
+        var g: u32 = @backingInt(sh.serial_port);
         for (sh.serials) |c| g +%= c.gen;
         for (sh.serial_available, 0..) |a, i| {
             if (a) g +%= @as(u32, 1) << @intCast(24 + i);
@@ -965,7 +965,7 @@ const PicoArea = struct {
             if (!available) continue;
             pills[count] = cx.make(kete.PillButton{
                 .label = labels[i],
-                .selected = @intFromEnum(sh.serial_port) == i,
+                .selected = @backingInt(sh.serial_port) == i,
                 .first = count == 0,
                 .last = count + 1 == shown,
                 .on_press = presses[i],
@@ -2633,8 +2633,8 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     typeText(tw, "hi");
     pressKey(tw, .enter, 1);
     var buf: [16]u8 = undefined;
-    try testing.expectEqualStrings("hi\r", tw.shell.serials[@intFromEnum(SerialPort.uart1)].takeInput(&buf));
-    try testing.expectEqual(@as(usize, 0), tw.shell.serials[@intFromEnum(SerialPort.usb)].input_len);
+    try testing.expectEqualStrings("hi\r", tw.shell.serials[@backingInt(SerialPort.uart1)].takeInput(&buf));
+    try testing.expectEqual(@as(usize, 0), tw.shell.serials[@backingInt(SerialPort.usb)].input_len);
 
     // An SPI's tab shows what it sent and got back: nothing is typed to it
     tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "SPI0").?));

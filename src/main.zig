@@ -766,7 +766,7 @@ const PicoRun = struct {
                 defer gpa.free(out);
                 w.shell.serialPrinted(port, out);
                 var in_buf: [256]u8 = undefined;
-                chip.typeInput(port, w.shell.serials[@intFromEnum(port)].takeInput(&in_buf));
+                chip.typeInput(port, w.shell.serials[@backingInt(port)].takeInput(&in_buf));
             }
         }
 

@@ -2269,14 +2269,14 @@ pub const Console = struct {
     const max_kept = 1024 * 1024;
 
     fn keep(self: *Console, gpa: std.mem.Allocator, port: SerialPort, bytes: []const u8) void {
-        const out = &self.out[@intFromEnum(port)];
+        const out = &self.out[@backingInt(port)];
         if (out.items.len + bytes.len > max_kept) out.clearRetainingCapacity();
         out.appendSlice(gpa, bytes) catch {};
     }
 
     /// Takes what has been printed on `port` since it was last taken (to free, with `gpa`).
     pub fn take(self: *Console, gpa: std.mem.Allocator, port: SerialPort) []u8 {
-        return self.out[@intFromEnum(port)].toOwnedSlice(gpa) catch &.{};
+        return self.out[@backingInt(port)].toOwnedSlice(gpa) catch &.{};
     }
 };
 
