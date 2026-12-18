@@ -34,8 +34,8 @@ inkscape data/io.github.fauxpi.Fauxpi.svg --export-type=png \
   --export-width=256 --export-height=256 --export-filename=store/snapcraft/icon.png
 ```
 
-`screenshots/dazzle.png` is a Raspberry Pi 3 running Dazzle on its HDMI
-display, and `screenshots/pico.png` a Pico 2 with an LCD on its I2C bus:
+`screenshots/dazzle.png` is a Raspberry Pi 3 running Dazzle, with the
+board sheet open over its HDMI display, and `screenshots/pico.png` a Pico 2 with an LCD on its I2C bus:
 its pins over time, and what the display shows. They are the same pictures
 as the README's.
 

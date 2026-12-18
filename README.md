@@ -4,7 +4,7 @@ FauxPi is a Raspberry Pi hardware simulator application.
 
 [![Get it from the Snap Store](https://snapcraft.io/static/images/badges/en/snap-store-black.svg)](https://snapcraft.io/fauxpi)
 
-![FauxPi running Dazzle on a Raspberry Pi 3](screenshot.png)
+![FauxPi running Dazzle on a Raspberry Pi 3, with the board sheet open](screenshot.png)
 
 ![FauxPi running a Raspberry Pi Pico 2 with an LCD attached, showing its pins over time](screenshot-pico.png)
 
