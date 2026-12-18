@@ -11,7 +11,8 @@
   <description>
     <p>
       FauxPi is a Raspberry Pi hardware simulator supporting the Raspberry Pi 1 (A+, B+),
-      Raspberry Pi 3 (A+, B+), and Raspberry Pi Zero (Zero, Zero W, Zero 2 W) families.
+      Raspberry Pi 3 (A+, B+), Raspberry Pi Zero (Zero, Zero W, Zero 2 W) and Raspberry Pi Pico
+      (Pico, Pico W, Pico 2, Pico 2 W) families.
     </p>
     <p>Features:</p>
     <ul>
@@ -19,12 +20,26 @@
       <li>Interactive board sheet to connect/disconnect peripherals, inspect GPIO pins, and adjust CPU temperature</li>
       <li>Copy-on-write QCOW2 SD card image management</li>
       <li>USB HID keyboard/mouse, user-mode NAT Ethernet &amp; Wi-Fi, and HDMI/PWM audio</li>
+      <li>Pico firmware loaded from UF2 files</li>
+      <li>A timeline of the GPIO pins, with inputs you can drive</li>
+      <li>UART, I2C and SPI traffic</li>
+      <li>Sensors and displays on the I2C and SPI buses, with what each display shows</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.fauxpi.Fauxpi.desktop</launchable>
   <url type="homepage">https://github.com/fauxpi/fauxpi</url>
   <url type="bugtracker">https://github.com/fauxpi/fauxpi/issues</url>
   <url type="vcs-browser">https://github.com/fauxpi/fauxpi</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Dazzle running on a Raspberry Pi 3</caption>
+      <image>https://raw.githubusercontent.com/fauxpi/fauxpi/main/screenshot.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A Raspberry Pi Pico 2 with an LCD attached, and its pins over time</caption>
+      <image>https://raw.githubusercontent.com/fauxpi/fauxpi/main/screenshot-pico.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="26.10" date="2026-10-29" />

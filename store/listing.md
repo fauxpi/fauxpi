@@ -34,9 +34,10 @@ inkscape data/io.github.fauxpi.Fauxpi.svg --export-type=png \
   --export-width=256 --export-height=256 --export-filename=store/snapcraft/icon.png
 ```
 
-`screenshots/board-sheet.png` is the board sheet, where the board is
-plugged together. A second picture of Raspberry Pi OS running on the
-simulated display would show the other half of what it does.
+`screenshots/dazzle.png` is a Raspberry Pi 3 running Dazzle on its HDMI
+display, and `screenshots/pico.png` a Pico 2 with an LCD on its I2C bus:
+its pins over time, and what the display shows. They are the same pictures
+as the README's.
 
 ## The words
 

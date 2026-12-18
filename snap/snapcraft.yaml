@@ -6,8 +6,8 @@ adopt-info: fauxpi
 summary: Raspberry Pi hardware simulator
 description: |
   FauxPi is a Raspberry Pi hardware simulator supporting the Raspberry Pi 1
-  (A+, B+), Raspberry Pi 3 (A+, B+), and Raspberry Pi Zero (Zero, Zero W,
-  Zero 2 W) families.
+  (A+, B+), Raspberry Pi 3 (A+, B+), Raspberry Pi Zero (Zero, Zero W,
+  Zero 2 W) and Raspberry Pi Pico (Pico, Pico W, Pico 2, Pico 2 W) families.
 
   Features:
   - VideoCore IV HVS/V3D graphics and HDMI display output
@@ -15,6 +15,10 @@ description: |
     pins, and adjust CPU temperature
   - Copy-on-write QCOW2 SD card image management
   - USB HID keyboard/mouse, user-mode NAT Ethernet & Wi-Fi, and audio playback
+  - Pico firmware loaded from UF2 files
+  - A timeline of the GPIO pins, with inputs you can drive
+  - UART, I2C and SPI traffic
+  - Sensors and displays on the I2C and SPI buses, with what each display shows
 license: MIT
 website: https://github.com/fauxpi/fauxpi
 source-code: https://github.com/fauxpi/fauxpi

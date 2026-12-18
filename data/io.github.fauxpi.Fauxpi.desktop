@@ -2,9 +2,9 @@
 Type=Application
 Name=FauxPi
 GenericName=Raspberry Pi Simulator
-Comment=Simulate Raspberry Pi boards, VideoCore IV graphics, GPIO, and peripherals
+Comment=Simulate Raspberry Pi and Pico boards, VideoCore IV graphics, GPIO, and peripherals
 Exec=fauxpi
 Icon=io.github.fauxpi.Fauxpi
 Terminal=false
 Categories=System;Emulator;
-Keywords=Raspberry Pi;ARM;Emulator;Simulator;BCM2835;BCM2837;GPIO;
+Keywords=Raspberry Pi;ARM;Emulator;Simulator;BCM2835;BCM2837;Pico;RP2040;RP2350;GPIO;I2C;SPI;
