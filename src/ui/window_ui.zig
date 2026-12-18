@@ -1161,7 +1161,7 @@ const TitleBar = struct {
         var n: usize = 0;
         items[n] = cx.make(kete.Text{
             .text = sh.status.board_model.windowTitle(),
-            .style = .{ .size = 22, .color = t.on_surface },
+            .style = .{ .size = t.body_size, .color = t.on_surface },
             .wrap = false,
             .ellipsis = true,
         });
