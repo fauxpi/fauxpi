@@ -1821,10 +1821,10 @@ const BoardDiagram = struct {
         const mm = self.toMm(n, pos);
         if (self.deviceAt(n, pos)) |dev| {
             const sh = self.shell;
-            if (dev.index == device_drawing.add_index) return .{ .text = "Add a device to its buses", .rect = dev.rect };
+            if (dev.index == device_drawing.add_index) return .{ .text = "Add a GPIO connected device", .rect = dev.rect };
             if (sh.deviceWarning(dev.index, &sh.bus_tip_buf)) |why| return .{ .text = why, .rect = dev.rect };
             return .{
-                .text = if (sh.status.power_connected) "Show how it is attached" else "Change or detach it",
+                .text = if (sh.status.power_connected) "Show how it is attached" else "Change or remove it",
                 .rect = dev.rect,
             };
         }
