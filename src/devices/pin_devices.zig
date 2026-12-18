@@ -140,13 +140,6 @@ pub const Line = enum {
             .busy => "BUSY",
         };
     }
-
-    pub fn about(l: Line) []const u8 {
-        return switch (l) {
-            .dc => "Whether it is sent data or a command",
-            .busy => "High while it is busy",
-        };
-    }
 };
 
 /// A kind of device there is to attach to a bus.

@@ -2030,7 +2030,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
             cx.fmt("CE0 (GPIO{d})", .{ce0})
         else
             cx.fmt("{s}'s", .{f.bus.label()}) };
-        rows[n] = settingRow(cx, "Chip Select", "What selects it: its bus's, or a GPIO", false, cx.make(kete.DropdownMenu{
+        rows[n] = settingRow(cx, "Chip Select", "", false, cx.make(kete.DropdownMenu{
             .options = cs_options,
             .selected = for (choices, 0..) |c, i| {
                 if (std.meta.eql(c, f.cs)) break i;
@@ -2047,7 +2047,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         const choices = sh.lineChoices(l, &line_buf);
         const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
         for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse sh.chip().defaultLine(l), cx.arena.alloc(u8, 8) catch return under)}) };
-        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{l.label()}), l.about(), false, cx.make(kete.DropdownMenu{
+        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{l.label()}), "", false, cx.make(kete.DropdownMenu{
             .options = line_options,
             .selected = for (choices, 0..) |c, i| {
                 if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
