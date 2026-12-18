@@ -1821,7 +1821,7 @@ const BoardDiagram = struct {
         const mm = self.toMm(n, pos);
         if (self.deviceAt(n, pos)) |dev| {
             const sh = self.shell;
-            if (dev.index == device_drawing.add_index) return .{ .text = "Attach a device to its buses", .rect = dev.rect };
+            if (dev.index == device_drawing.add_index) return .{ .text = "Add a device to its buses", .rect = dev.rect };
             if (sh.deviceWarning(dev.index, &sh.bus_tip_buf)) |why| return .{ .text = why, .rect = dev.rect };
             return .{
                 .text = if (sh.status.power_connected) "Show how it is attached" else "Change or detach it",
@@ -1987,7 +1987,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     const kinds = std.enums.values(pin_devices.Kind);
     const kind_options = cx.arena.alloc(kete.MenuItem, kinds.len) catch return under;
     for (kinds, 0..) |k, i| kind_options[i] = .{ .label = k.name() };
-    rows[n] = settingRow(cx, "Device", f.kind.about(), false, cx.make(kete.DropdownMenu{
+    rows[n] = settingRow(cx, "Device", "", false, cx.make(kete.DropdownMenu{
         .options = kind_options,
         .selected = std.mem.indexOfScalar(pin_devices.Kind, kinds, f.kind),
         .on_selected = if (running) null else .of(sh, Shell.setAttachKind),
@@ -1999,7 +1999,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     const buses = Shell.busesFor(f.kind, &bus_buf);
     const bus_options = cx.arena.alloc(kete.MenuItem, buses.len) catch return under;
     for (buses, 0..) |b, i| bus_options[i] = .{ .label = b.label() };
-    rows[n] = settingRow(cx, "Bus", "On the pins the firmware gives it", false, cx.make(kete.DropdownMenu{
+    rows[n] = settingRow(cx, "Bus", "", false, cx.make(kete.DropdownMenu{
         .options = bus_options,
         .selected = std.mem.indexOfScalar(BusId, buses, f.bus),
         .on_selected = if (running) null else .of(sh, Shell.setAttachBus),
@@ -2011,7 +2011,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         const addrs = f.kind.i2cAddresses();
         const addr_options = cx.arena.alloc(kete.MenuItem, addrs.len) catch return under;
         for (addrs, 0..) |a, i| addr_options[i] = .{ .label = cx.fmt("0x{x}", .{a}) };
-        rows[n] = settingRow(cx, "Address", "Where on the bus it answers", false, cx.make(kete.DropdownMenu{
+        rows[n] = settingRow(cx, "Address", "", false, cx.make(kete.DropdownMenu{
             .options = addr_options,
             .selected = std.mem.indexOfScalar(u7, addrs, f.addr),
             .on_selected = if (running) null else .of(sh, Shell.setAttachAddr),
@@ -2070,7 +2070,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     }
     if (f.editing != null) {
         rows[n] = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.OutlinedButton{
-            .label = "Detach",
+            .label = "Remove",
             .icon = .delete_outline,
             .destructive = true,
             .on_press = if (running) null else .of(sh, Shell.removeAttached),
@@ -2082,9 +2082,9 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         .title = if (f.editing) |i|
             cx.fmt("{s}{s}", .{ if (running) "" else "Change ", pin_devices.label(sh.attached().slice(), i, &name_buf) })
         else
-            "Attach a Device",
+            "Add Device",
         .content = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = rows[0..n] }),
-        .confirm_label = if (running) "Close" else if (f.editing != null) "Save" else "Attach",
+        .confirm_label = if (running) "Close" else if (f.editing != null) "Save" else "Add",
         .on_confirm = if (running) .of(sh, Shell.cancelAttach) else if (why == null) .of(sh, Shell.confirmAttach) else null,
         .dismiss_label = if (running) "" else "Cancel",
         .on_dismiss = .of(sh, Shell.cancelAttach),
@@ -2520,6 +2520,8 @@ fn settingRow(cx: *BuildContext, title: []const u8, subtitle: []const u8, dimmed
 fn settingLabel(cx: *BuildContext, title: []const u8, subtitle: []const u8, dimmed: bool, warn: bool) Widget {
     const t = cx.theme();
     const a: f32 = if (dimmed) 0.42 else 1;
+    // (With no subtitle, the title alone, in the middle of its row)
+    if (subtitle.len == 0) return cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = cx.make(kete.Text{ .text = title, .style = .{ .size = 14, .color = t.on_surface.withAlpha(a) } }) });
     return cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .start, .spacing = 2, .children = cx.makeAll(.{
         kete.Text{ .text = title, .style = .{ .size = 14, .color = t.on_surface.withAlpha(a) } },
         kete.Text{ .text = subtitle, .style = .{ .size = 11.5, .color = if (warn) t.@"error" else t.on_surface_variant.withAlpha(a) } },
@@ -3587,8 +3589,8 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     // Attached on I2C0, at its usual address; another at its other address
     for (0..2) |_| {
         tw.click(tw.devicePoint(device_drawing.add_index).?);
-        try testing.expect(TestWindow.findText(tw.ui.root.?, "Attach a Device") != null);
-        tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Attach").?));
+        try testing.expect(TestWindow.findText(tw.ui.root.?, "Add Device") != null);
+        tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Add").?));
     }
     try testing.expect(tw.shell.attach_form == null);
     try testing.expectEqual(@as(usize, 2), tw.board.devices(.rp2).len);
@@ -3625,7 +3627,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     // Pressing its box (while off) changes it, or detaches it
     tw.click(tw.devicePoint(1).?);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Change BMP280 2") != null);
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Detach").?));
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Remove").?));
     try testing.expectEqual(@as(usize, 2), tw.board.devices(.rp2).len);
     try testing.expect(tw.shell.attach_form == null);
 
@@ -3641,7 +3643,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     try testing.expect(tw.shell.attach_form != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "It can't be changed while the board is on") != null);
     tw.shell.setAttachBus(1);
-    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Detach").?));
+    tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Remove").?));
     tw.shell.confirmAttach();
     try testing.expect(tw.shell.attach_form != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Save") == null);
