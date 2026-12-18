@@ -23,9 +23,8 @@ dashboard for the image rules before uploading new pictures.
 
 The Snap Store fills the title, summary and description from the snap the
 first time one is uploaded (`snap/snapcraft.yaml`), and the dashboard's
-own copy wins after it is edited there. These files are the dashboard's
-copy, so they can say more than the snap's one-paragraph description and
-the AppStream metadata in `data/`.
+own copy wins after it is edited there. These files are the dashboard's copy. The description is the same as the
+snap's, so the two stay in step.
 
 `icon.png` is `data/io.github.fauxpi.Fauxpi.svg` drawn at 256 × 256:
 
@@ -43,6 +42,6 @@ as the README's.
 
 Say what it does for somebody who has never heard of it: it runs Raspberry
 Pi software without a Raspberry Pi. The description leads with that, then
-the boards, then what is simulated. It claims nothing FauxPi does not do —
+the boards, then a short list of what it does. It claims nothing FauxPi does not do —
 every line is a feature in the code today — and stays short of the limit,
 because nobody reads 4,000 characters of a store page.
