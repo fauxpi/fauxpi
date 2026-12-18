@@ -10,20 +10,24 @@
   </developer>
   <description>
     <p>
-      FauxPi is a Raspberry Pi hardware simulator supporting the Raspberry Pi 1 (A+, B+),
-      Raspberry Pi 3 (A+, B+), Raspberry Pi Zero (Zero, Zero W, Zero 2 W) and Raspberry Pi Pico
-      (Pico, Pico W, Pico 2, Pico 2 W) families.
+      FauxPi runs Raspberry Pi software on your computer, without a Raspberry Pi. Use the same
+      SD card image or Pico firmware you would use on the real board.
     </p>
+    <p>Boards:</p>
+    <ul>
+      <li>Raspberry Pi 1 A+ and B+</li>
+      <li>Raspberry Pi 3 A+ and B+</li>
+      <li>Raspberry Pi Zero, Zero W and Zero 2 W</li>
+      <li>Raspberry Pi Pico, Pico W, Pico 2 and Pico 2 W</li>
+    </ul>
     <p>Features:</p>
     <ul>
-      <li>VideoCore IV HVS/V3D graphics and HDMI display output</li>
-      <li>Interactive board sheet to connect/disconnect peripherals, inspect GPIO pins, and adjust CPU temperature</li>
-      <li>Copy-on-write QCOW2 SD card image management</li>
-      <li>USB HID keyboard/mouse, user-mode NAT Ethernet &amp; Wi-Fi, and HDMI/PWM audio</li>
-      <li>Pico firmware loaded from UF2 files</li>
-      <li>A timeline of the GPIO pins, with inputs you can drive</li>
-      <li>UART, I2C and SPI traffic</li>
-      <li>Sensors and displays on the I2C and SPI buses, with what each display shows</li>
+      <li>The display in a window, with fast 3D graphics</li>
+      <li>Plug in power, HDMI, SD cards, a keyboard, a mouse and Ethernet</li>
+      <li>Networking and sound</li>
+      <li>Keep several SD cards and Pico firmwares</li>
+      <li>Watch the GPIO pins and the serial, I2C and SPI traffic</li>
+      <li>Add sensors and displays to the pins</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.fauxpi.Fauxpi.desktop</launchable>
