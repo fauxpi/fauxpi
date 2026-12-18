@@ -1986,7 +1986,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
 
     const kinds = std.enums.values(pin_devices.Kind);
     const kind_options = cx.arena.alloc(kete.MenuItem, kinds.len) catch return under;
-    for (kinds, 0..) |k, i| kind_options[i] = .{ .label = k.name() };
+    for (kinds, 0..) |k, i| kind_options[i] = .{ .label = k.name(), .description = k.about() };
     rows[n] = settingRow(cx, "Device", "", false, cx.make(kete.DropdownMenu{
         .options = kind_options,
         .selected = std.mem.indexOfScalar(pin_devices.Kind, kinds, f.kind),
