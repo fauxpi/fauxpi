@@ -896,3 +896,148 @@ test "display_auto_detect applies the Touch Display's overlay, once" {
     const both = BootConfig.parseForModel("display_auto_detect=1\ndtoverlay=vc4-kms-dsi-7inch\n", .pi_3_b_plus);
     try std.testing.expectEqual(@as(usize, 1), (try overlaysWithDisplay(&both, a, .original)).len);
 }
+
+/// The 32-bit device trees the Raspberry Pi kernel builds (arch/arm/boot/dts/broadcom), which
+/// Raspberry Pi OS and Dazzle put on the card. There are none for the A+ boards.
+const raspberry_pi_device_trees = [_][]const u8{
+    "bcm2708-rpi-b.dtb",
+    "bcm2708-rpi-b-rev1.dtb",
+    "bcm2708-rpi-b-plus.dtb",
+    "bcm2708-rpi-cm.dtb",
+    "bcm2708-rpi-zero.dtb",
+    "bcm2708-rpi-zero-w.dtb",
+    "bcm2709-rpi-2-b.dtb",
+    "bcm2709-rpi-cm2.dtb",
+    "bcm2710-rpi-2-b.dtb",
+    "bcm2710-rpi-3-b.dtb",
+    "bcm2710-rpi-3-b-plus.dtb",
+    "bcm2710-rpi-cm0.dtb",
+    "bcm2710-rpi-cm3.dtb",
+    "bcm2710-rpi-zero-2.dtb",
+    "bcm2710-rpi-zero-2-w.dtb",
+    "bcm2711-rpi-4-b.dtb",
+    "bcm2711-rpi-400.dtb",
+    "bcm2711-rpi-cm4.dtb",
+    "bcm2711-rpi-cm4s.dtb",
+};
+
+/// What the firmware starts on each board from a card with Raspberry Pi's files: the kernel
+/// (32-bit, without `arm_64bit=1`) and the device tree. Written out here, not taken from the
+/// loader, so a board added without them fails to build the tests.
+fn expectedBoot(board: BoardModel) ?struct { kernel: []const u8, dtb: []const u8 } {
+    return switch (board) {
+        .pi_1_a_plus => .{ .kernel = "kernel.img", .dtb = "bcm2708-rpi-b-plus.dtb" },
+        .pi_1_b_plus => .{ .kernel = "kernel.img", .dtb = "bcm2708-rpi-b-plus.dtb" },
+        .pi_zero => .{ .kernel = "kernel.img", .dtb = "bcm2708-rpi-zero.dtb" },
+        .pi_zero_w => .{ .kernel = "kernel.img", .dtb = "bcm2708-rpi-zero-w.dtb" },
+        .pi_3_a_plus => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-3-b-plus.dtb" },
+        .pi_3_b_plus => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-3-b-plus.dtb" },
+        .pi_zero_2_w => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-zero-2-w.dtb" },
+        .pico, .pico_w, .pico_2, .pico_2_w => null, // boot from their flash
+    };
+}
+
+/// A stand-in kernel that says which file it is.
+fn testKernel(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    const k = try alloc.alloc(u8, 4096);
+    for (k, 0..) |*b, i| b.* = name[i % name.len];
+    return k;
+}
+
+/// A device tree whose /model is its file name, so a test can tell which one was loaded.
+fn testDeviceTree(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    var tree = try fdt.Tree.initEmpty(alloc);
+    try tree.root.setStringProp(alloc, "model", name);
+    return tree.serialize(alloc);
+}
+
+/// A card with Raspberry Pi's boot files in `prefix` (`os_prefix`), and `config_txt` at the top.
+fn testCard(alloc: std.mem.Allocator, config_txt: []const u8, prefix: []const u8) ![]u8 {
+    const mkimage = @import("mkimage");
+    var files: std.ArrayList(mkimage.File) = .empty;
+    try files.append(alloc, .{ .name = "config.txt", .data = config_txt });
+    for ([_][]const u8{ "kernel.img", "kernel7.img", "kernel7l.img" }) |k| {
+        try files.append(alloc, .{ .name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, k }), .data = try testKernel(alloc, k) });
+    }
+    for (raspberry_pi_device_trees) |d| {
+        try files.append(alloc, .{ .name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, d }), .data = try testDeviceTree(alloc, d) });
+    }
+    try files.append(alloc, .{ .name = try std.fmt.allocPrint(alloc, "{s}cmdline.txt", .{prefix}), .data = "console=tty1 rdinit=/os/init\n" });
+    try files.append(alloc, .{ .name = try std.fmt.allocPrint(alloc, "{s}initramfs.cpio", .{prefix}), .data = "070701 initramfs" });
+    return mkimage.build(alloc, .{}, files.items);
+}
+
+/// Boots every Raspberry Pi board from `card`, checking each gets its kernel and device tree.
+fn expectEveryBoardBoots(alloc: std.mem.Allocator, card: []const u8, initramfs: bool) !void {
+    const ram = try alloc.alloc(u8, 0x0800_0000);
+    var booted: usize = 0;
+    for (BoardModel.all) |board| {
+        const want = expectedBoot(board) orelse continue;
+        errdefer std.debug.print("board {t} did not boot as expected\n", .{board});
+        @memset(ram, 0);
+
+        const res = try loadFromSdImageForModel(alloc, ram, card, board);
+        try std.testing.expect(!res.is_aarch64);
+        try std.testing.expectEqual(kernel_load_addr, res.entry_pc);
+        try std.testing.expectEqualSlices(u8, try testKernel(alloc, want.kernel), ram[kernel_load_addr..][0..4096]);
+        try std.testing.expectEqual(dtb_load_addr, res.r2);
+        try std.testing.expectEqual(initramfs, res.initrd_size != 0);
+
+        // The firmware's board settings apply to the tree it loaded.
+        const wifi_mac: ?[6]u8 = if (board.hasWireless()) .{ 2, 0, 0, 0, 0, 2 } else null;
+        const dtb_size = try applyBoardConfigToRamDtb(alloc, ram, res.dtb_size, board, 0x1234, .{ 2, 0, 0, 0, 0, 1 }, wifi_mac);
+        const tree = try fdt.Tree.parse(alloc, ram[dtb_load_addr..][0..dtb_size]);
+        try std.testing.expectEqualStrings(want.dtb, tree.root.getStringProp("model").?);
+        const chosen = tree.findNode("/chosen") orelse return error.NoChosenNode;
+        try std.testing.expect(std.mem.indexOf(u8, chosen.getStringProp("bootargs").?, "rdinit=/os/init") != null);
+        booted += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 7), booted);
+}
+
+test "every Raspberry Pi board boots from a card with Raspberry Pi's boot files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectEveryBoardBoots(a, try testCard(a, "", ""), false);
+}
+
+test "every Raspberry Pi board boots Dazzle's card, from its OS slot" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Dazzle's config.txt (boot/config.txt in Dazzle), less the overlays.
+    const config_txt =
+        \\os_prefix=slot-a/
+        \\arm_64bit=0
+        \\[pi4]
+        \\kernel=kernel7.img
+        \\[pi5]
+        \\arm_64bit=1
+        \\kernel=kernel8.img
+        \\[all]
+        \\initramfs initramfs.cpio followkernel
+        \\dtparam=audio=on
+        \\camera_auto_detect=1
+        \\
+    ;
+    try expectEveryBoardBoots(a, try testCard(a, config_txt, "slot-a/"), true);
+}
+
+test "each board's device tree is one the Raspberry Pi kernel builds" {
+    for (BoardModel.all) |board| {
+        const want = expectedBoot(board) orelse {
+            try std.testing.expectEqual(@as(usize, 0), dtbCandidatesForModel(board).len);
+            continue;
+        };
+        for (dtbCandidatesForModel(board)) |cand| {
+            for (raspberry_pi_device_trees) |d| {
+                if (std.mem.eql(u8, d, cand)) break;
+            } else {
+                std.debug.print("{t} looks for {s}, which Raspberry Pi do not build\n", .{ board, cand });
+                return error.UnknownDeviceTree;
+            }
+        }
+        try std.testing.expectEqualStrings(want.dtb, dtbCandidatesForModel(board)[0]);
+    }
+}

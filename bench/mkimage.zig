@@ -32,7 +32,7 @@ const max_clusters = 65524;
 /// 2026-01-01, 00:00, for every timestamp.
 const fat_date: u16 = (2026 - 1980) << 9 | 1 << 5 | 1;
 
-const File = struct { name: []const u8, data: []const u8 };
+pub const File = struct { name: []const u8, data: []const u8 };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();

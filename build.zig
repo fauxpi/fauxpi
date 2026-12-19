@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addImport("kete", b.dependency("kete", .{ .target = target, .optimize = .Debug }).module("kete"));
     test_mod.addOptions("build_info", build_info);
+    // The benchmark's SD card image builder, for tests that boot a card.
+    test_mod.addImport("mkimage", b.createModule(.{ .root_source_file = b.path("bench/mkimage.zig"), .target = target, .optimize = .Debug }));
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
