@@ -249,14 +249,13 @@ pub const BootResult = struct {
 };
 
 /// The device tree the firmware loads for each board (unless config.txt names one with `device_tree=`).
+/// There are no A+ device trees: the firmware gives the Pi 1 A+ the B+'s, and the Pi 3 A+ the 3 B+'s.
 pub fn dtbCandidatesForModel(board_model: BoardModel) []const []const u8 {
     return switch (board_model) {
         .pi_zero => &.{"bcm2708-rpi-zero.dtb"},
         .pi_zero_w => &.{"bcm2708-rpi-zero-w.dtb"},
-        .pi_1_a_plus => &.{"bcm2708-rpi-a-plus.dtb"},
-        .pi_1_b_plus => &.{"bcm2708-rpi-b-plus.dtb"},
-        .pi_3_a_plus => &.{"bcm2710-rpi-3-a-plus.dtb"},
-        .pi_3_b_plus => &.{"bcm2710-rpi-3-b-plus.dtb"},
+        .pi_1_a_plus, .pi_1_b_plus => &.{"bcm2708-rpi-b-plus.dtb"},
+        .pi_3_a_plus, .pi_3_b_plus => &.{"bcm2710-rpi-3-b-plus.dtb"},
         .pi_zero_2_w => &.{"bcm2710-rpi-zero-2-w.dtb"},
         .pico, .pico_w, .pico_2, .pico_2_w => &.{}, // boot from their flash
     };
