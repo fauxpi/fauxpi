@@ -22,6 +22,17 @@ pub fn build(b: *std.Build) void {
     });
     root_mod.addImport("kete", kete);
     root_mod.addOptions("build_info", build_info);
+    // In the App Sandbox, macOS lets an app reach Launch Services (which AppKit needs to start)
+    // only if AppKit is loaded with it; kete loads AppKit later, when the window is opened, so a
+    // sandboxed build (scripts/macos-app) links it. This needs the macOS SDK.
+    const macos_app = b.option(bool, "macos-app", "Link AppKit, as the macOS App Sandbox needs (default: false)") orelse false;
+    if (macos_app and target.result.os.tag == .macos) {
+        const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
+            std.debug.panic("-Dmacos-app needs the macOS SDK (xcode-select --install)", .{});
+        root_mod.addFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+        root_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+        root_mod.linkFramework("AppKit", .{});
+    }
 
     // Debug builds use LLVM too: Zig's self-hosted x86-64 backend crashes compiling the
     // 128-bit `cmpxchg` that emulates `STXP` (src/cpu/atomic_ram.zig).

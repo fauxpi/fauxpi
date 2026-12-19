@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Makes FauxPi.app in build/macos/, sandboxed, and for the Mac App Store FauxPi.pkg too.
+#
+# Usage: scripts/macos-app [options]
+#
+#   --sign <identity>      Sign with this certificate (default: ad hoc, which runs only on this
+#                          Mac, sandboxed as the App Store's would be)
+#   --profile <file>       The App Store provisioning profile, embedded in the app; its app and
+#                          team IDs are added to the entitlements
+#   --installer <identity> Also make FauxPi.pkg, signed with this installer certificate, to upload
+#                          (with Transporter)
+#   --universal            Build for Intel Macs too (the default is Apple silicon only)
+#
+# For the App Store:
+#   scripts/macos-app --sign "Apple Distribution: …" --profile FauxPi.provisionprofile \
+#     --installer "3rd Party Mac Developer Installer: …"
+#
+# The icon is made from the SVG with rsvg-convert or Inkscape, whichever is installed.
+
+set -euo pipefail
+
+min_macos=13.0
+bundle_id=io.github.fauxpi.Fauxpi
+
+identity=-
+profile=
+installer=
+archs=(aarch64)
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--sign) identity=$2; shift 2 ;;
+	--profile) profile=$2; shift 2 ;;
+	--installer) installer=$2; shift 2 ;;
+	--universal) archs=(aarch64 x86_64); shift ;;
+	-h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "macos-app: unknown option $1 (see --help)" >&2; exit 1 ;;
+	esac
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/build/macos
+app=$out/FauxPi.app
+cd "$root"
+
+# The version is the commit's date, as the program's own is (build.zig); the build number,
+# which must go up with every upload, is the number of commits.
+version=$(git log -1 --format=%cs | awk -F- '{ printf "%d.%d.%d", $1, $2, $3 }')
+build_number=$(git rev-list --count HEAD)
+
+echo "Building FauxPi $version ($build_number) for ${archs[*]}, macOS $min_macos and later"
+binaries=()
+for arch in "${archs[@]}"; do
+	./scripts/zig build -Doptimize=ReleaseFast -Dtarget="$arch-macos.$min_macos" -Dmacos-app --prefix "$out/$arch"
+	binaries+=("$out/$arch/bin/fauxpi")
+done
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/fauxpi"
+
+# The icon, at each size macOS wants
+svg=$root/data/$bundle_id.svg
+iconset=$out/AppIcon.iconset
+rm -rf "$iconset"
+mkdir -p "$iconset"
+inkscape=/Applications/Inkscape.app/Contents/MacOS/inkscape
+render() { # <size> <png>
+	if command -v rsvg-convert > /dev/null; then
+		rsvg-convert -w "$1" -h "$1" "$svg" -o "$2"
+	elif command -v inkscape > /dev/null; then
+		inkscape --export-type=png -w "$1" -h "$1" -o "$2" "$svg" 2> /dev/null
+	elif [ -x "$inkscape" ]; then
+		"$inkscape" --export-type=png -w "$1" -h "$1" -o "$2" "$svg" 2> /dev/null
+	else
+		echo "macos-app: install librsvg (rsvg-convert) or Inkscape to make the icon" >&2
+		exit 1
+	fi
+}
+for size in 16 32 128 256 512; do
+	render $size "$iconset/icon_${size}x${size}.png"
+	render $((size * 2)) "$iconset/icon_${size}x${size}@2x.png"
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+
+cat > "$app/Contents/Info.plist" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>FauxPi</string>
+	<key>CFBundleExecutable</key>
+	<string>fauxpi</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>$bundle_id</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>FauxPi</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>CFBundleVersion</key>
+	<string>$build_number</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$min_macos</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © FauxPi contributors</string>
+</dict>
+</plist>
+EOF
+
+entitlements=$out/FauxPi.entitlements
+cp "data/$bundle_id.entitlements" "$entitlements"
+if [ -n "$profile" ]; then
+	cp "$profile" "$app/Contents/embedded.provisionprofile"
+	profile_plist=$out/profile.plist
+	security cms -D -i "$profile" > "$profile_plist"
+	for key in com.apple.application-identifier com.apple.developer.team-identifier; do
+		value=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$profile_plist")
+		/usr/libexec/PlistBuddy -c "Add :$key string $value" "$entitlements"
+	done
+fi
+
+# The App Store refuses files that carry com.apple.quarantine.
+xattr -cr "$app"
+codesign --force --options runtime --entitlements "$entitlements" --sign "$identity" \
+	$([ "$identity" = - ] || echo --timestamp) "$app"
+codesign --verify --strict "$app"
+echo "Made $app"
+
+if [ -n "$installer" ]; then
+	productbuild --component "$app" /Applications --sign "$installer" "$out/FauxPi.pkg"
+	echo "Made $out/FauxPi.pkg"
+fi
