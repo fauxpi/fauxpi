@@ -419,8 +419,9 @@ fn errText(err: Error) []const u8 {
     };
 }
 
-/// An errno as its name and what it means: `ENOENT (No such file or directory)`.
-pub fn errnoText(e: linux.E, buf: []u8) []const u8 {
+/// An errno (Linux's, or the C library's) as its name and what it means: `ENOENT (No such
+/// file or directory)`.
+pub fn errnoText(e: anytype, buf: []u8) []const u8 {
     const meaning: []const u8 = switch (e) {
         .NOENT => "No such file or directory",
         .ACCES => "Permission denied",
@@ -447,11 +448,19 @@ pub fn errnoText(e: linux.E, buf: []u8) []const u8 {
 /// Why the file at `path` can't be opened to read, if it can't: `ENOENT (No such file or
 /// directory)`.
 pub fn whyUnreadable(path: []const u8, buf: []u8) ?[]const u8 {
-    if (!is_linux) return null;
+    if (!is_linux and !builtin.os.tag.isDarwin()) return null;
     var path_z: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= path_z.len) return "ENAMETOOLONG (File name too long)";
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
+    if (!is_linux) {
+        const fd = std.c.open(path_z[0..path.len :0], .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd >= 0) {
+            _ = std.c.close(fd);
+            return null;
+        }
+        return errnoText(std.c.errno(fd), buf);
+    }
     const rc = linux.openat(linux.AT.FDCWD, path_z[0..path.len :0], .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     const e = linux.errno(rc);
     if (e == .SUCCESS) {
@@ -1183,7 +1192,7 @@ test "the file chooser's failures are shown, with their details; cancelling isn'
 test "why a file can't be read, and whether it is the document portal's" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("ENOENT (No such file or directory)", whyUnreadable("/nonexistent/fauxpi/a.uf2", &buf).?);
-    try std.testing.expect(whyUnreadable("/proc/self/stat", &buf) == null);
+    try std.testing.expect(whyUnreadable(if (is_linux) "/proc/self/stat" else "/etc/hosts", &buf) == null);
     try std.testing.expect(inDocumentPortal("/run/user/1000/doc/4f8a/a.img"));
     try std.testing.expect(!inDocumentPortal("/home/me/a.img"));
 }
