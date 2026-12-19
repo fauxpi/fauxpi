@@ -55,3 +55,85 @@ jobs:
         with:
           snap: ${{ steps.build.outputs.snap }}
           release: ${{ startsWith(github.ref, 'refs/tags/') && 'stable' || 'edge' }}
+
+  macos:
+    name: Build macOS app
+    needs: [format, test] # nothing reaches the store unless these pass
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/macos-app uses git rev-list --count HEAD for CFBundleVersion
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0 # the version scripts/zig pins
+      - name: Install rsvg-convert
+        run: brew install librsvg
+      - name: Build FauxPi
+        id: build
+        env:
+          MACOS_CERTS_P12: ${{ secrets.MACOS_CERTS_P12 }}
+          MACOS_CERTS_PASSWORD: ${{ secrets.MACOS_CERTS_PASSWORD }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] && [ -n "$MACOS_CERTS_P12" ] && [ -n "$MACOS_PROVISIONING_PROFILE" ]; then
+            keychain="$RUNNER_TEMP/build.keychain-db"
+            keychain_pw=$(head -c 32 /dev/urandom | base64)
+            security create-keychain -p "$keychain_pw" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_pw" "$keychain"
+
+            printf '%s' "$MACOS_CERTS_P12" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+            printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/FauxPi.provisionprofile"
+
+            security import "$RUNNER_TEMP/certs.p12" -P "$MACOS_CERTS_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain"
+            security list-keychains -d user -s "$keychain"
+
+            sign_id=$(security find-identity -v -p codesigning "$keychain" | grep -oE '"Apple Distribution:[^"]+"' | head -n 1 | tr -d '"')
+            installer_id=$(security find-identity -v "$keychain" | grep -oE '"3rd Party Mac Developer Installer:[^"]+"' | head -n 1 | tr -d '"')
+            if [ -z "$sign_id" ] || [ -z "$installer_id" ]; then
+              echo "error: could not find Apple Distribution and/or 3rd Party Mac Developer Installer identity in keychain" >&2
+              security find-identity -v "$keychain" >&2
+              exit 1
+            fi
+
+            ./scripts/macos-app \
+              --universal \
+              --sign "$sign_id" \
+              --profile "$RUNNER_TEMP/FauxPi.provisionprofile" \
+              --installer "$installer_id"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            ./scripts/macos-app --universal
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fauxpi-macos
+          path: |
+            build/macos/FauxPi.app
+            build/macos/FauxPi.pkg
+      # Upload signed release tags to App Store Connect when API key secrets are configured.
+      - name: Upload to App Store Connect
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && steps.build.outputs.signed == 'true'
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APP_STORE_CONNECT_API_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_ISSUER_ID" ] || [ -z "$APP_STORE_CONNECT_PRIVATE_KEY" ]; then
+            echo "App Store Connect API secrets not configured; skipping upload."
+            exit 0
+          fi
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s' "$APP_STORE_CONNECT_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8
+          xcrun altool --upload-package build/macos/FauxPi.pkg \
+            --type macos \
+            --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+      - name: Clean up signing files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/build.keychain-db" "$RUNNER_TEMP/certs.p12" "$RUNNER_TEMP/FauxPi.provisionprofile"
+          rm -rf ~/.appstoreconnect/private_keys
