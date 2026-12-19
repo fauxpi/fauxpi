@@ -129,40 +129,12 @@ jobs:
           mkdir -p ~/.appstoreconnect/private_keys
           printf '%s' "$APP_STORE_CONNECT_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8
           plist=build/macos/FauxPi.app/Contents/Info.plist
-          bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")
           bundle_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
           short_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
-          apple_id=$(xcrun altool --list-apps \
-            --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
-            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" \
-            --output-format json | python3 -c "
-          import json, sys
-          target = sys.argv[1]
-          data = json.load(sys.stdin)
-          def walk(obj):
-              if isinstance(obj, dict):
-                  if obj.get('bundleId') == target or obj.get('bundle_id') == target:
-                      return obj.get('appleId') or obj.get('apple_id') or obj.get('id')
-                  for v in obj.values():
-                      r = walk(v)
-                      if r:
-                          return r
-              elif isinstance(obj, list):
-                  for item in obj:
-                      r = walk(item)
-                      if r:
-                          return r
-              return None
-          print(walk(data) or '')
-          " "$bundle_id")
-          if [ -z "$apple_id" ]; then
-            echo "error: could not find Apple ID for $bundle_id in App Store Connect" >&2
-            exit 1
-          fi
           xcrun altool --upload-package build/macos/FauxPi.pkg \
             --type macos \
-            --apple-id "$apple_id" \
-            --bundle-id "$bundle_id" \
+            --apple-id 6849471572 \
+            --bundle-id io.github.fauxpi.Fauxpi \
             --bundle-version "$bundle_version" \
             --bundle-short-version-string "$short_version" \
             --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
