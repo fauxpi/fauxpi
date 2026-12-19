@@ -15,6 +15,10 @@ and nothing else to go looking for. Text is plain, ready to paste.
 | `snapcraft/description.txt` | Snap Store ▸ Listing ▸ Description | 4,096 characters |
 | `snapcraft/icon.png` | Snap Store ▸ Listing ▸ Icon | 256 × 256 |
 | `snapcraft/screenshots/` | Snap Store ▸ Listing ▸ Images | up to 5 |
+| `app-store/whats-new.txt` | App Store ▸ What's New in This Version | 4,000 characters |
+| `app-store/subtitle.txt` | App Store ▸ Subtitle | 30 characters |
+| `app-store/description.txt` | App Store ▸ Description | 4,000 characters |
+| `app-store/screenshots/mac/` | App Store ▸ Mac | 1–10 (16:10, e.g. 2560 × 1600) |
 
 The lengths are the limits Snapcraft checks in `snapcraft.yaml`. Check the
 dashboard for the image rules before uploading new pictures.
