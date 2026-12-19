@@ -5,14 +5,19 @@
 //! status), and acts on what they change.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const kete = @import("kete");
 const portal = @import("portal.zig");
+const mac_file_picker = @import("mac_file_picker.zig");
 const UsbHidComposite = @import("../usb/hid.zig").UsbHidComposite;
 const VirtualNetwork = @import("../usb/net.zig").VirtualNetwork;
 const Gpio = @import("../bcm283x/gpio.zig").Gpio;
 const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
 const board_state = @import("../ui/board_state.zig");
 const window_ui = @import("../ui/window_ui.zig");
+
+/// The desktop's file chooser: AppKit's on macOS, the XDG desktop portal's elsewhere.
+const FilePicker = if (builtin.os.tag == .macos) mac_file_picker.MacFilePicker else portal.PortalFilePicker;
 
 pub const Window = struct {
     gpa: std.mem.Allocator,
@@ -39,7 +44,7 @@ pub const Window = struct {
     sd_reconnected: bool = false,
     sd_image_chosen: bool = false,
 
-    picker: portal.PortalFilePicker = .{},
+    picker: FilePicker = .{},
 
     hid: ?*UsbHidComposite = null,
     /// The Wi-Fi network, whose sockets wake event waits as Ethernet's do
@@ -207,7 +212,7 @@ pub const Window = struct {
         if (self.wifi_net) |n| {
             if (n.hasHostSockets()) timeout = @min(timeout, 2_000);
         }
-        if (self.picker.fd >= 0) timeout = @min(timeout, 10_000);
+        if (self.picker.waiting()) timeout = @min(timeout, 10_000);
         if (self.board.isCreatingSdCard()) timeout = @min(timeout, 16_000);
         try self.step(timeout * std.time.ns_per_us);
     }

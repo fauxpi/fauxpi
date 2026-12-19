@@ -65,6 +65,11 @@ pub const PortalFilePicker = struct {
         await_response,
     };
 
+    /// Whether the file chooser is open, its answer still to come.
+    pub fn waiting(self: *const PortalFilePicker) bool {
+        return self.fd >= 0;
+    }
+
     pub fn close(self: *PortalFilePicker) void {
         if (self.fd >= 0) {
             host_posix.close(self.fd);
@@ -671,7 +676,7 @@ pub const Purpose = enum {
     sd_image,
     firmware,
 
-    fn title(self: Purpose) []const u8 {
+    pub fn title(self: Purpose) []const u8 {
         return switch (self) {
             .sd_image => "Select SD Card Image",
             .firmware => "Select Firmware",
