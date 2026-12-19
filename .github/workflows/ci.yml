@@ -114,9 +114,9 @@ jobs:
           path: |
             build/macos/FauxPi.app
             build/macos/FauxPi.pkg
-      # Upload signed release tags to App Store Connect when API key secrets are configured.
+      # Upload signed pushes (main and release tags) to App Store Connect when API key secrets are configured.
       - name: Upload to App Store Connect
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && steps.build.outputs.signed == 'true'
+        if: github.event_name == 'push' && steps.build.outputs.signed == 'true'
         env:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
