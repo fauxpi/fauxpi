@@ -575,20 +575,32 @@ pub fn resolveAppDataDir(buf: []u8, environ: std.process.Environ) ?[]const u8 {
         return null;
     } else {
         const Environ = std.process.Environ;
-        if (Environ.getPosix(environ, "XDG_DATA_HOME")) |xdg| {
-            const trimmed = std.mem.trimEnd(u8, xdg, "/");
-            if (trimmed.len > 0) {
-                return std.fmt.bufPrint(buf, "{s}/fauxpi", .{trimmed}) catch null;
-            }
-        }
-        if (Environ.getPosix(environ, "HOME")) |home| {
-            const trimmed = std.mem.trimEnd(u8, home, "/");
-            if (trimmed.len > 0) {
-                return std.fmt.bufPrint(buf, "{s}/.local/share/fauxpi", .{trimmed}) catch null;
-            }
-        }
-        return null;
+        return appDataDirPosix(buf, Environ.getPosix(environ, "XDG_DATA_HOME"), Environ.getPosix(environ, "HOME"), is_macos);
     }
+}
+
+/// FauxPi's data directory from `$XDG_DATA_HOME` and `$HOME`: `$XDG_DATA_HOME/fauxpi` if it is
+/// set, else `~/Library/Application Support/FauxPi` on macOS (in the app's container, when
+/// sandboxed) and `~/.local/share/fauxpi` elsewhere.
+fn appDataDirPosix(buf: []u8, xdg_data_home: ?[]const u8, home: ?[]const u8, macos: bool) ?[]const u8 {
+    if (xdg_data_home) |xdg| {
+        const trimmed = std.mem.trimEnd(u8, xdg, "/");
+        if (trimmed.len > 0) return std.fmt.bufPrint(buf, "{s}/fauxpi", .{trimmed}) catch null;
+    }
+    const h = home orelse return null;
+    const trimmed = std.mem.trimEnd(u8, h, "/");
+    if (trimmed.len == 0) return null;
+    const sub = if (macos) "Library/Application Support/FauxPi" else ".local/share/fauxpi";
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ trimmed, sub }) catch null;
+}
+
+test "the data directory is XDG's, else Application Support on macOS and ~/.local/share elsewhere" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/x/data/fauxpi", appDataDirPosix(&buf, "/x/data/", "/home/me", false).?);
+    try std.testing.expectEqualStrings("/x/data/fauxpi", appDataDirPosix(&buf, "/x/data", "/Users/me", true).?);
+    try std.testing.expectEqualStrings("/home/me/.local/share/fauxpi", appDataDirPosix(&buf, null, "/home/me/", false).?);
+    try std.testing.expectEqualStrings("/Users/me/Library/Application Support/FauxPi", appDataDirPosix(&buf, "", "/Users/me", true).?);
+    try std.testing.expect(appDataDirPosix(&buf, null, null, true) == null);
 }
 
 /// Calls `callback` with the name (without `ext`) and path of each file in `dir_path` ending in

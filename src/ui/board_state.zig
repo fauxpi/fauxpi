@@ -659,7 +659,8 @@ pub const BoardState = struct {
         return false;
     }
 
-    /// Resolves `$XDG_DATA_HOME/fauxpi` (or `$HOME/.local/share/fauxpi` on POSIX, `%LOCALAPPDATA%/fauxpi` on Windows).
+    /// Resolves `$XDG_DATA_HOME/fauxpi` (or `~/Library/Application Support/FauxPi` on macOS,
+    /// `$HOME/.local/share/fauxpi` on other POSIX systems, `%LOCALAPPDATA%/fauxpi` on Windows).
     pub fn resolveXdgDataDir(buf: []u8, environ: std.process.Environ) ?[]const u8 {
         return host_posix.resolveAppDataDir(buf, environ);
     }
