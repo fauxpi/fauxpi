@@ -115,6 +115,8 @@ cat > "$app/Contents/Info.plist" << EOF
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © FauxPi contributors</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>
 EOF
