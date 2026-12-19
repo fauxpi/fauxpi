@@ -105,7 +105,11 @@ pub const Window = struct {
         errdefer gpa.destroy(win);
 
         // The desktop file's ID, so the shell shows the window with FauxPi's name and icon
-        const app = try kete.App.init(gpa, io, environ, .{ .app_id = "io.github.fauxpi.Fauxpi" });
+        const app = try kete.App.init(gpa, io, environ, .{
+            .app_id = "io.github.fauxpi.Fauxpi",
+            // Quit in the app's menu (on macOS), and Command-Q, as closing the window
+            .on_quit_request = .{ .call = .of(win, quitRequested) },
+        });
         errdefer app.deinit();
 
         win.* = .{
@@ -161,6 +165,10 @@ pub const Window = struct {
     }
 
     fn closeRequested(self: *Window, _: *kete.App.Window) void {
+        self.closed = true;
+    }
+
+    fn quitRequested(self: *Window) void {
         self.closed = true;
     }
 
