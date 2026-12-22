@@ -2925,6 +2925,9 @@ pub const V3d = struct {
         fb_height: u32 = 0,
         fb_flags: u16 = 0,
         clear_color0: u32 = 0,
+        /// `clear_color0` as the control list gave it, before it is read as the render
+        /// target's format (which `TILE_RENDERING_MODE_CONFIG` gives, after it in the list).
+        clear_raw0: u32 = 0,
         clear_zs: f32 = 1.0,
         clear_stencil: u8 = 0,
         cur_tile_x: u32 = 0,
@@ -2959,6 +2962,16 @@ pub const V3d = struct {
         fn init(ram: []const u8, start_bus: u32, end_bus: u32) RclReader {
             const end = end_bus & vc_bus.ramMask(ram.len);
             return .{ .pc = start_bus & vc_bus.ramMask(ram.len), .end = if (end > ram.len) 0 else end };
+        }
+
+        /// Reads `clear_raw0` as the render target's format: a 32-bit target's colour as it
+        /// is, a 16-bit one's as the two RGB565 pixels the kernel packs into it.
+        fn applyClearColor(it: *RclReader) void {
+            const r_format: u2 = @truncate((it.fb_flags >> 2) & 3);
+            it.clear_color0 = if (r_format == 0 or r_format == 2)
+                format_mod.fromRgb565(@truncate(it.clear_raw0))
+            else
+                it.clear_raw0;
         }
 
         fn job(it: *const RclReader, dst_addr: u32, tiling: u2, ls_format: u2) TileJob {
@@ -3159,6 +3172,10 @@ pub const V3d = struct {
                         it.fb_width = std.mem.readInt(u16, ram[pc + 5 ..][0..2], .little);
                         it.fb_height = std.mem.readInt(u16, ram[pc + 7 ..][0..2], .little);
                         it.fb_flags = std.mem.readInt(u16, ram[pc + 9 ..][0..2], .little);
+                        // The clear colour is read as the render target's format, which this
+                        // packet gives: in a list that clears before it (the kernel's does),
+                        // the colour read before it is read again here.
+                        it.applyClearColor();
                         it.pc += 11;
                     },
                     114 => { // CLEAR_COLORS (14 bytes)
@@ -3170,13 +3187,8 @@ pub const V3d = struct {
                         // The VG mask in the top byte; the stencil after.
                         it.clear_vg_mask = @truncate(zs_raw >> 24);
                         it.clear_stencil = ram[pc + 13];
-                        // Note: for RGB565 render targets, kernel/userspace packs TWO RGB565 pixels in clear_color0
-                        const r_format: u2 = @truncate((it.fb_flags >> 2) & 3);
-                        if (r_format == 0 or r_format == 2) {
-                            it.clear_color0 = format_mod.fromRgb565(@truncate(raw_c0));
-                        } else {
-                            it.clear_color0 = raw_c0;
-                        }
+                        it.clear_raw0 = raw_c0;
+                        it.applyClearColor();
                         it.pc += 14;
                     },
                     115 => { // TILE_COORDINATES (3 bytes)
@@ -7646,6 +7658,39 @@ test "V3D draws a tile stored more than once, its coordinates sent again between
     for ([_]usize{ 0x10000, 0x20000 }) |fb| {
         try std.testing.expectEqual(@as(u32, 0xffffffff), std.mem.readInt(u32, ram[fb + (32 * 64 + 32) * 4 ..][0..4], .little));
     }
+}
+
+test "a clear colour before the render config is read as the target's format, not RGB565" {
+    // The kernel's rendering list gives CLEAR_COLORS before TILE_RENDERING_MODE_CONFIG, so the
+    // colour is read before the target's format is known: a 32-bit target's clear colour must
+    // not be read as the two RGB565 pixels a 16-bit one's packs (which would make a
+    // transparent clear opaque black).
+    var v3d = V3d{};
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0xaa);
+
+    var c: usize = 0x5000;
+    ram[c] = 114; // CLEAR_COLORS: transparent black
+    @memset(ram[c + 1 ..][0..13], 0);
+    std.mem.writeInt(u32, ram[c + 1 ..][0..4], 0x00000000, .little);
+    c += 14;
+    ram[c] = 113; // TILE_RENDERING_MODE_CONFIG: 64 square, RGBA8888, linear, at 0x10000
+    std.mem.writeInt(u32, ram[c + 1 ..][0..4], 0x10000, .little);
+    std.mem.writeInt(u16, ram[c + 5 ..][0..2], 64, .little);
+    std.mem.writeInt(u16, ram[c + 7 ..][0..2], 64, .little);
+    std.mem.writeInt(u16, ram[c + 9 ..][0..2], 1 << 2, .little);
+    c += 11;
+    ram[c] = 115; // TILE_COORDINATES (0, 0)
+    ram[c + 1] = 0;
+    ram[c + 2] = 0;
+    ram[c + 3] = 25; // STORE_MS_TILE_BUFFER_AND_EOF
+    c += 4;
+    v3d.write32(0x114, 0x5000, ram);
+    v3d.write32(0x10c, @intCast(c), ram);
+
+    try std.testing.expectEqual(@as(u32, 0x00000000), std.mem.readInt(u32, ram[0x10000 + (32 * 64 + 32) * 4 ..][0..4], .little));
 }
 
 test "V3D stencil setups test and update stencils" {
