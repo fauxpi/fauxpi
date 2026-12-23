@@ -1,6 +1,10 @@
-//! A Bosch BMP280 temperature and pressure sensor, on I2C (at 0x76, or 0x77 with SDO high) or SPI:
-//! it reads a set temperature and pressure, as the raw readings that its calibration (the
-//! datasheet's example values) turns back into them.
+//! A Bosch BMP280 temperature and pressure sensor, or the BME280 that measures humidity too, on
+//! I2C (at 0x76, or 0x77 with SDO high) or SPI: it reads a set temperature, pressure and humidity,
+//! as the raw readings that its calibration (the datasheet's example values) turns back into them.
+//!
+//! The two chips are the same but for the humidity: the BME280 answers with its own chip ID, has
+//! its humidity calibration at 0xa1 and 0xe1 and its oversampling at 0xf2, and measures into two
+//! registers of its own.
 //!
 //! Its measurements take no time: in normal mode each read of its data registers sees a fresh one,
 //! and a forced measurement is ready at once. Its IIR filter is not modelled (the readings are
@@ -11,6 +15,24 @@ const i2c_bus = @import("i2c_bus.zig");
 const spi_bus = @import("spi_bus.zig");
 
 pub const chip_id = 0x58;
+pub const bme280_chip_id = 0x60;
+
+/// Which of the two it is.
+pub const Variant = enum {
+    bmp280,
+    bme280,
+
+    pub fn chipId(v: Variant) u8 {
+        return switch (v) {
+            .bmp280 => chip_id,
+            .bme280 => bme280_chip_id,
+        };
+    }
+
+    pub fn measuresHumidity(v: Variant) bool {
+        return v == .bme280;
+    }
+};
 
 /// The datasheet's example calibration (section 3.12).
 const calib = struct {
@@ -28,20 +50,39 @@ const calib = struct {
     const p9: i64 = 6000;
 };
 
+/// The humidity calibration of a BME280: the datasheet has no worked example for it, so these
+/// are a real part's, in the range the datasheet gives for each.
+const calib_h = struct {
+    const h1: i64 = 75;
+    const h2: i64 = 362;
+    const h3: i64 = 0;
+    const h4: i64 = 302;
+    const h5: i64 = 50;
+    const h6: i64 = 30;
+};
+
 /// What a skipped measurement reads as.
 const skipped: u32 = 0x80000;
 
+/// What a skipped humidity measurement reads as.
+const skipped_h: u16 = 0x8000;
+
 pub const Bmp280 = struct {
+    variant: Variant = .bmp280,
     i2c_addr: u7 = 0x76,
-    /// What it measures: hundredths of a degree C, and pascals.
+    /// What it measures: hundredths of a degree C, pascals, and hundredths of a percent of
+    /// relative humidity (a BME280 only).
     centi_celsius: i32 = 2500,
     pascals: u32 = 101325,
+    centi_percent_rh: u16 = 4500,
 
     ctrl_meas: u8 = 0,
+    ctrl_hum: u8 = 0,
     config: u8 = 0,
-    /// The last measurement: 20-bit raw readings.
+    /// The last measurement: 20-bit raw readings, and a 16-bit one for the humidity.
     adc_t: u32 = skipped,
     adc_p: u32 = skipped,
+    adc_h: u16 = skipped_h,
 
     // A transfer: the register it is at, and (writing) whether the next byte is a register address
     reg: u8 = 0,
@@ -52,9 +93,11 @@ pub const Bmp280 = struct {
 
     fn reset(self: *Bmp280) void {
         self.ctrl_meas = 0;
+        self.ctrl_hum = 0;
         self.config = 0;
         self.adc_t = skipped;
         self.adc_p = skipped;
+        self.adc_h = skipped_h;
     }
 
     pub fn mode(self: *const Bmp280) u2 {
@@ -69,6 +112,12 @@ pub const Bmp280 = struct {
         const t = rawTemperature(self.centi_celsius);
         self.adc_t = resolve(t, osrs_t);
         self.adc_p = resolve(rawPressure(self.pascals, fineTemperature(t)), osrs_p);
+        // A BMP280 has no humidity to measure, and a BME280 skips it until it is asked for
+        const osrs_h: u3 = @truncate(self.ctrl_hum);
+        self.adc_h = if (!self.variant.measuresHumidity() or osrs_h == 0)
+            skipped_h
+        else
+            rawHumidity(self.centi_percent_rh, fineTemperature(t));
     }
 
     fn resolve(raw: u32, osrs: u3) u32 {
@@ -80,9 +129,17 @@ pub const Bmp280 = struct {
     pub fn readReg(self: *Bmp280, reg: u8) u8 {
         // Normal mode: a read of the data registers is of the latest measurement
         if (reg == 0xf7 and self.mode() == 3) self.measure();
+        if (self.variant.measuresHumidity()) switch (reg) {
+            0xa1 => return @truncate(@as(u64, @bitCast(calib_h.h1))),
+            0xe1...0xe7 => return calibHumidityByte(reg - 0xe1),
+            0xf2 => return self.ctrl_hum,
+            0xfd => return @truncate(self.adc_h >> 8),
+            0xfe => return @truncate(self.adc_h),
+            else => {},
+        };
         return switch (reg) {
             0x88...0x9f => calibByte(reg - 0x88),
-            0xd0 => chip_id,
+            0xd0 => self.variant.chipId(),
             0xf3 => 0, // not measuring or copying its NVM
             0xf4 => self.ctrl_meas,
             0xf5 => self.config,
@@ -99,6 +156,10 @@ pub const Bmp280 = struct {
     pub fn writeReg(self: *Bmp280, reg: u8, v: u8) void {
         switch (reg) {
             0xe0 => if (v == 0xb6) self.reset(),
+            // Set before the mode is, and taken up by the measurement that follows
+            0xf2 => if (self.variant.measuresHumidity()) {
+                self.ctrl_hum = v & 0x07;
+            },
             0xf4 => {
                 self.ctrl_meas = v;
                 // Forced mode: one measurement, then asleep again
@@ -175,6 +236,22 @@ pub const Bmp280 = struct {
     }
 };
 
+fn calibHumidityByte(i: u8) u8 {
+    const h2: u16 = @bitCast(@as(i16, @truncate(calib_h.h2)));
+    const h4: u16 = @bitCast(@as(i16, @truncate(calib_h.h4)));
+    const h5: u16 = @bitCast(@as(i16, @truncate(calib_h.h5)));
+    return switch (i) {
+        0 => @truncate(h2), // 0xe1
+        1 => @truncate(h2 >> 8), // 0xe2
+        2 => @truncate(@as(u64, @bitCast(calib_h.h3))), // 0xe3
+        3 => @truncate(h4 >> 4), // 0xe4: H4's top 8 bits
+        4 => @truncate((h4 & 0x0f) | (h5 << 4)), // 0xe5: H4's bottom 4, then H5's
+        5 => @truncate(h5 >> 4), // 0xe6: H5's top 8 bits
+        6 => @truncate(@as(u64, @bitCast(calib_h.h6))), // 0xe7
+        else => 0,
+    };
+}
+
 fn calibByte(i: u8) u8 {
     const words = [12]i64{ calib.t1, calib.t2, calib.t3, calib.p1, calib.p2, calib.p3, calib.p4, calib.p5, calib.p6, calib.p7, calib.p8, calib.p9 };
     const w: u16 = @bitCast(@as(i16, @truncate(words[i / 2])));
@@ -221,6 +298,31 @@ fn rawTemperature(centi_celsius: i32) u32 {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (compensateTemperature(mid) < centi_celsius) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+/// The datasheet's humidity compensation: 1024ths of a percent of relative humidity.
+pub fn compensateHumidity(adc_h: u16, t_fine: i64) u32 {
+    var v: i64 = t_fine - 76800;
+    v = (((((@as(i64, adc_h) << 14) - (calib_h.h4 << 20) - (calib_h.h5 * v)) + 16384) >> 15) *
+        (((((((v * calib_h.h6) >> 10) * (((v * calib_h.h3) >> 11) + 32768)) >> 10) + 2097152) *
+            calib_h.h2 + 8192) >> 14));
+    v = v - (((((v >> 15) * (v >> 15)) >> 7) * calib_h.h1) >> 4);
+    v = std.math.clamp(v, 0, 419430400);
+    return @intCast(v >> 12);
+}
+
+/// The raw reading that compensates to `centi_percent_rh` at temperature `t_fine`.
+fn rawHumidity(centi_percent_rh: u16, t_fine: i64) u16 {
+    // 1024ths of a percent, from hundredths of one
+    const want: u32 = (@as(u32, centi_percent_rh) * 1024 + 50) / 100;
+    // The humidity rises with the reading
+    var lo: u16 = 0;
+    var hi: u16 = 0xffff;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (compensateHumidity(mid, t_fine) < want) lo = mid + 1 else hi = mid;
     }
     return lo;
 }
@@ -299,4 +401,54 @@ test "over SPI: a read with the top bit set, writes in pairs" {
     // Forced mode measured once, and went back to sleep
     try std.testing.expectEqual(@as(u8, 0x24), s.ctrl_meas);
     try std.testing.expect(s.adc_t != skipped and s.adc_t & 0xf == 0);
+}
+
+test "a BME280 reads back the humidity it was set to, and says which chip it is" {
+    var s: Bmp280 = .{ .variant = .bme280, .centi_celsius = 2134, .centi_percent_rh = 4512 };
+    const d = s.i2cDevice();
+
+    d.start(0x76, false);
+    _ = d.write(0xd0);
+    d.start(0x76, true);
+    try std.testing.expectEqual(@as(?u8, bme280_chip_id), d.read(true));
+    d.stop();
+
+    // Humidity oversampling first, then the mode, as the datasheet has it
+    d.start(0x76, false);
+    for ([_]u8{ 0xf2, 0x01, 0xf4, 0x27 }) |b| _ = d.write(b);
+    d.stop();
+
+    // Pressure, temperature and humidity come out of the one burst read
+    d.start(0x76, false);
+    _ = d.write(0xf7);
+    d.start(0x76, true);
+    var raw: [8]u8 = undefined;
+    for (&raw) |*b| b.* = d.read(false).?;
+    d.stop();
+    const adc_t = (@as(u32, raw[3]) << 12) | (@as(u32, raw[4]) << 4) | (raw[5] >> 4);
+    const adc_h = (@as(u16, raw[6]) << 8) | raw[7];
+    try std.testing.expectEqual(@as(i32, 2134), compensateTemperature(adc_t));
+    // 1024ths of a percent: the 45.12% it was set to, to within a step of the raw reading
+    const want: u32 = (@as(u32, 4512) * 1024 + 50) / 100;
+    const rh = compensateHumidity(adc_h, fineTemperature(adc_t));
+    try std.testing.expect(rh >= want and rh - want <= 16);
+}
+
+test "a BMP280 has no humidity, and a BME280's calibration reads back as the datasheet packs it" {
+    var plain: Bmp280 = .{};
+    try std.testing.expectEqual(@as(u8, chip_id), plain.readReg(0xd0));
+    plain.writeReg(0xf2, 0x01);
+    plain.writeReg(0xf4, 0x27);
+    try std.testing.expectEqual(@as(u8, 0), plain.readReg(0xf2));
+    try std.testing.expectEqual(skipped_h, plain.adc_h);
+
+    var s: Bmp280 = .{ .variant = .bme280 };
+    try std.testing.expectEqual(@as(u8, 75), s.readReg(0xa1));
+    const e4 = s.readReg(0xe4);
+    const e5 = s.readReg(0xe5);
+    const e6 = s.readReg(0xe6);
+    try std.testing.expectEqual(@as(u16, 362), @as(u16, s.readReg(0xe1)) | (@as(u16, s.readReg(0xe2)) << 8));
+    try std.testing.expectEqual(@as(i16, 302), @as(i16, @bitCast(@as(u16, e4) << 4 | (e5 & 0x0f))));
+    try std.testing.expectEqual(@as(i16, 50), @as(i16, @bitCast((e5 >> 4) | (@as(u16, e6) << 4))));
+    try std.testing.expectEqual(@as(u8, 30), s.readReg(0xe7));
 }

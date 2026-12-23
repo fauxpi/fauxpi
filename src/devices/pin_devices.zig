@@ -165,6 +165,7 @@ pub const Line = enum {
 /// A kind of device there is to attach to a bus.
 pub const Kind = enum {
     bmp280,
+    bme280,
     ssd1306,
     lcd1602,
     max7219,
@@ -203,6 +204,7 @@ pub const Kind = enum {
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "BMP280",
+            .bme280 => "BME280",
             .ssd1306 => "SSD1306",
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
@@ -214,6 +216,7 @@ pub const Kind = enum {
     pub fn about(k: Kind) []const u8 {
         return switch (k) {
             .bmp280 => "Temperature and pressure sensor",
+            .bme280 => "Temperature, pressure and humidity sensor",
             .ssd1306 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -225,7 +228,7 @@ pub const Kind = enum {
     /// The buses it can be on.
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
-            .bmp280 => &.{ .i2c, .spi },
+            .bmp280, .bme280 => &.{ .i2c, .spi },
             .ssd1306, .lcd1602 => &.{.i2c},
             .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -235,7 +238,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -250,7 +253,7 @@ pub const Kind = enum {
     /// The I2C addresses it can be set to (by a pin of its own), the first its usual one.
     pub fn i2cAddresses(k: Kind) []const u7 {
         return switch (k) {
-            .bmp280 => &.{ 0x76, 0x77 },
+            .bmp280, .bme280 => &.{ 0x76, 0x77 },
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -275,7 +278,9 @@ pub const Kind = enum {
     /// What can be set on it while it runs.
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
-            .bmp280 => &bmp280_inputs,
+            // A BMP280 has no humidity to set, and the BME280's is the last of them
+            .bmp280 => bosch_inputs[0..2],
+            .bme280 => bosch_inputs[0..3],
             else => &.{},
         };
     }
@@ -291,6 +296,7 @@ pub const Kind = enum {
 /// The device itself, as the chip sees it.
 pub const Model = union(Kind) {
     bmp280: Bmp280,
+    bme280: Bmp280,
     ssd1306: ssd1306.Ssd1306,
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
@@ -363,7 +369,13 @@ pub const PinDevice = struct {
     /// As it starts when powered: what has been set on it (its inputs) is kept.
     pub fn powerOn(self: *PinDevice) void {
         switch (self.model) {
-            .bmp280 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .pascals = m.pascals, .i2c_addr = self.addr },
+            .bmp280, .bme280 => |*m| m.* = .{
+                .variant = if (self.kind() == .bme280) .bme280 else .bmp280,
+                .centi_celsius = m.centi_celsius,
+                .pascals = m.pascals,
+                .centi_percent_rh = m.centi_percent_rh,
+                .i2c_addr = self.addr,
+            },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
@@ -397,7 +409,7 @@ pub const PinDevice = struct {
     /// What it shows of what it is doing, in `buf` (its values written in `text`).
     pub fn outputs(self: *const PinDevice, buf: *[4]Output, text: []u8) []Output {
         switch (self.model) {
-            .bmp280 => |*m| {
+            .bmp280, .bme280 => |*m| {
                 buf[0] = .{ .label = "Mode", .value = switch (m.mode()) {
                     0 => "Sleep",
                     1, 2 => "Forced",
@@ -443,7 +455,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -454,7 +466,7 @@ pub const PinDevice = struct {
     /// Changes when what `outputs` shows does.
     pub fn shownGen(self: *const PinDevice) u32 {
         return switch (self.model) {
-            .bmp280 => |*m| m.ctrl_meas,
+            .bmp280, .bme280 => |*m| m.ctrl_meas,
             .ssd1306 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
@@ -532,7 +544,8 @@ fn times(osrs: u3) u8 {
     return @as(u8, 1) << @min(osrs - 1, 4);
 }
 
-const bmp280_inputs = [_]Input{
+/// What can be set on a BMP280 or a BME280 (whose humidity is the last of them).
+const bosch_inputs = [_]Input{
     .{
         .label = "Temperature",
         .unit = "°C",
@@ -541,12 +554,12 @@ const bmp280_inputs = [_]Input{
         .decimals = 1,
         .get = struct {
             fn f(m: *const Model) f32 {
-                return @as(f32, @floatFromInt(m.bmp280.centi_celsius)) / 100;
+                return @as(f32, @floatFromInt(bosch(m).centi_celsius)) / 100;
             }
         }.f,
         .set = struct {
             fn f(m: *Model, v: f32) void {
-                m.bmp280.centi_celsius = @intFromFloat(@round(v * 10) * 10);
+                boschOf(m).centi_celsius = @intFromFloat(@round(v * 10) * 10);
             }
         }.f,
     },
@@ -558,16 +571,48 @@ const bmp280_inputs = [_]Input{
         .decimals = 1,
         .get = struct {
             fn f(m: *const Model) f32 {
-                return @as(f32, @floatFromInt(m.bmp280.pascals)) / 100;
+                return @as(f32, @floatFromInt(bosch(m).pascals)) / 100;
             }
         }.f,
         .set = struct {
             fn f(m: *Model, v: f32) void {
-                m.bmp280.pascals = @intFromFloat(@round(v * 10) * 10);
+                boschOf(m).pascals = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Humidity",
+        .unit = "%",
+        .min = 0,
+        .max = 100,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(bosch(m).centi_percent_rh)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                boschOf(m).centi_percent_rh = @intFromFloat(@round(v * 10) * 10);
             }
         }.f,
     },
 };
+
+/// The sensor itself, whichever of the two it is.
+fn bosch(m: *const Model) *const Bmp280 {
+    return switch (m.*) {
+        .bmp280, .bme280 => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn boschOf(m: *Model) *Bmp280 {
+    return switch (m.*) {
+        .bmp280, .bme280 => |*s| s,
+        else => unreachable,
+    };
+}
 
 /// What a device is called (on the sheet and in its tab): its name, numbered if there is more
 /// than one of it.
