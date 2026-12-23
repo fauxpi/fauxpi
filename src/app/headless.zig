@@ -82,6 +82,11 @@ fn runChip(comptime Chip: type, gpa: std.mem.Allocator, io: std.Io, opts: Option
     var core1_reported = false;
     while (opts.max_steps == 0 or steps < opts.max_steps) : (steps += 1) {
         chip.step();
+        // The devices get on with whatever they do of their own accord, now and again: often
+        // enough for what a sensor measures over milliseconds, rarely enough not to be felt
+        if (opts.devices.len != 0 and steps % 4096 == 0) {
+            for (devices[0..opts.devices.len]) |*d| d.tick(chip.nowUs());
+        }
         const core1 = &chip.cores[1];
         if (core1.halted != null and !core1_reported) {
             core1_reported = true;

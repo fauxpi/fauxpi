@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const spi_bus = @import("spi_bus.zig");
+const pin_lines = @import("pin_lines.zig");
 
 /// The panel's sources (pixels across its RAM's rows), and its gates (its rows).
 const sources = 122;
@@ -53,7 +54,9 @@ pub const Ssd1680 = struct {
     gen: u32 = 0,
 
     /// Wires it to `pins`: its D/C pin GPIO `dc`, its BUSY pin `busy` (not busy).
-    pub fn wire(self: *Ssd1680, pins: spi_bus.Pins, dc: u6, busy: u6) void {
+    pub fn wire(self: *Ssd1680, pins: spi_bus.Pins, lines: pin_lines.Lines) void {
+        const dc = lines.dc;
+        const busy = lines.busy;
         self.pins = pins;
         self.dc = dc;
         self.busy = busy;
@@ -213,7 +216,7 @@ test "an SSD1680's panel shows its RAM once its display is updated, and keeps it
     };
     var pins: Pins = .{ .levels = 1 << 13 };
     var e = Ssd1680{};
-    e.wire(spi_bus.Pins.of(Pins, &pins), 8, 13);
+    e.wire(spi_bus.Pins.of(Pins, &pins), .{ .dc = 8, .busy = 13 });
     // Not busy
     try std.testing.expect(pins.levels >> 13 & 1 == 0 and pins.driven >> 13 & 1 != 0);
     const d = e.spiDevice();

@@ -804,6 +804,9 @@ const PicoRun = struct {
             // Still behind: its time runs slower than the host's (its clock is held back by
             // what it couldn't run), rather than jumping on to catch up when it next sleeps
             if (!chip.stopped() and chip.nowUs() < target_us) self.start_ns += (target_us - chip.nowUs()) * 1000;
+
+            // And what the devices do of their own accord
+            for (w.board.devices(.rp2).slice()) |*d| d.tick(chip.nowUs());
         }
 
         // What its pins did
@@ -941,6 +944,8 @@ const PiWindow = struct {
         }
         const trace = self.trace.?;
         if (running) trace.now_us = soc.timer.counter;
+        // What the devices on its buses do of their own accord
+        if (running) for (w.board.devices(.bcm283x).slice()) |*d| d.tick(soc.nowUs());
         const trace_changed = sh.trace != @as(?*const SignalTrace, trace) or self.shown_active != running;
         sh.trace = trace;
         sh.trace_active = running;

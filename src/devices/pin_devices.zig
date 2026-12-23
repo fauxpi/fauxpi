@@ -12,6 +12,7 @@ const Mcp9808 = @import("mcp9808.zig").Mcp9808;
 const Pcf8523 = @import("pcf8523.zig").Pcf8523;
 const Gps = @import("gps.zig").Gps;
 const ht16k33 = @import("ht16k33.zig");
+const Mpl3115a2 = @import("mpl3115a2.zig").Mpl3115a2;
 const ssd13xx = @import("ssd13xx.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -61,10 +62,12 @@ pub const Chip = enum {
             .rp2 => switch (line) {
                 .dc => 8,
                 .busy => 13,
+                .int => 16,
             },
             .bcm283x => switch (line) {
                 .dc => 25,
                 .busy => 24,
+                .int => 17,
             },
         };
     }
@@ -161,14 +164,19 @@ pub const Line = enum {
     dc,
     /// A display's BUSY pin, which it drives (high while busy).
     busy,
+    /// A sensor's interrupt pin, which it drives (low when it has something to say).
+    int,
 
     pub fn label(l: Line) []const u8 {
         return switch (l) {
             .dc => "DC",
             .busy => "BUSY",
+            .int => "INT",
         };
     }
 };
+
+pub const Lines = @import("pin_lines.zig").Lines;
 
 /// A kind of device there is to attach to a bus.
 pub const Kind = enum {
@@ -186,6 +194,7 @@ pub const Kind = enum {
     pcf8523,
     pa1010d,
     ht16k33,
+    mpl3115a2,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -238,6 +247,7 @@ pub const Kind = enum {
             .pcf8523 => "PCF8523",
             .pa1010d => "PA1010D",
             .ht16k33 => "HT16K33",
+            .mpl3115a2 => "MPL3115A2",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -261,6 +271,7 @@ pub const Kind = enum {
             .pcf8523 => "Real-time clock",
             .pa1010d => "GNSS receiver",
             .ht16k33 => "Four-digit alphanumeric display",
+            .mpl3115a2 => "Altimeter and barometer",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -273,7 +284,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
-            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33 => &.{.i2c},
+            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -283,7 +294,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
@@ -312,6 +323,7 @@ pub const Kind = enum {
             .pa1010d => &.{0x10},
             // (one of eight its three address pins pick, of which these are the first few)
             .ht16k33 => &.{ 0x70, 0x71, 0x72, 0x73 },
+            .mpl3115a2 => &.{0x60},
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -323,6 +335,7 @@ pub const Kind = enum {
     pub fn lines(k: Kind) []const Line {
         return switch (k) {
             .ssd1309 => &.{.dc},
+            .mpl3115a2 => &.{.int},
             .ssd1680 => &.{ .dc, .busy },
             else => &.{},
         };
@@ -348,6 +361,7 @@ pub const Kind = enum {
             .mma8451 => accel_inputs[0..3],
             .lis3dh => accel_inputs[0..4],
             .mcp9808 => &mcp9808_inputs,
+            .mpl3115a2 => &mpl_inputs,
             .pa1010d => &gps_inputs,
             else => &.{},
         };
@@ -377,6 +391,7 @@ pub const Model = union(Kind) {
     pcf8523: Pcf8523,
     pa1010d: Gps,
     ht16k33: ht16k33.Ht16k33,
+    mpl3115a2: Mpl3115a2,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -426,6 +441,16 @@ pub const PinDevice = struct {
     const line_count = std.enums.values(Line).len;
 
     /// The GPIO its `line` is wired to, on `chip`.
+    /// Lets a device that acts of its own accord — one whose readings come in over time, or
+    /// which drives an interrupt pin — get on with it, at `now_us` on the board's clock. The
+    /// app calls it as it runs, which is what a device with nothing on its bus to answer waits
+    /// for.
+    pub fn tick(self: *PinDevice, now_us: u64) void {
+        switch (self.model) {
+            inline else => |*m| if (@hasDecl(@TypeOf(m.*), "tick")) m.tick(now_us),
+        }
+    }
+
     pub fn linePin(self: *const PinDevice, chip: Chip, line: Line) u6 {
         return self.lines[@backingInt(line)] orelse chip.defaultLine(line);
     }
@@ -474,6 +499,12 @@ pub const PinDevice = struct {
             // (its clock is given to it again as it is attached)
             .pcf8523 => |*m| m.* = .{ .i2c_addr = self.addr },
             .ht16k33 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .mpl3115a2 => |*m| m.* = .{
+                .centi_metres = m.centi_metres,
+                .pressure_pa = m.pressure_pa,
+                .centi_celsius = m.centi_celsius,
+                .i2c_addr = self.addr,
+            },
             .pa1010d => |*m| m.* = .{
                 .micro_degrees = m.micro_degrees,
                 .centi_knots = m.centi_knots,
@@ -517,7 +548,11 @@ pub const PinDevice = struct {
                 if (@hasDecl(T, "useClock")) m.useClock(clock.Clock.of(@TypeOf(chip.*), chip));
                 if (@hasDecl(T, "wire")) {
                     const c: Chip = if (@hasField(@TypeOf(chip.*), "bsc0")) .bcm283x else .rp2;
-                    m.wire(chip.devicePins(), self.linePin(c, .dc), self.linePin(c, .busy));
+                    m.wire(chip.devicePins(), .{
+                        .dc = self.linePin(c, .dc),
+                        .busy = self.linePin(c, .busy),
+                        .int = self.linePin(c, .int),
+                    });
                 }
                 switch (self.bus.bus()) {
                     .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
@@ -554,6 +589,16 @@ pub const PinDevice = struct {
             .lis3dh, .mma8451 => |*m| {
                 buf[0] = .{ .label = "Mode", .value = if (m.measuring()) "Measuring" else "Idle" };
                 buf[1] = .{ .label = "Range", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(@as(i32, 1000) * 8192 / 4, m.countsPerG() * 1024)}) catch "" };
+                return buf[0..2];
+            },
+            .mpl3115a2 => |*m| {
+                buf[0] = .{ .label = "Measuring", .value = if (!m.active())
+                    "Standing by"
+                else if (m.altimeter())
+                    "Height"
+                else
+                    "Pressure" };
+                buf[1] = .{ .label = "Readings waiting", .value = std.fmt.bufPrint(text, "{d}{s}", .{ m.count, if (m.overflowed) " (full)" else "" }) catch "" };
                 return buf[0..2];
             },
             .ht16k33 => |*m| {
@@ -633,7 +678,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
@@ -649,6 +694,7 @@ pub const PinDevice = struct {
             .lis3dh, .mma8451 => |*m| @as(u32, m.ctrl1) | (@as(u32, m.range_cfg) << 8),
             .mcp9808 => |*m| @as(u32, m.ambient()),
             .pcf8523 => |*m| @truncate(@as(u64, @bitCast(m.seconds()))),
+            .mpl3115a2 => |*m| @as(u32, @intCast(m.count)) | (@as(u32, @intFromBool(m.overflowed)) << 8),
             .pa1010d => |*m| @bitCast(m.micro_degrees[0] ^ m.micro_degrees[1] ^ @as(i32, m.satellites)),
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
@@ -785,6 +831,76 @@ const bosch_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on an altimeter: how high it is, how hard the air presses, and how warm it
+/// is.
+const mpl_inputs = [_]Input{
+    .{
+        .label = "Altitude",
+        .unit = "m",
+        .min = -698,
+        .max = 11_775,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpl(m).centi_metres)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mplOf(m).centi_metres = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Pressure",
+        .unit = "hPa",
+        .min = 200,
+        .max = 1100,
+        .decimals = 2,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpl(m).pressure_pa)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mplOf(m).pressure_pa = @intFromFloat(@round(v * 100));
+            }
+        }.f,
+    },
+    .{
+        .label = "Temperature",
+        .unit = "\u{b0}C",
+        .min = -40,
+        .max = 85,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpl(m).centi_celsius)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mplOf(m).centi_celsius = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+};
+
+fn mpl(m: *const Model) *const Mpl3115a2 {
+    return switch (m.*) {
+        .mpl3115a2 => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn mplOf(m: *Model) *Mpl3115a2 {
+    return switch (m.*) {
+        .mpl3115a2 => |*s| s,
+        else => unreachable,
+    };
+}
 
 /// What can be set on a GNSS receiver: where it is, how fast it is going, and how many
 /// satellites it has.

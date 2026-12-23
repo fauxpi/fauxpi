@@ -11,6 +11,7 @@
 const std = @import("std");
 const i2c_bus = @import("i2c_bus.zig");
 const spi_bus = @import("spi_bus.zig");
+const pin_lines = @import("pin_lines.zig");
 
 pub const width = 128;
 pub const height = 64;
@@ -197,8 +198,8 @@ pub const Ssd13xx = struct {
     // ---- SPI: the same commands and data, with the D/C pin saying which a byte is ----
 
     /// Wires it to `pins`, with its D/C pin on GPIO `dc`. It has no BUSY pin.
-    pub fn wire(self: *Ssd13xx, pins: spi_bus.Pins, dc: u6, busy: u6) void {
-        _ = busy;
+    pub fn wire(self: *Ssd13xx, pins: spi_bus.Pins, lines: pin_lines.Lines) void {
+        const dc = lines.dc;
         self.pins = pins;
         self.dc = dc;
     }
@@ -267,7 +268,7 @@ test "an SSD1309 takes the same commands over SPI, told apart by its D/C pin" {
         }
     }{};
     var s = Ssd13xx{ .variant = .ssd1309 };
-    s.wire(spi_bus.Pins.of(@TypeOf(pins), &pins), 8, 0);
+    s.wire(spi_bus.Pins.of(@TypeOf(pins), &pins), .{ .dc = 8 });
     const d = s.spiDevice();
 
     // Commands, with D/C low: on, and the page and column to write at
