@@ -951,15 +951,19 @@ pub const Controller = struct {
 
             // LE Controller
             0x2001, 0x2005, 0x2006, 0x2008, 0x2009, 0x200a, 0x200b, 0x2010, 0x2011, 0x2012, 0x2014 => 0,
-            0x200c => blk: { // LE Set Scan Enable: everything advertising is heard at once
+            0x200c => { // LE Set Scan Enable: everything advertising is heard at once
                 const on = params.len >= 1 and params[0] != 0;
-                defer self.le_scanning = on;
-                if (on and !self.le_scanning) {
+                const starting = on and !self.le_scanning;
+                self.le_scanning = on;
+                // The host hears nothing until its scan is on, so the reports follow the
+                // answer to the command rather than coming before it.
+                self.sendCommandComplete(opcode, STATUS_SUCCESS, &.{});
+                if (starting) {
                     for (self.peersInRange()) |*p| {
                         if (p.advertises()) self.sendAdvertisingReport(p);
                     }
                 }
-                break :blk 0;
+                return;
             },
             0x200d => { // LE Create Connection: an LE device in range answers
                 self.sendCommandStatus(opcode, STATUS_SUCCESS);
@@ -1524,4 +1528,27 @@ test "a pairing whose confirm does not hold up is turned down" {
     sendL2cap(&bt, handle, bt_peer.cid_smp, &(.{0x04} ++ @as([16]u8, @splat(0x22))));
     const failed = l2capIn(drain(&bt, &buf), bt_peer.cid_smp) orelse return error.NoFailure;
     try std.testing.expectEqualSlices(u8, &.{ 0x05, 0x04 }, failed); // Confirm value failed
+}
+
+test "advertising is reported only once the scan is on, and after the command is answered" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    try std.testing.expect(bt.addPeer(.{ .kind = .ble_mouse, .addr = bt_peer.addressFor(bt.bd_addr, .ble_mouse) }));
+    var buf: [2048]u8 = undefined;
+
+    command(&bt, 0x200c, &.{ 0x01, 0x01 });
+    const out = drain(&bt, &buf);
+    // The Command Complete comes first; the report follows it
+    try std.testing.expectEqual(@as(u8, 0x0e), out[1]);
+    const after = out[packetLen(out)..];
+    try std.testing.expectEqual(@as(u8, 0x3e), after[1]);
+
+    // Scanning already, nothing is heard again
+    command(&bt, 0x200c, &.{ 0x01, 0x01 });
+    try std.testing.expect(eventIn(drain(&bt, &buf), 0x3e) == null);
+
+    // Off and on again, and it is
+    command(&bt, 0x200c, &.{ 0x00, 0x01 });
+    _ = drain(&bt, &buf);
+    command(&bt, 0x200c, &.{ 0x01, 0x01 });
+    try std.testing.expect(eventIn(drain(&bt, &buf), 0x3e) != null);
 }
