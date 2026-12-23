@@ -4,6 +4,7 @@
 //! outputs). The window and the command line attach them the same way.
 const std = @import("std");
 const Bmp280 = @import("bmp280.zig").Bmp280;
+const Mpu = @import("mpu.zig").Mpu;
 const ssd1306 = @import("ssd1306.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -166,6 +167,8 @@ pub const Line = enum {
 pub const Kind = enum {
     bmp280,
     bme280,
+    mpu6050,
+    mpu9250,
     ssd1306,
     lcd1602,
     max7219,
@@ -205,6 +208,8 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => "BMP280",
             .bme280 => "BME280",
+            .mpu6050 => "MPU6050",
+            .mpu9250 => "MPU9250",
             .ssd1306 => "SSD1306",
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
@@ -217,6 +222,8 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280 => "Temperature and pressure sensor",
             .bme280 => "Temperature, pressure and humidity sensor",
+            .mpu6050 => "Six-axis motion sensor",
+            .mpu9250 => "Nine-axis motion sensor",
             .ssd1306 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -228,7 +235,8 @@ pub const Kind = enum {
     /// The buses it can be on.
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
-            .bmp280, .bme280 => &.{ .i2c, .spi },
+            .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
+            .mpu6050 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -238,7 +246,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -254,6 +262,8 @@ pub const Kind = enum {
     pub fn i2cAddresses(k: Kind) []const u7 {
         return switch (k) {
             .bmp280, .bme280 => &.{ 0x76, 0x77 },
+            // (0x69 with its AD0 pin high)
+            .mpu6050, .mpu9250 => &.{ 0x68, 0x69 },
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -281,6 +291,7 @@ pub const Kind = enum {
             // A BMP280 has no humidity to set, and the BME280's is the last of them
             .bmp280 => bosch_inputs[0..2],
             .bme280 => bosch_inputs[0..3],
+            .mpu6050, .mpu9250 => &mpu_inputs,
             else => &.{},
         };
     }
@@ -297,6 +308,8 @@ pub const Kind = enum {
 pub const Model = union(Kind) {
     bmp280: Bmp280,
     bme280: Bmp280,
+    mpu6050: Mpu,
+    mpu9250: Mpu,
     ssd1306: ssd1306.Ssd1306,
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
@@ -376,6 +389,13 @@ pub const PinDevice = struct {
                 .centi_percent_rh = m.centi_percent_rh,
                 .i2c_addr = self.addr,
             },
+            .mpu6050, .mpu9250 => |*m| m.* = .{
+                .variant = if (self.kind() == .mpu9250) .mpu9250 else .mpu6050,
+                .milli_g = m.milli_g,
+                .centi_dps = m.centi_dps,
+                .centi_celsius = m.centi_celsius,
+                .i2c_addr = self.addr,
+            },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
@@ -428,6 +448,11 @@ pub const PinDevice = struct {
                     std.fmt.bufPrint(text, "Temperature (×{d}), pressure (×{d})", .{ times(t), times(p) }) catch "" };
                 return buf[0..2];
             },
+            .mpu6050, .mpu9250 => |*m| {
+                buf[0] = .{ .label = "Mode", .value = if (m.asleep()) "Asleep" else "Measuring" };
+                buf[1] = .{ .label = "Acceleration", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(m.accelRangeMilliG(), 1000)}) catch "" };
+                return buf[0..2];
+            },
             .ssd1306 => |*m| {
                 buf[0] = .{ .label = "Display", .value = if (m.on) "On" else "Off" };
                 return buf[0..1];
@@ -455,7 +480,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -467,6 +492,7 @@ pub const PinDevice = struct {
     pub fn shownGen(self: *const PinDevice) u32 {
         return switch (self.model) {
             .bmp280, .bme280 => |*m| m.ctrl_meas,
+            .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
@@ -598,6 +624,86 @@ const bosch_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on an MPU6050 or an MPU9250: how it is being moved, and how warm it is.
+const mpu_inputs = [_]Input{
+    mpuAcceleration(0), mpuAcceleration(1), mpuAcceleration(2),
+    mpuRotation(0),     mpuRotation(1),     mpuRotation(2),
+    .{
+        .label = "Temperature",
+        .unit = "\u{b0}C",
+        .min = -40,
+        .max = 85,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpu(m).centi_celsius)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mpuOf(m).centi_celsius = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+};
+
+const axis_names = [3][]const u8{ "X", "Y", "Z" };
+
+fn mpuAcceleration(comptime axis: usize) Input {
+    return .{
+        .label = "Acceleration " ++ axis_names[axis],
+        .unit = "g",
+        .min = -16,
+        .max = 16,
+        .decimals = 2,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpu(m).milli_g[axis])) / 1000;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mpuOf(m).milli_g[axis] = @intFromFloat(@round(v * 100) * 10);
+            }
+        }.f,
+    };
+}
+
+fn mpuRotation(comptime axis: usize) Input {
+    return .{
+        .label = "Rotation " ++ axis_names[axis],
+        .unit = "\u{b0}/s",
+        .min = -2000,
+        .max = 2000,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(mpu(m).centi_dps[axis])) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                mpuOf(m).centi_dps[axis] = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    };
+}
+
+/// The motion sensor itself, whichever of the two it is.
+fn mpu(m: *const Model) *const Mpu {
+    return switch (m.*) {
+        .mpu6050, .mpu9250 => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn mpuOf(m: *Model) *Mpu {
+    return switch (m.*) {
+        .mpu6050, .mpu9250 => |*s| s,
+        else => unreachable,
+    };
+}
 
 /// The sensor itself, whichever of the two it is.
 fn bosch(m: *const Model) *const Bmp280 {

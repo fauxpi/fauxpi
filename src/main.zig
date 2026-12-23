@@ -234,16 +234,13 @@ fn printUsage(sandboxed: bool) void {
         \\  --pico2-w <file.uf2> The same, on a Raspberry Pi Pico 2 W
         \\  --pico-wire <a>-<b> Wire the Pico's GPIO pins a and b together (repeatable)
         \\  --pico-i2c <dev>@<bus>[/<addr>]
-        \\                      Put a device (bmp280, bme280, ssd1306, lcd1602) on a Pico's I2C bus (i2c0
-        \\                      or i2c1), on the pins its firmware has it (at hex address <addr>,
-        \\                      if not its usual)
+        \\                      Put a device on a Pico's I2C bus (i2c0 or i2c1), on the pins its
+        \\                      firmware has it (at hex address <addr>, if not its usual)
         \\  --pico-spi <dev>@<bus>[,<cs>][,dc<n>][,busy<n>]
-        \\                      Put a device (bmp280, bme280, max7219, ssd1680) on a Pico's SPI bus (spi0
-        \\                      or spi1), selected by GPIO <cs> (if not the bus's chip select); a
-        \\                      display's D/C and BUSY pins on GPIO <n> (if not GP8 and GP13)
-        \\
-    );
-    host_posix.writeStdout(
+        \\                      Put a device on a Pico's SPI bus (spi0 or spi1), selected by GPIO
+        \\                      <cs> (if not the bus's chip select); a display's D/C and BUSY
+        \\                      pins on GPIO <n> (if not GP8 and GP13)
+        \\  --devices           List the devices there are to put on a bus
         \\  --max-steps <n>     Stop simulation after <n> ARM instructions
         \\  --clock <mode>      Guest clock: realtime (default) follows the host clock; instructions
         \\                      counts executed instructions and skips idle time (reproducible --max-steps runs)
@@ -259,6 +256,29 @@ fn printUsage(sandboxed: bool) void {
 }
 
 /// A WPA2 passphrase is 8 to 63 characters of printable ASCII (32..126)
+/// Each device there is to put on a bus: what to call it, which buses it can be on, and what it
+/// is, so the list need not be repeated in the usage.
+fn printDevices() void {
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    inline for (comptime std.enums.values(pin_devices.Kind)) |k| if (!comptime k.wireless()) {
+        var buses: [16]u8 = undefined;
+        var b: usize = 0;
+        for (k.buses()) |bus| {
+            if (b != 0) {
+                buses[b] = '/';
+                b += 1;
+            }
+            const name = @tagName(bus);
+            @memcpy(buses[b..][0..name.len], name);
+            b += name.len;
+        }
+        const line = std.fmt.bufPrint(buf[n..], "  {s: <10} {s: <10} {s}\n", .{ @tagName(k), buses[0..b], k.about() }) catch "";
+        n += line.len;
+    };
+    host_posix.writeStdout(buf[0..n]);
+}
+
 fn isPrintableAscii(s: []const u8) bool {
     for (s) |c| if (c < 32 or c > 126) return false;
     return true;
@@ -400,6 +420,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 std.debug.print("--v3d takes gpu, gpu-fragments or cpu\n", .{});
                 return 1;
             };
+        } else if (std.mem.eql(u8, arg, "--devices")) {
+            printDevices();
+            return 0;
         } else if (std.mem.eql(u8, arg, "--help")) {
             printUsage(sandboxed);
             return 0;
