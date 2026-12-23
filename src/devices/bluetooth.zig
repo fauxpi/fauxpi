@@ -18,6 +18,21 @@ pub const PeerKind = bt_peer.Kind;
 /// How many devices can be in range at once.
 pub const max_peers = 4;
 
+/// How many of them can be connected at once.
+pub const max_links = max_peers;
+
+/// A link to one of the devices in range.
+pub const Link = struct {
+    handle: u16,
+    /// Which of `Controller.peers` is at the other end.
+    peer: usize,
+    /// What the host said it can show and take, which decides how the two pair.
+    host_io_cap: u8 = bt_peer.io_no_input_no_output,
+    /// The passkey or number the two are confirming, while they pair.
+    passkey: u32 = 0,
+    encrypted: bool = false,
+};
+
 pub const Chip = enum {
     bcm43430a1,
     bcm4345c0,
@@ -57,6 +72,11 @@ pub const Controller = struct {
     peers: [max_peers]Peer = undefined,
     peer_count: usize = 0,
 
+    /// The links that are up, over either radio.
+    links: [max_links]Link = undefined,
+    link_count: usize = 0,
+    next_handle: u16 = 1,
+
     /// What an inquiry answers with (`Write Inquiry Mode`): a plain result, one with RSSI, or
     /// an extended one carrying the device's name.
     inquiry_mode: u8 = 0,
@@ -77,12 +97,29 @@ pub const Controller = struct {
     const EVT_INQUIRY_RESULT_RSSI: u8 = 0x22;
     const EVT_EXTENDED_INQUIRY_RESULT: u8 = 0x2f;
     const EVT_CONN_COMPLETE: u8 = 0x03;
+    const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
+    const EVT_AUTH_COMPLETE: u8 = 0x06;
+    const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
+    const EVT_REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
+    const EVT_REMOTE_VERSION_COMPLETE: u8 = 0x0c;
     const EVT_CMD_COMPLETE: u8 = 0x0e;
+    const EVT_LINK_KEY_REQUEST: u8 = 0x17;
+    const EVT_LINK_KEY_NOTIFICATION: u8 = 0x18;
+    const EVT_CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
+    const EVT_REMOTE_EXT_FEATURES_COMPLETE: u8 = 0x23;
+    const EVT_IO_CAPABILITY_REQUEST: u8 = 0x31;
+    const EVT_IO_CAPABILITY_RESPONSE: u8 = 0x32;
+    const EVT_USER_CONFIRMATION_REQUEST: u8 = 0x33;
+    const EVT_USER_PASSKEY_REQUEST: u8 = 0x34;
+    const EVT_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+    const EVT_USER_PASSKEY_NOTIFICATION: u8 = 0x3b;
     const EVT_CMD_STATUS: u8 = 0x0f;
 
     const STATUS_SUCCESS: u8 = 0x00;
     const STATUS_UNKNOWN_COMMAND: u8 = 0x01;
     const STATUS_PAGE_TIMEOUT: u8 = 0x04;
+    const STATUS_NO_CONNECTION: u8 = 0x02;
+    const STATUS_AUTH_FAILURE: u8 = 0x05;
 
     const MANUFACTURER_BROADCOM: u16 = 15;
 
@@ -97,6 +134,8 @@ pub const Controller = struct {
         self.simultaneous_le_host = 0;
         self.default_link_policy = 0;
         self.inquiry_mode = 0;
+        self.link_count = 0;
+        self.next_handle = 1;
     }
 
     /// Puts `peer` in range, as far as the guest is concerned. Returns false when there is no
@@ -117,6 +156,57 @@ pub const Controller = struct {
 
     pub fn peersInRange(self: *Controller) []Peer {
         return self.peers[0..self.peer_count];
+    }
+
+    pub fn linksUp(self: *Controller) []Link {
+        return self.links[0..self.link_count];
+    }
+
+    fn linkByHandle(self: *Controller, handle: u16) ?*Link {
+        for (self.linksUp()) |*l| {
+            if (l.handle == handle) return l;
+        }
+        return null;
+    }
+
+    fn linkToPeer(self: *Controller, peer: usize) ?*Link {
+        for (self.linksUp()) |*l| {
+            if (l.peer == peer) return l;
+        }
+        return null;
+    }
+
+    fn linkByAddr(self: *Controller, addr: []const u8) ?*Link {
+        const p = self.peerIndexAt(addr) orelse return null;
+        return self.linkToPeer(p);
+    }
+
+    /// Brings up a link to the `peer`th device, and returns it; null when there is no room.
+    fn openLink(self: *Controller, peer: usize) ?*Link {
+        if (self.link_count == self.links.len) return null;
+        const handle = self.next_handle;
+        self.next_handle += 1;
+        self.links[self.link_count] = .{ .handle = handle, .peer = peer };
+        self.link_count += 1;
+        return &self.links[self.link_count - 1];
+    }
+
+    fn closeLink(self: *Controller, handle: u16) void {
+        for (self.linksUp(), 0..) |l, i| {
+            if (l.handle != handle) continue;
+            for (i..self.link_count - 1) |j| self.links[j] = self.links[j + 1];
+            self.link_count -= 1;
+            return;
+        }
+    }
+
+    /// Which of the devices in range is at `addr`.
+    fn peerIndexAt(self: *Controller, addr: []const u8) ?usize {
+        if (addr.len < 6) return null;
+        for (self.peersInRange(), 0..) |*p, i| {
+            if (std.mem.eql(u8, &p.addr, addr[0..6])) return i;
+        }
+        return null;
     }
 
     /// The device at `addr`, if one is in range there.
@@ -200,6 +290,68 @@ pub const Controller = struct {
         var buf: [4]u8 = .{ status, 1, 0, 0 };
         std.mem.writeInt(u16, buf[2..4], opcode, .little);
         self.sendEvent(EVT_CMD_STATUS, &buf);
+    }
+
+    /// What a device in range can do, as `Read Remote Supported Features` answers: the same
+    /// as the controller, since both ends are this program.
+    fn peerFeatures() [8]u8 {
+        return .{ 0xbf, 0xfe, 0xcf, 0xfe, 0xdb, 0xff, 0x7b, 0x87 };
+    }
+
+    /// Starts Secure Simple Pairing on `l`: the host is asked what it can show and take.
+    fn startPairing(self: *Controller, l: *Link) void {
+        self.sendEvent(EVT_IO_CAPABILITY_REQUEST, &self.peers[l.peer].addr);
+    }
+
+    /// Answers with the device's own capabilities, and then asks the host for whatever the
+    /// two of them need from the user: nothing, a number to compare, or a passkey.
+    fn answerIoCapability(self: *Controller, l: *Link) void {
+        const p = &self.peers[l.peer];
+        const peer_io = p.form().ioCapability();
+        var resp: [9]u8 = @splat(0);
+        @memcpy(resp[0..6], &p.addr);
+        resp[6] = peer_io;
+        resp[7] = 0x00; // No out-of-band data
+        resp[8] = 0x03; // MITM protection wanted, bonding
+        self.sendEvent(EVT_IO_CAPABILITY_RESPONSE, &resp);
+
+        l.passkey = @intCast(self.nextRandom() % 1_000_000);
+        var evt: [10]u8 = @splat(0);
+        @memcpy(evt[0..6], &p.addr);
+        std.mem.writeInt(u32, evt[6..10], l.passkey, .little);
+        switch (bt_peer.methodFor(l.host_io_cap, peer_io)) {
+            // Nothing to compare, but the host is still asked: it says yes by itself.
+            .just_works, .numeric_comparison => self.sendEvent(EVT_USER_CONFIRMATION_REQUEST, &evt),
+            // The host shows the passkey and the device is typed on, so the device answers
+            // as soon as the host has shown it.
+            .passkey_shown_by_host => {
+                self.sendEvent(EVT_USER_PASSKEY_NOTIFICATION, &evt);
+                self.finishPairing(l, STATUS_SUCCESS);
+            },
+            // The device shows it and the host is typed on: it answers when the user has.
+            .passkey_shown_by_peer => self.sendEvent(EVT_USER_PASSKEY_REQUEST, evt[0..6]),
+        }
+    }
+
+    /// Ends the pairing: on success the two share a link key, which the host keeps for next
+    /// time.
+    fn finishPairing(self: *Controller, l: *Link, status: u8) void {
+        const p = &self.peers[l.peer];
+        self.sendEvent(EVT_SIMPLE_PAIRING_COMPLETE, &(.{status} ++ p.addr));
+        if (status == STATUS_SUCCESS) {
+            var note: [23]u8 = @splat(0);
+            @memcpy(note[0..6], &p.addr);
+            for (0..2) |i| std.mem.writeInt(u64, note[6 + i * 8 ..][0..8], self.nextRandom(), .little);
+            // Whether the user had to do anything decides how far the key is trusted.
+            note[22] = switch (bt_peer.methodFor(l.host_io_cap, p.form().ioCapability())) {
+                .just_works => 0x04, // Unauthenticated combination key
+                else => 0x05, // Authenticated combination key
+            };
+            self.sendEvent(EVT_LINK_KEY_NOTIFICATION, &note);
+        }
+        var done: [3]u8 = .{ status, 0, 0 };
+        std.mem.writeInt(u16, done[1..3], l.handle, .little);
+        self.sendEvent(EVT_AUTH_COMPLETE, &done);
     }
 
     /// Answers an inquiry for `p`, in whichever result the host asked for
@@ -291,14 +443,134 @@ pub const Controller = struct {
                 self.sendEvent(EVT_REMOTE_NAME_COMPLETE, &evt);
                 return;
             },
-            0x0405 => { // Create Connection: nothing answers the page
+            0x0405 => { // Create Connection: a classic device in range answers the page
                 self.sendCommandStatus(opcode, STATUS_SUCCESS);
                 var evt: [11]u8 = @splat(0);
-                evt[0] = STATUS_PAGE_TIMEOUT;
                 if (params.len >= 6) @memcpy(evt[3..9], params[0..6]);
                 evt[9] = 0x01; // ACL
+                const idx = self.peerIndexAt(params);
+                const answers = idx != null and self.peers[idx.?].answersInquiry();
+                if (answers) blk: {
+                    const link = self.openLink(idx.?) orelse break :blk;
+                    std.mem.writeInt(u16, evt[1..3], link.handle, .little);
+                } else {
+                    evt[0] = STATUS_PAGE_TIMEOUT;
+                }
                 self.sendEvent(EVT_CONN_COMPLETE, &evt);
                 return;
+            },
+            0x0406 => { // Disconnect
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [4]u8 = @splat(0);
+                if (params.len >= 3) {
+                    const handle = std.mem.readInt(u16, params[0..2], .little);
+                    std.mem.writeInt(u16, evt[1..3], handle, .little);
+                    evt[3] = params[2]; // The reason the host gave, reflected back
+                    if (self.linkByHandle(handle) == null) evt[0] = STATUS_NO_CONNECTION;
+                    self.closeLink(handle);
+                }
+                self.sendEvent(EVT_DISCONNECTION_COMPLETE, &evt);
+                return;
+            },
+            0x040b => blk: { // Link Key Request Reply: the host has the key from last time
+                if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
+                break :blk 6;
+            },
+            0x040c => blk: { // Link Key Request Negative Reply: it has none, so they pair
+                if (self.linkByAddr(params)) |l| self.startPairing(l);
+                if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
+                break :blk 6;
+            },
+            0x0411 => { // Authentication Requested: the key from last time, or pairing
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                if (params.len >= 2) {
+                    const handle = std.mem.readInt(u16, params[0..2], .little);
+                    if (self.linkByHandle(handle)) |l| {
+                        self.sendEvent(EVT_LINK_KEY_REQUEST, &self.peers[l.peer].addr);
+                    } else {
+                        self.sendEvent(EVT_AUTH_COMPLETE, &(.{STATUS_NO_CONNECTION} ++ params[0..2].*));
+                    }
+                }
+                return;
+            },
+            0x0413 => { // Set Connection Encryption
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                if (params.len >= 3) {
+                    const handle = std.mem.readInt(u16, params[0..2], .little);
+                    var evt: [4]u8 = .{ STATUS_SUCCESS, params[0], params[1], params[2] };
+                    if (self.linkByHandle(handle)) |l| {
+                        l.encrypted = params[2] != 0;
+                    } else {
+                        evt[0] = STATUS_NO_CONNECTION;
+                    }
+                    self.sendEvent(EVT_ENCRYPTION_CHANGE, &evt);
+                }
+                return;
+            },
+            0x041b => { // Read Remote Supported Features
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [11]u8 = @splat(0);
+                if (params.len >= 2) @memcpy(evt[1..3], params[0..2]);
+                evt[3..11].* = peerFeatures();
+                self.sendEvent(EVT_REMOTE_FEATURES_COMPLETE, &evt);
+                return;
+            },
+            0x041c => { // Read Remote Extended Features
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [13]u8 = @splat(0);
+                if (params.len >= 3) {
+                    @memcpy(evt[1..3], params[0..2]);
+                    evt[3] = params[2]; // The page asked for
+                }
+                evt[4] = 1; // Max_Page_Number
+                if (evt[3] == 0) {
+                    evt[5..13].* = peerFeatures();
+                } else if (evt[3] == 1) {
+                    evt[5] = 0x01; // Secure Simple Pairing, as the host supports it
+                }
+                self.sendEvent(EVT_REMOTE_EXT_FEATURES_COMPLETE, &evt);
+                return;
+            },
+            0x041d => { // Read Remote Version Information
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [8]u8 = @splat(0);
+                if (params.len >= 2) @memcpy(evt[1..3], params[0..2]);
+                evt[3] = 0x08; // Bluetooth 4.2
+                std.mem.writeInt(u16, evt[4..6], MANUFACTURER_BROADCOM, .little);
+                self.sendEvent(EVT_REMOTE_VERSION_COMPLETE, &evt);
+                return;
+            },
+            0x041f => { // Read Clock Offset
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [5]u8 = @splat(0);
+                if (params.len >= 2) @memcpy(evt[1..3], params[0..2]);
+                self.sendEvent(EVT_CLOCK_OFFSET_COMPLETE, &evt);
+                return;
+            },
+            0x042b => blk: { // IO Capability Request Reply: what the host can show and take
+                if (params.len >= 9) {
+                    if (self.linkByAddr(params)) |l| {
+                        l.host_io_cap = params[6];
+                        self.answerIoCapability(l);
+                    }
+                    @memcpy(ret[0..6], params[0..6]);
+                }
+                break :blk 6;
+            },
+            0x042c => blk: { // User Confirmation Request Reply: the host is content
+                if (self.linkByAddr(params)) |l| self.finishPairing(l, STATUS_SUCCESS);
+                if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
+                break :blk 6;
+            },
+            0x042e => blk: { // User Passkey Request Reply: the host typed it in
+                if (self.linkByAddr(params)) |l| self.finishPairing(l, STATUS_SUCCESS);
+                if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
+                break :blk 6;
+            },
+            0x042d, 0x042f, 0x0434 => blk: { // The host turned the pairing down
+                if (self.linkByAddr(params)) |l| self.finishPairing(l, STATUS_AUTH_FAILURE);
+                if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
+                break :blk 6;
             },
             0x0408 => blk: { // Create Connection Cancel
                 if (params.len >= 6) @memcpy(ret[0..6], params[0..6]);
@@ -616,4 +888,128 @@ test "a remote name request names a device in range, and times out on one that i
     for (cmd) |b| bt.hostWrite(b);
     out = drain(&bt, &buf);
     try std.testing.expectEqual(@as(u8, 0x04), out[7 + 3]); // page timeout
+}
+
+/// Sends one HCI command, with its parameters, as the host would.
+fn command(bt: *Controller, opcode: u16, params: []const u8) void {
+    var hdr: [4]u8 = .{ 0x01, 0, 0, @intCast(params.len) };
+    std.mem.writeInt(u16, hdr[1..3], opcode, .little);
+    for (hdr) |b| bt.hostWrite(b);
+    for (params) |b| bt.hostWrite(b);
+}
+
+/// The parameters of the first `code` event among `bytes`, if it is there.
+fn eventIn(bytes: []const u8, code: u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 2 < bytes.len) {
+        const len = bytes[i + 2];
+        if (bytes[i + 1] == code) return bytes[i + 3 ..][0..len];
+        i += 3 + @as(usize, len);
+    }
+    return null;
+}
+
+/// Brings up a classic link to the `kind` of device and pairs with it, as BlueZ does, with
+/// the host saying it can show a number and answer yes or no. Returns the link key the two
+/// ended up sharing.
+fn pairClassic(bt: *Controller, kind: bt_peer.Kind, buf: []u8) ![16]u8 {
+    const addr = bt_peer.addressFor(bt.bd_addr, kind);
+    try std.testing.expect(bt.addPeer(.{ .kind = kind, .addr = addr }));
+
+    command(bt, 0x0405, &(addr ++ [_]u8{ 0x18, 0xcc, 0x01, 0x00, 0x00, 0x01 }));
+    const conn = eventIn(drain(bt, buf), 0x03) orelse return error.NoConnection;
+    try std.testing.expectEqual(@as(u8, 0x00), conn[0]);
+    const handle = std.mem.readInt(u16, conn[1..3], .little);
+
+    // Authentication: the host has no key from last time, so the two pair
+    command(bt, 0x0411, &std.mem.toBytes(handle));
+    const key_req = eventIn(drain(bt, buf), 0x17) orelse return error.NoLinkKeyRequest;
+    try std.testing.expectEqualSlices(u8, &addr, key_req);
+    command(bt, 0x040c, &addr);
+    var out = drain(bt, buf);
+    _ = eventIn(out, 0x31) orelse return error.NoIoCapabilityRequest;
+
+    // The host can show a number and be answered yes or no
+    command(bt, 0x042b, &(addr ++ [_]u8{ bt_peer.io_display_yes_no, 0x00, 0x03 }));
+    out = drain(bt, buf);
+    const resp = eventIn(out, 0x32) orelse return error.NoIoCapabilityResponse;
+    try std.testing.expectEqual(kind.form().ioCapability(), resp[6]);
+
+    // Either it is asked to confirm, or it is shown a passkey to type on the device
+    if (eventIn(out, 0x33)) |_| {
+        command(bt, 0x042c, &addr);
+        out = drain(bt, buf);
+    } else {
+        _ = eventIn(out, 0x3b) orelse return error.NoUserInteraction;
+    }
+
+    const pairing_done = eventIn(out, 0x36) orelse return error.NoPairingComplete;
+    try std.testing.expectEqual(@as(u8, 0x00), pairing_done[0]);
+    const note = eventIn(out, 0x18) orelse return error.NoLinkKey;
+    const auth_done = eventIn(out, 0x06) orelse return error.NoAuthComplete;
+    try std.testing.expectEqual(@as(u8, 0x00), auth_done[0]);
+
+    // And the link is encrypted with it
+    command(bt, 0x0413, &(std.mem.toBytes(handle) ++ [_]u8{0x01}));
+    const enc = eventIn(drain(bt, buf), 0x08) orelse return error.NoEncryptionChange;
+    try std.testing.expectEqual(@as(u8, 0x00), enc[0]);
+    try std.testing.expectEqual(@as(u8, 0x01), enc[3]);
+    try std.testing.expect(bt.linkByHandle(handle).?.encrypted);
+
+    return note[6..22].*;
+}
+
+test "a classic mouse pairs just-works, since it can show nothing" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [4096]u8 = undefined;
+    const key = try pairClassic(&bt, .bt_mouse, &buf);
+    // A key that is not simply unset
+    try std.testing.expect(!std.mem.allEqual(u8, &key, 0));
+
+    // The host can then drop the link, and the controller forgets it
+    const handle = bt.links[0].handle;
+    command(&bt, 0x0406, &(std.mem.toBytes(handle) ++ [_]u8{0x13}));
+    const gone = eventIn(drain(&bt, &buf), 0x05) orelse return error.NoDisconnection;
+    try std.testing.expectEqual(@as(u8, 0x00), gone[0]);
+    try std.testing.expectEqual(@as(usize, 0), bt.link_count);
+}
+
+test "a classic keyboard pairs by a passkey the host shows" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [4096]u8 = undefined;
+    const addr = bt_peer.addressFor(bt.bd_addr, .bt_keyboard);
+    try std.testing.expect(bt.addPeer(.{ .kind = .bt_keyboard, .addr = addr }));
+
+    command(&bt, 0x0405, &(addr ++ [_]u8{ 0x18, 0xcc, 0x01, 0x00, 0x00, 0x01 }));
+    _ = drain(&bt, &buf);
+    const handle = bt.links[0].handle;
+    command(&bt, 0x0411, &std.mem.toBytes(handle));
+    _ = drain(&bt, &buf);
+    command(&bt, 0x040c, &addr);
+    _ = drain(&bt, &buf);
+    command(&bt, 0x042b, &(addr ++ [_]u8{ bt_peer.io_display_yes_no, 0x00, 0x03 }));
+    const out = drain(&bt, &buf);
+
+    // The host is told the six digits to type on the keyboard, and nothing is asked of it
+    const shown = eventIn(out, 0x3b) orelse return error.NoPasskeyShown;
+    try std.testing.expectEqualSlices(u8, &addr, shown[0..6]);
+    try std.testing.expect(std.mem.readInt(u32, shown[6..10], .little) < 1_000_000);
+    try std.testing.expect(eventIn(out, 0x33) == null);
+    // The keyboard is typed on, so the two are paired with a key the user took part in
+    try std.testing.expect(eventIn(out, 0x36) != null);
+    try std.testing.expectEqual(@as(u8, 0x05), eventIn(out, 0x18).?[22]);
+}
+
+test "nothing answers a page to an address with no device at it" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [1024]u8 = undefined;
+    // An LE device is on the other radio: it does not answer a page either
+    const le = bt_peer.addressFor(bt.bd_addr, .ble_mouse);
+    try std.testing.expect(bt.addPeer(.{ .kind = .ble_mouse, .addr = le }));
+    for ([_][6]u8{ le, .{ 1, 2, 3, 4, 5, 6 } }) |addr| {
+        command(&bt, 0x0405, &(addr ++ [_]u8{ 0x18, 0xcc, 0x01, 0x00, 0x00, 0x01 }));
+        const conn = eventIn(drain(&bt, &buf), 0x03) orelse return error.NoConnection;
+        try std.testing.expectEqual(@as(u8, 0x04), conn[0]); // page timeout
+    }
+    try std.testing.expectEqual(@as(usize, 0), bt.link_count);
 }
