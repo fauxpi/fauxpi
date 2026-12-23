@@ -203,6 +203,20 @@ pub const Peer = struct {
         return self.kind.transport();
     }
 
+    /// What it says it can show and take while pairing.
+    ///
+    /// A classic device says what it really is: Secure Simple Pairing runs in the
+    /// controller, so a passkey it shows is one the controller made and can tell the host
+    /// about. LE is not like that: there the passkey is the host's own stack's, and it is
+    /// never sent, so there is no way for a device at this end to learn it. An LE device
+    /// therefore pairs just-works, whatever it is.
+    pub fn pairingIoCapability(self: *const Peer) u8 {
+        return switch (self.transport()) {
+            .bredr => self.form().ioCapability(),
+            .le => io_no_input_no_output,
+        };
+    }
+
     /// Whether an inquiry finds it: only a classic device answers one.
     pub fn answersInquiry(self: *const Peer) bool {
         return self.transport() == .bredr;
@@ -446,6 +460,79 @@ pub const Peer = struct {
     }
 };
 
+/// SMP, the pairing LE does over a link, and the two functions it is built on. Everything
+/// here is least-significant octet first, as it goes over the air.
+pub const smp = struct {
+    pub const code_pairing_request = 0x01;
+    pub const code_pairing_response = 0x02;
+    pub const code_pairing_confirm = 0x03;
+    pub const code_pairing_random = 0x04;
+    pub const code_pairing_failed = 0x05;
+    pub const code_encryption_information = 0x06;
+    pub const code_master_identification = 0x07;
+    pub const code_identity_information = 0x08;
+    pub const code_identity_address_information = 0x09;
+    pub const code_signing_information = 0x0a;
+
+    pub const fail_confirm_failed = 0x04;
+    pub const fail_pairing_not_supported = 0x05;
+
+    /// Which keys a side hands over once the link is encrypted.
+    pub const key_enc = 0x01;
+    pub const key_id = 0x02;
+    pub const key_sign = 0x04;
+
+    /// AES-128 over one block, as SMP's `e`. What it works on is least-significant octet
+    /// first and AES is the other way round, so each value is turned around on the way in
+    /// and the result on the way out.
+    pub fn e(key: [16]u8, data: [16]u8) [16]u8 {
+        var k = key;
+        var d = data;
+        std.mem.reverse(u8, &k);
+        std.mem.reverse(u8, &d);
+        var out: [16]u8 = undefined;
+        std.crypto.core.aes.Aes128.initEnc(k).encrypt(&out, &d);
+        std.mem.reverse(u8, &out);
+        return out;
+    }
+
+    /// SMP's `c1`: the confirm value a side sends before its random, which commits it to
+    /// that random without giving it away.
+    pub fn c1(
+        k: [16]u8,
+        r: [16]u8,
+        preq: [7]u8,
+        pres: [7]u8,
+        iat: u8,
+        ia: [6]u8,
+        rat: u8,
+        ra: [6]u8,
+    ) [16]u8 {
+        var p1: [16]u8 = undefined;
+        p1[0] = iat;
+        p1[1] = rat;
+        @memcpy(p1[2..9], &preq);
+        @memcpy(p1[9..16], &pres);
+        var x: [16]u8 = undefined;
+        for (&x, r, p1) |*o, a, b| o.* = a ^ b;
+
+        var p2: [16]u8 = @splat(0);
+        @memcpy(p2[0..6], &ra);
+        @memcpy(p2[6..12], &ia);
+        const first = e(k, x);
+        for (&x, first, p2) |*o, a, b| o.* = a ^ b;
+        return e(k, x);
+    }
+
+    /// SMP's `s1`: the key the two end up with, from the randoms they traded.
+    pub fn s1(k: [16]u8, r1: [16]u8, r2: [16]u8) [16]u8 {
+        var r: [16]u8 = undefined;
+        @memcpy(r[0..8], r2[0..8]);
+        @memcpy(r[8..16], r1[0..8]);
+        return e(k, r);
+    }
+};
+
 /// The address a `kind` of device is at: the board's own, made locally administered and given
 /// an octet of its own, so each board's devices are its own and no two are alike.
 pub fn addressFor(board_addr: [6]u8, kind: Kind) [6]u8 {
@@ -523,4 +610,51 @@ test "peers are at locally administered addresses of their own" {
         try std.testing.expect(!std.mem.eql(u8, &seen[i], &board));
         for (seen[0..i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &earlier, &seen[i]));
     }
+}
+
+test "the confirm value matches the one in the specification" {
+    // Bluetooth Core, Vol 3, Part H, D.2: the worked example for c1.
+    const k: [16]u8 = @splat(0);
+    const r: [16]u8 = .{
+        0xe0, 0x2e, 0x70, 0xc6, 0x4e, 0x27, 0x88, 0x63,
+        0x0e, 0x6f, 0xad, 0x56, 0x21, 0xd5, 0x83, 0x57,
+    };
+    const preq: [7]u8 = .{ 0x01, 0x01, 0x00, 0x00, 0x10, 0x07, 0x07 };
+    const pres: [7]u8 = .{ 0x02, 0x03, 0x00, 0x00, 0x08, 0x00, 0x05 };
+    const ia: [6]u8 = .{ 0xa6, 0xa5, 0xa4, 0xa3, 0xa2, 0xa1 };
+    const ra: [6]u8 = .{ 0xb6, 0xb5, 0xb4, 0xb3, 0xb2, 0xb1 };
+    const expected: [16]u8 = .{
+        0x86, 0x3b, 0xf1, 0xbe, 0xc5, 0x4d, 0xa7, 0xd2,
+        0xea, 0x88, 0x89, 0x87, 0xef, 0x3f, 0x1e, 0x1e,
+    };
+    try std.testing.expectEqual(expected, smp.c1(k, r, preq, pres, 0x01, ia, 0x00, ra));
+}
+
+test "the key from a pair of randoms matches the one in the specification" {
+    // Bluetooth Core, Vol 3, Part H, D.3: the worked example for s1.
+    const k: [16]u8 = @splat(0);
+    const r1: [16]u8 = .{
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const r2: [16]u8 = .{
+        0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const expected: [16]u8 = .{
+        0x62, 0xa0, 0x6d, 0x79, 0xae, 0x16, 0x42, 0x5b,
+        0x9b, 0xf4, 0xb0, 0xe8, 0xf0, 0xe1, 0x1f, 0x9a,
+    };
+    try std.testing.expectEqual(expected, smp.s1(k, r1, r2));
+}
+
+test "an LE device pairs just-works, whatever kind of device it is" {
+    for ([_]Kind{ .ble_mouse, .ble_keyboard }) |k| {
+        const p: Peer = .{ .kind = k, .addr = @splat(0) };
+        try std.testing.expectEqual(io_no_input_no_output, p.pairingIoCapability());
+        try std.testing.expectEqual(Method.just_works, methodFor(io_display_yes_no, p.pairingIoCapability()));
+    }
+    // A classic one says what it really is, and a keyboard is typed on.
+    const kb: Peer = .{ .kind = .bt_keyboard, .addr = @splat(0) };
+    try std.testing.expectEqual(io_keyboard_only, kb.pairingIoCapability());
 }
