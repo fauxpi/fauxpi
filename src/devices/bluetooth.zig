@@ -10,6 +10,13 @@
 //!   an adapter. Inquiry and LE scanning complete without finding any devices.
 
 const std = @import("std");
+const bt_peer = @import("bt_peer.zig");
+
+pub const Peer = bt_peer.Peer;
+pub const PeerKind = bt_peer.Kind;
+
+/// How many devices can be in range at once.
+pub const max_peers = 4;
 
 pub const Chip = enum {
     bcm43430a1,
@@ -46,6 +53,14 @@ pub const Controller = struct {
     out_head: usize = 0,
     out_len: usize = 0,
 
+    /// The devices in range, which a guest finds, pairs with, and hears nothing more from.
+    peers: [max_peers]Peer = undefined,
+    peer_count: usize = 0,
+
+    /// What an inquiry answers with (`Write Inquiry Mode`): a plain result, one with RSSI, or
+    /// an extended one carrying the device's name.
+    inquiry_mode: u8 = 0,
+
     local_name: [248]u8 = @splat(0),
     class_of_device: [3]u8 = .{ 0, 0, 0 },
     scan_enable: u8 = 0,
@@ -57,6 +72,10 @@ pub const Controller = struct {
     random_seed: u64 = 0x2545_f491_4f6c_dd1d,
 
     const EVT_INQUIRY_COMPLETE: u8 = 0x01;
+    const EVT_INQUIRY_RESULT: u8 = 0x02;
+    const EVT_REMOTE_NAME_COMPLETE: u8 = 0x07;
+    const EVT_INQUIRY_RESULT_RSSI: u8 = 0x22;
+    const EVT_EXTENDED_INQUIRY_RESULT: u8 = 0x2f;
     const EVT_CONN_COMPLETE: u8 = 0x03;
     const EVT_CMD_COMPLETE: u8 = 0x0e;
     const EVT_CMD_STATUS: u8 = 0x0f;
@@ -77,6 +96,36 @@ pub const Controller = struct {
         self.le_host = 0;
         self.simultaneous_le_host = 0;
         self.default_link_policy = 0;
+        self.inquiry_mode = 0;
+    }
+
+    /// Puts `peer` in range, as far as the guest is concerned. Returns false when there is no
+    /// room for it.
+    pub fn addPeer(self: *Controller, peer: Peer) bool {
+        if (self.peer_count == self.peers.len) return false;
+        self.peers[self.peer_count] = peer;
+        self.peer_count += 1;
+        return true;
+    }
+
+    /// Takes the `i`th device out of range.
+    pub fn removePeer(self: *Controller, i: usize) void {
+        if (i >= self.peer_count) return;
+        for (i..self.peer_count - 1) |j| self.peers[j] = self.peers[j + 1];
+        self.peer_count -= 1;
+    }
+
+    pub fn peersInRange(self: *Controller) []Peer {
+        return self.peers[0..self.peer_count];
+    }
+
+    /// The device at `addr`, if one is in range there.
+    fn peerAt(self: *Controller, addr: []const u8) ?*Peer {
+        if (addr.len < 6) return null;
+        for (self.peersInRange()) |*p| {
+            if (std.mem.eql(u8, &p.addr, addr[0..6])) return p;
+        }
+        return null;
     }
 
     /// Accepts one byte sent by the host on the UART.
@@ -153,6 +202,39 @@ pub const Controller = struct {
         self.sendEvent(EVT_CMD_STATUS, &buf);
     }
 
+    /// Answers an inquiry for `p`, in whichever result the host asked for
+    /// (`Write Inquiry Mode`): a plain one, one with RSSI, or an extended one, which carries
+    /// the device's name and saves the host a `Remote Name Request`.
+    fn sendInquiryResult(self: *Controller, p: *const Peer) void {
+        var evt: [255]u8 = @splat(0);
+        evt[0] = 1; // Num_Responses
+        @memcpy(evt[1..7], &p.addr);
+        evt[7] = 1; // Page_Scan_Repetition_Mode R1
+        const cod = p.form().classOfDevice();
+        switch (self.inquiry_mode) {
+            0 => {
+                // Two reserved octets, where the others have one and the class of device.
+                @memcpy(evt[10..13], &cod);
+                self.sendEvent(EVT_INQUIRY_RESULT, evt[0..15]);
+            },
+            1 => {
+                @memcpy(evt[9..12], &cod);
+                evt[14] = rssi;
+                self.sendEvent(EVT_INQUIRY_RESULT_RSSI, evt[0..15]);
+            },
+            else => {
+                @memcpy(evt[9..12], &cod);
+                evt[14] = rssi;
+                p.eir(evt[15..255]);
+                self.sendEvent(EVT_EXTENDED_INQUIRY_RESULT, evt[0..255]);
+            },
+        }
+    }
+
+    /// How strongly a device in range is heard, in dBm. They are all the same distance away:
+    /// right here.
+    const rssi: u8 = @bitCast(@as(i8, -60));
+
     fn lmpFeatures(self: *const Controller) [8]u8 {
         _ = self;
         // 3-slot/5-slot, encryption, sniff, RSSI with inquiry, EDR, LE + BR/EDR,
@@ -187,12 +269,28 @@ pub const Controller = struct {
         var ret: [252]u8 = @splat(0);
         const len: usize = switch (opcode) {
             // Link Control
-            0x0401 => { // Inquiry: no devices in range
+            0x0401 => { // Inquiry: every classic device in range answers at once
                 self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                for (self.peersInRange()) |*p| {
+                    if (p.answersInquiry()) self.sendInquiryResult(p);
+                }
                 self.sendEvent(EVT_INQUIRY_COMPLETE, &.{STATUS_SUCCESS});
                 return;
             },
             0x0402 => 0, // Inquiry Cancel
+            0x0419 => { // Remote Name Request
+                self.sendCommandStatus(opcode, STATUS_SUCCESS);
+                var evt: [255]u8 = @splat(0);
+                if (params.len >= 6) @memcpy(evt[1..7], params[0..6]);
+                if (self.peerAt(params)) |p| {
+                    const nm = p.name();
+                    @memcpy(evt[7..][0..nm.len], nm);
+                } else {
+                    evt[0] = STATUS_PAGE_TIMEOUT;
+                }
+                self.sendEvent(EVT_REMOTE_NAME_COMPLETE, &evt);
+                return;
+            },
             0x0405 => { // Create Connection: nothing answers the page
                 self.sendCommandStatus(opcode, STATUS_SUCCESS);
                 var evt: [11]u8 = @splat(0);
@@ -218,7 +316,7 @@ pub const Controller = struct {
             },
 
             // Controller & Baseband
-            0x0c01, 0x0c05, 0x0c16, 0x0c18, 0x0c1c, 0x0c1e, 0x0c20, 0x0c33, 0x0c3a, 0x0c43, 0x0c45, 0x0c52, 0x0c63, 0x0c7a => 0,
+            0x0c01, 0x0c05, 0x0c16, 0x0c18, 0x0c1c, 0x0c1e, 0x0c20, 0x0c33, 0x0c3a, 0x0c43, 0x0c52, 0x0c63, 0x0c7a => 0,
             0x0c03 => blk: { // Reset
                 self.reset();
                 break :blk 0;
@@ -270,6 +368,14 @@ pub const Controller = struct {
                 ret[2] = 0x8b;
                 ret[3] = 0x9e;
                 break :blk 4;
+            },
+            0x0c44 => blk: { // Read Inquiry Mode
+                ret[0] = self.inquiry_mode;
+                break :blk 1;
+            },
+            0x0c45 => blk: { // Write Inquiry Mode
+                if (params.len >= 1) self.inquiry_mode = params[0];
+                break :blk 0;
             },
             0x0c46 => blk: { // Read Page Scan Type
                 ret[0] = self.page_scan_type;
@@ -431,4 +537,83 @@ test "Bluetooth controller answers HCI commands over H4" {
     n = 0;
     while (bt.popOut()) |b| : (n += 1) evt[n] = b;
     try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x0f, 0x04, 0x00, 0x01, 0x01, 0x04, 0x04, 0x01, 0x01, 0x00 }, evt[0..n]);
+}
+
+/// Reads every event the controller has for the host, as whole H4 packets.
+fn drain(bt: *Controller, buf: []u8) []u8 {
+    var n: usize = 0;
+    while (bt.popOut()) |b| : (n += 1) buf[n] = b;
+    return buf[0..n];
+}
+
+/// Walks `bytes` as H4 event packets, calling `f` with each event's code and parameters.
+fn forEachEvent(bytes: []const u8, ctx: anytype, f: *const fn (@TypeOf(ctx), u8, []const u8) void) !void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        try std.testing.expectEqual(@as(u8, 0x04), bytes[i]);
+        const len = bytes[i + 2];
+        f(ctx, bytes[i + 1], bytes[i + 3 ..][0..len]);
+        i += 3 + @as(usize, len);
+    }
+    try std.testing.expectEqual(bytes.len, i);
+}
+
+test "an inquiry finds the classic devices in range, and not the LE ones" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    inline for (.{ .bt_mouse, .ble_mouse, .bt_keyboard }) |k| {
+        try std.testing.expect(bt.addPeer(.{ .kind = k, .addr = bt_peer.addressFor(bt.bd_addr, k) }));
+    }
+    var buf: [2048]u8 = undefined;
+
+    // Extended inquiry results, as the kernel asks for when the controller offers them
+    for ([_]u8{ 0x01, 0x45, 0x0c, 0x01, 0x02 }) |b| bt.hostWrite(b);
+    _ = drain(&bt, &buf);
+    for ([_]u8{ 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, 0x08, 0x00 }) |b| bt.hostWrite(b);
+
+    const Seen = struct {
+        results: usize = 0,
+        complete: bool = false,
+        names: [4][]const u8 = undefined,
+        fn note(self: *@This(), code: u8, params: []const u8) void {
+            switch (code) {
+                0x2f => {
+                    // Num_Responses, BD_ADDR, PSRM, reserved, CoD, clock offset, RSSI, EIR
+                    self.names[self.results] = params[17..][0 .. params[15] - 1];
+                    self.results += 1;
+                },
+                0x01 => self.complete = true,
+                else => {},
+            }
+        }
+    };
+    var seen: Seen = .{};
+    try forEachEvent(drain(&bt, &buf), &seen, &Seen.note);
+    try std.testing.expectEqual(@as(usize, 2), seen.results);
+    try std.testing.expect(seen.complete);
+    try std.testing.expectEqualStrings("Bluetooth Mouse", seen.names[0]);
+    try std.testing.expectEqualStrings("Bluetooth Keyboard", seen.names[1]);
+}
+
+test "a remote name request names a device in range, and times out on one that is not" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    const addr = bt_peer.addressFor(bt.bd_addr, .bt_keyboard);
+    try std.testing.expect(bt.addPeer(.{ .kind = .bt_keyboard, .addr = addr }));
+    var buf: [2048]u8 = undefined;
+
+    var cmd: [14]u8 = .{ 0x01, 0x19, 0x04, 0x0a } ++ @as([6]u8, addr) ++ [_]u8{ 1, 0, 0, 0 };
+    for (cmd) |b| bt.hostWrite(b);
+    var out = drain(&bt, &buf);
+    // Command Status, then the name
+    try std.testing.expectEqual(@as(u8, 0x0f), out[1]);
+    const evt = out[7..];
+    try std.testing.expectEqual(@as(u8, 0x07), evt[1]);
+    try std.testing.expectEqual(@as(u8, 0x00), evt[3]); // success
+    try std.testing.expectEqualSlices(u8, &addr, evt[4..10]);
+    try std.testing.expectEqualStrings("Bluetooth Keyboard", evt[10..][0..18]);
+
+    // Nothing is at the address next door
+    cmd[4] +%= 1;
+    for (cmd) |b| bt.hostWrite(b);
+    out = drain(&bt, &buf);
+    try std.testing.expectEqual(@as(u8, 0x04), out[7 + 3]); // page timeout
 }
