@@ -5,6 +5,7 @@
 const std = @import("std");
 const Bmp280 = @import("bmp280.zig").Bmp280;
 const Mpu = @import("mpu.zig").Mpu;
+const Ina = @import("ina.zig").Ina;
 const ssd1306 = @import("ssd1306.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -169,6 +170,10 @@ pub const Kind = enum {
     bme280,
     mpu6050,
     mpu9250,
+    ina219,
+    ina228,
+    ina237,
+    ina260,
     ssd1306,
     lcd1602,
     max7219,
@@ -210,6 +215,10 @@ pub const Kind = enum {
             .bme280 => "BME280",
             .mpu6050 => "MPU6050",
             .mpu9250 => "MPU9250",
+            .ina219 => "INA219",
+            .ina228 => "INA228",
+            .ina237 => "INA237",
+            .ina260 => "INA260",
             .ssd1306 => "SSD1306",
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
@@ -224,6 +233,9 @@ pub const Kind = enum {
             .bme280 => "Temperature, pressure and humidity sensor",
             .mpu6050 => "Six-axis motion sensor",
             .mpu9250 => "Nine-axis motion sensor",
+            .ina219, .ina237 => "Current and power monitor",
+            .ina228 => "Current and power monitor, 20-bit",
+            .ina260 => "Current and power monitor, with its own shunt",
             .ssd1306 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -236,7 +248,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
-            .mpu6050 => &.{.i2c},
+            .mpu6050, .ina219, .ina228, .ina237, .ina260 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -246,7 +258,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -264,6 +276,8 @@ pub const Kind = enum {
             .bmp280, .bme280 => &.{ 0x76, 0x77 },
             // (0x69 with its AD0 pin high)
             .mpu6050, .mpu9250 => &.{ 0x68, 0x69 },
+            // (one of 16 its two address pins pick, of which these are the first few)
+            .ina219, .ina228, .ina237, .ina260 => &.{ 0x40, 0x41, 0x44, 0x45 },
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -292,6 +306,9 @@ pub const Kind = enum {
             .bmp280 => bosch_inputs[0..2],
             .bme280 => bosch_inputs[0..3],
             .mpu6050, .mpu9250 => &mpu_inputs,
+            // Only the ones with a thermometer have a temperature to set
+            .ina219, .ina260 => ina_inputs[0..2],
+            .ina228, .ina237 => ina_inputs[0..3],
             else => &.{},
         };
     }
@@ -310,6 +327,10 @@ pub const Model = union(Kind) {
     bme280: Bmp280,
     mpu6050: Mpu,
     mpu9250: Mpu,
+    ina219: Ina,
+    ina228: Ina,
+    ina237: Ina,
+    ina260: Ina,
     ssd1306: ssd1306.Ssd1306,
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
@@ -396,6 +417,22 @@ pub const PinDevice = struct {
                 .centi_celsius = m.centi_celsius,
                 .i2c_addr = self.addr,
             },
+            .ina219, .ina228, .ina237, .ina260 => |*m| {
+                const v: @TypeOf(m.variant) = switch (self.kind()) {
+                    .ina228 => .ina228,
+                    .ina237 => .ina237,
+                    .ina260 => .ina260,
+                    else => .ina219,
+                };
+                m.* = .{
+                    .variant = v,
+                    .milli_volts = m.milli_volts,
+                    .milli_amps = m.milli_amps,
+                    .centi_celsius = m.centi_celsius,
+                    .shunt_micro_ohms = v.shuntMicroOhms(),
+                    .i2c_addr = self.addr,
+                };
+            },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
@@ -448,6 +485,16 @@ pub const PinDevice = struct {
                     std.fmt.bufPrint(text, "Temperature (×{d}), pressure (×{d})", .{ times(t), times(p) }) catch "" };
                 return buf[0..2];
             },
+            .ina219, .ina228, .ina237, .ina260 => |*m| {
+                buf[0] = .{ .label = "Shunt", .value = std.fmt.bufPrint(text, "{d} m\u{3a9}", .{@divTrunc(m.shunt_micro_ohms, 1000)}) catch "" };
+                buf[1] = .{ .label = "Calibrated", .value = if (!m.variant.needsCalibration())
+                    "Not needed"
+                else if (m.calibration == 0)
+                    "No"
+                else
+                    "Yes" };
+                return buf[0..2];
+            },
             .mpu6050, .mpu9250 => |*m| {
                 buf[0] = .{ .label = "Mode", .value = if (m.asleep()) "Asleep" else "Measuring" };
                 buf[1] = .{ .label = "Acceleration", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(m.accelRangeMilliG(), 1000)}) catch "" };
@@ -480,7 +527,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -492,6 +539,7 @@ pub const PinDevice = struct {
     pub fn shownGen(self: *const PinDevice) u32 {
         return switch (self.model) {
             .bmp280, .bme280 => |*m| m.ctrl_meas,
+            .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
@@ -624,6 +672,77 @@ const bosch_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on an INA current monitor: what it is watching, and (where it has a
+/// thermometer) how warm it is.
+const ina_inputs = [_]Input{
+    .{
+        .label = "Bus voltage",
+        .unit = "V",
+        .min = 0,
+        .max = 85,
+        .decimals = 2,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(ina(m).milli_volts)) / 1000;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                inaOf(m).milli_volts = @intFromFloat(@round(v * 100) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Current",
+        .unit = "mA",
+        .min = -5000,
+        .max = 5000,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @floatFromInt(ina(m).milli_amps);
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                inaOf(m).milli_amps = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+    .{
+        .label = "Temperature",
+        .unit = "\u{b0}C",
+        .min = -40,
+        .max = 125,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(ina(m).centi_celsius)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                inaOf(m).centi_celsius = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+};
+
+/// The monitor itself, whichever of them it is.
+fn ina(m: *const Model) *const Ina {
+    return switch (m.*) {
+        .ina219, .ina228, .ina237, .ina260 => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn inaOf(m: *Model) *Ina {
+    return switch (m.*) {
+        .ina219, .ina228, .ina237, .ina260 => |*s| s,
+        else => unreachable,
+    };
+}
 
 /// What can be set on an MPU6050 or an MPU9250: how it is being moved, and how warm it is.
 const mpu_inputs = [_]Input{
