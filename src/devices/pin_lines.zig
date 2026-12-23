@@ -13,6 +13,8 @@ pub const Lines = struct {
     data: u6 = 0,
     /// The clock the chip drives it by, where that is not a bus's either.
     clk: u6 = 0,
+    /// The chip select of a device the firmware drives itself, rather than a bus's.
+    cs: u6 = 0,
     /// The first and second of a pair a device drives: an encoder's two channels, a LED
     /// matrix's rows.
     a: u6 = 0,

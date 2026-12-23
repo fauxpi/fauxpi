@@ -24,6 +24,7 @@ const Encoder = @import("encoder.zig").Encoder;
 const led_strip = @import("led_strip.zig");
 const IrReceiver = @import("ir_receiver.zig").IrReceiver;
 const Ds18b20 = @import("ds18b20.zig").Ds18b20;
+const st7789 = @import("st7789.zig");
 const analog_pin = @import("analog_pin.zig");
 const pin_watch = @import("pin_watch.zig");
 
@@ -76,6 +77,7 @@ pub const Chip = enum {
                 .int => 16,
                 .data => 2,
                 .clk => 3,
+                .cs => 9,
                 .a => 26,
                 .b => 27,
             },
@@ -85,6 +87,7 @@ pub const Chip = enum {
                 .int => 17,
                 .data => 18,
                 .clk => 21,
+                .cs => 8,
                 .a => 5,
                 .b => 6,
             },
@@ -195,6 +198,8 @@ pub const Line = enum {
     data,
     /// The clock the chip drives it by, where that is not a bus's.
     clk,
+    /// Its chip select, where the firmware drives that itself rather than a bus.
+    cs,
     /// The first and second of a pair: an encoder's two channels, a joystick's two axes.
     a,
     b,
@@ -206,6 +211,7 @@ pub const Line = enum {
             .int => "INT",
             .data => "Data",
             .clk => "CLK",
+            .cs => "CS",
             .a => "A",
             .b => "B",
         };
@@ -238,6 +244,7 @@ pub const Kind = enum {
     apa102,
     ir_receiver,
     ds18b20,
+    st7789,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -298,6 +305,7 @@ pub const Kind = enum {
             .apa102 => "APA102",
             .ir_receiver => "IR receiver",
             .ds18b20 => "DS18B20",
+            .st7789 => "ST7789",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -329,6 +337,7 @@ pub const Kind = enum {
             .apa102 => "Strip of 150 clocked addressable LEDs",
             .ir_receiver => "Infrared remote detector, and its LED",
             .ds18b20 => "Thermometer on a 1-Wire bus",
+            .st7789 => "240 \u{d7} 240 colour LCD",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -344,7 +353,7 @@ pub const Kind = enum {
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20 => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789 => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -356,6 +365,7 @@ pub const Kind = enum {
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
+            .st7789 => .{ st7789.width, st7789.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
             .ssd1680 => .{ ssd1680.width, ssd1680.height },
@@ -393,7 +403,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -420,6 +430,14 @@ pub const Kind = enum {
             .encoder => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
                 .a => 10,
                 .b => 11,
+                else => chip.defaultLine(line),
+            },
+            // Its four pins start at the bottom, where the example for it has them
+            .st7789 => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .data => 0,
+                .clk => 1,
+                .cs => 2,
+                .dc => 3,
                 else => chip.defaultLine(line),
             },
             // Its bus is the one pin, where the example for it has it
@@ -449,6 +467,7 @@ pub const Kind = enum {
             .joystick, .encoder => &.{ .a, .b },
             .microphone, .ws2812, .ds18b20 => &.{.data},
             .apa102 => &.{ .clk, .data },
+            .st7789 => &.{ .data, .clk, .cs, .dc },
             .ir_receiver => &.{ .a, .data },
             else => &.{},
         };
@@ -516,6 +535,7 @@ pub const Model = union(Kind) {
     apa102: led_strip.LedStrip,
     ir_receiver: IrReceiver,
     ds18b20: Ds18b20,
+    st7789: st7789.St7789,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -662,6 +682,7 @@ pub const PinDevice = struct {
             .encoder => |*m| m.* = .{ .speed = m.speed, .pins = m.pins, .chip_pins = m.chip_pins },
             .ir_receiver => |*m| m.powerOn(),
             .ds18b20 => |*m| m.powerOn(),
+            .st7789 => |*m| m.powerOn(),
             .ws2812, .apa102 => |*m| {
                 m.variant = if (self.kind() == .apa102) .apa102 else .ws2812;
                 m.powerOn();
@@ -687,6 +708,7 @@ pub const PinDevice = struct {
                         .int = self.linePin(c, .int),
                         .data = self.linePin(c, .data),
                         .clk = self.linePin(c, .clk),
+                        .cs = self.linePin(c, .cs),
                         .a = self.linePin(c, .a),
                         .b = self.linePin(c, .b),
                     });
@@ -829,6 +851,11 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "State", .value = if (m.convert_at_ns != null) "Measuring" else "Idle" };
                 return buf[0..2];
             },
+            .st7789 => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (m.sleeping) "Asleep" else if (m.on) "On" else "Off" };
+                buf[1] = .{ .label = "Window", .value = std.fmt.bufPrint(text, "{d}\u{d7}{d}", .{ m.x1 - m.x0 + 1, m.y1 - m.y0 + 1 }) catch "" };
+                return buf[0..2];
+            },
             .ir_receiver => |*m| {
                 buf[0] = .{ .label = "Seeing", .value = if (m.burst) "A burst" else "Nothing" };
                 return buf[0..1];
@@ -853,6 +880,7 @@ pub const PinDevice = struct {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
+            .st7789 => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -883,6 +911,7 @@ pub const PinDevice = struct {
             .ir_receiver => |*m| @intFromBool(m.burst),
             .ds18b20 => |*m| @bitCast(m.centi_celsius ^ @as(i32, @intFromBool(m.convert_at_ns != null))),
             .ws2812, .apa102 => |*m| m.gen,
+            .st7789 => |*m| m.gen,
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
     }
