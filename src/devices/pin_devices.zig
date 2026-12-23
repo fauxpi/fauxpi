@@ -8,7 +8,7 @@ const Mpu = @import("mpu.zig").Mpu;
 const Ina = @import("ina.zig").Ina;
 const Accel = @import("accel.zig").Accel;
 const Mcp9808 = @import("mcp9808.zig").Mcp9808;
-const ssd1306 = @import("ssd1306.zig");
+const ssd13xx = @import("ssd13xx.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
 const ssd1680 = @import("ssd1680.zig");
@@ -180,6 +180,7 @@ pub const Kind = enum {
     mma8451,
     mcp9808,
     ssd1306,
+    ssd1309,
     lcd1602,
     max7219,
     ssd1680,
@@ -228,6 +229,7 @@ pub const Kind = enum {
             .mma8451 => "MMA8451",
             .mcp9808 => "MCP9808",
             .ssd1306 => "SSD1306",
+            .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
             .ssd1680 => "SSD1680",
@@ -246,7 +248,7 @@ pub const Kind = enum {
             .ina260 => "Current and power monitor, with its own shunt",
             .lis3dh, .mma8451 => "Three-axis accelerometer",
             .mcp9808 => "Temperature sensor",
-            .ssd1306 => "128 × 64 OLED display",
+            .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
             .ssd1680 => "2.13-inch e-paper display",
@@ -260,7 +262,7 @@ pub const Kind = enum {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
-            .max7219, .ssd1680 => &.{.spi},
+            .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -269,7 +271,7 @@ pub const Kind = enum {
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
-            .ssd1306 => .{ ssd1306.width, ssd1306.height },
+            .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
             .ssd1680 => .{ ssd1680.width, ssd1680.height },
@@ -295,13 +297,14 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .max7219, .ssd1680, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
     /// Its pins of its own, besides its bus's.
     pub fn lines(k: Kind) []const Line {
         return switch (k) {
+            .ssd1309 => &.{.dc},
             .ssd1680 => &.{ .dc, .busy },
             else => &.{},
         };
@@ -352,7 +355,8 @@ pub const Model = union(Kind) {
     lis3dh: Accel,
     mma8451: Accel,
     mcp9808: Mcp9808,
-    ssd1306: ssd1306.Ssd1306,
+    ssd1306: ssd13xx.Ssd13xx,
+    ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
     ssd1680: ssd1680.Ssd1680,
@@ -462,6 +466,7 @@ pub const PinDevice = struct {
                 };
             },
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .ssd1309 => |*m| m.* = .{ .variant = .ssd1309 },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
             .ssd1680 => |*m| m.powerOn(),
@@ -545,7 +550,7 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Acceleration", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(m.accelRangeMilliG(), 1000)}) catch "" };
                 return buf[0..2];
             },
-            .ssd1306 => |*m| {
+            .ssd1306, .ssd1309 => |*m| {
                 buf[0] = .{ .label = "Display", .value = if (m.on) "On" else "Off" };
                 return buf[0..1];
             },
@@ -573,7 +578,7 @@ pub const PinDevice = struct {
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
-            .ssd1306 => |*m| m.render(out),
+            .ssd1306, .ssd1309 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
             .ssd1680 => |*m| m.render(out),
@@ -588,7 +593,7 @@ pub const PinDevice = struct {
             .mcp9808 => |*m| @as(u32, m.ambient()),
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
-            .ssd1306 => |*m| m.gen,
+            .ssd1306, .ssd1309 => |*m| m.gen,
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
             .ssd1680 => |*m| m.gen,

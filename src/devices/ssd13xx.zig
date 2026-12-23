@@ -1,20 +1,30 @@
-//! A Solomon SSD1306 driving a 128 x 64 monochrome OLED panel, on I2C (at 0x3C, or 0x3D with
-//! its SA0 pin high), as the common modules are.
+//! A Solomon SSD1306 or SSD1309 driving a 128 x 64 monochrome OLED panel. The two take the same
+//! commands; the modules they come on differ in how the host talks to them, so this one takes
+//! either an I2C bus (at 0x3C, or 0x3D with its SA0 pin high) or an SPI bus with a D/C pin.
 //!
-//! A write's bytes each follow a control byte: its D/C# bit says whether they are commands or
-//! display data, its Co bit whether only the one byte does (and then another control byte comes).
+//! Over I2C, a write's bytes each follow a control byte: its D/C# bit says whether they are
+//! commands or display data, its Co bit whether only the one byte does (and then another control
+//! byte comes). Over SPI the D/C pin says which the bytes are.
 //! Display data goes into its 128 x 8 page RAM (a byte a column of 8 pixels, LSB at the top) at
 //! the address its addressing mode moves on through. Its scrolling is not modelled.
 
 const std = @import("std");
 const i2c_bus = @import("i2c_bus.zig");
+const spi_bus = @import("spi_bus.zig");
 
 pub const width = 128;
 pub const height = 64;
 const pages = height / 8;
 
-pub const Ssd1306 = struct {
+/// Which of them it is: the same commands, a different panel behind them.
+pub const Variant = enum { ssd1306, ssd1309 };
+
+pub const Ssd13xx = struct {
+    variant: Variant = .ssd1306,
     i2c_addr: u7 = 0x3c,
+    /// The SPI pins, where it is on an SPI bus rather than I2C, and its D/C pin.
+    pins: ?spi_bus.Pins = null,
+    dc: u6 = 0,
 
     ram: [pages][width]u8 = @splat(@splat(0)),
     on: bool = false,
@@ -53,7 +63,7 @@ pub const Ssd1306 = struct {
     args_needed: u8 = 0,
     args_got: u8 = 0,
 
-    fn command(self: *Ssd1306, b: u8) void {
+    fn command(self: *Ssd13xx, b: u8) void {
         if (self.args_needed > self.args_got) {
             self.args[self.args_got] = b;
             self.args_got += 1;
@@ -72,7 +82,7 @@ pub const Ssd1306 = struct {
         if (self.args_needed == 0) self.run(b, &.{});
     }
 
-    fn run(self: *Ssd1306, cmd: u8, args: []const u8) void {
+    fn run(self: *Ssd13xx, cmd: u8, args: []const u8) void {
         switch (cmd) {
             0x00...0x0f => self.col = (self.col & 0x70) | @as(u7, @truncate(cmd)),
             0x10...0x17 => self.col = (self.col & 0x0f) | (@as(u7, @truncate(cmd & 7)) << 4),
@@ -106,7 +116,7 @@ pub const Ssd1306 = struct {
         self.gen +%= 1;
     }
 
-    fn writeData(self: *Ssd1306, b: u8) void {
+    fn writeData(self: *Ssd13xx, b: u8) void {
         self.ram[self.page][self.col] = b;
         self.gen +%= 1;
         switch (self.mode) {
@@ -127,7 +137,7 @@ pub const Ssd1306 = struct {
     }
 
     /// Whether the panel's pixel at `x`, `y` (from its top left, as the module is held) is lit.
-    pub fn lit(self: *const Ssd1306, x: usize, y: usize) bool {
+    pub fn lit(self: *const Ssd13xx, x: usize, y: usize) bool {
         if (!self.on) return false;
         // (The panel's rows past what it drives stay dark)
         const com: usize = if (self.com_flip) y else height - 1 - y;
@@ -140,7 +150,7 @@ pub const Ssd1306 = struct {
     }
 
     /// Draws the panel, `width` by `height`, in `out`.
-    pub fn render(self: *const Ssd1306, out: []u32) void {
+    pub fn render(self: *const Ssd13xx, out: []u32) void {
         // (Brighter with more contrast)
         const level: u32 = 0xa0 + @as(u32, self.contrast) * 0x5f / 0xff;
         const lit_color: u32 = 0xff000000 | (level * 0xd0 / 0xff) << 16 | (level * 0xe8 / 0xff) << 8 | level;
@@ -151,15 +161,15 @@ pub const Ssd1306 = struct {
 
     // ---- I2C: a write is control bytes and what follows each; a read reads its status ----
 
-    pub fn i2cAcks(self: *Ssd1306, addr: u7) bool {
+    pub fn i2cAcks(self: *Ssd13xx, addr: u7) bool {
         return addr == self.i2c_addr;
     }
-    pub fn i2cStart(self: *Ssd1306, addr: u7, is_read: bool) void {
+    pub fn i2cStart(self: *Ssd13xx, addr: u7, is_read: bool) void {
         _ = addr;
         _ = is_read;
         self.expect_control = true;
     }
-    pub fn i2cWrite(self: *Ssd1306, byte: u8) ?bool {
+    pub fn i2cWrite(self: *Ssd13xx, byte: u8) ?bool {
         if (self.expect_control) {
             self.continuation = byte & 0x80 != 0;
             self.data = byte & 0x40 != 0;
@@ -171,22 +181,48 @@ pub const Ssd1306 = struct {
         if (self.continuation) self.expect_control = true;
         return true;
     }
-    pub fn i2cRead(self: *Ssd1306, last: bool) ?u8 {
+    pub fn i2cRead(self: *Ssd13xx, last: bool) ?u8 {
         _ = last;
         // (Its status: bit 6, the display off)
         return if (self.on) 0 else 0x40;
     }
-    pub fn i2cStop(self: *Ssd1306) void {
+    pub fn i2cStop(self: *Ssd13xx) void {
         self.expect_control = true;
     }
 
-    pub fn i2cDevice(self: *Ssd1306) i2c_bus.Device {
-        return i2c_bus.Device.of(Ssd1306, self);
+    pub fn i2cDevice(self: *Ssd13xx) i2c_bus.Device {
+        return i2c_bus.Device.of(Ssd13xx, self);
+    }
+
+    // ---- SPI: the same commands and data, with the D/C pin saying which a byte is ----
+
+    /// Wires it to `pins`, with its D/C pin on GPIO `dc`. It has no BUSY pin.
+    pub fn wire(self: *Ssd13xx, pins: spi_bus.Pins, dc: u6, busy: u6) void {
+        _ = busy;
+        self.pins = pins;
+        self.dc = dc;
+    }
+
+    pub fn spiSelect(self: *Ssd13xx, selected: bool) void {
+        _ = self;
+        _ = selected;
+    }
+
+    pub fn spiTransfer(self: *Ssd13xx, out: u16, bits: u5) u16 {
+        _ = bits;
+        const byte: u8 = @truncate(out);
+        // High for display data, low for a command
+        if (if (self.pins) |p| p.level(self.dc) else true) self.writeData(byte) else self.command(byte);
+        return 0;
+    }
+
+    pub fn spiDevice(self: *Ssd13xx) spi_bus.Device {
+        return spi_bus.Device.of(Ssd13xx, self);
     }
 };
 
 test "an SSD1306 shows what is written to its RAM, as its commands set it up" {
-    var s = Ssd1306{};
+    var s = Ssd13xx{};
     const d = s.i2cDevice();
     try std.testing.expect(d.acks(0x3c) and !d.acks(0x3d));
     // As Linux's and the Pico examples' drivers set it up: on, the segments and rows flipped (so
@@ -215,4 +251,33 @@ test "an SSD1306 shows what is written to its RAM, as its commands set it up" {
     for ([_]u8{ 0x00, 0xae }) |b| _ = d.write(b);
     d.stop();
     try std.testing.expect(!s.lit(width - 1, height - 1));
+}
+
+test "an SSD1309 takes the same commands over SPI, told apart by its D/C pin" {
+    var pins = struct {
+        dc: bool = false,
+
+        pub fn devicePinLevel(self: *@This(), pin: u6) bool {
+            return pin == 8 and self.dc;
+        }
+        pub fn driveDevicePin(self: *@This(), pin: u6, l: ?bool) void {
+            _ = self;
+            _ = pin;
+            _ = l;
+        }
+    }{};
+    var s = Ssd13xx{ .variant = .ssd1309 };
+    s.wire(spi_bus.Pins.of(@TypeOf(pins), &pins), 8, 0);
+    const d = s.spiDevice();
+
+    // Commands, with D/C low: on, and the page and column to write at
+    d.select(true);
+    for ([_]u8{ 0xaf, 0xa1, 0xc8, 0xb0, 0x01, 0x10 }) |b| _ = d.transfer(b, 8);
+    try std.testing.expect(s.on);
+
+    // Display data, with D/C high
+    pins.dc = true;
+    _ = d.transfer(0x81, 8);
+    d.select(false);
+    try std.testing.expect(s.lit(1, 0) and !s.lit(1, 1) and s.lit(1, 7) and !s.lit(0, 0));
 }
