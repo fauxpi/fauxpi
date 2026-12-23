@@ -537,12 +537,14 @@ pub const Shell = struct {
     }
 
     /// The devices this board can have: a wireless one only where it has a radio to find it
-    /// on (and the Picos' has no Bluetooth).
+    /// on (and the Picos' has no Bluetooth), and one on the GPIOs alone only where the chip can
+    /// measure a voltage or drive a pin finely enough for it.
     pub fn attachableKinds(sh: *const Shell, buf: *[kind_count]pin_devices.Kind) []pin_devices.Kind {
         const bluetooth = !sh.status.board_model.isMicrocontroller() and sh.status.board_model.hasWireless();
         var n: usize = 0;
         for (comptime std.enums.values(pin_devices.Kind)) |k| {
             if (k.wireless() and !bluetooth) continue;
+            if (!k.onChip(sh.chip())) continue;
             buf[n] = k;
             n += 1;
         }
