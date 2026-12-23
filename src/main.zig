@@ -508,6 +508,10 @@ fn loadGuestBoot(
         else => .bcm43430a1,
     };
     soc.bt.bd_addr = bluetooth.hciOrder(bluetooth.addressFromWifiMac(wifi_mac_address));
+    soc.bt.peer_count = 0;
+    inline for (comptime std.enums.values(bluetooth.PeerKind)) |k| {
+        _ = soc.bt.addPeer(.{ .kind = k, .addr = bluetooth.Peer.addressFor(soc.bt.bd_addr, k) });
+    }
 
     const dsi_display: ?@TypeOf(soc.touch_display.model) = if (soc.dsi_connected) soc.touch_display.model else null;
     const fb_size: [2]u32 = .{ soc.mailbox.fb_width, soc.mailbox.fb_height };

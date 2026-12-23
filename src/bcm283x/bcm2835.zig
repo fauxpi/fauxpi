@@ -382,6 +382,16 @@ pub const Bcm2835 = struct {
         }
     }
 
+    /// Hands the host whatever the Bluetooth controller has queued up, whether or not the
+    /// host is talking to it: a reply longer than the UART's receive FIFO is left part-sent
+    /// otherwise, and a guest waiting for the rest of it never touches the UART again.
+    pub fn pollBt(self: *Bcm2835) void {
+        if (self.bt_uart == .none or !self.bt.hasOutput()) return;
+        self.smp.device_lock.lock();
+        defer self.smp.device_lock.unlock();
+        self.pumpBt();
+    }
+
     fn busRead32Opaque(ctx: *anyopaque, raw_addr: u32) u32 {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
         return self.read32(raw_addr);
@@ -1937,4 +1947,32 @@ test "a display on the header reads its D/C pin from a GPIO, and drives its BUSY
     const e = &d.model.ssd1680;
     try std.testing.expectEqual(@as(u32, 1), e.updates);
     try std.testing.expect(e.black(0, 121));
+}
+
+test "Bcm2835 gets the Bluetooth controller's queued bytes to the host without the host asking" {
+    const ram = try std.heap.page_allocator.alloc(u8, Bcm2835.BUS_RAM_SIZE);
+    defer std.heap.page_allocator.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setBoardRam(512 * 1024 * 1024, 64 * 1024 * 1024);
+
+    // Bluetooth on the PL011, as a Pi 3 wires it
+    soc.bt.enabled = true;
+    soc.gpio.setPinFunction(32, .alt3);
+    soc.syncBtRoutingFromGpio();
+
+    // Read Local Name: the answer is far longer than the UART's receive FIFO
+    for ([_]u8{ 0x01, 0x14, 0x0c, 0x00 }) |b| soc.bt.hostWrite(b);
+    try std.testing.expect(soc.bt.out_len > 64);
+
+    // The host is not touching the UART, so only the poll can move them
+    soc.pollBt();
+    try std.testing.expectEqual(@as(u8, 64), soc.uart0.rx_count);
+    const left_over = soc.bt.out_len;
+    try std.testing.expect(left_over > 0);
+
+    // With the FIFO read, the rest follows without the host writing anything
+    for (0..64) |_| _ = soc.uart0.read32(0x00);
+    soc.pollBt();
+    try std.testing.expect(soc.uart0.rx_count > 0);
+    try std.testing.expect(soc.bt.out_len < left_over);
 }
