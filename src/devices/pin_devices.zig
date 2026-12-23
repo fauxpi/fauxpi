@@ -11,6 +11,7 @@ const clock = @import("clock.zig");
 const Mcp9808 = @import("mcp9808.zig").Mcp9808;
 const Pcf8523 = @import("pcf8523.zig").Pcf8523;
 const Gps = @import("gps.zig").Gps;
+const ht16k33 = @import("ht16k33.zig");
 const ssd13xx = @import("ssd13xx.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -184,6 +185,7 @@ pub const Kind = enum {
     mcp9808,
     pcf8523,
     pa1010d,
+    ht16k33,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -235,6 +237,7 @@ pub const Kind = enum {
             .mcp9808 => "MCP9808",
             .pcf8523 => "PCF8523",
             .pa1010d => "PA1010D",
+            .ht16k33 => "HT16K33",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -257,6 +260,7 @@ pub const Kind = enum {
             .mcp9808 => "Temperature sensor",
             .pcf8523 => "Real-time clock",
             .pa1010d => "GNSS receiver",
+            .ht16k33 => "Four-digit alphanumeric display",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -269,7 +273,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
-            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d => &.{.i2c},
+            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -281,6 +285,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
+            .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
             .ssd1680 => .{ ssd1680.width, ssd1680.height },
@@ -305,6 +310,8 @@ pub const Kind = enum {
             .mcp9808 => &.{ 0x18, 0x19, 0x1a, 0x1b },
             .pcf8523 => &.{0x68},
             .pa1010d => &.{0x10},
+            // (one of eight its three address pins pick, of which these are the first few)
+            .ht16k33 => &.{ 0x70, 0x71, 0x72, 0x73 },
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -369,6 +376,7 @@ pub const Model = union(Kind) {
     mcp9808: Mcp9808,
     pcf8523: Pcf8523,
     pa1010d: Gps,
+    ht16k33: ht16k33.Ht16k33,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -465,6 +473,7 @@ pub const PinDevice = struct {
             .mcp9808 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .i2c_addr = self.addr },
             // (its clock is given to it again as it is attached)
             .pcf8523 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .ht16k33 => |*m| m.* = .{ .i2c_addr = self.addr },
             .pa1010d => |*m| m.* = .{
                 .micro_degrees = m.micro_degrees,
                 .centi_knots = m.centi_knots,
@@ -547,6 +556,18 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Range", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(@as(i32, 1000) * 8192 / 4, m.countsPerG() * 1024)}) catch "" };
                 return buf[0..2];
             },
+            .ht16k33 => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (!m.running)
+                    "Asleep"
+                else if (!m.display_on)
+                    "Off"
+                else if (m.blink != 0)
+                    "Blinking"
+                else
+                    "On" };
+                buf[1] = .{ .label = "Brightness", .value = std.fmt.bufPrint(text, "{d}/16", .{@as(u8, m.brightness) + 1}) catch "" };
+                return buf[0..2];
+            },
             .pa1010d => |*m| {
                 buf[0] = .{ .label = "Fix", .value = if (m.hasFix()) "Good" else "None" };
                 buf[1] = .{ .label = "Satellites", .value = std.fmt.bufPrint(text, "{d}", .{m.satellites}) catch "" };
@@ -614,6 +635,7 @@ pub const PinDevice = struct {
         switch (self.model) {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
+            .ht16k33 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
             .ssd1680 => |*m| m.render(out),
@@ -631,6 +653,8 @@ pub const PinDevice = struct {
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306, .ssd1309 => |*m| m.gen,
+            // (its blinking moves on with the clock, so it is drawn again each time)
+            .ht16k33 => |*m| m.gen +% @as(u32, @intFromBool(m.showing())),
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
             .ssd1680 => |*m| m.gen,
