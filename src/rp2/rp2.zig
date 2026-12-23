@@ -27,6 +27,8 @@ pub const Gspi = @import("../devices/cyw43_gspi.zig").Gspi;
 const rom_float = @import("rom_float.zig");
 pub const i2c_bus = @import("../devices/i2c_bus.zig");
 pub const spi_bus = @import("../devices/spi_bus.zig");
+pub const analog_pin = @import("../devices/analog_pin.zig");
+pub const pin_watch = @import("../devices/pin_watch.zig");
 const host_posix = @import("../host/posix.zig");
 const SignalTrace = @import("../ui/signal_trace.zig").SignalTrace;
 
@@ -507,6 +509,12 @@ pub fn Chip(comptime model: Model) type {
         i2c_device_count: usize = 0,
         spi_devices: [8]AttachedSpi = undefined,
         spi_device_count: usize = 0,
+        /// Devices that put a voltage on an ADC input, by the pin each is on.
+        analog_sources: [4]?analog_pin.Source = @splat(null),
+        /// Devices that watch the pins change (and drive their own in answer), and whether any
+        /// of them has asked to be looked at again.
+        pin_watchers: [8]pin_watch.Watcher = undefined,
+        pin_watcher_count: usize = 0,
         /// What the board connects to the ADC's inputs (GPIOs 26 to 29), in millivolts, where the
         /// pin is not driven: the Pico 2 has VSYS / 3 on GPIO29.
         analog_mv: [4]?u32 = .{ null, null, null, pico_vsys_mv / 3 },
@@ -815,6 +823,7 @@ pub fn Chip(comptime model: Model) type {
             if (self.pwmWake()) |c| until = @min(until orelse c, c);
             if (self.adcWake()) |c| until = @min(until orelse c, c);
             if (self.busWake()) |c| until = @min(until orelse c, c);
+            if (self.deviceWake()) |c| until = @min(until orelse c, c);
             if (model == .rp2040) if (self.rtc.nextTickUs(now)) |us| {
                 const c = us * cfg.cycles_per_us;
                 until = @min(until orelse c, c);
@@ -918,6 +927,7 @@ pub fn Chip(comptime model: Model) type {
             const driven = self.drivenPins();
             const o = self.outside(driven, self.outputLevels() & driven);
             if ((driven | o.mask) & bit == 0) {
+                if (self.analog_sources[ch]) |src| return src.millivolts(adc_first_pin + ch, self.nowUs());
                 if (self.analog_mv[ch]) |mv| return mv;
             }
             if (self.definedPins() & bit == 0) return null;
@@ -1028,9 +1038,9 @@ pub fn Chip(comptime model: Model) type {
             }
             if (self.pins_dirty) {
                 self.pins_dirty = false;
-                self.samplePins(now);
+                self.samplePins(self.nowNs());
                 if (self.log_pins) self.reportPins(now);
-            }
+            } else self.pollPinWatchers(self.nowNs(), false);
             // Each core has its own SIO interrupts (its FIFO's, and its doorbells), and its own
             // GPIO interrupt
             for (&self.cores, 0..) |*core, n| {
@@ -1334,7 +1344,9 @@ pub fn Chip(comptime model: Model) type {
         }
 
         /// Notes what the pins are at `at_us`: for IO_BANK0's edge interrupts, and the trace.
-        fn samplePins(self: *Self, at_us: u64) void {
+        fn samplePins(self: *Self, at_ns: u64) void {
+            const at_us = at_ns / 1000;
+            self.pollPinWatchers(at_ns, true);
             self.io_irqs.sample(self.chipInputs());
             if (self.trace) |t| {
                 // (And the W boards' LED, which the CYW43439 drives once it has power)
@@ -1353,7 +1365,7 @@ pub fn Chip(comptime model: Model) type {
         /// For PIO: its pins changed, at system clock `cycle`.
         pub fn pioPinsChanged(self: *Self, cycle: u64) void {
             self.wlanPins();
-            self.samplePins(cycle / cfg.cycles_per_us);
+            self.samplePins(cycle * 1000 / cfg.cycles_per_us);
             // (They may be a PWM slice's B input)
             self.pwm.inputsChanged(self, cycle);
         }
@@ -1374,7 +1386,7 @@ pub fn Chip(comptime model: Model) type {
 
         /// For PWM: its outputs changed, at system clock `cycle`.
         pub fn pwmPinsChanged(self: *Self, cycle: u64) void {
-            self.samplePins(cycle / cfg.cycles_per_us);
+            self.samplePins(cycle * 1000 / cfg.cycles_per_us);
             // (PIO's state machines waiting on a pin look again)
             self.pios.wake();
         }
@@ -1493,6 +1505,52 @@ pub fn Chip(comptime model: Model) type {
         pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, cs: ?u6, selected: bool = false };
 
         /// Puts an I2C device on I2C `instance`'s bus, on whichever pins the firmware has it.
+        /// Puts a device that holds GPIO `pin` at a voltage of its own on it: one of the ADC's
+        /// inputs, GPIO 26 to 29.
+        pub fn attachAnalog(self: *Self, pin: u6, source: analog_pin.Source) !void {
+            if (pin < adc_first_pin or pin >= adc_first_pin + 4) return error.NotAnAnalogPin;
+            self.analog_sources[pin - adc_first_pin] = source;
+        }
+
+        /// Puts a device that watches the pins on them; `chip` keeps a pointer to it. It is shown
+        /// them at once, so that it starts from how they are.
+        pub fn attachPins(self: *Self, watcher: pin_watch.Watcher) !void {
+            if (self.pin_watcher_count == self.pin_watchers.len) return error.TooManyDevices;
+            self.pin_watchers[self.pin_watcher_count] = watcher;
+            self.pin_watcher_count += 1;
+            self.pin_watchers[self.pin_watcher_count - 1].poll(self.pinLevels(), self.nowNs());
+            self.pins_dirty = true;
+        }
+
+        /// How long the board has been running, in nanoseconds: finer than its timer counts, which
+        /// a device on its pins needs to tell a pulse from the next.
+        pub fn nowNs(self: *const Self) u64 {
+            return self.cores[0].cycles * 1000 / cfg.cycles_per_us;
+        }
+
+        /// Shows every watcher the pins: those that asked to be looked at again by `now_ns`, or
+        /// (`changed`) all of them, the pins having moved.
+        fn pollPinWatchers(self: *Self, now_ns: u64, changed: bool) void {
+            if (self.pin_watcher_count == 0) return;
+            var levels: ?u64 = null;
+            for (self.pin_watchers[0..self.pin_watcher_count]) |*w| {
+                if (!changed and !(w.due != null and now_ns >= w.due.?)) continue;
+                if (levels == null) levels = self.pinLevels();
+                w.poll(levels.?, now_ns);
+            }
+        }
+
+        /// When a watcher next wants looking at (a system clock cycle), for a sleeping core.
+        fn deviceWake(self: *const Self) ?u64 {
+            var at: ?u64 = null;
+            for (self.pin_watchers[0..self.pin_watcher_count]) |w| {
+                const due = w.due orelse continue;
+                const cycle = (due * cfg.cycles_per_us + 999) / 1000;
+                at = @min(at orelse cycle, cycle);
+            }
+            return at;
+        }
+
         pub fn attachI2c(self: *Self, device: i2c_bus.Device, instance: u1) !void {
             if (self.i2c_device_count == self.i2c_devices.len) return error.TooManyDevices;
             self.i2c_devices[self.i2c_device_count] = .{ .device = device, .instance = instance };

@@ -21,6 +21,8 @@ const touch_display_mod = @import("../devices/touch_display.zig");
 const bmp280_mod = @import("../devices/bmp280.zig");
 const i2c_bus = @import("../devices/i2c_bus.zig");
 const spi_bus = @import("../devices/spi_bus.zig");
+const analog_pin = @import("../devices/analog_pin.zig");
+const pin_watch = @import("../devices/pin_watch.zig");
 const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
 const local_intc_mod = @import("local_intc.zig");
@@ -451,6 +453,20 @@ pub const Bcm2835 = struct {
     }
 
     /// Puts an I2C device on I2C `instance`'s bus (BSC0 or BSC1), on the header.
+    /// A BCM283x has no analogue-to-digital converter, so a device that puts a voltage on a pin
+    /// has nothing here to read it.
+    pub fn attachAnalog(self: *Bcm2835, pin: u6, source: analog_pin.Source) !void {
+        _ = .{ self, pin, source };
+        return error.NoAnalogInputs;
+    }
+
+    /// Nor has it PIO, which is what drives the pins finely enough for a device that watches them
+    /// pulse by pulse.
+    pub fn attachPins(self: *Bcm2835, watcher: pin_watch.Watcher) !void {
+        _ = .{ self, watcher };
+        return error.NotOnGpio;
+    }
+
     pub fn attachI2c(self: *Bcm2835, device: i2c_bus.Device, instance: u1) !void {
         try (if (instance == 0) &self.bsc0 else &self.bsc1).attach(device);
     }

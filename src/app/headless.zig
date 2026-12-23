@@ -28,7 +28,7 @@ pub const Options = struct {
 
 /// A device on the pins: on I2C as "bmp280@4" (its SDA pin), or SPI as "bmp280@18,17" (its SCK
 /// and chip select pins).
-pub const PinDevice = struct { spi: bool, spec: []const u8 };
+pub const PinDevice = struct { bus: pin_devices.Bus, spec: []const u8 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     switch (opts.board) {
@@ -70,8 +70,14 @@ fn runChip(comptime Chip: type, gpa: std.mem.Allocator, io: std.Io, opts: Option
             std.debug.print("{s}: {s} (expected a device, as bmp280, and its bus or pins)\n", .{ dev.spec, @errorName(err) });
             return error.BadDevice;
         };
-        if ((devices[i].bus.bus() == .spi) != dev.spi) {
-            std.debug.print("{s}: not on {s}\n", .{ dev.spec, if (dev.spi) "SPI" else "I2C" });
+        if (devices[i].bus.bus() != dev.bus) {
+            std.debug.print("{s}: not on {s}\n", .{ dev.spec, switch (dev.bus) {
+                .spi => "SPI",
+                .i2c => "I2C",
+                .gpio => "the GPIOs",
+                .uart => "UART",
+                .bluetooth => "Bluetooth",
+            } });
             return error.BadDevice;
         }
         try devices[i].attach(chip);

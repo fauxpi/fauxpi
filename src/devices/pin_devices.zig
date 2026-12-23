@@ -18,11 +18,18 @@ const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
 const ssd1680 = @import("ssd1680.zig");
 const bt_peer = @import("bt_peer.zig");
+const Joystick = @import("joystick.zig").Joystick;
+const Microphone = @import("microphone.zig").Microphone;
+const analog_pin = @import("analog_pin.zig");
+const pin_watch = @import("pin_watch.zig");
 
 pub const Bus = enum {
     i2c,
     spi,
     uart,
+    /// No bus: the device is wired to GPIOs of its own, which the firmware drives (or reads, or
+    /// the chip's converter measures) however it likes.
+    gpio,
     /// Not a bus of the chip's at all: the board's Bluetooth radio, which devices are in
     /// range of rather than wired to.
     bluetooth,
@@ -63,11 +70,19 @@ pub const Chip = enum {
                 .dc => 8,
                 .busy => 13,
                 .int => 16,
+                .data => 2,
+                .clk => 3,
+                .a => 26,
+                .b => 27,
             },
             .bcm283x => switch (line) {
                 .dc => 25,
                 .busy => 24,
                 .int => 17,
+                .data => 18,
+                .clk => 21,
+                .a => 5,
+                .b => 6,
             },
         };
     }
@@ -76,7 +91,7 @@ pub const Chip = enum {
     pub fn lineLabel(c: Chip, bus: BusId, pin: u6) []const u8 {
         if (c == .rp2) return bus.lineLabel(pin);
         return switch (bus.bus()) {
-            .bluetooth => "",
+            .bluetooth, .gpio => "",
             .i2c => if (pin % 2 == 0) "SDA" else "SCL",
             .spi => switch (pin) {
                 9, 19 => "RX",
@@ -99,6 +114,8 @@ pub const BusId = enum {
     i2c1,
     spi0,
     spi1,
+    /// The chip's GPIOs themselves, for a device on no bus.
+    gpio,
     /// The board's Bluetooth radio, and the same radio's low energy side. A device is on one
     /// or the other: the two are found and paired differently.
     bluetooth,
@@ -111,13 +128,14 @@ pub const BusId = enum {
             .uart0, .uart1 => .uart,
             .i2c0, .i2c1 => .i2c,
             .spi0, .spi1 => .spi,
+            .gpio => .gpio,
             .bluetooth, .bluetooth_le => .bluetooth,
         };
     }
 
     pub fn instance(b: BusId) u1 {
         return switch (b) {
-            .uart0, .i2c0, .spi0, .bluetooth => 0,
+            .uart0, .i2c0, .spi0, .gpio, .bluetooth => 0,
             .uart1, .i2c1, .spi1, .bluetooth_le => 1,
         };
     }
@@ -130,6 +148,7 @@ pub const BusId = enum {
             .i2c1 => "I2C1",
             .spi0 => "SPI0",
             .spi1 => "SPI1",
+            .gpio => "GPIO",
             .bluetooth => "Bluetooth",
             .bluetooth_le => "Bluetooth LE",
         };
@@ -143,8 +162,9 @@ pub const BusId = enum {
     /// What its line on `pin` is (its SDA, SCK, TX...), as the chip names them.
     pub fn lineLabel(b: BusId, pin: u6) []const u8 {
         return switch (b.bus()) {
-            // It is on no pin, so no pin of it has a name.
-            .bluetooth => "",
+            // It is on no pin, so no pin of it has a name; a device on the GPIOs has its own
+            // names for them (its lines), not a bus's.
+            .bluetooth, .gpio => "",
             .i2c => if (pin % 2 == 0) "SDA" else "SCL",
             .spi => switch (pin % 4) {
                 0 => "RX",
@@ -166,12 +186,24 @@ pub const Line = enum {
     busy,
     /// A sensor's interrupt pin, which it drives (low when it has something to say).
     int,
+    /// A device's data pin, where it has no bus of its own: a LED strip's DIN, a 1-Wire
+    /// device's DQ, a microphone's output.
+    data,
+    /// The clock the chip drives it by, where that is not a bus's.
+    clk,
+    /// The first and second of a pair: an encoder's two channels, a joystick's two axes.
+    a,
+    b,
 
     pub fn label(l: Line) []const u8 {
         return switch (l) {
             .dc => "DC",
             .busy => "BUSY",
             .int => "INT",
+            .data => "Data",
+            .clk => "CLK",
+            .a => "A",
+            .b => "B",
         };
     }
 };
@@ -195,6 +227,8 @@ pub const Kind = enum {
     pa1010d,
     ht16k33,
     mpl3115a2,
+    joystick,
+    microphone,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -248,6 +282,8 @@ pub const Kind = enum {
             .pa1010d => "PA1010D",
             .ht16k33 => "HT16K33",
             .mpl3115a2 => "MPL3115A2",
+            .joystick => "Joystick",
+            .microphone => "Microphone",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -272,6 +308,8 @@ pub const Kind = enum {
             .pa1010d => "GNSS receiver",
             .ht16k33 => "Four-digit alphanumeric display",
             .mpl3115a2 => "Altimeter and barometer",
+            .joystick => "Two-axis analogue thumbstick",
+            .microphone => "Electret microphone and amplifier",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -287,6 +325,7 @@ pub const Kind = enum {
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
+            .joystick, .microphone => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -294,7 +333,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
@@ -305,6 +344,13 @@ pub const Kind = enum {
 
     pub fn canBeOn(k: Kind, b: Bus) bool {
         return std.mem.indexOfScalar(Bus, k.buses(), b) != null;
+    }
+
+    /// Whether `chip` has what it needs: a device on the GPIOs alone wants an RP2040's or
+    /// RP2350's analogue inputs, or its PIO driving pins to the nanosecond, and a BCM283x has
+    /// neither.
+    pub fn onChip(k: Kind, chip: Chip) bool {
+        return chip == .rp2 or !k.canBeOn(.gpio);
     }
 
     /// The I2C addresses it can be set to (by a pin of its own), the first its usual one.
@@ -327,7 +373,17 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+        };
+    }
+
+    /// Where its `line` goes when it isn't given a pin: where the example a device is for has
+    /// it, else where the chip usually puts that line.
+    pub fn defaultLine(k: Kind, chip: Chip, line: Line) u6 {
+        return switch (k) {
+            // Its output is on the first of the converter's inputs
+            .microphone => if (chip == .rp2) 26 else chip.defaultLine(line),
+            else => chip.defaultLine(line),
         };
     }
 
@@ -337,6 +393,8 @@ pub const Kind = enum {
             .ssd1309 => &.{.dc},
             .mpl3115a2 => &.{.int},
             .ssd1680 => &.{ .dc, .busy },
+            .joystick => &.{ .a, .b },
+            .microphone => &.{.data},
             else => &.{},
         };
     }
@@ -363,6 +421,8 @@ pub const Kind = enum {
             .mcp9808 => &mcp9808_inputs,
             .mpl3115a2 => &mpl_inputs,
             .pa1010d => &gps_inputs,
+            .joystick => &joystick_inputs,
+            .microphone => &microphone_inputs,
             else => &.{},
         };
     }
@@ -392,6 +452,8 @@ pub const Model = union(Kind) {
     pa1010d: Gps,
     ht16k33: ht16k33.Ht16k33,
     mpl3115a2: Mpl3115a2,
+    joystick: Joystick,
+    microphone: Microphone,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -452,7 +514,7 @@ pub const PinDevice = struct {
     }
 
     pub fn linePin(self: *const PinDevice, chip: Chip, line: Line) u6 {
-        return self.lines[@backingInt(line)] orelse chip.defaultLine(line);
+        return self.lines[@backingInt(line)] orelse self.kind().defaultLine(chip, line);
     }
 
     pub fn init(kind_: Kind, bus: BusId, opts: struct { addr: ?u7 = null, cs: ?u6 = null }) PinDevice {
@@ -533,6 +595,8 @@ pub const PinDevice = struct {
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
             .ssd1680 => |*m| m.powerOn(),
+            .joystick => |*m| m.* = .{ .position = m.position, .pins = m.pins },
+            .microphone => |*m| m.* = .{ .frequency = m.frequency, .amplitude_mv = m.amplitude_mv, .pin = m.pin },
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
         }
     }
@@ -545,19 +609,32 @@ pub const PinDevice = struct {
         switch (self.model) {
             inline else => |*m| {
                 const T = @TypeOf(m.*);
+                const c: Chip = if (@hasField(@TypeOf(chip.*), "bsc0")) .bcm283x else .rp2;
                 if (@hasDecl(T, "useClock")) m.useClock(clock.Clock.of(@TypeOf(chip.*), chip));
                 if (@hasDecl(T, "wire")) {
-                    const c: Chip = if (@hasField(@TypeOf(chip.*), "bsc0")) .bcm283x else .rp2;
                     m.wire(chip.devicePins(), .{
                         .dc = self.linePin(c, .dc),
                         .busy = self.linePin(c, .busy),
                         .int = self.linePin(c, .int),
+                        .data = self.linePin(c, .data),
+                        .clk = self.linePin(c, .clk),
+                        .a = self.linePin(c, .a),
+                        .b = self.linePin(c, .b),
                     });
                 }
                 switch (self.bus.bus()) {
                     .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
                     .spi => if (@hasDecl(T, "spiDevice")) try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs) else return error.NotOnSpi,
                     .uart => return error.NotOnUart,
+                    .gpio => {
+                        // On no bus: it is wired to GPIOs of its own, and reads or drives them
+                        // directly. A voltage it puts on a pin goes to the chip's converter.
+                        if (!@hasDecl(T, "analogSource") and !@hasDecl(T, "pinWatcher")) return error.NotOnGpio;
+                        if (@hasDecl(T, "analogSource")) {
+                            for (self.kind().lines()) |l| try chip.attachAnalog(self.linePin(c, l), m.analogSource());
+                        }
+                        if (@hasDecl(T, "pinWatcher")) try chip.attachPins(m.pinWatcher());
+                    },
                     .bluetooth => unreachable, // Returned above: it is on no bus of the chip's
                 }
             },
@@ -670,6 +747,14 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Mode", .value = if (m.asleep) "Deep sleep" else "Awake" };
                 return buf[0..2];
             },
+            .joystick => |*m| {
+                buf[0] = .{ .label = "Voltages", .value = std.fmt.bufPrint(text, "{d} mV, {d} mV", .{ Joystick.axisMv(m.position[0]), Joystick.axisMv(m.position[1]) }) catch "" };
+                return buf[0..1];
+            },
+            .microphone => |*m| {
+                buf[0] = .{ .label = "Hearing", .value = if (m.frequency == 0 or m.amplitude_mv == 0) "Nothing" else std.fmt.bufPrint(text, "{d} Hz", .{m.frequency}) catch "" };
+                return buf[0..1];
+            },
             // What a Bluetooth device is doing is the radio's to show, not the device's.
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => return buf[0..0],
         }
@@ -678,7 +763,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
@@ -704,6 +789,8 @@ pub const PinDevice = struct {
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
             .ssd1680 => |*m| m.gen,
+            .joystick => |*m| @bitCast(m.position[0] ^ (m.position[1] << 12)),
+            .microphone => |*m| m.frequency ^ (m.amplitude_mv << 16),
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
     }
@@ -887,6 +974,85 @@ const mpl_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on a joystick: how far it is pushed each way.
+const joystick_inputs = [_]Input{
+    joystickAxis(0, "Left and right"),
+    joystickAxis(1, "Up and down"),
+};
+
+/// One of a joystick's axes, as a percentage of its travel either side of the middle.
+fn joystickAxis(comptime axis: usize, comptime name: []const u8) Input {
+    return .{
+        .label = name,
+        .unit = "%",
+        .min = -100,
+        .max = 100,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(joystickOf(@constCast(m)).position[axis])) / 10;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                joystickOf(m).position[axis] = @intFromFloat(@round(v) * 10);
+            }
+        }.f,
+    };
+}
+
+fn joystickOf(m: *Model) *Joystick {
+    return switch (m.*) {
+        .joystick => |*s| s,
+        else => unreachable,
+    };
+}
+
+/// What can be set on a microphone: the tone it hears, and how loud.
+const microphone_inputs = [_]Input{
+    .{
+        .label = "Tone",
+        .unit = "Hz",
+        .min = 0,
+        .max = 20_000,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @floatFromInt(microphoneOf(@constCast(m)).frequency);
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                microphoneOf(m).frequency = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+    .{
+        .label = "Loudness",
+        .unit = "mV",
+        .min = 0,
+        .max = 1650,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @floatFromInt(microphoneOf(@constCast(m)).amplitude_mv);
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                microphoneOf(m).amplitude_mv = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+};
+
+fn microphoneOf(m: *Model) *Microphone {
+    return switch (m.*) {
+        .microphone => |*s| s,
+        else => unreachable,
+    };
+}
 
 fn mpl(m: *const Model) *const Mpl3115a2 {
     return switch (m.*) {
@@ -1283,6 +1449,9 @@ pub fn clash(chip: Chip, devices: []const PinDevice, buf: []u8) ?[]const u8 {
             .i2c => if (o.addr != d.addr) continue,
             .spi => if (!std.meta.eql(o.cs, d.cs)) continue,
             .uart => {},
+            // Two devices on the GPIOs clash only where they share a pin, which the lines
+            // above have looked for already.
+            .gpio => continue,
             // Two of the same device would be at the same address on the air.
             .bluetooth => if (o.kind() != d.kind()) continue,
         }
@@ -1294,6 +1463,8 @@ pub fn clash(chip: Chip, devices: []const PinDevice, buf: []u8) ?[]const u8 {
                 std.fmt.bufPrint(buf, "{s} is on {s}'s chip select", .{ name, d.bus.label() }) catch "",
             .uart => std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "",
             .bluetooth => std.fmt.bufPrint(buf, "{s} is already in range", .{name}) catch "",
+            // Handled above: on the GPIOs only a shared pin is a clash.
+            .gpio => unreachable,
         };
     };
     return null;

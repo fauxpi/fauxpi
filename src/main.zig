@@ -240,6 +240,9 @@ fn printUsage(sandboxed: bool) void {
         \\                      Put a device on a Pico's SPI bus (spi0 or spi1), selected by GPIO
         \\                      <cs> (if not the bus's chip select); a display's D/C and BUSY
         \\                      pins on GPIO <n> (if not GP8 and GP13)
+        \\  --pico-gpio <dev>@gpio[,data<n>][,clk<n>][,a<n>][,b<n>]
+        \\                      Wire a device to a Pico's GPIOs, on no bus at all: its own pins
+        \\                      on GPIO <n> each (if not the ones it usually has)
         \\  --devices           List the devices there are to put on a bus
         \\  --max-steps <n>     Stop simulation after <n> ARM instructions
         \\  --clock <mode>      Guest clock: realtime (default) follows the host clock; instructions
@@ -388,10 +391,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (opts.pico_wire_count == opts.pico_wires.len) return 1;
             opts.pico_wires[opts.pico_wire_count] = args.next() orelse return 1;
             opts.pico_wire_count += 1;
-        } else if (std.mem.eql(u8, arg, "--pico-i2c") or std.mem.eql(u8, arg, "--pico-spi")) {
+        } else if (std.mem.eql(u8, arg, "--pico-i2c") or std.mem.eql(u8, arg, "--pico-spi") or std.mem.eql(u8, arg, "--pico-gpio")) {
             if (opts.pico_device_count == opts.pico_devices.len) return 1;
             const dev = args.next() orelse return 1;
-            opts.pico_devices[opts.pico_device_count] = .{ .spi = std.mem.eql(u8, arg, "--pico-spi"), .spec = dev };
+            const bus: pin_devices.Bus = if (std.mem.eql(u8, arg, "--pico-spi")) .spi else if (std.mem.eql(u8, arg, "--pico-gpio")) .gpio else .i2c;
+            opts.pico_devices[opts.pico_device_count] = .{ .bus = bus, .spec = dev };
             opts.pico_device_count += 1;
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
             const s = args.next() orelse return 1;
@@ -846,7 +850,8 @@ const PicoRun = struct {
                 .uart => .uart,
                 .i2c => .i2c,
                 .spi => .spi,
-                .bluetooth => unreachable,
+                // Neither is a bus of the chip's, so neither has pins of the firmware's
+                .gpio, .bluetooth => unreachable,
             }, id.instance());
             w.shell.pins_driven = chip.drivenPins();
             var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;

@@ -9,4 +9,12 @@ pub const Lines = struct {
     busy: u6 = 0,
     /// A sensor's interrupt pin, which the device drives (low when it has something to say).
     int: u6 = 0,
+    /// A device's data pin, where it has no bus: a LED strip's DIN, a 1-Wire device's DQ.
+    data: u6 = 0,
+    /// The clock the chip drives it by, where that is not a bus's either.
+    clk: u6 = 0,
+    /// The first and second of a pair a device drives: an encoder's two channels, a LED
+    /// matrix's rows.
+    a: u6 = 0,
+    b: u6 = 0,
 };

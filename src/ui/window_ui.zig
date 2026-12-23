@@ -488,8 +488,9 @@ pub const Shell = struct {
             f.addr = f.kind.usualAddress();
             f.cs = null;
             switch (b.bus()) {
-                // Nothing to place: a device in range of the radio has no wiring at all.
-                .bluetooth => if (sh.attachClash(&why) == null) return,
+                // Nothing to place: a device in range of the radio has no wiring at all, and
+                // one on the GPIOs is on the pins it is on.
+                .gpio, .bluetooth => if (sh.attachClash(&why) == null) return,
                 .i2c => for (f.kind.i2cAddresses()) |a| {
                     f.addr = a;
                     if (sh.attachClash(&why) == null) return;
@@ -2141,6 +2142,7 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
         .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
         .uart => cx.fmt("On {s}", .{d.bus.label()}),
         .bluetooth => cx.fmt("In range over {s}", .{d.bus.label()}),
+        .gpio => "On the GPIOs",
     };
     // (And where its own pins are)
     var own: []const u8 = "";
