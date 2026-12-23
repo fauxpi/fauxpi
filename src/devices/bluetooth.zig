@@ -21,6 +21,9 @@ pub const max_peers = 4;
 /// How many of them can be connected at once.
 pub const max_links = max_peers;
 
+/// The largest ACL packet the controller takes, as `Read Buffer Size` tells the host.
+pub const acl_mtu = 1021;
+
 /// A link to one of the devices in range.
 pub const Link = struct {
     handle: u16,
@@ -58,8 +61,9 @@ pub const Controller = struct {
     /// BD_ADDR in HCI (least-significant byte first) order.
     bd_addr: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 
-    // H4 packet reassembly (host -> controller)
-    rx_buf: [260]u8 = undefined,
+    // H4 packet reassembly (host -> controller). Big enough for an ACL packet of the size
+    // `Read Buffer Size` offers, header and all.
+    rx_buf: [acl_mtu + 5]u8 = undefined,
     rx_len: usize = 0,
     rx_skip: usize = 0,
 
@@ -80,6 +84,10 @@ pub const Controller = struct {
     /// What an inquiry answers with (`Write Inquiry Mode`): a plain result, one with RSSI, or
     /// an extended one carrying the device's name.
     inquiry_mode: u8 = 0,
+
+    /// An L2CAP packet the host is still sending, in pieces.
+    asm_buf: [acl_mtu]u8 = undefined,
+    asm_len: usize = 0,
 
     local_name: [248]u8 = @splat(0),
     class_of_device: [3]u8 = .{ 0, 0, 0 },
@@ -114,6 +122,7 @@ pub const Controller = struct {
     const EVT_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
     const EVT_USER_PASSKEY_NOTIFICATION: u8 = 0x3b;
     const EVT_CMD_STATUS: u8 = 0x0f;
+    const EVT_NUM_COMPLETED_PACKETS: u8 = 0x13;
 
     const STATUS_SUCCESS: u8 = 0x00;
     const STATUS_UNKNOWN_COMMAND: u8 = 0x01;
@@ -194,6 +203,7 @@ pub const Controller = struct {
     fn closeLink(self: *Controller, handle: u16) void {
         for (self.linksUp(), 0..) |l, i| {
             if (l.handle != handle) continue;
+            self.peers[l.peer].linkDropped();
             for (i..self.link_count - 1) |j| self.links[j] = self.links[j + 1];
             self.link_count -= 1;
             return;
@@ -235,10 +245,18 @@ pub const Controller = struct {
                     self.handleCommand(opcode, self.rx_buf[4 .. 4 + @as(usize, self.rx_buf[3])]);
                 }
             },
-            0x02 => { // ACL data: handle(2) len(2) data - no connections, so it is dropped
-                if (self.rx_len == 5) {
-                    self.rx_skip = std.mem.readInt(u16, self.rx_buf[3..5], .little);
-                    self.rx_len = 0;
+            0x02 => { // ACL data: handle and flags(2) len(2) data
+                if (self.rx_len >= 5) {
+                    const len = std.mem.readInt(u16, self.rx_buf[3..5], .little);
+                    if (len > acl_mtu) {
+                        // Longer than the controller said it can take: skip what is left.
+                        self.rx_skip = len - (self.rx_len - 5);
+                        self.rx_len = 0;
+                    } else if (self.rx_len == 5 + @as(usize, len)) {
+                        const header = std.mem.readInt(u16, self.rx_buf[1..3], .little);
+                        self.rx_len = 0;
+                        self.handleAcl(header, self.rx_buf[5..][0..len]);
+                    }
                 }
             },
             0x03 => { // SCO data: handle(2) len(1) data
@@ -290,6 +308,66 @@ pub const Controller = struct {
         var buf: [4]u8 = .{ status, 1, 0, 0 };
         std.mem.writeInt(u16, buf[2..4], opcode, .little);
         self.sendEvent(EVT_CMD_STATUS, &buf);
+    }
+
+    /// Passes an ACL packet from the host to whichever device is at the other end of the
+    /// link, and sends back whatever it answers.
+    fn handleAcl(self: *Controller, header: u16, data: []const u8) void {
+        const handle = header & 0x0fff;
+        const continuing = (header >> 12) & 0x03 == 0x01;
+        // Nothing is at the other end of a link that is not up: the packet is dropped, and
+        // there is no packet of the host's to account for.
+        const l = self.linkByHandle(handle) orelse return;
+        defer self.sendPacketsCompleted(handle);
+
+        // A packet the host had to split arrives in pieces: they are put back together before
+        // the device sees any of it.
+        if (continuing) {
+            const room = self.asm_buf.len - self.asm_len;
+            const n = @min(room, data.len);
+            @memcpy(self.asm_buf[self.asm_len..][0..n], data[0..n]);
+            self.asm_len += n;
+        } else {
+            const n = @min(self.asm_buf.len, data.len);
+            @memcpy(self.asm_buf[0..n], data[0..n]);
+            self.asm_len = n;
+        }
+        if (self.asm_len < 4) return;
+        const l2cap_len = std.mem.readInt(u16, self.asm_buf[0..2], .little);
+        if (self.asm_len < 4 + @as(usize, l2cap_len)) return; // More pieces to come
+        const cid = std.mem.readInt(u16, self.asm_buf[2..4], .little);
+        const payload = self.asm_buf[4..][0..l2cap_len];
+        self.asm_len = 0;
+
+        var out: bt_peer.Replies = .{};
+        self.peers[l.peer].handleL2cap(cid, payload, &out);
+        for (0..out.n) |i| {
+            const r = out.get(i);
+            self.sendAcl(handle, r.cid, r.data);
+        }
+    }
+
+    /// Sends one L2CAP packet to the host over `handle`.
+    fn sendAcl(self: *Controller, handle: u16, cid: u16, payload: []const u8) void {
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0x02; // ACL data
+        // The first piece of a packet, which the controller never has to split.
+        std.mem.writeInt(u16, hdr[1..3], handle | (0x02 << 12), .little);
+        std.mem.writeInt(u16, hdr[3..5], @intCast(4 + payload.len), .little);
+        std.mem.writeInt(u16, hdr[5..7], @intCast(payload.len), .little);
+        std.mem.writeInt(u16, hdr[7..9], cid, .little);
+        self.pushOut(&hdr);
+        self.pushOut(payload);
+    }
+
+    /// Tells the host its packet is off the controller's hands, which is what lets it send
+    /// the next one.
+    fn sendPacketsCompleted(self: *Controller, handle: u16) void {
+        var evt: [5]u8 = undefined;
+        evt[0] = 1; // One link
+        std.mem.writeInt(u16, evt[1..3], handle, .little);
+        std.mem.writeInt(u16, evt[3..5], 1, .little);
+        self.sendEvent(EVT_NUM_COMPLETED_PACKETS, &evt);
     }
 
     /// What a device in range can do, as `Read Remote Supported Features` answers: the same
@@ -898,13 +976,21 @@ fn command(bt: *Controller, opcode: u16, params: []const u8) void {
     for (params) |b| bt.hostWrite(b);
 }
 
-/// The parameters of the first `code` event among `bytes`, if it is there.
+/// How long the H4 packet at the front of `bytes` is, with its header.
+fn packetLen(bytes: []const u8) usize {
+    return switch (bytes[0]) {
+        0x02 => 5 + @as(usize, std.mem.readInt(u16, bytes[3..5], .little)),
+        0x03 => 4 + @as(usize, bytes[3]),
+        else => 3 + @as(usize, bytes[2]),
+    };
+}
+
+/// The parameters of the first `code` event among `bytes`, if it is there. What else the
+/// controller sent, such as data over a link, is stepped over.
 fn eventIn(bytes: []const u8, code: u8) ?[]const u8 {
     var i: usize = 0;
-    while (i + 2 < bytes.len) {
-        const len = bytes[i + 2];
-        if (bytes[i + 1] == code) return bytes[i + 3 ..][0..len];
-        i += 3 + @as(usize, len);
+    while (i + 3 <= bytes.len) : (i += packetLen(bytes[i..])) {
+        if (bytes[i] == 0x04 and bytes[i + 1] == code) return bytes[i + 3 ..][0..bytes[i + 2]];
     }
     return null;
 }
@@ -1012,4 +1098,96 @@ test "nothing answers a page to an address with no device at it" {
         try std.testing.expectEqual(@as(u8, 0x04), conn[0]); // page timeout
     }
     try std.testing.expectEqual(@as(usize, 0), bt.link_count);
+}
+
+/// Sends one L2CAP packet over `handle`, as the host would.
+fn sendL2cap(bt: *Controller, handle: u16, cid: u16, payload: []const u8) void {
+    var hdr: [9]u8 = undefined;
+    hdr[0] = 0x02;
+    std.mem.writeInt(u16, hdr[1..3], handle | (0x02 << 12), .little);
+    std.mem.writeInt(u16, hdr[3..5], @intCast(4 + payload.len), .little);
+    std.mem.writeInt(u16, hdr[5..7], @intCast(payload.len), .little);
+    std.mem.writeInt(u16, hdr[7..9], cid, .little);
+    for (hdr) |b| bt.hostWrite(b);
+    for (payload) |b| bt.hostWrite(b);
+}
+
+/// The payload of the first L2CAP packet on `cid` among `bytes`, if it is there.
+fn l2capIn(bytes: []const u8, cid: u16) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 3 <= bytes.len) : (i += packetLen(bytes[i..])) {
+        if (bytes[i] != 0x02) continue;
+        const packet = bytes[i + 5 ..][0 .. packetLen(bytes[i..]) - 5];
+        if (std.mem.readInt(u16, packet[2..4], .little) == cid) return packet[4..];
+    }
+    return null;
+}
+
+test "a paired device answers service discovery with no services at all" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [4096]u8 = undefined;
+    _ = try pairClassic(&bt, .bt_mouse, &buf);
+    const handle = bt.links[0].handle;
+
+    // What the host asks before it opens anything: the device has no extended features
+    sendL2cap(&bt, handle, 1, &.{ 0x0a, 0x01, 0x02, 0x00, 0x02, 0x00 });
+    var out = drain(&bt, &buf);
+    var sig = l2capIn(out, 1) orelse return error.NoInformationResponse;
+    try std.testing.expectEqual(@as(u8, 0x0b), sig[0]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, sig[6..8], .little)); // Success
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, sig[8..12], .little));
+    // And the host's packet is accounted for, so it can send the next one
+    try std.testing.expect(eventIn(out, 0x13) != null);
+
+    // Opening the discovery channel
+    sendL2cap(&bt, handle, 1, &.{ 0x02, 0x02, 0x04, 0x00, 0x01, 0x00, 0x40, 0x00 });
+    out = drain(&bt, &buf);
+    sig = l2capIn(out, 1) orelse return error.NoConnectionResponse;
+    try std.testing.expectEqual(@as(u8, 0x03), sig[0]);
+    const dcid = std.mem.readInt(u16, sig[4..6], .little);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, sig[8..10], .little)); // Success
+    try std.testing.expect(dcid >= 0x0040);
+
+    // Configuring it: agreed to, and the device asks for nothing back
+    var cfg: [8]u8 = .{ 0x04, 0x03, 0x04, 0x00, 0, 0, 0x00, 0x00 };
+    std.mem.writeInt(u16, cfg[4..6], dcid, .little);
+    sendL2cap(&bt, handle, 1, &cfg);
+    out = drain(&bt, &buf);
+    sig = l2capIn(out, 1) orelse return error.NoConfigurationResponse;
+    try std.testing.expectEqual(@as(u8, 0x05), sig[0]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, sig[8..10], .little));
+
+    // Asking it what it offers: a well-formed answer holding nothing
+    const search = [_]u8{ 0x06, 0x00, 0x01, 0x00, 0x0f, 0x35, 0x03, 0x19, 0x11, 0x24, 0xff, 0xff, 0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff, 0x00 };
+    sendL2cap(&bt, handle, dcid, &search);
+    out = drain(&bt, &buf);
+    const sdp = l2capIn(out, 0x0040) orelse return error.NoSdpResponse;
+    try std.testing.expectEqual(@as(u8, 0x07), sdp[0]); // Service Search Attribute Response
+    try std.testing.expectEqual(@as(u16, 0x0001), std.mem.readInt(u16, sdp[1..3], .big)); // Its transaction
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, sdp[5..7], .big)); // Byte count
+    try std.testing.expectEqualSlices(u8, &.{ 0x35, 0x00 }, sdp[7..9]); // An empty sequence
+    try std.testing.expectEqual(@as(u8, 0), sdp[9]); // Nothing to continue
+
+    // Closing it again
+    var close: [8]u8 = .{ 0x06, 0x05, 0x04, 0x00, 0, 0, 0x40, 0x00 };
+    std.mem.writeInt(u16, close[4..6], dcid, .little);
+    sendL2cap(&bt, handle, 1, &close);
+    sig = l2capIn(drain(&bt, &buf), 1) orelse return error.NoDisconnectionResponse;
+    try std.testing.expectEqual(@as(u8, 0x07), sig[0]);
+    try std.testing.expectEqual(@as(usize, 0), bt.peers[0].channel_count);
+}
+
+test "a device offers nothing on any channel but discovery" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [4096]u8 = undefined;
+    _ = try pairClassic(&bt, .bt_keyboard, &buf);
+    const handle = bt.links[0].handle;
+    // The HID control and interrupt channels, which is how a keyboard would carry its keys
+    for ([_]u8{ 0x11, 0x13 }) |psm| {
+        sendL2cap(&bt, handle, 1, &.{ 0x02, 0x07, 0x04, 0x00, psm, 0x00, 0x41, 0x00 });
+        const sig = l2capIn(drain(&bt, &buf), 1) orelse return error.NoConnectionResponse;
+        try std.testing.expectEqual(@as(u8, 0x03), sig[0]);
+        try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, sig[8..10], .little)); // Refused
+    }
+    try std.testing.expectEqual(@as(usize, 0), bt.peers[0].channel_count);
 }

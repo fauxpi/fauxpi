@@ -137,11 +137,59 @@ pub fn methodFor(host: u8, peer: u8) Method {
     return .numeric_comparison;
 }
 
+/// An L2CAP channel the host has opened to a device.
+pub const Channel = struct {
+    /// The channel's ends: the device's, which the host sends to, and the host's.
+    local_cid: u16,
+    remote_cid: u16,
+    psm: u16,
+};
+
+/// What a device answers an L2CAP packet with: a few packets of its own at most, each on
+/// whichever channel it belongs to.
+pub const Replies = struct {
+    pub const max = 4;
+    pub const max_len = 272;
+
+    bytes: [max][max_len]u8 = undefined,
+    len: [max]usize = @splat(0),
+    cid: [max]u16 = @splat(0),
+    n: usize = 0,
+
+    pub fn add(self: *Replies, cid: u16, data: []const u8) void {
+        if (self.n == max or data.len > max_len) return;
+        @memcpy(self.bytes[self.n][0..data.len], data);
+        self.len[self.n] = data.len;
+        self.cid[self.n] = cid;
+        self.n += 1;
+    }
+
+    pub fn get(self: *const Replies, i: usize) struct { cid: u16, data: []const u8 } {
+        return .{ .cid = self.cid[i], .data = self.bytes[i][0..self.len[i]] };
+    }
+};
+
+/// The channels every link has, whatever is opened over them.
+pub const cid_signalling = 0x0001;
+pub const cid_att = 0x0004;
+pub const cid_le_signalling = 0x0005;
+pub const cid_smp = 0x0006;
+
+/// The Service Discovery Protocol, which a classic host asks a device what it offers over.
+pub const psm_sdp = 0x0001;
+
 /// A device in range.
 pub const Peer = struct {
+    pub const max_channels = 4;
+
     kind: Kind,
     /// Its address, least-significant octet first, as HCI carries it.
     addr: [6]u8,
+    /// The L2CAP channels open to it.
+    channels: [max_channels]Channel = undefined,
+    channel_count: usize = 0,
+    /// The next channel of its own it hands out. They start past the fixed ones.
+    next_cid: u16 = 0x0040,
 
     pub fn name(self: *const Peer) []const u8 {
         return self.kind.name();
@@ -179,6 +227,201 @@ pub const Peer = struct {
         buf[n + 1] = 0x19; // Appearance
         std.mem.writeInt(u16, buf[n + 2 ..][0..2], self.form().appearance(), .little);
     }
+
+    /// Forgets every channel: the link has gone.
+    pub fn linkDropped(self: *Peer) void {
+        self.channel_count = 0;
+    }
+
+    fn channelByLocal(self: *Peer, cid: u16) ?*Channel {
+        for (self.channels[0..self.channel_count]) |*c| {
+            if (c.local_cid == cid) return c;
+        }
+        return null;
+    }
+
+    fn closeChannel(self: *Peer, cid: u16) void {
+        for (self.channels[0..self.channel_count], 0..) |c, i| {
+            if (c.local_cid != cid) continue;
+            for (i..self.channel_count - 1) |j| self.channels[j] = self.channels[j + 1];
+            self.channel_count -= 1;
+            return;
+        }
+    }
+
+    /// Answers one L2CAP packet the host sent over a link to this device, on `cid`.
+    pub fn handleL2cap(self: *Peer, cid: u16, data: []const u8, out: *Replies) void {
+        switch (cid) {
+            cid_signalling, cid_le_signalling => self.handleSignalling(cid, data, out),
+            cid_att => self.handleAtt(data, out),
+            else => if (self.channelByLocal(cid)) |c| {
+                if (c.psm == psm_sdp) self.handleSdp(c.remote_cid, data, out);
+            },
+        }
+    }
+
+    /// The L2CAP signalling channel: opening, configuring and closing channels.
+    fn handleSignalling(self: *Peer, cid: u16, data: []const u8, out: *Replies) void {
+        var i: usize = 0;
+        // A signalling packet can carry more than one command.
+        while (i + 4 <= data.len) {
+            const code = data[i];
+            const id = data[i + 1];
+            const len = std.mem.readInt(u16, data[i + 2 ..][0..2], .little);
+            if (i + 4 + len > data.len) return;
+            const body = data[i + 4 ..][0..len];
+            i += 4 + len;
+            self.handleSignallingCommand(cid, code, id, body, out);
+        }
+    }
+
+    fn handleSignallingCommand(self: *Peer, cid: u16, code: u8, id: u8, body: []const u8, out: *Replies) void {
+        var buf: [32]u8 = @splat(0);
+        switch (code) {
+            0x02 => { // Connection Request
+                if (body.len < 4) return;
+                const psm = std.mem.readInt(u16, body[0..2], .little);
+                const scid = std.mem.readInt(u16, body[2..4], .little);
+                // Only service discovery is answered: the device holds no other service, and
+                // in particular no HID, so nothing it is paired with carries any input.
+                const open = psm == psm_sdp and self.channel_count < max_channels;
+                const dcid: u16 = if (open) blk: {
+                    const c: Channel = .{ .local_cid = self.next_cid, .remote_cid = scid, .psm = psm };
+                    self.next_cid += 1;
+                    self.channels[self.channel_count] = c;
+                    self.channel_count += 1;
+                    break :blk c.local_cid;
+                } else 0;
+                std.mem.writeInt(u16, buf[4..6], dcid, .little);
+                std.mem.writeInt(u16, buf[6..8], scid, .little);
+                // 0 is success; 2 is that the device offers nothing on that PSM.
+                std.mem.writeInt(u16, buf[8..10], if (open) 0 else 2, .little);
+                out.add(cid, signalling(&buf, 0x03, id, 8));
+            },
+            0x04 => { // Configuration Request: whatever the host asks for is agreed to
+                if (body.len < 4) return;
+                const dcid = std.mem.readInt(u16, body[0..2], .little);
+                const remote = if (self.channelByLocal(dcid)) |c| c.remote_cid else dcid;
+                std.mem.writeInt(u16, buf[4..6], remote, .little);
+                std.mem.writeInt(u16, buf[6..8], 0, .little); // No more to come
+                std.mem.writeInt(u16, buf[8..10], 0, .little); // Success
+                out.add(cid, signalling(&buf, 0x05, id, 8));
+                // And the device asks for nothing of its own, which the host agrees to in turn
+                var req: [12]u8 = @splat(0);
+                std.mem.writeInt(u16, req[4..6], remote, .little);
+                out.add(cid, signalling(&req, 0x04, id, 4));
+            },
+            0x06 => { // Disconnection Request
+                if (body.len < 4) return;
+                const dcid = std.mem.readInt(u16, body[0..2], .little);
+                @memcpy(buf[4..8], body[0..4]);
+                self.closeChannel(dcid);
+                out.add(cid, signalling(&buf, 0x07, id, 4));
+            },
+            0x0a => { // Information Request
+                if (body.len < 2) return;
+                const kind_ = std.mem.readInt(u16, body[0..2], .little);
+                std.mem.writeInt(u16, buf[4..6], kind_, .little);
+                const len: usize = switch (kind_) {
+                    1 => blk: { // Connectionless MTU
+                        std.mem.writeInt(u16, buf[8..10], 672, .little);
+                        break :blk 6;
+                    },
+                    2 => blk: { // Extended features: none of them
+                        std.mem.writeInt(u32, buf[8..12], 0, .little);
+                        break :blk 8;
+                    },
+                    3 => blk: { // Fixed channels: signalling alone
+                        std.mem.writeInt(u64, buf[8..16], 0x02, .little);
+                        break :blk 12;
+                    },
+                    else => blk: {
+                        std.mem.writeInt(u16, buf[6..8], 1, .little); // Not supported
+                        break :blk 4;
+                    },
+                };
+                out.add(cid, signalling(&buf, 0x0b, id, len));
+            },
+            0x05, 0x0b, 0x01 => {}, // The host's answers to the device, and its rejections
+            else => { // Command Reject: the device does not know the command
+                std.mem.writeInt(u16, buf[4..6], 0, .little);
+                out.add(cid, signalling(&buf, 0x01, id, 2));
+            },
+        }
+    }
+
+    /// Fills in an L2CAP signalling header over a body already in `buf`, and returns the
+    /// packet.
+    fn signalling(buf: []u8, code: u8, id: u8, body_len: usize) []const u8 {
+        buf[0] = code;
+        buf[1] = id;
+        std.mem.writeInt(u16, buf[2..4], @intCast(body_len), .little);
+        return buf[0 .. 4 + body_len];
+    }
+
+    /// Service discovery: the device holds no service, so every search finds nothing. That is
+    /// what makes it a device a guest can pair with and get nothing from.
+    fn handleSdp(self: *Peer, cid: u16, data: []const u8, out: *Replies) void {
+        _ = self;
+        if (data.len < 5) return;
+        const pdu = data[0];
+        const transaction = std.mem.readInt(u16, data[1..3], .big);
+        var buf: [16]u8 = @splat(0);
+        buf[1..3].* = @bitCast(std.mem.nativeToBig(u16, transaction));
+        const len: usize = switch (pdu) {
+            0x02 => blk: { // Service Search Request: no records match
+                buf[0] = 0x03;
+                std.mem.writeInt(u16, buf[5..7], 0, .big); // Total records
+                std.mem.writeInt(u16, buf[7..9], 0, .big); // Records here
+                buf[9] = 0; // No continuation
+                break :blk 5;
+            },
+            0x04 => blk: { // Service Attribute Request: an empty attribute list
+                buf[0] = 0x05;
+                std.mem.writeInt(u16, buf[5..7], 2, .big); // Attribute list byte count
+                buf[7] = 0x35; // A sequence...
+                buf[8] = 0x00; // ...with nothing in it
+                buf[9] = 0;
+                break :blk 5;
+            },
+            0x06 => blk: { // Service Search Attribute Request: no lists at all
+                buf[0] = 0x07;
+                std.mem.writeInt(u16, buf[5..7], 2, .big);
+                buf[7] = 0x35;
+                buf[8] = 0x00;
+                buf[9] = 0;
+                break :blk 5;
+            },
+            else => blk: { // Error Response: an unsupported request
+                buf[0] = 0x01;
+                std.mem.writeInt(u16, buf[5..7], 0x0003, .big); // Invalid request syntax
+                break :blk 2;
+            },
+        };
+        std.mem.writeInt(u16, buf[3..5], @intCast(len), .big);
+        out.add(cid, buf[0 .. 5 + len]);
+    }
+
+    /// The attribute protocol, over LE: the device's attribute table is empty, so a client
+    /// discovers nothing on it. Its MTU is the one every LE device has to take.
+    fn handleAtt(self: *Peer, data: []const u8, out: *Replies) void {
+        _ = self;
+        if (data.len < 1) return;
+        const op = data[0];
+        if (op == 0x02) { // Exchange MTU Request
+            var resp: [3]u8 = .{ 0x03, 0, 0 };
+            std.mem.writeInt(u16, resp[1..3], att_mtu, .little);
+            out.add(cid_att, &resp);
+            return;
+        }
+        // A command (the top bit set) is not answered at all; everything else finds nothing.
+        if (op & 0x40 != 0 or op == 0x1b or op == 0x52 or op == 0xd2) return;
+        var err: [5]u8 = .{ 0x01, op, 0, 0, 0x0a }; // Attribute not found
+        if (data.len >= 3) @memcpy(err[2..4], data[1..3]);
+        out.add(cid_att, &err);
+    }
+
+    pub const att_mtu = 23;
 
     /// Its advertising data, as an LE scan reports it. Returns what of `buf` it fills.
     pub fn advertisingData(self: *const Peer, buf: *[31]u8) []const u8 {
