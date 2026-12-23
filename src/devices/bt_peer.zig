@@ -217,6 +217,9 @@ pub const Peer = struct {
         };
     }
 
+    /// The address a `kind` of device is at, as `addressFor` works it out.
+    pub const addressFor = @import("bt_peer.zig").addressFor;
+
     /// Whether an inquiry finds it: only a classic device answers one.
     pub fn answersInquiry(self: *const Peer) bool {
         return self.transport() == .bredr;

@@ -812,10 +812,11 @@ const PicoRun = struct {
             chip.setAnalogInputs(w.shell.pin_drive.analog_mv);
             chip.temperature_c = @floatFromInt(w.board.effectiveCpuTemperature(w.status));
             // Where the firmware has each bus: where its devices are wired (or, with none, warned of)
-            for (pin_devices.BusId.all, &w.shell.bus_pins_used) |id, *used| used.* = chip.busPins(switch (id.bus()) {
+            for (pin_devices.BusId.all, &w.shell.bus_pins_used) |id, *used| used.* = if (!id.bus().onPins()) 0 else chip.busPins(switch (id.bus()) {
                 .uart => .uart,
                 .i2c => .i2c,
                 .spi => .spi,
+                .bluetooth => unreachable,
             }, id.instance());
             w.shell.pins_driven = chip.drivenPins();
             var available: [std.enums.values(rp2.SerialPort).len]bool = undefined;
@@ -887,6 +888,20 @@ const PiWindow = struct {
         for (&w.shell.serials) |*sc| sc.clear();
         w.shell.timeline_view.rows_y = 0;
         for (w.board.devices(.bcm283x).slice()) |*d| d.attach(soc) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
+        putBtDevicesInRange(soc, w.board.devices(.bcm283x).slice());
+    }
+
+    /// Puts whichever of `devices` are Bluetooth ones in range of the board's radio, each at
+    /// an address of its own. The rest are wired to the chip's buses instead.
+    fn putBtDevicesInRange(soc: *Bcm2835, devices: []const pin_devices.PinDevice) void {
+        soc.bt.peer_count = 0;
+        for (devices) |*d| {
+            const kind = d.kind().btKind() orelse continue;
+            const addr = bluetooth.Peer.addressFor(soc.bt.bd_addr, kind);
+            if (!soc.bt.addPeer(.{ .kind = kind, .addr = addr })) {
+                std.log.warn("no room in range for the {s}", .{d.kind().name()});
+            }
+        }
     }
 
     /// What the window shows of the SoC (`running`, or off): whether it changed, to draw it
@@ -908,6 +923,9 @@ const PiWindow = struct {
         // of); its UARTs' consoles; its inputs, as the timeline's buttons drive them
         sh.bus_pins_used = @splat(0);
         sh.pins_driven = 0;
+        // Whether the software has the Bluetooth radio up, which is what a device in range
+        // needs before it can be found.
+        sh.bluetooth_up = running and soc.bt.enabled and soc.bt_uart != .none;
         sh.cpu_available = running;
         var available: [std.enums.values(rp2.SerialPort).len]bool = @splat(false);
         if (running) {

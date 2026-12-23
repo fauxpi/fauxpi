@@ -44,6 +44,7 @@ pub fn busColour(bus: pin_devices.Bus) Color {
         .uart => 0x9d89ce,
         .spi => 0xd83a94,
         .i2c => 0x439ed6,
+        .bluetooth => 0x5a8cf0,
     });
 }
 

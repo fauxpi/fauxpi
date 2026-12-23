@@ -120,6 +120,9 @@ pub const Shell = struct {
     serial_port: SerialPort = .uart0,
     /// Whether one was chosen (rather than the first that printed, which it shows until then).
     serial_chosen: bool = false,
+    /// Whether the software has the board's Bluetooth radio up.
+    bluetooth_up: bool = false,
+
     /// The ports there are to use (a UART with pins set up, USB once opened): only they have tabs.
     serial_available: [num_ports]bool = @splat(false),
     /// A microcontroller's pins over time (while it runs; kept, inactive, once it is off), and
@@ -440,6 +443,10 @@ pub const Shell = struct {
 
     /// The buses a device of kind `k` can be on.
     pub fn busesFor(k: pin_devices.Kind, buf: *[BusId.all.len]BusId) []BusId {
+        if (k.btBus()) |id| {
+            buf[0] = id;
+            return buf[0..1];
+        }
         var n: usize = 0;
         for (BusId.all) |id| {
             if (!k.canBeOn(id.bus())) continue;
@@ -481,6 +488,8 @@ pub const Shell = struct {
             f.addr = f.kind.usualAddress();
             f.cs = null;
             switch (b.bus()) {
+                // Nothing to place: a device in range of the radio has no wiring at all.
+                .bluetooth => if (sh.attachClash(&why) == null) return,
                 .i2c => for (f.kind.i2cAddresses()) |a| {
                     f.addr = a;
                     if (sh.attachClash(&why) == null) return;
@@ -526,10 +535,26 @@ pub const Shell = struct {
         sh.attach_form = null;
     }
 
+    /// The devices this board can have: a wireless one only where it has a radio to find it
+    /// on (and the Picos' has no Bluetooth).
+    pub fn attachableKinds(sh: *const Shell, buf: *[kind_count]pin_devices.Kind) []pin_devices.Kind {
+        const bluetooth = !sh.status.board_model.isMicrocontroller() and sh.status.board_model.hasWireless();
+        var n: usize = 0;
+        for (comptime std.enums.values(pin_devices.Kind)) |k| {
+            if (k.wireless() and !bluetooth) continue;
+            buf[n] = k;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    pub const kind_count = std.enums.values(pin_devices.Kind).len;
+
     pub fn setAttachKind(sh: *Shell, idx: usize) void {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
-        const kinds = std.enums.values(pin_devices.Kind);
+        var kind_buf: [kind_count]pin_devices.Kind = undefined;
+        const kinds = sh.attachableKinds(&kind_buf);
         if (idx >= kinds.len or kinds[idx] == f.kind) return;
         f.kind = kinds[idx];
         f.lines = @splat(null);
@@ -632,6 +657,11 @@ pub const Shell = struct {
     pub fn deviceWarning(sh: *const Shell, i: usize, buf: []u8) ?[]const u8 {
         if (!sh.status.power_connected or i >= sh.attached().len) return null;
         const d = &sh.attached().items[i];
+        // A device in range is nothing to the board until the software turns the radio on.
+        if (!d.bus.bus().onPins()) {
+            if (!sh.bluetooth_up) return std.fmt.bufPrint(buf, "The software hasn't turned Bluetooth on", .{}) catch "";
+            return null;
+        }
         if (sh.bus_pins_used[@backingInt(d.bus)] == 0) return std.fmt.bufPrint(buf, "The {s} hasn't set up {s}", .{ if (sh.chip() == .rp2) "firmware" else "software", d.bus.label() }) catch "";
         if (d.cs orelse sh.chip().defaultCs(d.bus)) |cs| if (sh.pins_driven & (@as(u64, 1) << cs) == 0) {
             var name_buf: [8]u8 = undefined;
@@ -1984,7 +2014,8 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     var rows: [6 + std.enums.values(pin_devices.Line).len]Widget = undefined;
     var n: usize = 0;
 
-    const kinds = std.enums.values(pin_devices.Kind);
+    var kind_buf: [Shell.kind_count]pin_devices.Kind = undefined;
+    const kinds = sh.attachableKinds(&kind_buf);
     const kind_options = cx.arena.alloc(kete.MenuItem, kinds.len) catch return under;
     for (kinds, 0..) |k, i| kind_options[i] = .{ .label = k.name(), .description = k.about() };
     rows[n] = settingRow(cx, "Device", "", false, cx.make(kete.DropdownMenu{
@@ -2109,6 +2140,7 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
         .i2c => cx.fmt("On {s} at 0x{x}", .{ d.bus.label(), d.addr }),
         .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
         .uart => cx.fmt("On {s}", .{d.bus.label()}),
+        .bluetooth => cx.fmt("In range over {s}", .{d.bus.label()}),
     };
     // (And where its own pins are)
     var own: []const u8 = "";
@@ -3730,4 +3762,80 @@ test "a display device's tab shows its picture, as it changes" {
     m.gen +%= 1;
     tw.frame();
     try testing.expect(tw.shell.picture_pixels[0] != 0xff080a0c);
+}
+
+test "Bluetooth devices can be added where the board has a radio, and not where it hasn't" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+
+    // A Pico has no Bluetooth of FauxPi's, so none of them is offered
+    tw.status.board_model = .pico_2;
+    var buf: [Shell.kind_count]pin_devices.Kind = undefined;
+    for (tw.shell.attachableKinds(&buf)) |k| try testing.expect(!k.wireless());
+
+    // Nor has a Raspberry Pi without wireless
+    tw.status.board_model = .pi_1_b_plus;
+    for (tw.shell.attachableKinds(&buf)) |k| try testing.expect(!k.wireless());
+
+    // One with wireless has all four: a mouse and a keyboard, classic and LE
+    tw.status.board_model = .pi_3_b_plus;
+    var wireless: usize = 0;
+    for (tw.shell.attachableKinds(&buf)) |k| {
+        if (k.wireless()) wireless += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), wireless);
+}
+
+test "a Bluetooth device is added in range, with no wiring to set" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    tw.frame();
+
+    tw.shell.openAttach();
+    var buf: [Shell.kind_count]pin_devices.Kind = undefined;
+    const kinds = tw.shell.attachableKinds(&buf);
+    const idx = std.mem.indexOfScalar(pin_devices.Kind, kinds, .ble_keyboard).?;
+    tw.shell.setAttachKind(idx);
+    tw.frame();
+
+    // Its radio, and nothing else to set: no address, no chip select, no pins
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bluetooth LE") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") == null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Chip Select") == null);
+    tw.shell.confirmAttach();
+    try testing.expectEqual(@as(usize, 1), tw.shell.attached().len);
+    const d = &tw.shell.attached().slice()[0];
+    try testing.expectEqual(pin_devices.BusId.bluetooth_le, d.bus);
+    try testing.expectEqualStrings("Bluetooth LE Keyboard", d.kind().name());
+
+    // The same one twice is not in range twice: it would be at the one address
+    tw.shell.openAttach();
+    tw.shell.setAttachKind(idx);
+    var why: [64]u8 = undefined;
+    try testing.expect(tw.shell.attachClash(&why) != null);
+    tw.shell.cancelAttach();
+
+    // The classic keyboard is a different device, and can be in range beside it
+    tw.shell.openAttach();
+    tw.shell.setAttachKind(std.mem.indexOfScalar(pin_devices.Kind, kinds, .bt_keyboard).?);
+    try testing.expect(tw.shell.attachClash(&why) == null);
+    tw.shell.confirmAttach();
+    try testing.expectEqual(@as(usize, 2), tw.shell.attached().len);
+    try testing.expectEqual(pin_devices.BusId.bluetooth, tw.shell.attached().slice()[1].bus);
+}
+
+test "a Bluetooth device is warned of until the software turns the radio on" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    tw.shell.attached().add(.init(.bt_mouse, .bluetooth, .{}));
+    var buf: [64]u8 = undefined;
+
+    // Nothing to say while the board is off
+    try testing.expect(tw.shell.deviceWarning(0, &buf) == null);
+    tw.status.power_connected = true;
+    try testing.expectEqualStrings("The software hasn't turned Bluetooth on", tw.shell.deviceWarning(0, &buf).?);
+    tw.shell.bluetooth_up = true;
+    try testing.expect(tw.shell.deviceWarning(0, &buf) == null);
 }

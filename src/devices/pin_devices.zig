@@ -8,11 +8,21 @@ const ssd1306 = @import("ssd1306.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
 const ssd1680 = @import("ssd1680.zig");
+const bt_peer = @import("bt_peer.zig");
 
 pub const Bus = enum {
     i2c,
     spi,
     uart,
+    /// Not a bus of the chip's at all: the board's Bluetooth radio, which devices are in
+    /// range of rather than wired to.
+    bluetooth,
+
+    /// Whether it is a bus on the chip's pins. A device that is not on one has no wiring to
+    /// set: no pins, no chip select and no address.
+    pub fn onPins(b: Bus) bool {
+        return b != .bluetooth;
+    }
 };
 
 /// The chip whose buses devices are on: a Pico's (an RP2040 or RP2350), or a Raspberry Pi's
@@ -55,6 +65,7 @@ pub const Chip = enum {
     pub fn lineLabel(c: Chip, bus: BusId, pin: u6) []const u8 {
         if (c == .rp2) return bus.lineLabel(pin);
         return switch (bus.bus()) {
+            .bluetooth => "",
             .i2c => if (pin % 2 == 0) "SDA" else "SCL",
             .spi => switch (pin) {
                 9, 19 => "RX",
@@ -77,6 +88,10 @@ pub const BusId = enum {
     i2c1,
     spi0,
     spi1,
+    /// The board's Bluetooth radio, and the same radio's low energy side. A device is on one
+    /// or the other: the two are found and paired differently.
+    bluetooth,
+    bluetooth_le,
 
     pub const all = std.enums.values(BusId);
 
@@ -85,13 +100,14 @@ pub const BusId = enum {
             .uart0, .uart1 => .uart,
             .i2c0, .i2c1 => .i2c,
             .spi0, .spi1 => .spi,
+            .bluetooth, .bluetooth_le => .bluetooth,
         };
     }
 
     pub fn instance(b: BusId) u1 {
         return switch (b) {
-            .uart0, .i2c0, .spi0 => 0,
-            .uart1, .i2c1, .spi1 => 1,
+            .uart0, .i2c0, .spi0, .bluetooth => 0,
+            .uart1, .i2c1, .spi1, .bluetooth_le => 1,
         };
     }
 
@@ -103,6 +119,8 @@ pub const BusId = enum {
             .i2c1 => "I2C1",
             .spi0 => "SPI0",
             .spi1 => "SPI1",
+            .bluetooth => "Bluetooth",
+            .bluetooth_le => "Bluetooth LE",
         };
     }
 
@@ -114,6 +132,8 @@ pub const BusId = enum {
     /// What its line on `pin` is (its SDA, SCK, TX...), as the chip names them.
     pub fn lineLabel(b: BusId, pin: u6) []const u8 {
         return switch (b.bus()) {
+            // It is on no pin, so no pin of it has a name.
+            .bluetooth => "",
             .i2c => if (pin % 2 == 0) "SDA" else "SCL",
             .spi => switch (pin % 4) {
                 0 => "RX",
@@ -149,6 +169,36 @@ pub const Kind = enum {
     lcd1602,
     max7219,
     ssd1680,
+    bt_mouse,
+    bt_keyboard,
+    ble_mouse,
+    ble_keyboard,
+
+    /// Which of them are in range of the radio rather than wired to a bus.
+    pub fn wireless(k: Kind) bool {
+        return k.buses()[0] == .bluetooth;
+    }
+
+    /// The radio a wireless device is on: a classic device and an LE one are not on the
+    /// same one, even though the board has them in the one chip.
+    pub fn btBus(k: Kind) ?BusId {
+        const bt = k.btKind() orelse return null;
+        return switch (bt.transport()) {
+            .bredr => .bluetooth,
+            .le => .bluetooth_le,
+        };
+    }
+
+    /// Which Bluetooth device it is, if it is one.
+    pub fn btKind(k: Kind) ?bt_peer.Kind {
+        return switch (k) {
+            .bt_mouse => .bt_mouse,
+            .bt_keyboard => .bt_keyboard,
+            .ble_mouse => .ble_mouse,
+            .ble_keyboard => .ble_keyboard,
+            else => null,
+        };
+    }
 
     pub fn name(k: Kind) []const u8 {
         return switch (k) {
@@ -157,6 +207,7 @@ pub const Kind = enum {
             .lcd1602 => "LCD1602",
             .max7219 => "MAX7219",
             .ssd1680 => "SSD1680",
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => k.btKind().?.name(),
         };
     }
 
@@ -167,6 +218,7 @@ pub const Kind = enum {
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
             .ssd1680 => "2.13-inch e-paper display",
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => k.btKind().?.about(),
         };
     }
 
@@ -176,13 +228,14 @@ pub const Kind = enum {
             .bmp280 => &.{ .i2c, .spi },
             .ssd1306, .lcd1602 => &.{.i2c},
             .max7219, .ssd1680 => &.{.spi},
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
 
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280 => null,
+            .bmp280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306 => .{ ssd1306.width, ssd1306.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -201,7 +254,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .max7219, .ssd1680 => &.{},
+            .max7219, .ssd1680, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -223,7 +276,7 @@ pub const Kind = enum {
     pub fn inputs(k: Kind) []const Input {
         return switch (k) {
             .bmp280 => &bmp280_inputs,
-            .ssd1306, .lcd1602, .max7219, .ssd1680 => &.{},
+            else => &.{},
         };
     }
 
@@ -242,7 +295,15 @@ pub const Model = union(Kind) {
     lcd1602: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
     ssd1680: ssd1680.Ssd1680,
+    bt_mouse: BtDevice,
+    bt_keyboard: BtDevice,
+    ble_mouse: BtDevice,
+    ble_keyboard: BtDevice,
 };
+
+/// A Bluetooth device, as the board sees it: nothing. What it does is the radio's business,
+/// so all of it is in the controller (`bluetooth.zig`) and none of it here.
+pub const BtDevice = struct {};
 
 /// Something to set on a device while it runs: a number, from `min` to `max`.
 pub const Input = struct {
@@ -307,12 +368,15 @@ pub const PinDevice = struct {
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
             .max7219 => |*m| m.* = .{},
             .ssd1680 => |*m| m.powerOn(),
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
         }
     }
 
     /// Puts it on `chip`'s bus (as `powerOn` leaves it); `chip` keeps a pointer to it.
     pub fn attach(self: *PinDevice, chip: anytype) !void {
         self.powerOn();
+        // A wireless device is not on the chip at all: the radio is given it instead.
+        if (!self.bus.bus().onPins()) return;
         switch (self.model) {
             inline else => |*m| {
                 const T = @TypeOf(m.*);
@@ -324,6 +388,7 @@ pub const PinDevice = struct {
                     .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
                     .spi => if (@hasDecl(T, "spiDevice")) try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs) else return error.NotOnSpi,
                     .uart => return error.NotOnUart,
+                    .bluetooth => unreachable, // Returned above: it is on no bus of the chip's
                 }
             },
         }
@@ -370,13 +435,15 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Mode", .value = if (m.asleep) "Deep sleep" else "Awake" };
                 return buf[0..2];
             },
+            // What a Bluetooth device is doing is the radio's to show, not the device's.
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => return buf[0..0],
         }
     }
 
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280 => {},
+            .bmp280, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -392,6 +459,7 @@ pub const PinDevice = struct {
             .lcd1602 => |*m| m.gen,
             .max7219 => |*m| m.gen,
             .ssd1680 => |*m| m.gen,
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
     }
 
@@ -541,6 +609,8 @@ pub fn clash(chip: Chip, devices: []const PinDevice, buf: []u8) ?[]const u8 {
             .i2c => if (o.addr != d.addr) continue,
             .spi => if (!std.meta.eql(o.cs, d.cs)) continue,
             .uart => {},
+            // Two of the same device would be at the same address on the air.
+            .bluetooth => if (o.kind() != d.kind()) continue,
         }
         return switch (d.bus.bus()) {
             .i2c => std.fmt.bufPrint(buf, "{s} is at 0x{x} on {s}", .{ name, o.addr, d.bus.label() }) catch "",
@@ -549,6 +619,7 @@ pub fn clash(chip: Chip, devices: []const PinDevice, buf: []u8) ?[]const u8 {
             else
                 std.fmt.bufPrint(buf, "{s} is on {s}'s chip select", .{ name, d.bus.label() }) catch "",
             .uart => std.fmt.bufPrint(buf, "{s} is on {s}", .{ name, d.bus.label() }) catch "",
+            .bluetooth => std.fmt.bufPrint(buf, "{s} is already in range", .{name}) catch "",
         };
     };
     return null;
