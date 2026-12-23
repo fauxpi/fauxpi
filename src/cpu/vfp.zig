@@ -444,8 +444,61 @@ pub const Vfp = struct {
                     floatToSignedInt(f64, self.getD(dm), round_zero, self.fpscr);
                 self.s[sd] = @bitCast(ires);
             },
+            // VCVT between floating-point and fixed-point. The fixed-point value is in the
+            // destination register itself, with as many fraction bits below the point as the
+            // instruction carries: a compiler reaches for these to scale an integer by a power
+            // of two as it converts, rather than convert and then multiply.
+            0b10100, 0b10101, 0b10110, 0b10111 => {
+                // Fixed-point to floating-point
+                const wide = (sn & 1) != 0; // 32 bits of it, rather than 16
+                const is_unsigned = (sn & 0b10) != 0;
+                const frac = fractionBits(wide, sm);
+                const raw: u32 = if (is_double) @truncate(self.getDU64(dd)) else self.s[sd];
+                const whole: f64 = if (is_unsigned)
+                    @floatFromInt(if (wide) raw else @as(u16, @truncate(raw)))
+                else if (wide)
+                    @floatFromInt(@as(i32, @bitCast(raw)))
+                else
+                    @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(raw)))));
+                const val = std.math.ldexp(whole, -@as(i32, frac));
+                if (is_double) self.setD(dd, val) else self.setS(sd, @floatCast(val));
+            },
+            0b11100, 0b11101, 0b11110, 0b11111 => {
+                // Floating-point to fixed-point, always rounding towards zero
+                const wide = (sn & 1) != 0;
+                const is_unsigned = (sn & 0b10) != 0;
+                const frac = fractionBits(wide, sm);
+                const val = if (is_double) self.getD(dd) else @as(f64, self.getS(sd));
+                const raw = floatToFixed(val, frac, wide, is_unsigned);
+                if (is_double) self.setDU64(dd, raw) else self.s[sd] = raw;
+            },
             else => {},
         }
+    }
+
+    /// How far below the point a fixed-point conversion's value sits: the immediate the
+    /// instruction carries, taken from the width of the whole thing.
+    fn fractionBits(wide: bool, imm: u5) u6 {
+        const width: u6 = if (wide) 32 else 16;
+        const amount: u6 = imm;
+        return if (amount > width) 0 else width - amount;
+    }
+
+    /// A floating-point value as the fixed-point one it converts to, in the low bits of the
+    /// register and nothing above them, saturated at what its width can hold.
+    fn floatToFixed(val: f64, frac: u6, wide: bool, is_unsigned: bool) u32 {
+        if (std.math.isNan(val)) return 0;
+        const scaled = @trunc(std.math.ldexp(val, @as(i32, frac)));
+        if (is_unsigned) {
+            const max: f64 = if (wide) 4294967295 else 65535;
+            const v: u32 = @intFromFloat(std.math.clamp(scaled, 0, max));
+            return if (wide) v else v & 0xffff;
+        }
+        const max: f64 = if (wide) 2147483647 else 32767;
+        const min: f64 = if (wide) -2147483648 else -32768;
+        const v: i32 = @intFromFloat(std.math.clamp(scaled, min, max));
+        const bits: u32 = @bitCast(v);
+        return if (wide) bits else bits & 0xffff;
     }
 };
 
@@ -659,4 +712,39 @@ test "VCVTB and VCVTT convert between half precision and single or double precis
     vfp.setD(4, -0.5);
     vfp.executeDataProc(0xeef32bc4); // vcvtt.f16.f64 s5, d4
     try std.testing.expectEqual(@as(u32, 0xb800_1234), vfp.s[5]);
+}
+
+test "VCVT scales as it converts between floating-point and fixed-point" {
+    var vfp: Vfp = .{};
+
+    // vcvt.f32.s32 s0, s0, #3: 200 counted in eighths is 25
+    vfp.s[0] = 200;
+    vfp.executeDataProc(0xeeba0aee);
+    try std.testing.expectEqual(@as(f32, 25.0), vfp.getS(0));
+
+    // vcvt.s32.f32 s0, s0, #3: and back again, rounding towards zero
+    vfp.setS(0, 25.9);
+    vfp.executeDataProc(0xeebe0aee);
+    try std.testing.expectEqual(@as(u32, 207), vfp.s[0]);
+
+    // vcvt.f32.s16 s0, s0, #8: only the low half of the register, as a signed value
+    vfp.s[0] = 0xdead_ff00;
+    vfp.executeDataProc(0xeeba0a44);
+    try std.testing.expectEqual(@as(f32, -1.0), vfp.getS(0));
+
+    // vcvt.u16.f32 s0, s0, #4: saturated at what 16 bits hold, and nothing above them
+    vfp.setS(0, 5000.5);
+    vfp.executeDataProc(0xeebf0a46);
+    try std.testing.expectEqual(@as(u32, 65535), vfp.s[0]);
+    vfp.setS(0, -1.0);
+    vfp.executeDataProc(0xeebf0a46);
+    try std.testing.expectEqual(@as(u32, 0), vfp.s[0]);
+    vfp.setS(0, 100.25);
+    vfp.executeDataProc(0xeebf0a46);
+    try std.testing.expectEqual(@as(u32, 1604), vfp.s[0]);
+
+    // vcvt.f64.s32 d0, d0, #17: double precision takes the value from the register as well
+    vfp.setDU64(0, 13107);
+    vfp.executeDataProc(0xeeba0be7);
+    try std.testing.expect(@abs(vfp.getD(0) - 0.09999847) < 1e-6);
 }
