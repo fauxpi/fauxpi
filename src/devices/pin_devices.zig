@@ -26,9 +26,11 @@ const IrReceiver = @import("ir_receiver.zig").IrReceiver;
 const Ds18b20 = @import("ds18b20.zig").Ds18b20;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
+const serial_flash = @import("serial_flash.zig");
 const analog_pin = @import("analog_pin.zig");
 const pin_watch = @import("pin_watch.zig");
 const i2c_pins = @import("i2c_pins.zig");
+const spi_pins = @import("spi_pins.zig");
 
 pub const Bus = enum {
     i2c,
@@ -248,6 +250,7 @@ pub const Kind = enum {
     ds18b20,
     st7789,
     hub75,
+    serial_flash,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -310,6 +313,7 @@ pub const Kind = enum {
             .ds18b20 => "DS18B20",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
+            .serial_flash => "Serial Flash",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -343,6 +347,7 @@ pub const Kind = enum {
             .ds18b20 => "Thermometer on a 1-Wire bus",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
+            .serial_flash => "512 Kbit flash memory",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -358,7 +363,7 @@ pub const Kind = enum {
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{ .i2c, .gpio },
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75 => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75, .serial_flash => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -366,7 +371,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
@@ -415,7 +420,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -426,6 +431,11 @@ pub const Kind = enum {
             .ir_receiver => switch (line) {
                 .a => "LED",
                 .data => "OUT",
+                else => line.label(),
+            },
+            .serial_flash => switch (line) {
+                .data => "MOSI",
+                .a => "MISO",
                 else => line.label(),
             },
             else => line.label(),
@@ -442,6 +452,14 @@ pub const Kind = enum {
             .encoder => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
                 .a => 10,
                 .b => 11,
+                else => chip.defaultLine(line),
+            },
+            // On the pins a board calls its SPI: the controller's data out and the chip's own
+            .serial_flash => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .data => 19,
+                .a => 16,
+                .clk => 18,
+                .cs => 17,
                 else => chip.defaultLine(line),
             },
             // Its pins are where the example for it has them: six colours from the bottom, the
@@ -493,6 +511,7 @@ pub const Kind = enum {
             .st7789 => &.{ .data, .clk, .cs, .dc },
             // (Its output enable is on the pin after its latch, as the panel's connector has them)
             .hub75 => &.{ .data, .a, .clk, .b },
+            .serial_flash => &.{ .data, .a, .clk, .cs },
             .ir_receiver => &.{ .a, .data },
             else => &.{},
         };
@@ -562,6 +581,7 @@ pub const Model = union(Kind) {
     ds18b20: Ds18b20,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
+    serial_flash: serial_flash.SerialFlash,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -607,6 +627,8 @@ pub const PinDevice = struct {
     /// Where its I2C is bit-banged on two GPIOs rather than left to one of the chip's
     /// controllers, what puts the bits on those pins together into its bytes.
     pin_i2c: i2c_pins.PinI2c = .{},
+    /// And where its SPI is, likewise, what puts the bits on its four pins together.
+    pin_spi: spi_pins.PinSpi = .{},
     /// The GPIOs its own pins (`ownLines()`, by `Line`) are wired to; or null, where the
     /// chip has them by default (`Chip.defaultLine`).
     lines: [line_count]?u6 = @splat(null),
@@ -718,6 +740,7 @@ pub const PinDevice = struct {
             .ds18b20 => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
+            .serial_flash => |*m| m.powerOn(),
             .ws2812, .apa102 => |*m| {
                 m.variant = if (self.kind() == .apa102) .apa102 else .ws2812;
                 m.powerOn();
@@ -764,6 +787,19 @@ pub const PinDevice = struct {
                                 .scl = self.linePin(c, .clk),
                             };
                             try chip.attachPins(self.pin_i2c.watcher());
+                            return;
+                        }
+                        if (@hasDecl(T, "spiDevice")) {
+                            // Its own SPI, bit-banged: four pins of its own make the bus
+                            self.pin_spi = .{
+                                .device = m.spiDevice(),
+                                .pins = chip.devicePins(),
+                                .mosi_pin = self.linePin(c, .data),
+                                .miso_pin = self.linePin(c, .a),
+                                .clk_pin = self.linePin(c, .clk),
+                                .cs_pin = self.linePin(c, .cs),
+                            };
+                            try chip.attachPins(self.pin_spi.watcher());
                             return;
                         }
                         if (!@hasDecl(T, "analogSource") and !@hasDecl(T, "pinWatcher")) return error.NotOnGpio;
@@ -897,6 +933,10 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "State", .value = if (m.convert_at_ns != null) "Measuring" else "Idle" };
                 return buf[0..2];
             },
+            .serial_flash => |*m| {
+                buf[0] = .{ .label = "Written", .value = std.fmt.bufPrint(text, "{d} of {d} bytes", .{ m.usedBytes(), serial_flash.size }) catch "" };
+                return buf[0..1];
+            },
             .hub75 => |*m| {
                 // (Two of them to write, so the room for them is split in two)
                 const half = text.len / 2;
@@ -930,7 +970,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
             .st7789 => |*m| m.render(out),
@@ -967,6 +1007,7 @@ pub const PinDevice = struct {
             .ws2812, .apa102 => |*m| m.gen,
             .st7789 => |*m| m.gen,
             .hub75 => |*m| m.gen,
+            .serial_flash => |*m| m.gen,
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
     }
