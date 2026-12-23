@@ -27,7 +27,7 @@
       <li>Networking and sound</li>
       <li>Keep several SD cards and Pico firmwares</li>
       <li>Watch the GPIO pins and the serial, I2C and SPI traffic</li>
-      <li>Add sensors and displays to the pins</li>
+      <li>Add sensors and displays to the pins, and Bluetooth devices in range</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.fauxpi.Fauxpi.desktop</launchable>

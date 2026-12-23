@@ -18,9 +18,9 @@ FauxPi is a Raspberry Pi hardware simulator application.
 - **VideoCore IV Graphics**: Efficiently simulates accelerated video.
 - **Interactive Board Sheet**: Connect and disconnect connectors like a real piece of hardware.
 - **Storage**: Manage multiple SD card images.
-- **Networking & Audio**: Ethernet, Wi-Fi and audio supported.
+- **Networking & Audio**: Ethernet, Wi-Fi, Bluetooth and audio supported.
 - **Pico Firmware**: Load UF2 files, as you would copy them to a real Pico, and keep several.
 - **Pins Timeline**: Watch what each GPIO pin does over time, and drive the inputs yourself.
 - **Serial and Bus Traffic**: See what goes over each UART, I2C and SPI bus.
-- **Devices**: Add sensors and displays to a board's I2C and SPI buses, wired to its header, and
-  see what each display shows.
+- **Devices**: Add sensors and displays to a board's I2C and SPI buses, wired to its header, or
+  Bluetooth devices in range of its radio, and see what each display shows.

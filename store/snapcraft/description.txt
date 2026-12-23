@@ -12,4 +12,4 @@ Features:
 - Networking and sound
 - Keep several SD cards and Pico firmwares
 - Watch the GPIO pins and the serial, I2C and SPI traffic
-- Add sensors and displays to the pins
+- Add sensors and displays to the pins, and Bluetooth devices in range
