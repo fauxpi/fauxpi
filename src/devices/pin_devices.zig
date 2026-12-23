@@ -10,6 +10,7 @@ const Accel = @import("accel.zig").Accel;
 const clock = @import("clock.zig");
 const Mcp9808 = @import("mcp9808.zig").Mcp9808;
 const Pcf8523 = @import("pcf8523.zig").Pcf8523;
+const Gps = @import("gps.zig").Gps;
 const ssd13xx = @import("ssd13xx.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -182,6 +183,7 @@ pub const Kind = enum {
     mma8451,
     mcp9808,
     pcf8523,
+    pa1010d,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -232,6 +234,7 @@ pub const Kind = enum {
             .mma8451 => "MMA8451",
             .mcp9808 => "MCP9808",
             .pcf8523 => "PCF8523",
+            .pa1010d => "PA1010D",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -253,6 +256,7 @@ pub const Kind = enum {
             .lis3dh, .mma8451 => "Three-axis accelerometer",
             .mcp9808 => "Temperature sensor",
             .pcf8523 => "Real-time clock",
+            .pa1010d => "GNSS receiver",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -265,7 +269,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
-            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523 => &.{.i2c},
+            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -275,7 +279,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -300,6 +304,7 @@ pub const Kind = enum {
             // (one of eight its three address pins pick, of which these are the first few)
             .mcp9808 => &.{ 0x18, 0x19, 0x1a, 0x1b },
             .pcf8523 => &.{0x68},
+            .pa1010d => &.{0x10},
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -336,6 +341,7 @@ pub const Kind = enum {
             .mma8451 => accel_inputs[0..3],
             .lis3dh => accel_inputs[0..4],
             .mcp9808 => &mcp9808_inputs,
+            .pa1010d => &gps_inputs,
             else => &.{},
         };
     }
@@ -362,6 +368,7 @@ pub const Model = union(Kind) {
     mma8451: Accel,
     mcp9808: Mcp9808,
     pcf8523: Pcf8523,
+    pa1010d: Gps,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -458,6 +465,13 @@ pub const PinDevice = struct {
             .mcp9808 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .i2c_addr = self.addr },
             // (its clock is given to it again as it is attached)
             .pcf8523 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .pa1010d => |*m| m.* = .{
+                .micro_degrees = m.micro_degrees,
+                .centi_knots = m.centi_knots,
+                .centi_metres = m.centi_metres,
+                .satellites = m.satellites,
+                .i2c_addr = self.addr,
+            },
             .ina219, .ina228, .ina237, .ina260 => |*m| {
                 const v: @TypeOf(m.variant) = switch (self.kind()) {
                     .ina228 => .ina228,
@@ -533,6 +547,11 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Range", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(@as(i32, 1000) * 8192 / 4, m.countsPerG() * 1024)}) catch "" };
                 return buf[0..2];
             },
+            .pa1010d => |*m| {
+                buf[0] = .{ .label = "Fix", .value = if (m.hasFix()) "Good" else "None" };
+                buf[1] = .{ .label = "Satellites", .value = std.fmt.bufPrint(text, "{d}", .{m.satellites}) catch "" };
+                return buf[0..2];
+            },
             .pcf8523 => |*m| {
                 const t = m.time();
                 buf[0] = .{ .label = "Time", .value = std.fmt.bufPrint(text, "20{d:0>2}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ t.year, t.month, t.day, t.hour, t.minute, t.second }) catch "" };
@@ -593,7 +612,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -608,6 +627,7 @@ pub const PinDevice = struct {
             .lis3dh, .mma8451 => |*m| @as(u32, m.ctrl1) | (@as(u32, m.range_cfg) << 8),
             .mcp9808 => |*m| @as(u32, m.ambient()),
             .pcf8523 => |*m| @truncate(@as(u64, @bitCast(m.seconds()))),
+            .pa1010d => |*m| @bitCast(m.micro_degrees[0] ^ m.micro_degrees[1] ^ @as(i32, m.satellites)),
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306, .ssd1309 => |*m| m.gen,
@@ -741,6 +761,99 @@ const bosch_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on a GNSS receiver: where it is, how fast it is going, and how many
+/// satellites it has.
+const gps_inputs = [_]Input{
+    gpsDegrees(0, "Latitude", 90),
+    gpsDegrees(1, "Longitude", 180),
+    .{
+        .label = "Altitude",
+        .unit = "m",
+        .min = -400,
+        .max = 9000,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(gps(m).centi_metres)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                gpsOf(m).centi_metres = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Speed",
+        .unit = "kn",
+        .min = 0,
+        .max = 500,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(gps(m).centi_knots)) / 100;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                gpsOf(m).centi_knots = @intFromFloat(@round(v * 10) * 10);
+            }
+        }.f,
+    },
+    .{
+        .label = "Satellites",
+        .unit = "",
+        .min = 0,
+        .max = 24,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @floatFromInt(gps(m).satellites);
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                gpsOf(m).satellites = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+};
+
+/// Where it is, to a ten-thousandth of a degree.
+fn gpsDegrees(comptime i: usize, comptime name: []const u8, comptime limit: f32) Input {
+    return .{
+        .label = name,
+        .unit = "\u{b0}",
+        .min = -limit,
+        .max = limit,
+        .decimals = 4,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(gps(m).micro_degrees[i])) / 1_000_000;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                gpsOf(m).micro_degrees[i] = @intFromFloat(@round(v * 10_000) * 100);
+            }
+        }.f,
+    };
+}
+
+fn gps(m: *const Model) *const Gps {
+    return switch (m.*) {
+        .pa1010d => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn gpsOf(m: *Model) *Gps {
+    return switch (m.*) {
+        .pa1010d => |*s| s,
+        else => unreachable,
+    };
+}
 
 /// What can be set on a three-axis accelerometer: how hard it is being accelerated, and (on a
 /// LIS3DH) how warm it is.
