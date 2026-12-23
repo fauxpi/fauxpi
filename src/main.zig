@@ -240,9 +240,10 @@ fn printUsage(sandboxed: bool) void {
         \\                      Put a device on a Pico's SPI bus (spi0 or spi1), selected by GPIO
         \\                      <cs> (if not the bus's chip select); a display's D/C and BUSY
         \\                      pins on GPIO <n> (if not GP8 and GP13)
-        \\  --pico-gpio <dev>@gpio[,data<n>][,clk<n>][,a<n>][,b<n>]
-        \\                      Wire a device to a Pico's GPIOs, on no bus at all: its own pins
-        \\                      on GPIO <n> each (if not the ones it usually has)
+        \\  --pico-gpio <dev>@gpio[/<addr>][,data<n>][,clk<n>][,a<n>][,b<n>]
+        \\                      Wire a device to a Pico's GPIOs, on no bus of the chip's: its own
+        \\                      pins on GPIO <n> each (if not the ones it usually has). An I2C
+        \\                      device's SDA and SCL are its data and clk pins, bit-banged
         \\  --devices           List the devices there are to put on a bus
         \\  --max-steps <n>     Stop simulation after <n> ARM instructions
         \\  --clock <mode>      Guest clock: realtime (default) follows the host clock; instructions
@@ -265,7 +266,7 @@ fn printDevices() void {
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
     inline for (comptime std.enums.values(pin_devices.Kind)) |k| if (!comptime k.wireless()) {
-        var buses: [16]u8 = undefined;
+        var buses: [20]u8 = undefined;
         var b: usize = 0;
         for (k.buses()) |bus| {
             if (b != 0) {
@@ -276,7 +277,7 @@ fn printDevices() void {
             @memcpy(buses[b..][0..name.len], name);
             b += name.len;
         }
-        const line = std.fmt.bufPrint(buf[n..], "  {s: <10} {s: <10} {s}\n", .{ @tagName(k), buses[0..b], k.about() }) catch "";
+        const line = std.fmt.bufPrint(buf[n..], "  {s: <12} {s: <13} {s}\n", .{ @tagName(k), buses[0..b], k.about() }) catch "";
         n += line.len;
     };
     host_posix.writeStdout(buf[0..n]);

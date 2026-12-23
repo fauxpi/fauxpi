@@ -168,7 +168,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
             n += 1;
         }
         // Its own pins
-        for (d.kind().lines()) |line| {
+        for (d.ownLines()) |line| {
             if (n == max_wires) break;
             const pd = padOf(b, d.linePin(chip, line)) orelse continue;
             pads[n] = .{ .pad = pd, .label = line.label() };

@@ -2041,7 +2041,8 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     }));
     n += 1;
 
-    if (f.bus.bus() == .i2c) {
+    // (A device bit-banged on two pins is at an address of its own just the same)
+    if (f.bus.bus() == .i2c or (f.bus.bus() == .gpio and f.kind.bitBangable())) {
         const addrs = f.kind.i2cAddresses();
         const addr_options = cx.arena.alloc(kete.MenuItem, addrs.len) catch return under;
         for (addrs, 0..) |a, i| addr_options[i] = .{ .label = cx.fmt("0x{x}", .{a}) };
@@ -2076,7 +2077,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     }
 
     // Its own pins: which GPIOs they are wired to
-    inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, f.kind.lines(), l) != null) {
+    inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, f.kind.lines(f.bus.bus()), l) != null) {
         var line_buf: [49]?u6 = undefined;
         const choices = sh.lineChoices(l, &line_buf);
         const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
@@ -2144,11 +2145,11 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
         .spi => if (d.cs) |cs| cx.fmt("On {s}, selected by {s}", .{ d.bus.label(), sh.chip().pinName(cs, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) }) else cx.fmt("On {s}", .{d.bus.label()}),
         .uart => cx.fmt("On {s}", .{d.bus.label()}),
         .bluetooth => cx.fmt("In range over {s}", .{d.bus.label()}),
-        .gpio => "On the GPIOs",
+        .gpio => if (d.kind().bitBangable()) cx.fmt("Bit-banged at 0x{x}", .{d.addr}) else "On the GPIOs",
     };
     // (And where its own pins are)
     var own: []const u8 = "";
-    for (d.kind().lines()) |l| {
+    for (d.ownLines()) |l| {
         const pin = d.linePin(sh.chip(), l);
         own = cx.fmt("{s}, {s} on {s}", .{ own, d.kind().lineLabel(l), sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) });
     }
