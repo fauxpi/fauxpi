@@ -89,6 +89,13 @@ pub const Controller = struct {
     out_head: usize = 0,
     out_len: usize = 0,
 
+    /// Events a command's handler raises before the command itself has been answered. A real
+    /// controller answers the host first and reports what the answer set off afterwards, so
+    /// these wait for the Command Complete or Command Status to go out ahead of them.
+    held: [1024]u8 = undefined,
+    held_len: usize = 0,
+    holding: bool = false,
+
     /// The devices in range, which a guest finds, pairs with, and hears nothing more from.
     peers: [max_peers]Peer = undefined,
     peer_count: usize = 0,
@@ -305,6 +312,12 @@ pub const Controller = struct {
     }
 
     fn pushOut(self: *Controller, bytes: []const u8) void {
+        if (self.holding) {
+            if (self.held_len + bytes.len > self.held.len) return;
+            @memcpy(self.held[self.held_len..][0..bytes.len], bytes);
+            self.held_len += bytes.len;
+            return;
+        }
         if (self.out_len + bytes.len > self.out.len) return;
         for (bytes) |b| {
             self.out[(self.out_head + self.out_len) % self.out.len] = b;
@@ -317,19 +330,33 @@ pub const Controller = struct {
         self.pushOut(params);
     }
 
+    /// Answers the command being handled, which goes to the host ahead of anything its
+    /// handler has raised in the meantime.
+    fn answerHost(self: *Controller, code: u8, params: []const u8) void {
+        self.holding = false;
+        self.sendEvent(code, params);
+        self.flushHeld();
+    }
+
+    fn flushHeld(self: *Controller) void {
+        const n = self.held_len;
+        self.held_len = 0;
+        self.pushOut(self.held[0..n]);
+    }
+
     fn sendCommandComplete(self: *Controller, opcode: u16, status: u8, ret: []const u8) void {
         var buf: [255]u8 = undefined;
         buf[0] = 1; // Num_HCI_Command_Packets
         std.mem.writeInt(u16, buf[1..3], opcode, .little);
         buf[3] = status;
         @memcpy(buf[4 .. 4 + ret.len], ret);
-        self.sendEvent(EVT_CMD_COMPLETE, buf[0 .. 4 + ret.len]);
+        self.answerHost(EVT_CMD_COMPLETE, buf[0 .. 4 + ret.len]);
     }
 
     fn sendCommandStatus(self: *Controller, opcode: u16, status: u8) void {
         var buf: [4]u8 = .{ status, 1, 0, 0 };
         std.mem.writeInt(u16, buf[2..4], opcode, .little);
-        self.sendEvent(EVT_CMD_STATUS, &buf);
+        self.answerHost(EVT_CMD_STATUS, &buf);
     }
 
     /// Passes an ACL packet from the host to whichever device is at the other end of the
@@ -645,6 +672,12 @@ pub const Controller = struct {
     }
 
     fn handleCommand(self: *Controller, opcode: u16, params: []const u8) void {
+        self.holding = true;
+        // However the command is handled, nothing it raised is left behind the answer.
+        defer {
+            self.holding = false;
+            self.flushHeld();
+        }
         var ret: [252]u8 = @splat(0);
         const len: usize = switch (opcode) {
             // Link Control
@@ -951,19 +984,18 @@ pub const Controller = struct {
 
             // LE Controller
             0x2001, 0x2005, 0x2006, 0x2008, 0x2009, 0x200a, 0x200b, 0x2010, 0x2011, 0x2012, 0x2014 => 0,
-            0x200c => { // LE Set Scan Enable: everything advertising is heard at once
+            0x200c => blk: { // LE Set Scan Enable: everything advertising is heard at once
                 const on = params.len >= 1 and params[0] != 0;
                 const starting = on and !self.le_scanning;
                 self.le_scanning = on;
-                // The host hears nothing until its scan is on, so the reports follow the
-                // answer to the command rather than coming before it.
-                self.sendCommandComplete(opcode, STATUS_SUCCESS, &.{});
+                // The reports are held back until the scan is on as far as the host is
+                // concerned, which is once this command has been answered.
                 if (starting) {
                     for (self.peersInRange()) |*p| {
                         if (p.advertises()) self.sendAdvertisingReport(p);
                     }
                 }
-                return;
+                break :blk 0;
             },
             0x200d => { // LE Create Connection: an LE device in range answers
                 self.sendCommandStatus(opcode, STATUS_SUCCESS);
@@ -1551,4 +1583,29 @@ test "advertising is reported only once the scan is on, and after the command is
     _ = drain(&bt, &buf);
     command(&bt, 0x200c, &.{ 0x01, 0x01 });
     try std.testing.expect(eventIn(drain(&bt, &buf), 0x3e) != null);
+}
+
+test "a command is answered before whatever the answer sets off" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    const addr = bt_peer.addressFor(bt.bd_addr, .bt_mouse);
+    try std.testing.expect(bt.addPeer(.{ .kind = .bt_mouse, .addr = addr }));
+    var buf: [2048]u8 = undefined;
+
+    command(&bt, 0x0405, &(addr ++ [_]u8{ 0x18, 0xcc, 0x01, 0x00, 0x00, 0x01 }));
+    const conn = eventIn(drain(&bt, &buf), 0x03) orelse return error.NoConnection;
+    const handle = std.mem.readInt(u16, conn[1..3], .little);
+    command(&bt, 0x0411, &std.mem.toBytes(handle));
+    _ = drain(&bt, &buf);
+
+    // The negative reply is answered before the device is asked what it can do
+    command(&bt, 0x040c, &addr);
+    var out = drain(&bt, &buf);
+    try std.testing.expectEqual(@as(u8, 0x0e), out[1]);
+    try std.testing.expectEqual(@as(u8, 0x31), out[packetLen(out)..][1]);
+
+    // And so is the host's own capability, before the device's answer to it
+    command(&bt, 0x042b, &(addr ++ [_]u8{ bt_peer.io_display_yes_no, 0x00, 0x03 }));
+    out = drain(&bt, &buf);
+    try std.testing.expectEqual(@as(u8, 0x0e), out[1]);
+    try std.testing.expectEqual(@as(u8, 0x32), out[packetLen(out)..][1]);
 }
