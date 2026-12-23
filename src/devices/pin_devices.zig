@@ -7,7 +7,9 @@ const Bmp280 = @import("bmp280.zig").Bmp280;
 const Mpu = @import("mpu.zig").Mpu;
 const Ina = @import("ina.zig").Ina;
 const Accel = @import("accel.zig").Accel;
+const clock = @import("clock.zig");
 const Mcp9808 = @import("mcp9808.zig").Mcp9808;
+const Pcf8523 = @import("pcf8523.zig").Pcf8523;
 const ssd13xx = @import("ssd13xx.zig");
 const lcd1602 = @import("lcd1602.zig");
 const max7219 = @import("max7219.zig");
@@ -179,6 +181,7 @@ pub const Kind = enum {
     lis3dh,
     mma8451,
     mcp9808,
+    pcf8523,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -228,6 +231,7 @@ pub const Kind = enum {
             .lis3dh => "LIS3DH",
             .mma8451 => "MMA8451",
             .mcp9808 => "MCP9808",
+            .pcf8523 => "PCF8523",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -248,6 +252,7 @@ pub const Kind = enum {
             .ina260 => "Current and power monitor, with its own shunt",
             .lis3dh, .mma8451 => "Three-axis accelerometer",
             .mcp9808 => "Temperature sensor",
+            .pcf8523 => "Real-time clock",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -260,7 +265,7 @@ pub const Kind = enum {
     pub fn buses(k: Kind) []const Bus {
         return switch (k) {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi },
-            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808 => &.{.i2c},
+            .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -270,7 +275,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -294,6 +299,7 @@ pub const Kind = enum {
             .mma8451 => &.{ 0x1d, 0x1c },
             // (one of eight its three address pins pick, of which these are the first few)
             .mcp9808 => &.{ 0x18, 0x19, 0x1a, 0x1b },
+            .pcf8523 => &.{0x68},
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
@@ -355,6 +361,7 @@ pub const Model = union(Kind) {
     lis3dh: Accel,
     mma8451: Accel,
     mcp9808: Mcp9808,
+    pcf8523: Pcf8523,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -449,6 +456,8 @@ pub const PinDevice = struct {
                 .i2c_addr = self.addr,
             },
             .mcp9808 => |*m| m.* = .{ .centi_celsius = m.centi_celsius, .i2c_addr = self.addr },
+            // (its clock is given to it again as it is attached)
+            .pcf8523 => |*m| m.* = .{ .i2c_addr = self.addr },
             .ina219, .ina228, .ina237, .ina260 => |*m| {
                 const v: @TypeOf(m.variant) = switch (self.kind()) {
                     .ina228 => .ina228,
@@ -482,6 +491,7 @@ pub const PinDevice = struct {
         switch (self.model) {
             inline else => |*m| {
                 const T = @TypeOf(m.*);
+                if (@hasDecl(T, "useClock")) m.useClock(clock.Clock.of(@TypeOf(chip.*), chip));
                 if (@hasDecl(T, "wire")) {
                     const c: Chip = if (@hasField(@TypeOf(chip.*), "bsc0")) .bcm283x else .rp2;
                     m.wire(chip.devicePins(), self.linePin(c, .dc), self.linePin(c, .busy));
@@ -521,6 +531,12 @@ pub const PinDevice = struct {
             .lis3dh, .mma8451 => |*m| {
                 buf[0] = .{ .label = "Mode", .value = if (m.measuring()) "Measuring" else "Idle" };
                 buf[1] = .{ .label = "Range", .value = std.fmt.bufPrint(text, "\u{b1}{d}g", .{@divTrunc(@as(i32, 1000) * 8192 / 4, m.countsPerG() * 1024)}) catch "" };
+                return buf[0..2];
+            },
+            .pcf8523 => |*m| {
+                const t = m.time();
+                buf[0] = .{ .label = "Time", .value = std.fmt.bufPrint(text, "20{d:0>2}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ t.year, t.month, t.day, t.hour, t.minute, t.second }) catch "" };
+                buf[1] = .{ .label = "Alarm", .value = if (m.control_2 & 0x08 != 0) "Ringing" else "Not ringing" };
                 return buf[0..2];
             },
             .mcp9808 => |*m| {
@@ -577,7 +593,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -591,6 +607,7 @@ pub const PinDevice = struct {
             .bmp280, .bme280 => |*m| m.ctrl_meas,
             .lis3dh, .mma8451 => |*m| @as(u32, m.ctrl1) | (@as(u32, m.range_cfg) << 8),
             .mcp9808 => |*m| @as(u32, m.ambient()),
+            .pcf8523 => |*m| @truncate(@as(u64, @bitCast(m.seconds()))),
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306, .ssd1309 => |*m| m.gen,

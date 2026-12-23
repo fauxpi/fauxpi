@@ -7,6 +7,9 @@
 //! raising for the rest of that second.
 
 const std = @import("std");
+const calendar = @import("../devices/calendar.zig");
+const daysFromCivil = calendar.daysFromCivil;
+const civilFromDays = calendar.civilFromDays;
 
 /// clk_rtc: the 12 MHz crystal, divided by 256.
 pub const clk_hz = 46_875;
@@ -160,30 +163,6 @@ pub const Rtc = struct {
         return true;
     }
 };
-
-/// Days since 0000-03-01 (Howard Hinnant's algorithm), for a date of the proleptic Gregorian
-/// calendar.
-fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
-    const y = if (month <= 2) year - 1 else year;
-    const era = @divFloor(y, 400);
-    const yoe = y - era * 400;
-    const mp = @mod(month + 9, 12);
-    const doy = @divFloor(153 * mp + 2, 5) + day - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    return era * 146097 + doe;
-}
-
-fn civilFromDays(days: i64) struct { i64, u8, u8 } {
-    const era = @divFloor(days, 146097);
-    const doe = days - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const day: u8 = @intCast(doy - @divFloor(153 * mp + 2, 5) + 1);
-    const month: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
-    const y = yoe + era * 400;
-    return .{ if (month <= 2) y + 1 else y, month, day };
-}
 
 test "the RTC counts seconds into the next day, month and year" {
     var rtc: Rtc = .{};

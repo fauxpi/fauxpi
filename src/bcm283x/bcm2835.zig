@@ -382,6 +382,12 @@ pub const Bcm2835 = struct {
         }
     }
 
+    /// How long the board has been running, in microseconds: its system timer's count, which is
+    /// what a device on its buses keeps time by.
+    pub fn nowUs(self: *const Bcm2835) u64 {
+        return self.timer.counter;
+    }
+
     /// Hands the host whatever the Bluetooth controller has queued up, whether or not the
     /// host is talking to it: a reply longer than the UART's receive FIFO is left part-sent
     /// otherwise, and a guest waiting for the rest of it never touches the UART again.
