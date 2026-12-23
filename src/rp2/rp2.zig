@@ -23,6 +23,7 @@ const bus_log = @import("../devices/bus_log.zig");
 const Interp = @import("interp.zig").Interp;
 const Rtc = @import("rtc.zig").Rtc;
 const trng_mod = @import("trng.zig");
+const hstx_mod = @import("hstx.zig");
 pub const Gspi = @import("../devices/cyw43_gspi.zig").Gspi;
 const rom_float = @import("rom_float.zig");
 pub const i2c_bus = @import("../devices/i2c_bus.zig");
@@ -181,6 +182,10 @@ pub const Layout = struct {
     /// The RP2350's TRNG (the RP2040 has none), and its bit in RESETS.
     trng: u32,
     reset_trng: ?u5,
+    /// The RP2350's HSTX: its registers, and the window its FIFO is written through (the
+    /// RP2040 has none of it).
+    hstx_ctrl: u32,
+    hstx_fifo: u32,
     pwm: u32,
     timers: [2]u32,
     pio: [pio_mod.num_blocks]u32,
@@ -275,6 +280,8 @@ pub const layouts = struct {
         .adc = adc_mod.base,
         .rtc = 0xffff_c000,
         .trng = trng_mod.base,
+        .hstx_ctrl = 0x400c_0000,
+        .hstx_fifo = 0x5060_0000,
         .reset_trng = 25,
         .pwm = pwm_mod.base,
         .timers = .{ 0x400b_0000, 0x400b_8000 },
@@ -344,6 +351,8 @@ pub const layouts = struct {
         .adc = 0x4004_c000,
         .rtc = 0x4005_c000,
         .trng = 0xffff_d000,
+        .hstx_ctrl = 0xffff_e000,
+        .hstx_fifo = 0xffff_f000,
         .reset_trng = null,
         .pwm = 0x4005_0000,
         .timers = .{ 0x4005_4000, 0xffff_4000 }, // (one)
@@ -471,6 +480,11 @@ pub fn Chip(comptime model: Model) type {
         temperature_c: f32 = 27,
         rtc: Rtc = .{},
         trng: trng_mod.Trng = .{},
+        hstx: hstx_mod.Hstx = .{},
+        /// The pins the HSTX drives (those its function is picked for), and whether it has been
+        /// said that the command expander is not simulated.
+        hstx_pins: u64 = 0,
+        said_expand: bool = false,
         /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
         core1_off: bool = false,
         /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
@@ -1000,6 +1014,7 @@ pub fn Chip(comptime model: Model) type {
             self.catchUp(self.cores[0].cycles);
             self.dma.run(self, self.cores[0].cycles);
             self.adc.run(self, self.cores[0].cycles);
+            if (model == .rp2350) self.hstx.run(self, self.cores[0].cycles);
             if (self.pins_dirty) self.spiSelects();
             if (self.pins_dirty and !self.console.to_stdout) self.spiLogSelects();
             for (&self.i2c) |*c| if (c.run(self, self.cores[0].cycles)) {
@@ -1121,6 +1136,7 @@ pub fn Chip(comptime model: Model) type {
             if (!self.pin_masks_stale) return;
             self.pin_masks_stale = false;
             self.sio_pins = 0;
+            self.hstx_pins = 0;
             self.pio_pins = @splat(0);
             self.pwm_pins = 0;
             self.i2c_sda = @splat(0);
@@ -1150,6 +1166,9 @@ pub fn Chip(comptime model: Model) type {
                     else => if (self.adcChannel(pin)) |ch| .{ .bus = .adc, .line = ch } else .{},
                 };
                 switch (self.function(pin)) {
+                    .hstx => if (model == .rp2350 and pin >= hstx_mod.first_pin and pin < hstx_mod.first_pin + hstx_mod.num_pins) {
+                        self.hstx_pins |= bit;
+                    },
                     .sio => self.sio_pins |= bit,
                     .pio0 => self.pio_pins[0] |= bit,
                     .pio1 => self.pio_pins[1] |= bit,
@@ -1230,6 +1249,18 @@ pub fn Chip(comptime model: Model) type {
 
         /// The pins a master I2C drives (`oe`), or those it drives high: its SCL and SDA, as its
         /// bus is.
+        /// What the HSTX drives on the eight pins it has, where they are set to it.
+        fn hstxOutputs(self: *Self, oe: bool) u64 {
+            if (model != .rp2350 or self.hstx_pins == 0) return 0;
+            if (oe) return self.hstx_pins;
+            return (@as(u64, self.hstx.out) << hstx_mod.first_pin) & self.hstx_pins;
+        }
+
+        /// For the HSTX: a pin it drives changed, at system clock `cycle`.
+        pub fn hstxPinsChanged(self: *Self, cycle: u64) void {
+            self.samplePins(cycle * 1000 / cfg.cycles_per_us);
+        }
+
         fn i2cOutputs(self: *Self, oe: bool) u64 {
             var v: u64 = 0;
             for (&self.i2c, self.i2c_scl, self.i2c_sda) |*c, scl, sda| {
@@ -1253,6 +1284,7 @@ pub fn Chip(comptime model: Model) type {
             levels |= self.pwmOutputs(false);
             levels |= self.spiOutputs(false);
             levels |= self.i2cOutputs(false);
+            levels |= self.hstxOutputs(false);
             for (self.uart, self.uart_lines) |u, l| if (u.txLevel()) {
                 levels |= l[0];
             };
@@ -1339,6 +1371,7 @@ pub fn Chip(comptime model: Model) type {
             driven |= self.pwmOutputs(true);
             driven |= self.spiOutputs(true);
             driven |= self.i2cOutputs(true);
+            driven |= self.hstxOutputs(true);
             for (self.uart_lines) |l| driven |= l[0];
             return self.oe_over.apply(driven) & pin_mask;
         }
@@ -1726,6 +1759,7 @@ pub fn Chip(comptime model: Model) type {
                 dreq_uart, dreq_uart + 2 => self.uart[(n - dreq_uart) / 2].txDreq(),
                 dreq_pwm...dreq_pwm + cfg.num_pwm - 1 => self.pwm.dreq(n - dreq_pwm),
                 dreq_adc => self.adc.dreqReady(),
+                hstx_mod.dreq => model == .rp2350 and !self.hstx.full(),
                 dreq_spi...dreq_spi + 3 => blk: {
                     const c = &self.spi[(n - dreq_spi) / 2];
                     break :blk if (n % 2 == 0) c.txDreq() else c.rxDreq();
@@ -1895,6 +1929,8 @@ pub fn Chip(comptime model: Model) type {
                 0x1800_0000 => self.ssi.read(off),
                 cfg.rtc => self.rtc.read(off, self.nowUs()),
                 cfg.trng => self.trng.read(off, self.cores[0].cycles),
+                cfg.hstx_ctrl => self.hstx.readCtrl(off),
+                cfg.hstx_fifo => self.hstx.readFifo(off),
                 else => blk: {
                     self.reportOnce(base);
                     break :blk self.plainBlock(base)[off / 4];
@@ -1936,6 +1972,10 @@ pub fn Chip(comptime model: Model) type {
                 cfg.clocks => self.writeClocks(off, val),
                 cfg.resets => if (off == 0) {
                     self.resets = val & cfg.resets_mask;
+                    if (model == .rp2350 and self.resets & (@as(u32, 1) << hstx_mod.reset_bit) != 0) {
+                        self.hstx.reset();
+                        self.pins_dirty = true;
+                    }
                     if (cfg.reset_trng) |bit| if (self.resets & (@as(u32, 1) << bit) != 0) {
                         self.trng = .{};
                     };
@@ -1957,6 +1997,14 @@ pub fn Chip(comptime model: Model) type {
                 0x1800_0000 => self.ssi.write(off, v),
                 cfg.rtc => self.rtc.write(off, val, self.nowUs()),
                 cfg.trng => self.trng.write(off, val, self.cores[0].cycles),
+                cfg.hstx_ctrl => {
+                    self.hstx.writeCtrl(off, val);
+                    if (self.hstx.expanding() and !self.said_expand) {
+                        self.said_expand = true;
+                        self.print("rp2350: the HSTX command expander is not simulated; its words go out as they are\n", .{});
+                    }
+                },
+                cfg.hstx_fifo => self.hstx.writeFifo(off, val),
                 // IO_QSPI: GPIO_QSPI_SS_CTRL's OUTOVER drives the flash's chip select
                 cfg.io_qspi => {
                     self.plainBlock(base)[off / 4] = val;
