@@ -2079,7 +2079,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         const choices = sh.lineChoices(l, &line_buf);
         const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
         for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse sh.chip().defaultLine(l), cx.arena.alloc(u8, 8) catch return under)}) };
-        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{l.label()}), "", false, cx.make(kete.DropdownMenu{
+        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{f.kind.lineLabel(l)}), "", false, cx.make(kete.DropdownMenu{
             .options = line_options,
             .selected = for (choices, 0..) |c, i| {
                 if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
@@ -2148,7 +2148,7 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
     var own: []const u8 = "";
     for (d.kind().lines()) |l| {
         const pin = d.linePin(sh.chip(), l);
-        own = cx.fmt("{s}, {s} on {s}", .{ own, l.label(), sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) });
+        own = cx.fmt("{s}, {s} on {s}", .{ own, d.kind().lineLabel(l), sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return cx.make(kete.SizedBox{})) });
     }
     rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}: {s}{s}", .{ d.kind().about(), where, own }), .style = .{ .size = 13, .color = t.on_surface_variant } });
     n += 1;
