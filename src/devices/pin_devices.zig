@@ -20,6 +20,7 @@ const ssd1680 = @import("ssd1680.zig");
 const bt_peer = @import("bt_peer.zig");
 const Joystick = @import("joystick.zig").Joystick;
 const Microphone = @import("microphone.zig").Microphone;
+const Encoder = @import("encoder.zig").Encoder;
 const analog_pin = @import("analog_pin.zig");
 const pin_watch = @import("pin_watch.zig");
 
@@ -229,6 +230,7 @@ pub const Kind = enum {
     mpl3115a2,
     joystick,
     microphone,
+    encoder,
     ssd1306,
     ssd1309,
     lcd1602,
@@ -284,6 +286,7 @@ pub const Kind = enum {
             .mpl3115a2 => "MPL3115A2",
             .joystick => "Joystick",
             .microphone => "Microphone",
+            .encoder => "Encoder",
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
@@ -310,6 +313,7 @@ pub const Kind = enum {
             .mpl3115a2 => "Altimeter and barometer",
             .joystick => "Two-axis analogue thumbstick",
             .microphone => "Electret microphone and amplifier",
+            .encoder => "Rotary quadrature encoder",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
             .max7219 => "32 × 8 LED matrix",
@@ -325,7 +329,7 @@ pub const Kind = enum {
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{.i2c},
             .ssd1306, .lcd1602 => &.{.i2c},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone => &.{.gpio},
+            .joystick, .microphone, .encoder => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -333,7 +337,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .lcd1602 => .{ lcd1602.width, lcd1602.height },
@@ -373,7 +377,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -383,6 +387,12 @@ pub const Kind = enum {
         return switch (k) {
             // Its output is on the first of the converter's inputs
             .microphone => if (chip == .rp2) 26 else chip.defaultLine(line),
+            // Its two channels are on the pins the examples for it have them, side by side
+            .encoder => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .a => 10,
+                .b => 11,
+                else => chip.defaultLine(line),
+            },
             else => chip.defaultLine(line),
         };
     }
@@ -393,7 +403,7 @@ pub const Kind = enum {
             .ssd1309 => &.{.dc},
             .mpl3115a2 => &.{.int},
             .ssd1680 => &.{ .dc, .busy },
-            .joystick => &.{ .a, .b },
+            .joystick, .encoder => &.{ .a, .b },
             .microphone => &.{.data},
             else => &.{},
         };
@@ -423,6 +433,7 @@ pub const Kind = enum {
             .pa1010d => &gps_inputs,
             .joystick => &joystick_inputs,
             .microphone => &microphone_inputs,
+            .encoder => &encoder_inputs,
             else => &.{},
         };
     }
@@ -454,6 +465,7 @@ pub const Model = union(Kind) {
     mpl3115a2: Mpl3115a2,
     joystick: Joystick,
     microphone: Microphone,
+    encoder: Encoder,
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
@@ -597,6 +609,7 @@ pub const PinDevice = struct {
             .ssd1680 => |*m| m.powerOn(),
             .joystick => |*m| m.* = .{ .position = m.position, .pins = m.pins },
             .microphone => |*m| m.* = .{ .frequency = m.frequency, .amplitude_mv = m.amplitude_mv, .pin = m.pin },
+            .encoder => |*m| m.* = .{ .speed = m.speed, .pins = m.pins, .chip_pins = m.chip_pins },
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
         }
     }
@@ -755,6 +768,11 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Hearing", .value = if (m.frequency == 0 or m.amplitude_mv == 0) "Nothing" else std.fmt.bufPrint(text, "{d} Hz", .{m.frequency}) catch "" };
                 return buf[0..1];
             },
+            .encoder => |*m| {
+                buf[0] = .{ .label = "Position", .value = std.fmt.bufPrint(text, "{d} steps", .{m.position}) catch "" };
+                buf[1] = .{ .label = "Turning", .value = if (m.speed == 0) "Not at all" else if (m.speed > 0) "Forwards" else "Backwards" };
+                return buf[0..2];
+            },
             // What a Bluetooth device is doing is the radio's to show, not the device's.
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => return buf[0..0],
         }
@@ -763,7 +781,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602 => |*m| m.render(out),
@@ -791,6 +809,7 @@ pub const PinDevice = struct {
             .ssd1680 => |*m| m.gen,
             .joystick => |*m| @bitCast(m.position[0] ^ (m.position[1] << 12)),
             .microphone => |*m| m.frequency ^ (m.amplitude_mv << 16),
+            .encoder => |*m| @truncate(@as(u64, @bitCast(m.position))),
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
     }
@@ -1046,6 +1065,34 @@ const microphone_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on an encoder: how fast its shaft is being turned, and which way.
+const encoder_inputs = [_]Input{
+    .{
+        .label = "Speed",
+        .unit = "steps/s",
+        .min = -4000,
+        .max = 4000,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @floatFromInt(encoderOf(@constCast(m)).speed);
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                encoderOf(m).speed = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+};
+
+fn encoderOf(m: *Model) *Encoder {
+    return switch (m.*) {
+        .encoder => |*s| s,
+        else => unreachable,
+    };
+}
 
 fn microphoneOf(m: *Model) *Microphone {
     return switch (m.*) {
