@@ -49,8 +49,9 @@ const WifiSecurity = board_state.WifiSecurity;
 const InteractiveTarget = drawing.InteractiveTarget;
 
 pub const title_bar_height: u32 = 44;
-/// The row of tabs over a Raspberry Pi's display (its displays', its pins', its UARTs'...).
-pub const tabs_bar_height: u32 = 32;
+/// The row of tabs over a Raspberry Pi's display (its displays', its pins', its UARTs'...): as
+/// tall as a tab, and the padding over and under it.
+pub const tabs_bar_height: u32 = 42;
 
 /// The guest's HDMI output.
 /// A display's picture (HDMI's, or the Touch Display's).
@@ -146,6 +147,8 @@ pub const Shell = struct {
     attach_form: ?AttachForm = null,
     /// The device whose tab is shown (its inputs and outputs) in place of a port's.
     device_tab: ?usize = null,
+    /// How far the tabs are scrolled along, where there are more of them than fit.
+    tab_scroll: timeline.PillScroll = .{},
     /// Whether the CPU's tab is there (the firmware has turned on its temperature sensor), and
     /// shown in place of a port's.
     cpu_available: bool = false,
@@ -1486,9 +1489,18 @@ fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.T
             },
         };
     }
-    const pills = cx.make(timeline.SmallPills{ .labels = labels, .selected = selected, .on_select = .of(sh, Shell.showAvailable), .font = &sh.font });
+    const pills = cx.make(timeline.SmallPills{
+        .labels = labels,
+        .selected = selected,
+        .on_select = .of(sh, Shell.showAvailable),
+        .font = &sh.font,
+        .metrics = .large,
+        // (More of them than fit across is what a board with devices on every bus comes to:
+        // they scroll along, and whichever is picked is brought into view)
+        .scroll = &sh.tab_scroll,
+    });
     return .{
-        .row = cx.make(kete.Padding{ .padding = .{ .left = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = pills }) }),
+        .row = cx.make(kete.Padding{ .padding = .{ .left = 16, .right = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = pills }) }),
         .shown = shown,
         .count = tabs.len,
     };
@@ -3843,4 +3855,42 @@ test "a Bluetooth device is warned of until the software turns the radio on" {
     try testing.expectEqualStrings("The software hasn't turned Bluetooth on", tw.shell.deviceWarning(0, &buf).?);
     tw.shell.bluetooth_up = true;
     try testing.expect(tw.shell.deviceWarning(0, &buf) == null);
+}
+
+test "the tabs are scrolled along where there are more of them than fit, and show whichever is picked" {
+    const tw = try TestWindow.create(900, 700);
+    defer tw.destroy();
+    tw.status.board_model = .pi_zero_2_w;
+    tw.shell.sheet_open = false;
+    // A board with a device on everything it has: more tabs than fit across the window
+    for ([_]pin_devices.Kind{ .ssd1306, .bmp280, .mcp9808, .ina219 }) |k| tw.board.devices(.bcm283x).add(.init(k, .i2c1, .{}));
+    for ([_]pin_devices.Kind{ .bt_mouse, .ble_mouse, .bt_keyboard, .ble_keyboard }) |k| tw.board.devices(.bcm283x).add(.init(k, .bluetooth, .{}));
+    tw.frame();
+    const pills = tw.find(timeline.SmallPills) orelse return error.NoTabs;
+    // Bigger than the ruler's own toggle, to be read at a glance
+    try testing.expectEqual(timeline.SmallPills.Metrics.large.height, pills.size.h);
+    try testing.expect(pills.widget.as(timeline.SmallPills).?.metrics.label_size > timeline.SmallPills.Metrics.small.label_size);
+
+    // The wheel over them moves them along, and no further than their end
+    try testing.expectEqual(@as(f32, 0), tw.shell.tab_scroll.offset);
+    tw.ui.pointerScroll(TestWindow.centre(pills), 0, 60);
+    tw.frame();
+    try testing.expect(tw.shell.tab_scroll.offset > 0);
+    tw.ui.pointerScroll(TestWindow.centre(pills), 0, 10_000);
+    tw.frame();
+    const end = tw.shell.tab_scroll.offset;
+    tw.ui.pointerScroll(TestWindow.centre(pills), 0, 10_000);
+    tw.frame();
+    try testing.expectEqual(end, tw.shell.tab_scroll.offset);
+
+    // Whichever tab is picked is brought into view, however it was left scrolled
+    tw.shell.tab_scroll.offset = 0;
+    // (Its displays' and its pins', then one a device: the last is the eighth device's)
+    tw.shell.showAvailable(9);
+    tw.frame();
+    try testing.expect(tw.shell.tab_scroll.offset > 0);
+    tw.shell.tab_scroll.offset = end;
+    tw.shell.showAvailable(0);
+    tw.frame();
+    try testing.expectEqual(@as(f32, 0), tw.shell.tab_scroll.offset);
 }

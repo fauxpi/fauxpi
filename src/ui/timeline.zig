@@ -231,7 +231,7 @@ pub const Timeline = struct {
         }
 
         // The toggle between the active pins and all
-        SmallPills.draw(&c, theme, toggle_x, (ruler_h - toggle_h) / 2, &.{ "Active", "All" }, @intFromBool(self.view.all));
+        SmallPills.draw(&c, theme, .small, toggle_x, (ruler_h - toggle_h) / 2, &.{ "Active", "All" }, @intFromBool(self.view.all));
 
         // The rows, scrolled under the ruler
         const rows_clip = c.clipTo(.{ .x = 0, .y = ruler_h, .w = n.size.w, .h = @max(n.size.h - ruler_h, 0) });
@@ -387,7 +387,7 @@ pub const Timeline = struct {
 
     /// The toggle's segment for the active pins (0), or all (1).
     pub fn toggleRect(k: usize) Rect {
-        return SmallPills.segment(toggle_x, (ruler_h - toggle_h) / 2, k);
+        return SmallPills.segment(.small, toggle_x, (ruler_h - toggle_h) / 2, k);
     }
 
     /// The button that drives the input in the row at `row_y` low (0) or high (1).
@@ -514,38 +514,71 @@ pub const Timeline = struct {
 
 /// A small pill of choices, side by side, the one chosen filled (as kete's pill buttons, but
 /// smaller): the timeline's toggle between the active pins and all, and the consoles' ports.
+/// How far a pill of choices too wide to fit is scrolled along, and which choice it has brought
+/// into view: the app keeps this, the widget being made afresh each frame.
+pub const PillScroll = struct {
+    offset: f32 = 0,
+    shown: ?usize = null,
+};
+
 pub const SmallPills = struct {
     labels: []const []const u8,
     selected: ?usize,
     on_select: kete.ValueCallback(usize),
     font: *const canvas_mod.Font,
+    /// How big its choices are drawn.
+    metrics: Metrics = .small,
+    /// Where it is scrolled to, where there are more choices than fit across; with none it is
+    /// as wide as its choices need.
+    scroll: ?*PillScroll = null,
 
-    const label_size: f32 = 12;
+    /// How big a pill's choices are: the ruler's toggle is as small as the ruler, while the
+    /// tabs are read at a glance and sized to be.
+    pub const Metrics = struct {
+        height: f32,
+        label_size: f32,
+        least_width: f32,
+
+        pub const small: Metrics = .{ .height = toggle_h, .label_size = 12, .least_width = toggle_w };
+        pub const large: Metrics = .{ .height = 30, .label_size = 14, .least_width = 56 };
+
+        /// Where the text sits in a choice's height.
+        fn baseline(self: Metrics) f32 {
+            return @round((self.height + self.label_size * 0.72) / 2);
+        }
+    };
 
     /// Where choice `k` is, in a pill at `x`, `y` (of choices no wider than its narrowest).
-    pub fn segment(x: f32, y: f32, k: usize) Rect {
-        return .{ .x = x + @as(f32, @floatFromInt(k)) * toggle_w, .y = y, .w = toggle_w, .h = toggle_h };
+    pub fn segment(m: Metrics, x: f32, y: f32, k: usize) Rect {
+        return .{ .x = x + @as(f32, @floatFromInt(k)) * m.least_width, .y = y, .w = m.least_width, .h = m.height };
     }
 
     /// How wide a choice is: as wide as its label needs, or the narrowest.
-    fn width(font: *const canvas_mod.Font, label: []const u8) f32 {
-        return @max(toggle_w, @ceil(canvas_mod.measure(font, label_size, label)) + 12);
+    fn width(m: Metrics, font: *const canvas_mod.Font, label: []const u8) f32 {
+        return @max(m.least_width, @ceil(canvas_mod.measure(font, m.label_size, label)) + 16);
     }
 
     /// Where choice `k` of `labels` is, in a pill at `x`, `y`.
-    pub fn segmentOf(font: *const canvas_mod.Font, labels: []const []const u8, x: f32, y: f32, k: usize) Rect {
+    pub fn segmentOf(m: Metrics, font: *const canvas_mod.Font, labels: []const []const u8, x: f32, y: f32, k: usize) Rect {
         var sx = x;
-        for (labels[0..k]) |l| sx += width(font, l);
-        return .{ .x = sx, .y = y, .w = width(font, labels[k]), .h = toggle_h };
+        for (labels[0..k]) |l| sx += width(m, font, l);
+        return .{ .x = sx, .y = y, .w = width(m, font, labels[k]), .h = m.height };
+    }
+
+    /// How wide the whole pill is.
+    fn fullWidth(m: Metrics, font: *const canvas_mod.Font, labels: []const []const u8) f32 {
+        if (labels.len == 0) return 0;
+        const end = segmentOf(m, font, labels, 0, 0, labels.len - 1);
+        return end.x + end.w;
     }
 
     /// Draws a pill of `labels` at `x`, `y`, with `selected` filled.
-    pub fn draw(c: *Canvas, theme: Theme, x: f32, y: f32, labels: []const []const u8, selected: ?usize) void {
+    pub fn draw(c: *Canvas, theme: Theme, m: Metrics, x: f32, y: f32, labels: []const []const u8, selected: ?usize) void {
         if (labels.len == 0) return;
-        const round = toggle_h / 2;
+        const round = m.height / 2;
         const last = labels.len - 1;
         for (labels, 0..) |label, k| {
-            const seg = segmentOf(c.font, labels, x, y, k);
+            const seg = segmentOf(m, c.font, labels, x, y, k);
             const chosen = selected == k;
             if (chosen) c.fillRoundedRect(seg, .{
                 .tl = if (k == 0) round else 0,
@@ -553,27 +586,53 @@ pub const SmallPills = struct {
                 .tr = if (k == last) round else 0,
                 .br = if (k == last) round else 0,
             }, theme.secondary_container);
-            _ = c.drawText(label_size, seg.x + (seg.w - c.measureText(label_size, label)) / 2, seg.y + 14, label, if (chosen) theme.on_surface else theme.on_surface_variant);
-            if (k != 0) c.fillRect(.{ .x = seg.x - 0.5, .y = y, .w = 1, .h = toggle_h }, theme.outline);
+            _ = c.drawText(m.label_size, seg.x + (seg.w - c.measureText(m.label_size, label)) / 2, seg.y + m.baseline(), label, if (chosen) theme.on_surface else theme.on_surface_variant);
+            if (k != 0) c.fillRect(.{ .x = seg.x - 0.5, .y = y, .w = 1, .h = m.height }, theme.outline);
         }
-        const end = segmentOf(c.font, labels, x, y, last);
-        c.strokeRoundedRect(.{ .x = x, .y = y, .w = end.x + end.w - x, .h = toggle_h }, .all(round), 1, theme.outline);
+        const end = segmentOf(m, c.font, labels, x, y, last);
+        c.strokeRoundedRect(.{ .x = x, .y = y, .w = end.x + end.w - x, .h = m.height }, .all(round), 1, theme.outline);
     }
 
     fn at(self: *const SmallPills, pos: kete.Point) ?usize {
-        for (0..self.labels.len) |k| if (segmentOf(self.font, self.labels, 0, 0, k).contains(pos)) return k;
+        const from: f32 = if (self.scroll) |s| -s.offset else 0;
+        for (0..self.labels.len) |k| if (segmentOf(self.metrics, self.font, self.labels, from, 0, k).contains(pos)) return k;
         return null;
     }
 
+    /// How far along it can be scrolled, with `view` of it showing.
+    fn scrollMax(self: *const SmallPills, view: f32) f32 {
+        return @max(fullWidth(self.metrics, self.font, self.labels) - view, 0);
+    }
+
     pub fn layout(self: *const SmallPills, _: *kete.WidgetNode, c: kete.Constraints) kete.Size {
-        if (self.labels.len == 0) return c.constrain(.{ .w = 0, .h = toggle_h });
-        const end = segmentOf(self.font, self.labels, 0, 0, self.labels.len - 1);
-        return c.constrain(.{ .w = end.x + end.w, .h = toggle_h });
+        const full = fullWidth(self.metrics, self.font, self.labels);
+        const s = self.scroll orelse return c.constrain(.{ .w = full, .h = self.metrics.height });
+        // Scrolled: as wide as it is given, and no wider than its choices need
+        const view = @min(if (c.boundedWidth()) c.max_w else full, full);
+        // The choice just picked is brought into view, wherever it was left scrolled
+        if (self.selected != s.shown) {
+            s.shown = self.selected;
+            if (self.selected) |k| {
+                const seg = segmentOf(self.metrics, self.font, self.labels, 0, 0, k);
+                if (seg.x < s.offset) s.offset = seg.x;
+                if (seg.x + seg.w > s.offset + view) s.offset = seg.x + seg.w - view;
+            }
+        }
+        s.offset = std.math.clamp(s.offset, 0, @max(full - view, 0));
+        return c.constrain(.{ .w = view, .h = self.metrics.height });
     }
 
     pub fn paint(self: *const SmallPills, n: *kete.WidgetNode, p: *kete.Painter) void {
         var c: Canvas = .{ .painter = p, .font = self.font };
-        draw(&c, Theme.fromKete(n.theme()), 0, 0, self.labels, self.selected);
+        const theme = Theme.fromKete(n.theme());
+        if (self.scroll) |s| {
+            // (Only what is in view: the rest of it is scrolled off the side)
+            const saved = c.clipTo(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
+            defer c.restoreClip(saved);
+            draw(&c, theme, self.metrics, -s.offset, 0, self.labels, self.selected);
+            return;
+        }
+        draw(&c, theme, self.metrics, 0, 0, self.labels, self.selected);
     }
 
     pub fn cursor(self: *const SmallPills, _: *kete.WidgetNode, pos: kete.Point) ?kete.PointerCursor {
@@ -586,6 +645,19 @@ pub const SmallPills = struct {
                 if (pr.button != .left) return false;
                 const k = self.at(pr.pos) orelse return false;
                 self.on_select.call(k);
+                n.ui.needs_frame = true;
+                return true;
+            },
+            // The wheel moves it along, where there is more of it than fits (a wheel with no
+            // sideways to it moves it all the same, there being nowhere else for it to go)
+            .scroll => |sc| {
+                const s = self.scroll orelse return false;
+                const max = self.scrollMax(n.size.w);
+                if (max == 0) return false;
+                const by = if (sc.dx != 0) sc.dx else sc.dy;
+                const was = s.offset;
+                s.offset = std.math.clamp(s.offset + by, 0, max);
+                if (s.offset == was) return false;
                 n.ui.needs_frame = true;
                 return true;
             },
