@@ -224,7 +224,9 @@ pub const Shell = struct {
     pub const AttachForm = struct {
         /// The device it changes (or null, to attach a new one).
         editing: ?usize = null,
-        kind: pin_devices.Kind,
+        /// What is being attached, once it has been picked: a new one starts with nothing, so
+        /// that the dialog asks what it is before how it is wired.
+        kind: ?pin_devices.Kind = null,
         bus: BusId,
         /// Its address, on I2C.
         addr: u7,
@@ -433,7 +435,7 @@ pub const Shell = struct {
             n += 1;
         }
         const f = sh.attach_form orelse return devices[0..n];
-        const kind = f.kind;
+        const kind = f.kind orelse return devices[0..n];
         var d: PinDevice = .init(kind, f.bus, .{ .addr = f.addr, .cs = f.cs });
         d.lines = f.lines;
         if (f.editing) |i| {
@@ -494,7 +496,7 @@ pub const Shell = struct {
     /// device there) the first of GP20 to GP22 free (on a Pi, its CE1), then any GPIO.
     fn placeAttach(sh: *Shell, buses: []const BusId) void {
         const f = &(sh.attach_form orelse return);
-        const kind = f.kind;
+        const kind = f.kind orelse return;
         var why: [64]u8 = undefined;
         const spi_selects: []const ?u6 = switch (sh.chip()) {
             .rp2 => &.{ null, 20, 21, 22 },
@@ -534,11 +536,8 @@ pub const Shell = struct {
     /// Opens the dialog to attach a device (while the board is off, if there is room for one).
     pub fn openAttach(sh: *Shell) void {
         if (!sh.canAttach()) return;
-        var kind_buf: [kind_count]pin_devices.Kind = undefined;
-        const kind = sh.attachableKinds(&kind_buf)[0];
-        sh.attach_form = .{ .kind = kind, .bus = .i2c0, .addr = 0 };
-        var buf: [BusId.all.len]BusId = undefined;
-        sh.placeAttach(sh.busesFor(kind, &buf));
+        // Nothing picked: what it is comes first, and how it is wired follows from that
+        sh.attach_form = .{ .bus = .i2c0, .addr = 0 };
     }
 
     /// Opens the dialog to change (or detach) the `i`th device; while the board is on, to show
@@ -624,7 +623,7 @@ pub const Shell = struct {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         var buf: [BusId.all.len]BusId = undefined;
-        const buses = sh.busesFor(f.kind, &buf);
+        const buses = sh.busesFor(f.kind orelse return, &buf);
         if (idx >= buses.len or buses[idx] == f.bus) return;
         sh.placeAttach(buses[idx .. idx + 1]);
     }
@@ -632,7 +631,7 @@ pub const Shell = struct {
     pub fn setAttachAddr(sh: *Shell, idx: usize) void {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
-        const addrs = f.kind.i2cAddresses();
+        const addrs = (f.kind orelse return).i2cAddresses();
         if (idx < addrs.len) f.addr = addrs[idx];
     }
 
@@ -681,6 +680,8 @@ pub const Shell = struct {
     pub fn confirmAttach(sh: *Shell) void {
         var why: [64]u8 = undefined;
         if (sh.status.power_connected or sh.attach_form == null or sh.attachClash(&why) != null) return;
+        // (Nothing is being added until there is a device to add)
+        if (sh.attach_form.?.kind == null) return;
         var devices: [board_state.max_pin_devices]PinDevice = undefined;
         const ds = sh.proposed(&devices);
         sh.attached().set(ds);
@@ -2096,12 +2097,14 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     rows[n] = settingRow(cx, "Device", "", false, cx.make(kete.DropdownMenu{
         .options = kind_options,
         .selected = selected,
+        .placeholder = "Choose a device",
         .on_selected = if (running) null else .of(sh, Shell.setAttachKind),
         .width = attach_field_w,
     }));
     n += 1;
 
-    const kind = f.kind;
+    // Nothing else to ask until there is a device to ask it of
+    const kind = f.kind orelse return attachDialogFrame(cx, sh, under, &rows, n);
 
     var bus_buf: [BusId.all.len]BusId = undefined;
     const buses = sh.busesFor(kind, &bus_buf);
@@ -2203,7 +2206,8 @@ fn attachDialogFrame(cx: *BuildContext, sh: *Shell, under: Widget, rows: []Widge
             "Add Device",
         .content = cx.make(kete.Column{ .fill = false, .cross_axis_alignment = .stretch, .spacing = 12, .children = rows[0..n] }),
         .confirm_label = if (running) "Close" else if (f.editing != null) "Save" else "Add",
-        .on_confirm = if (running) .of(sh, Shell.cancelAttach) else if (why == null) .of(sh, Shell.confirmAttach) else null,
+        // (Nothing to add until a device is picked)
+        .on_confirm = if (running) .of(sh, Shell.cancelAttach) else if (f.kind != null and why == null) .of(sh, Shell.confirmAttach) else null,
         .dismiss_label = if (running) "" else "Cancel",
         .on_dismiss = .of(sh, Shell.cancelAttach),
         .width = 520,
@@ -4030,6 +4034,37 @@ test "a Raspberry Pi is offered every device with a bus of its own, on the buses
     try testing.expect(std.mem.indexOfScalar(BusId, tw.shell.busesFor(.bmp280, &bus_buf), .gpio) != null);
 }
 
+test "the Add Device dialog asks what the device is before how it is wired" {
+    const tw = try TestWindow.create(1280, 800);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.frame();
+    tw.shell.openAttach();
+    tw.frame();
+
+    // Nothing picked, so nothing to ask of it yet, and nothing to add
+    try testing.expectEqual(@as(?pin_devices.Kind, null), tw.shell.attach_form.?.kind);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Device") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bus") == null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") == null);
+    tw.shell.confirmAttach();
+    try testing.expectEqual(@as(usize, 0), tw.shell.attached().len);
+
+    // Picked, and the rest of it follows: an I2C device is on a bus, at an address
+    var row_buf: [Shell.max_rows]Shell.Row = undefined;
+    const rows = tw.shell.attachableRows(&row_buf);
+    const bmp = for (rows, 0..) |r, i| {
+        if (r == .device and r.device == .bmp280) break i;
+    } else return error.NoBmp280;
+    tw.shell.setAttachKind(bmp);
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bus") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") != null);
+    tw.shell.confirmAttach();
+    try testing.expectEqual(@as(usize, 1), tw.shell.attached().len);
+    try testing.expectEqualStrings("BMP280", tw.shell.attached().slice()[0].kind().name());
+}
+
 test "the devices to attach are listed under the group each is in" {
     const tw = try TestWindow.create(1280, 800);
     defer tw.destroy();
@@ -4059,9 +4094,8 @@ test "the devices to attach are listed under the group each is in" {
     try testing.expect(groups > 1 and groups <= pin_devices.Group.all.len);
     // The first row is a group's name: the list opens with one, not with a device
     try testing.expect(rows[0] == .group);
-    // Picking a group's name picks nothing: whatever was picked is still picked
+    // Picking a group's name picks nothing
     tw.shell.openAttach();
-    const was = tw.shell.attach_form.?.kind;
     tw.shell.setAttachKind(0);
-    try testing.expectEqual(was, tw.shell.attach_form.?.kind);
+    try testing.expectEqual(@as(?pin_devices.Kind, null), tw.shell.attach_form.?.kind);
 }
