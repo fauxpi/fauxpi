@@ -8,6 +8,7 @@
 const std = @import("std");
 const m33 = @import("../cpu/cortex_m.zig");
 const uart_mod = @import("uart.zig");
+const uart_bus = @import("../devices/uart_bus.zig");
 const uf2 = @import("uf2.zig");
 const usb_mod = @import("usb.zig");
 const io_bank0 = @import("io_bank0.zig");
@@ -521,6 +522,9 @@ pub fn Chip(comptime model: Model) type {
         i2c_device_count: usize = 0,
         spi_devices: [8]AttachedSpi = undefined,
         spi_device_count: usize = 0,
+        /// Devices on a UART, by the UART each is on.
+        uart_devices: [4]AttachedUart = undefined,
+        uart_device_count: usize = 0,
         /// Devices that put a voltage on an ADC input, by the pin each is on.
         analog_sources: [4]?analog_pin.Source = @splat(null),
         /// Devices that watch the pins change (and drive their own in answer), and whether any
@@ -1534,6 +1538,7 @@ pub fn Chip(comptime model: Model) type {
 
         pub const AttachedI2c = struct { device: i2c_bus.Device, instance: u1 };
         pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, cs: ?u6, selected: bool = false };
+        pub const AttachedUart = struct { device: uart_bus.Device, instance: u1 };
 
         /// Puts an I2C device on I2C `instance`'s bus, on whichever pins the firmware has it.
         /// Puts a device that holds GPIO `pin` at a voltage of its own on it: one of the ADC's
@@ -1595,6 +1600,24 @@ pub fn Chip(comptime model: Model) type {
             if (self.spi_device_count == self.spi_devices.len) return error.TooManyDevices;
             self.spi_devices[self.spi_device_count] = .{ .device = device, .instance = instance, .cs = cs };
             self.spi_device_count += 1;
+        }
+
+        /// Puts a device on UART `instance`'s line, on whichever pins the firmware has it.
+        pub fn attachUart(self: *Self, device: uart_bus.Device, instance: u1) !void {
+            if (self.uart_device_count == self.uart_devices.len) return error.TooManyDevices;
+            self.uart_devices[self.uart_device_count] = .{ .device = device, .instance = instance };
+            self.uart_device_count += 1;
+        }
+
+        /// The line a device on UART `instance` answers on.
+        pub fn uartLine(self: *Self, instance: u1) uart_bus.Line {
+            return .of(Self, self, instance);
+        }
+
+        /// What a device on UART `instance` has said, which comes in on its RX.
+        pub fn uartSend(self: *Self, instance: u1, bytes: []const u8) void {
+            _ = self.uart[instance].receive(self.cores[0].cycles, bytes);
+            self.pins_dirty = true;
         }
 
         /// Whether pins `a` and `b` are joined: the same pin, or wired together.
@@ -2108,8 +2131,12 @@ pub fn Chip(comptime model: Model) type {
                 3 => u.peek(off) & ~v,
                 0 => v,
             };
-            // What it takes to send goes to the console
-            if (u.write(now, off, val)) self.consoleWrite(if (i == 0) .uart0 else .uart1, &.{@truncate(val)});
+            // What it takes to send goes to the console, and to whatever is on the other end
+            if (u.write(now, off, val)) {
+                const byte: u8 = @truncate(val);
+                self.consoleWrite(if (i == 0) .uart0 else .uart1, &.{byte});
+                for (self.uart_devices[0..self.uart_device_count]) |d| if (d.instance == i) d.device.receive(byte);
+            }
             self.pins_dirty = true;
         }
 

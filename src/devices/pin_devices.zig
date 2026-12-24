@@ -817,7 +817,15 @@ pub const PinDevice = struct {
                 switch (self.bus.bus()) {
                     .i2c => if (@hasDecl(T, "i2cDevice")) try chip.attachI2c(m.i2cDevice(), self.bus.instance()) else return error.NotOnI2c,
                     .spi => if (@hasDecl(T, "spiDevice")) try chip.attachSpi(m.spiDevice(), self.bus.instance(), self.cs) else return error.NotOnSpi,
-                    .uart => return error.NotOnUart,
+                    .uart => {
+                        if (!@hasDecl(@TypeOf(chip.*), "attachUart") or !@hasDecl(T, "uartDevice")) return error.NotOnUart;
+                        // Its own end of the line, to say what it likes on
+                        m.wireUart(chip.uartLine(self.bus.instance()));
+                        try chip.attachUart(m.uartDevice(), self.bus.instance());
+                        // (A device that speaks when it likes is given time as a watcher of the
+                        // pins is, there being nothing else that hands a device the clock)
+                        if (@hasDecl(T, "pinWatcher")) try chip.attachPins(m.pinWatcher());
+                    },
                     .gpio => {
                         // On no bus: it is wired to GPIOs of its own, and reads or drives them
                         // directly. A voltage it puts on a pin goes to the chip's converter.

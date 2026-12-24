@@ -240,6 +240,9 @@ fn printUsage(sandboxed: bool) void {
         \\                      Put a device on a Pico's SPI bus (spi0 or spi1), selected by GPIO
         \\                      <cs> (if not the bus's chip select); a display's D/C and BUSY
         \\                      pins on GPIO <n> (if not GP8 and GP13)
+        \\  --pico-uart <dev>@<bus>
+        \\                      Put a device on a Pico's UART (uart0 or uart1), on the pins its
+        \\                      firmware has it
         \\  --pico-gpio <dev>@gpio[/<addr>][,data<n>][,clk<n>][,a<n>][,b<n>]
         \\                      Wire a device to a Pico's GPIOs, on no bus of the chip's: its own
         \\                      pins on GPIO <n> each (if not the ones it usually has). An I2C
@@ -392,10 +395,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (opts.pico_wire_count == opts.pico_wires.len) return 1;
             opts.pico_wires[opts.pico_wire_count] = args.next() orelse return 1;
             opts.pico_wire_count += 1;
-        } else if (std.mem.eql(u8, arg, "--pico-i2c") or std.mem.eql(u8, arg, "--pico-spi") or std.mem.eql(u8, arg, "--pico-gpio")) {
+        } else if (std.mem.eql(u8, arg, "--pico-i2c") or std.mem.eql(u8, arg, "--pico-spi") or std.mem.eql(u8, arg, "--pico-gpio") or std.mem.eql(u8, arg, "--pico-uart")) {
             if (opts.pico_device_count == opts.pico_devices.len) return 1;
             const dev = args.next() orelse return 1;
-            const bus: pin_devices.Bus = if (std.mem.eql(u8, arg, "--pico-spi")) .spi else if (std.mem.eql(u8, arg, "--pico-gpio")) .gpio else .i2c;
+            const bus: pin_devices.Bus = if (std.mem.eql(u8, arg, "--pico-spi"))
+                .spi
+            else if (std.mem.eql(u8, arg, "--pico-gpio"))
+                .gpio
+            else if (std.mem.eql(u8, arg, "--pico-uart"))
+                .uart
+            else
+                .i2c;
             opts.pico_devices[opts.pico_device_count] = .{ .bus = bus, .spec = dev };
             opts.pico_device_count += 1;
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
