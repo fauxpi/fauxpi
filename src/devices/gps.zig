@@ -9,7 +9,6 @@
 const std = @import("std");
 const i2c_bus = @import("i2c_bus.zig");
 const uart_bus = @import("uart_bus.zig");
-const pin_watch = @import("pin_watch.zig");
 const calendar = @import("calendar.zig");
 const Clock = @import("clock.zig").Clock;
 
@@ -281,10 +280,10 @@ pub const Gps = struct {
         return uart_bus.Device.of(Gps, self);
     }
 
-    /// Sends a set of sentences whenever one is due. (Nothing here is about the pins: this is
-    /// how a device that speaks of its own accord is given the time of day.)
-    pub fn pinsPoll(self: *Gps, levels: u64, now_ns: u64) ?u64 {
-        _ = levels;
+    /// Sends a set of sentences down the line whenever one is due, and says when the next is: on
+    /// a UART nothing asks it for them, so time passing is what makes it speak. (On I2C it has
+    /// no line and does nothing here, the master's reads being what they come out on.)
+    pub fn uartPoll(self: *Gps, now_ns: u64) ?u64 {
         const line = self.line orelse return null;
         const now_ms = now_ns / 1_000_000;
         if (!self.sent_any or now_ms -| self.sent_ms >= self.period_ms) {
@@ -297,8 +296,9 @@ pub const Gps = struct {
         return (self.sent_ms + self.period_ms) * 1_000_000;
     }
 
-    pub fn pinWatcher(self: *Gps) pin_watch.Watcher {
-        return .of(Gps, self);
+    /// Time passing, as whatever runs the board counts it.
+    pub fn tick(self: *Gps, now_us: u64) void {
+        _ = self.uartPoll(now_us * 1000);
     }
 };
 

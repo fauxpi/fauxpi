@@ -21,6 +21,7 @@ const touch_display_mod = @import("../devices/touch_display.zig");
 const bmp280_mod = @import("../devices/bmp280.zig");
 const i2c_bus = @import("../devices/i2c_bus.zig");
 const spi_bus = @import("../devices/spi_bus.zig");
+const uart_bus = @import("../devices/uart_bus.zig");
 const analog_pin = @import("../devices/analog_pin.zig");
 const pin_watch = @import("../devices/pin_watch.zig");
 const bus_log = @import("../devices/bus_log.zig");
@@ -94,6 +95,11 @@ pub const Bcm2835 = struct {
     /// The devices on SPI0 and SPI1 (on the header), each selected by a GPIO.
     spi_devices: [8]AttachedSpi = undefined,
     spi_device_count: usize = 0,
+    /// The devices on the UARTs (on the header), by the UART each is on, and what each has said
+    /// that its UART has not taken in yet.
+    uart_devices: [4]AttachedUart = undefined,
+    uart_device_count: usize = 0,
+    uart_out: [2]UartQueue = @splat(.{}),
     /// What SPI0 and SPI1 send and get back, kept as text for the window (`logBuses`).
     spi_logging: bool = false,
     spi_log: [2]bus_log.SpiLog = @splat(.{}),
@@ -367,8 +373,10 @@ pub const Bcm2835 = struct {
         self.aux_uart.tx_capture = self.bt_uart == .mini;
     }
 
-    /// Moves bytes between the Bluetooth controller and its UART.
+    /// Moves bytes between the Bluetooth controller and its UART, and between the UARTs and the
+    /// devices on them.
     fn pumpBt(self: *Bcm2835) void {
+        self.pumpUartDevices();
         switch (self.bt_uart) {
             .none => {},
             .pl011 => {
@@ -394,7 +402,7 @@ pub const Bcm2835 = struct {
     /// host is talking to it: a reply longer than the UART's receive FIFO is left part-sent
     /// otherwise, and a guest waiting for the rest of it never touches the UART again.
     pub fn pollBt(self: *Bcm2835) void {
-        if (self.bt_uart == .none or !self.bt.hasOutput()) return;
+        if (self.uart_device_count == 0 and (self.bt_uart == .none or !self.bt.hasOutput())) return;
         self.smp.device_lock.lock();
         defer self.smp.device_lock.unlock();
         self.pumpBt();
@@ -434,6 +442,32 @@ pub const Bcm2835 = struct {
         selected: bool = false,
     };
 
+    /// A device on a UART: the PL011 (UART0) or the mini UART (UART1).
+    const AttachedUart = struct {
+        device: uart_bus.Device,
+        instance: u1,
+    };
+
+    /// What a device on a UART has said, until its receive FIFO has room for it.
+    const UartQueue = struct {
+        buf: [1024]u8 = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        fn push(self: *UartQueue, b: u8) void {
+            if (self.len == self.buf.len) return;
+            self.buf[(self.head + self.len) % self.buf.len] = b;
+            self.len += 1;
+        }
+        fn pop(self: *UartQueue) ?u8 {
+            if (self.len == 0) return null;
+            const b = self.buf[self.head];
+            self.head = (self.head + 1) % self.buf.len;
+            self.len -= 1;
+            return b;
+        }
+    };
+
     /// The GPIOs that are each SPI's first chip select (its CE0), on the header.
     pub const spi_ce0 = [2]u6{ 8, 18 };
 
@@ -465,6 +499,61 @@ pub const Bcm2835 = struct {
     pub fn attachPins(self: *Bcm2835, watcher: pin_watch.Watcher) !void {
         _ = .{ self, watcher };
         return error.NotOnGpio;
+    }
+
+    /// Puts a device on UART `instance`'s line (UART0, the PL011, or UART1, the mini UART), on
+    /// the header. What the SoC sends it is tapped off the line, which (unlike the Bluetooth
+    /// controller's) leaves the console reading it too.
+    pub fn attachUart(self: *Bcm2835, device: uart_bus.Device, instance: u1) !void {
+        if (self.uart_device_count == self.uart_devices.len) return error.TooManyDevices;
+        self.uart_devices[self.uart_device_count] = .{ .device = device, .instance = instance };
+        self.uart_device_count += 1;
+        if (instance == 0) self.uart0.tx_tap = true else self.aux_uart.tx_tap = true;
+    }
+
+    /// Whether a device is on UART `instance`.
+    fn onUart(self: *const Bcm2835, instance: u1) bool {
+        for (self.uart_devices[0..self.uart_device_count]) |d| if (d.instance == instance) return true;
+        return false;
+    }
+
+    /// The line a device on UART `instance` answers on.
+    pub fn uartLine(self: *Bcm2835, instance: u1) uart_bus.Line {
+        return .of(Bcm2835, self, instance);
+    }
+
+    /// What a device on UART `instance` has said, to come in on its RX as the FIFO has room.
+    pub fn uartSend(self: *Bcm2835, instance: u1, bytes: []const u8) void {
+        self.smp.device_lock.lock();
+        defer self.smp.device_lock.unlock();
+        for (bytes) |b| self.uart_out[instance].push(b);
+        self.fillUartRx();
+        // (Whoever is running the board may be saying this while the cores are asleep: the
+        // interrupt that has arrived with it is what wakes them)
+        if (instance == 0) self.updateIrqsBank2() else self.updateIrqsBank1();
+        self.publishIrqSummary();
+    }
+
+    /// Hands each UART whatever a device on it has said and it has room for.
+    fn fillUartRx(self: *Bcm2835) void {
+        while (self.uart_out[0].len > 0 and self.uart0.rxSpace() > 0) self.uart0.pushRx(self.uart_out[0].pop().?);
+        while (self.uart_out[1].len > 0 and self.aux_uart.rxSpace() > 0) self.aux_uart.pushRx(self.uart_out[1].pop().?);
+    }
+
+    /// Moves bytes between the UARTs and the devices on them, and lets a device say whatever the
+    /// time has brought.
+    fn pumpUartDevices(self: *Bcm2835) void {
+        if (self.uart_device_count == 0) return;
+        for (self.uart_devices[0..self.uart_device_count]) |d| {
+            const sent = if (d.instance == 0) self.uart0.tx_capture_buf[0..self.uart0.tx_capture_len] else self.aux_uart.tx_capture_buf[0..self.aux_uart.tx_capture_len];
+            for (sent) |b| d.device.receive(b);
+            _ = d.device.poll(self.nowUs() * 1000);
+        }
+        // (Only what is tapped for a device is dropped here; the Bluetooth controller's own
+        // capture is its to take, and it has the UART to itself where it has one)
+        if (self.uart0.tx_tap and !self.uart0.tx_capture) self.uart0.tx_capture_len = 0;
+        if (self.aux_uart.tx_tap and !self.aux_uart.tx_capture) self.aux_uart.tx_capture_len = 0;
+        self.fillUartRx();
     }
 
     pub fn attachI2c(self: *Bcm2835, device: i2c_bus.Device, instance: u1) !void {
@@ -1126,7 +1215,7 @@ pub const Bcm2835 = struct {
                 .gpio => if (addr -% gpio_mod.Gpio.BASE_ADDR < gpio_mod.Gpio.SIZE) self.gpio.read32(addr - gpio_mod.Gpio.BASE_ADDR) else 0,
                 .uart0 => blk: {
                     const v = self.uart0.read32(addr - uart_mod.Pl011Uart.BASE_ADDR);
-                    if (self.bt_uart == .pl011 and addr == uart_mod.Pl011Uart.BASE_ADDR) {
+                    if ((self.bt_uart == .pl011 or self.onUart(0)) and addr == uart_mod.Pl011Uart.BASE_ADDR) {
                         self.pumpBt();
                         self.updateIrqsBank2();
                     }
@@ -1147,7 +1236,7 @@ pub const Bcm2835 = struct {
                 .thermal => if (addr -% pm_mod.Thermal.BASE_ADDR < pm_mod.Thermal.SIZE) self.thermal.read32(addr - pm_mod.Thermal.BASE_ADDR) else 0,
                 .aux_uart => if (addr -% uart_mod.AuxMiniUart.BASE_ADDR < uart_mod.AuxMiniUart.SIZE) blk: {
                     const v = self.aux_uart.read32(addr - uart_mod.AuxMiniUart.BASE_ADDR);
-                    if (self.bt_uart == .mini and addr == uart_mod.AuxMiniUart.BASE_ADDR + 0x40) {
+                    if ((self.bt_uart == .mini or self.onUart(1)) and addr == uart_mod.AuxMiniUart.BASE_ADDR + 0x40) {
                         self.pumpBt();
                         self.updateIrqsBank1();
                     }
@@ -1997,4 +2086,54 @@ test "Bcm2835 gets the Bluetooth controller's queued bytes to the host without t
     soc.pollBt();
     try std.testing.expect(soc.uart0.rx_count > 0);
     try std.testing.expect(soc.bt.out_len < left_over);
+}
+
+test "devices on the header's UARTs: what the SoC sends reaches them, and what they say comes in" {
+    const gps_mod = @import("../devices/gps.zig");
+    const lcd_mod = @import("../devices/lcd1602.zig");
+    const ram = try std.heap.page_allocator.alloc(u8, Bcm2835.BUS_RAM_SIZE);
+    defer std.heap.page_allocator.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setBoardRam(512 * 1024 * 1024, 64 * 1024 * 1024);
+    // (What its UARTs carry is the test's to look at, not the test runner's stdout to be written
+    // over: that is the channel the runner itself talks on)
+    soc.uart0.stdout_enabled = false;
+    soc.aux_uart.stdout_enabled = false;
+    soc.aux_uart.console.enabled = true;
+
+    // A GPS on UART0 (the PL011) and a character LCD's backpack on UART1 (the mini UART)
+    var receiver: gps_mod.Gps = .{ .talker = "GP" };
+    receiver.wireUart(soc.uartLine(0));
+    try soc.attachUart(receiver.uartDevice(), 0);
+    var lcd: lcd_mod.Lcd1602 = .{};
+    lcd.powerOnSerial();
+    lcd.wireUart(soc.uartLine(1));
+    try soc.attachUart(lcd.uartDevice(), 1);
+
+    // Reading UART0 is enough to let the GPS say its first set of sentences, which is longer
+    // than the receive FIFO: the rest follows as the FIFO is read
+    const dr = uart_mod.Pl011Uart.BASE_ADDR;
+    var said: [256]u8 = undefined;
+    var len: usize = 0;
+    for (0..4) |_| {
+        _ = soc.read32(dr); // (The read itself moves them, as it does for the radio)
+        while (soc.uart0.rx_count > 0 and len < said.len) {
+            said[len] = @truncate(soc.read32(dr));
+            len += 1;
+        }
+    }
+    try std.testing.expect(len > 64);
+    try std.testing.expect(std.mem.startsWith(u8, said[0..len], "$GPRMC,"));
+    try std.testing.expect(std.mem.indexOf(u8, said[0..len], "5128.6740,N") != null);
+
+    // And what the SoC sends on UART1 reaches the LCD, console and all
+    const mu = uart_mod.AuxMiniUart.BASE_ADDR + 0x40;
+    soc.write32(uart_mod.AuxMiniUart.BASE_ADDR + 0x04, uart_mod.AuxMiniUart.AUX_ENABLE_MU);
+    for ([_]u8{ 0xfe, 0x58 }) |b| soc.write32(mu, b); // Clear
+    for ("Hi") |b| soc.write32(mu, b);
+    try std.testing.expectEqual(@as(u8, 'H'), lcd.charAt(0, 0));
+    try std.testing.expectEqual(@as(u8, 'i'), lcd.charAt(0, 1));
+    try std.testing.expectEqual(@as(u8, ' '), lcd.charAt(0, 2));
+    // (The console still has it: a device on the line does not take it away)
+    try std.testing.expect(std.mem.indexOf(u8, soc.aux_uart.console.buf[0..soc.aux_uart.console.len], "Hi") != null);
 }

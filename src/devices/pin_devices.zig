@@ -844,9 +844,6 @@ pub const PinDevice = struct {
                         // Its own end of the line, to say what it likes on
                         m.wireUart(chip.uartLine(self.bus.instance()));
                         try chip.attachUart(m.uartDevice(), self.bus.instance());
-                        // (A device that speaks when it likes is given time as a watcher of the
-                        // pins is, there being nothing else that hands a device the clock)
-                        if (@hasDecl(T, "pinWatcher")) try chip.attachPins(m.pinWatcher());
                     },
                     .gpio => {
                         // On no bus: it is wired to GPIOs of its own, and reads or drives them

@@ -1023,6 +1023,7 @@ pub fn Chip(comptime model: Model) type {
                 self.pins_dirty = true;
             };
             for (&self.spi) |*c| c.run(self, self.cores[0].cycles);
+            if (self.uart_device_count != 0) self.pollUartDevices(self.nowNs());
             for (&self.uart) |*u| if (u.active() and u.run(self.cores[0].cycles)) {
                 self.pins_dirty = true;
             };
@@ -1538,7 +1539,13 @@ pub fn Chip(comptime model: Model) type {
 
         pub const AttachedI2c = struct { device: i2c_bus.Device, instance: u1 };
         pub const AttachedSpi = struct { device: spi_bus.Device, instance: u1, cs: ?u6, selected: bool = false };
-        pub const AttachedUart = struct { device: uart_bus.Device, instance: u1 };
+        pub const AttachedUart = struct {
+            device: uart_bus.Device,
+            instance: u1,
+            /// When it next wants looking at (nanoseconds on the board's clock), as its last
+            /// look left it.
+            due: ?u64 = null,
+        };
 
         /// Puts an I2C device on I2C `instance`'s bus, on whichever pins the firmware has it.
         /// Puts a device that holds GPIO `pin` at a voltage of its own on it: one of the ADC's
@@ -1584,6 +1591,11 @@ pub fn Chip(comptime model: Model) type {
                 const cycle = (due * cfg.cycles_per_us + 999) / 1000;
                 at = @min(at orelse cycle, cycle);
             }
+            for (self.uart_devices[0..self.uart_device_count]) |d| {
+                const due = d.due orelse continue;
+                const cycle = (due * cfg.cycles_per_us + 999) / 1000;
+                at = @min(at orelse cycle, cycle);
+            }
             return at;
         }
 
@@ -1607,6 +1619,15 @@ pub fn Chip(comptime model: Model) type {
             if (self.uart_device_count == self.uart_devices.len) return error.TooManyDevices;
             self.uart_devices[self.uart_device_count] = .{ .device = device, .instance = instance };
             self.uart_device_count += 1;
+        }
+
+        /// Lets every device on a UART say whatever the time has brought: those that asked to be
+        /// looked at again by `now_ns`, and any that has not been looked at yet.
+        fn pollUartDevices(self: *Self, now_ns: u64) void {
+            for (self.uart_devices[0..self.uart_device_count]) |*d| {
+                if (d.due) |at| if (now_ns < at) continue;
+                d.due = d.device.poll(now_ns);
+            }
         }
 
         /// The line a device on UART `instance` answers on.

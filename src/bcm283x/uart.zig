@@ -54,6 +54,9 @@ pub const Pl011Uart = struct {
     /// When set, transmitted bytes are held in `tx_capture_buf` for an attached device
     /// (the Bluetooth controller) instead of going to the console.
     tx_capture: bool = false,
+    /// When set, they are kept there for a device on the line as well as going to the console:
+    /// a device wired to the header does not take the console away from whoever is reading it.
+    tx_tap: bool = false,
     tx_capture_buf: [64]u8 = undefined,
     tx_capture_len: usize = 0,
 
@@ -122,12 +125,12 @@ pub const Pl011Uart = struct {
             0x00 => { // DR
                 const ch: u8 = @truncate(val);
                 self.ris |= INT_TX;
-                if (self.tx_capture) {
+                if (self.tx_capture or self.tx_tap) {
                     if (self.tx_capture_len < self.tx_capture_buf.len) {
                         self.tx_capture_buf[self.tx_capture_len] = ch;
                         self.tx_capture_len += 1;
                     }
-                    return;
+                    if (self.tx_capture) return;
                 }
                 if (self.tx_log_len < self.tx_log.len) {
                     self.tx_log[self.tx_log_len] = ch;
@@ -193,6 +196,8 @@ pub const AuxMiniUart = struct {
     /// When set, transmitted bytes are held in `tx_capture_buf` for an attached device
     /// (the Bluetooth controller with `dtoverlay=miniuart-bt`) instead of going to the console.
     tx_capture: bool = false,
+    /// When set, they are kept there for a device on the line as well as going to the console.
+    tx_tap: bool = false,
     tx_capture_buf: [64]u8 = undefined,
     tx_capture_len: usize = 0,
 
@@ -282,12 +287,13 @@ pub const AuxMiniUart = struct {
                     self.dll = val & 0xff;
                 } else {
                     const ch: u8 = @truncate(val);
-                    if (self.tx_capture) {
+                    if (self.tx_capture or self.tx_tap) {
                         if (self.tx_capture_len < self.tx_capture_buf.len) {
                             self.tx_capture_buf[self.tx_capture_len] = ch;
                             self.tx_capture_len += 1;
                         }
-                    } else {
+                    }
+                    if (!self.tx_capture) {
                         self.console.put(ch);
                         if (self.stdout_enabled) {
                             const buf = [1]u8{ch};
