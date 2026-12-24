@@ -24,6 +24,7 @@ const Encoder = @import("encoder.zig").Encoder;
 const led_strip = @import("led_strip.zig");
 const IrReceiver = @import("ir_receiver.zig").IrReceiver;
 const Ds18b20 = @import("ds18b20.zig").Ds18b20;
+const Dht = @import("dht.zig").Dht;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
 const dvi = @import("dvi.zig");
@@ -249,6 +250,7 @@ pub const Kind = enum {
     apa102,
     ir_receiver,
     ds18b20,
+    dht,
     st7789,
     hub75,
     dvi,
@@ -313,6 +315,7 @@ pub const Kind = enum {
             .apa102 => "APA102",
             .ir_receiver => "IR receiver",
             .ds18b20 => "DS18B20",
+            .dht => "DHT22",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
             .dvi => "DVI Monitor",
@@ -348,6 +351,7 @@ pub const Kind = enum {
             .apa102 => "Strip of 150 clocked addressable LEDs",
             .ir_receiver => "Infrared remote detector, and its LED",
             .ds18b20 => "Thermometer on a 1-Wire bus",
+            .dht => "Temperature and humidity sensor",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
             .dvi => "640 \u{d7} 480 monitor on a DVI link",
@@ -367,7 +371,7 @@ pub const Kind = enum {
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{ .i2c, .gpio },
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -375,7 +379,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
@@ -425,7 +429,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -491,7 +495,7 @@ pub const Kind = enum {
                 else => chip.defaultLine(line),
             },
             // Its bus is the one pin, where the example for it has it
-            .ds18b20 => if (chip == .rp2) 15 else chip.defaultLine(line),
+            .ds18b20, .dht => if (chip == .rp2) 15 else chip.defaultLine(line),
             // Its LED is on the pin the example for it drives, and its output on the next
             .ir_receiver => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
                 .a => 14,
@@ -517,7 +521,7 @@ pub const Kind = enum {
             .mpl3115a2 => &.{.int},
             .ssd1680 => &.{ .dc, .busy },
             .joystick, .encoder => &.{ .a, .b },
-            .microphone, .ws2812, .ds18b20 => &.{.data},
+            .microphone, .ws2812, .ds18b20, .dht => &.{.data},
             .apa102 => &.{ .clk, .data },
             .st7789 => &.{ .data, .clk, .cs, .dc },
             // (Its output enable is on the pin after its latch, as the panel's connector has them)
@@ -555,6 +559,7 @@ pub const Kind = enum {
             .joystick => &joystick_inputs,
             .microphone => &microphone_inputs,
             .ds18b20 => &ds18b20_inputs,
+            .dht => &dht_inputs,
             .encoder => &encoder_inputs,
             else => &.{},
         };
@@ -592,6 +597,7 @@ pub const Model = union(Kind) {
     apa102: led_strip.LedStrip,
     ir_receiver: IrReceiver,
     ds18b20: Ds18b20,
+    dht: Dht,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
     dvi: dvi.Dvi,
@@ -752,6 +758,7 @@ pub const PinDevice = struct {
             .encoder => |*m| m.* = .{ .speed = m.speed, .pins = m.pins, .chip_pins = m.chip_pins },
             .ir_receiver => |*m| m.powerOn(),
             .ds18b20 => |*m| m.powerOn(),
+            .dht => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
             .dvi => |*m| m.powerOn(),
@@ -943,6 +950,11 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Hearing", .value = if (m.frequency == 0 or m.amplitude_mv == 0) "Nothing" else std.fmt.bufPrint(text, "{d} Hz", .{m.frequency}) catch "" };
                 return buf[0..1];
             },
+            .dht => |*m| {
+                const r = m.reading();
+                buf[0] = .{ .label = "Sending", .value = std.fmt.bufPrint(text, "{x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2}", .{ r[0], r[1], r[2], r[3], r[4] }) catch "" };
+                return buf[0..1];
+            },
             .ds18b20 => |*m| {
                 buf[0] = .{ .label = "Serial", .value = std.fmt.bufPrint(text, "{x:0>16}", .{m.rom()}) catch "" };
                 buf[1] = .{ .label = "State", .value = if (m.convert_at_ns != null) "Measuring" else "Idle" };
@@ -991,7 +1003,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
             .st7789 => |*m| m.render(out),
@@ -1026,6 +1038,7 @@ pub const PinDevice = struct {
             .encoder => |*m| @truncate(@as(u64, @bitCast(m.position))),
             .ir_receiver => |*m| @intFromBool(m.burst),
             .ds18b20 => |*m| @bitCast(m.centi_celsius ^ @as(i32, @intFromBool(m.convert_at_ns != null))),
+            .dht => |*m| @as(u32, @intCast(m.deci_humidity)) << 16 ^ @as(u16, @bitCast(m.deci_celsius)),
             .ws2812, .apa102 => |*m| m.gen,
             .st7789 => |*m| m.gen,
             .hub75 => |*m| m.gen,
@@ -1343,6 +1356,50 @@ const ds18b20_inputs = [_]Input{
         }.f,
     },
 };
+
+const dht_inputs = [_]Input{
+    .{
+        .label = "Temperature",
+        .unit = "\u{b0}C",
+        .min = -40,
+        .max = 80,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(dhtOf(@constCast(m)).deci_celsius)) / 10;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                dhtOf(m).deci_celsius = @intFromFloat(@round(v * 10));
+            }
+        }.f,
+    },
+    .{
+        .label = "Humidity",
+        .unit = "%",
+        .min = 0,
+        .max = 100,
+        .decimals = 1,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @as(f32, @floatFromInt(dhtOf(@constCast(m)).deci_humidity)) / 10;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                dhtOf(m).deci_humidity = @intFromFloat(@round(v * 10));
+            }
+        }.f,
+    },
+};
+
+fn dhtOf(m: *Model) *Dht {
+    return switch (m.*) {
+        .dht => |*s| s,
+        else => unreachable,
+    };
+}
 
 fn ds18b20Of(m: *Model) *Ds18b20 {
     return switch (m.*) {
