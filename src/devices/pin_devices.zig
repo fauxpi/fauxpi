@@ -732,13 +732,13 @@ pub const Model = union(Kind) {
 };
 
 /// A Bluetooth device, as the board sees it: next to nothing. What it does is the radio's
-/// business, so all of it is in the controller (`bluetooth.zig`) — all but whether it is
-/// letting itself be found, which is the one thing there is to work here.
+/// business, so all of it is in the controller (`bluetooth.zig`) — all but its pairing button,
+/// which is the one thing there is to work here.
 pub const BtDevice = struct {
-    /// Whether an inquiry or a scan finds it: its pairing button, in effect, which on a real
-    /// mouse or keyboard is held to make it discoverable. One that is not discoverable is
-    /// still there to be connected to by a host that has paired with it before.
-    discoverable: bool = true,
+    /// Whether its pairing button is held: while it is, an inquiry or a scan finds it and it
+    /// pairs with a host that asks to. While it is not, it is still there to be connected to
+    /// by a host that has paired with it before, as a real one is.
+    pairing: bool = true,
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`, or (`toggle`)
@@ -1598,11 +1598,11 @@ const seven_segment_inputs = [_]Input{
     },
 };
 
-/// What can be set on a Bluetooth device: whether it is letting itself be found, as its pairing
-/// button does on a real one.
+/// What can be set on a Bluetooth device: its pairing button, which a real one is held down on
+/// to let a new host find it and pair with it.
 const bt_inputs = [_]Input{
     .{
-        .label = "Discoverable",
+        .label = "Pairing",
         .unit = "",
         .min = 0,
         .max = 1,
@@ -1610,12 +1610,12 @@ const bt_inputs = [_]Input{
         .toggle = true,
         .get = struct {
             fn f(m: *const Model) f32 {
-                return if (btOf(@constCast(m)).discoverable) 1 else 0;
+                return if (btOf(@constCast(m)).pairing) 1 else 0;
             }
         }.f,
         .set = struct {
             fn f(m: *Model, v: f32) void {
-                btOf(m).discoverable = v >= 0.5;
+                btOf(m).pairing = v >= 0.5;
             }
         }.f,
     },

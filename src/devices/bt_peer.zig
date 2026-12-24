@@ -185,10 +185,10 @@ pub const Peer = struct {
     kind: Kind,
     /// Its address, least-significant octet first, as HCI carries it.
     addr: [6]u8,
-    /// Whether it is letting itself be found at the moment: a mouse or a keyboard is
-    /// discoverable while its pairing button is held, and quietly waiting to be connected to
-    /// the rest of the time.
-    discoverable: bool = true,
+    /// Whether its pairing button is held, in effect. A real mouse or keyboard lets itself be
+    /// found and pairs with whoever asks only while it is; the rest of the time it is quietly
+    /// waiting for the host it has already paired with to connect to it.
+    pairing: bool = true,
     /// The L2CAP channels open to it.
     channels: [max_channels]Channel = undefined,
     channel_count: usize = 0,
@@ -224,16 +224,23 @@ pub const Peer = struct {
     /// The address a `kind` of device is at, as `addressFor` works it out.
     pub const addressFor = @import("bt_peer.zig").addressFor;
 
-    /// Whether an inquiry finds it: only a classic device answers one, and only while it is
-    /// letting itself be found.
+    /// Whether an inquiry finds it: only a classic device answers one, and only while its
+    /// pairing button is held.
     pub fn answersInquiry(self: *const Peer) bool {
-        return self.discoverable and self.transport() == .bredr;
+        return self.pairing and self.transport() == .bredr;
     }
 
-    /// Whether an LE scan finds it: only an LE device advertises, and only while it is letting
-    /// itself be found.
+    /// Whether an LE scan finds it: only an LE device advertises, and only while its pairing
+    /// button is held.
     pub fn advertises(self: *const Peer) bool {
-        return self.discoverable and self.transport() == .le;
+        return self.pairing and self.transport() == .le;
+    }
+
+    /// Whether it pairs with a host that asks to: only while its pairing button is held. A
+    /// host that has paired with it before does not ask again — it takes the link up with the
+    /// key it kept — so this turns down the hosts it does not know, as a real device does.
+    pub fn pairs(self: *const Peer) bool {
+        return self.pairing;
     }
 
     /// Whether a connection to it gets through: one that is not letting itself be found is
@@ -611,14 +618,14 @@ test "each device is found on its own radio" {
 }
 
 test "a device that is not letting itself be found is still there to be connected to" {
-    var classic: Peer = .{ .kind = .bt_keyboard, .addr = @splat(0), .discoverable = false };
-    var le: Peer = .{ .kind = .ble_keyboard, .addr = @splat(0), .discoverable = false };
+    var classic: Peer = .{ .kind = .bt_keyboard, .addr = @splat(0), .pairing = false };
+    var le: Peer = .{ .kind = .ble_keyboard, .addr = @splat(0), .pairing = false };
     // Neither answers an inquiry or advertises, as a mouse whose pairing button is not held
     try std.testing.expect(!classic.answersInquiry() and !le.advertises());
     // Both answer a host that has paired with them before and knows where they are
     try std.testing.expect(classic.answersPage() and le.answersLeConnection());
-    classic.discoverable = true;
-    le.discoverable = true;
+    classic.pairing = true;
+    le.pairing = true;
     try std.testing.expect(classic.answersInquiry() and le.advertises());
 }
 

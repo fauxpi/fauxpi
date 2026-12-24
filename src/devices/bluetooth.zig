@@ -157,6 +157,7 @@ pub const Controller = struct {
     const STATUS_PAGE_TIMEOUT: u8 = 0x04;
     const STATUS_NO_CONNECTION: u8 = 0x02;
     const STATUS_AUTH_FAILURE: u8 = 0x05;
+    const STATUS_PAIRING_NOT_ALLOWED: u8 = 0x18;
 
     const MANUFACTURER_BROADCOM: u16 = 15;
 
@@ -431,6 +432,13 @@ pub const Controller = struct {
         switch (data[0]) {
             bt_peer.smp.code_pairing_request => {
                 if (data.len < 7) return;
+                // (As with a classic one: it pairs only while its pairing button is held. SMP
+                // has no reason of its own for that, so it answers as a device with nothing to
+                // pair over does.)
+                if (!p.pairs()) {
+                    out.add(bt_peer.cid_smp, &.{ bt_peer.smp.code_pairing_failed, bt_peer.smp.fail_pairing_not_supported });
+                    return;
+                }
                 l.smp = .{ .preq = data[0..7].* };
                 // The device takes what the host offered, as far as it goes itself.
                 const wanted = bt_peer.smp.key_enc | bt_peer.smp.key_id;
@@ -524,6 +532,9 @@ pub const Controller = struct {
 
     /// Starts Secure Simple Pairing on `l`: the host is asked what it can show and take.
     fn startPairing(self: *Controller, l: *Link) void {
+        // One whose pairing button is not held turns it down rather than pairing with whoever
+        // asks, so a host it has not paired with gets no further than this
+        if (!self.peers[l.peer].pairs()) return self.finishPairing(l, STATUS_PAIRING_NOT_ALLOWED);
         self.sendEvent(EVT_IO_CAPABILITY_REQUEST, &self.peers[l.peer].addr);
     }
 
@@ -1541,6 +1552,48 @@ test "an LE device pairs, and hands over its keys once the link is encrypted" {
     }
     // The key itself, which key it is, the identity and the address it belongs to
     try std.testing.expectEqualSlices(u8, &.{ 0x06, 0x07, 0x08, 0x09 }, codes[0..n]);
+}
+
+test "a device whose pairing button is not held turns a host's pairing down" {
+    var bt: Controller = .{ .enabled = true, .bd_addr = .{ 0x57, 0x34, 0x12, 0xeb, 0x27, 0xb8 } };
+    var buf: [4096]u8 = undefined;
+
+    // A classic one: the host connects to it and asks to pair, and gets no further
+    const addr = bt_peer.addressFor(bt.bd_addr, .bt_mouse);
+    try std.testing.expect(bt.addPeer(.{ .kind = .bt_mouse, .addr = addr, .pairing = false }));
+    command(&bt, 0x0405, &(addr ++ [_]u8{ 0x18, 0xcc, 0x01, 0x00, 0x00, 0x01 }));
+    const conn = eventIn(drain(&bt, &buf), 0x03) orelse return error.NoConnection;
+    try std.testing.expectEqual(@as(u8, 0x00), conn[0]); // It is still there to connect to
+    const handle = std.mem.readInt(u16, conn[1..3], .little);
+    command(&bt, 0x0411, &std.mem.toBytes(handle));
+    _ = eventIn(drain(&bt, &buf), 0x17) orelse return error.NoLinkKeyRequest;
+    command(&bt, 0x040c, &addr);
+    const out = drain(&bt, &buf);
+    // Nothing is asked of the user, and the pairing ends as not allowed, with no key
+    try std.testing.expect(eventIn(out, 0x31) == null); // No IO Capability Request
+    const done = eventIn(out, 0x36) orelse return error.NoPairingComplete;
+    try std.testing.expectEqual(@as(u8, 0x18), done[0]); // Pairing Not Allowed
+    try std.testing.expect(eventIn(out, 0x18) == null); // No Link Key Notification
+    const auth = eventIn(out, 0x06) orelse return error.NoAuthComplete;
+    try std.testing.expectEqual(@as(u8, 0x18), auth[0]);
+
+    // An LE one turns its host's pairing request down over the link
+    const le_addr = bt_peer.addressFor(bt.bd_addr, .ble_mouse);
+    try std.testing.expect(bt.addPeer(.{ .kind = .ble_mouse, .addr = le_addr, .pairing = false }));
+    const create = [_]u8{ 0x60, 0x00, 0x30, 0x00, 0x00, 0x00 } ++ le_addr ++ @as([13]u8, @splat(0));
+    command(&bt, 0x200d, &create);
+    const meta = eventIn(drain(&bt, &buf), 0x3e) orelse return error.NoConnection;
+    try std.testing.expectEqual(@as(u8, 0x00), meta[1]);
+    const le_handle = std.mem.readInt(u16, meta[2..4], .little);
+    sendL2cap(&bt, le_handle, bt_peer.cid_smp, &.{ 0x01, bt_peer.io_display_yes_no, 0x00, 0x01, 0x10, 0x03, 0x03 });
+    const answer = l2capIn(drain(&bt, &buf), bt_peer.cid_smp) orelse return error.NoAnswer;
+    try std.testing.expectEqual(bt_peer.smp.code_pairing_failed, answer[0]);
+
+    // Held down, the same device pairs
+    bt.peers[1].pairing = true;
+    sendL2cap(&bt, le_handle, bt_peer.cid_smp, &.{ 0x01, bt_peer.io_display_yes_no, 0x00, 0x01, 0x10, 0x03, 0x03 });
+    const resp = l2capIn(drain(&bt, &buf), bt_peer.cid_smp) orelse return error.NoPairingResponse;
+    try std.testing.expectEqual(bt_peer.smp.code_pairing_response, resp[0]);
 }
 
 test "a pairing whose confirm does not hold up is turned down" {

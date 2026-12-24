@@ -944,28 +944,28 @@ const PiWindow = struct {
         for (devices) |*d| {
             const kind = d.kind().btKind() orelse continue;
             const addr = bluetooth.Peer.addressFor(soc.bt.bd_addr, kind);
-            if (!soc.bt.addPeer(.{ .kind = kind, .addr = addr, .discoverable = btDiscoverable(d) })) {
+            if (!soc.bt.addPeer(.{ .kind = kind, .addr = addr, .pairing = btPairing(d) })) {
                 std.log.warn("no room in range for the {s}", .{d.kind().name()});
             }
         }
     }
 
-    /// Whether a Bluetooth device is letting itself be found, as its panel's switch has it.
-    fn btDiscoverable(d: *const pin_devices.PinDevice) bool {
+    /// Whether a Bluetooth device's pairing button is held, as its panel's switch has it.
+    fn btPairing(d: *const pin_devices.PinDevice) bool {
         return switch (d.model) {
-            .bt_mouse, .ble_mouse, .bt_keyboard, .ble_keyboard => |b| b.discoverable,
+            .bt_mouse, .ble_mouse, .bt_keyboard, .ble_keyboard => |b| b.pairing,
             else => true,
         };
     }
 
-    /// Follows each Bluetooth device's switch while it runs: a host looking for devices finds
-    /// those that are letting themselves be found at that moment.
-    fn syncBtDiscovery(soc: *Bcm2835, devices: []const pin_devices.PinDevice) void {
+    /// Follows each Bluetooth device's switch while it runs: a host finds, and pairs with,
+    /// those whose pairing button is held at that moment.
+    fn syncBtPairing(soc: *Bcm2835, devices: []const pin_devices.PinDevice) void {
         var i: usize = 0;
         for (devices) |*d| {
             if (d.kind().btKind() == null) continue;
             if (i >= soc.bt.peer_count) break;
-            soc.bt.peers[i].discoverable = btDiscoverable(d);
+            soc.bt.peers[i].pairing = btPairing(d);
             i += 1;
         }
     }
@@ -982,7 +982,7 @@ const PiWindow = struct {
         if (running) trace.now_us = soc.timer.counter;
         // What the devices on its buses do of their own accord
         if (running) for (w.board.devices(.bcm283x).slice()) |*d| d.tick(soc.nowUs());
-        if (running) syncBtDiscovery(soc, w.board.devices(.bcm283x).slice());
+        if (running) syncBtPairing(soc, w.board.devices(.bcm283x).slice());
         const trace_changed = sh.trace != @as(?*const SignalTrace, trace) or self.shown_active != running;
         sh.trace = trace;
         sh.trace_active = running;

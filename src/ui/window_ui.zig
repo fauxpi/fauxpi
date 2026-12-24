@@ -4066,24 +4066,24 @@ test "the tabs are scrolled along where there are more of them than fit, and sho
     try testing.expectEqual(@as(f32, 0), tw.shell.tab_scroll.offset);
 }
 
-test "a Bluetooth device is found while its switch has it letting itself be found" {
+test "a Bluetooth device is found, and pairs, while its switch has its pairing button held" {
     const tw = try TestWindow.create(1000, 700);
     defer tw.destroy();
     tw.status.board_model = .pi_zero_2_w;
     tw.shell.sheet_open = false;
     tw.board.devices(.bcm283x).add(.init(.bt_keyboard, .bluetooth, .{}));
     const m = &tw.board.devices(.bcm283x).slice()[0].model.bt_keyboard;
-    try testing.expect(m.discoverable);
+    try testing.expect(m.pairing);
     // Its tab: a switch, which is where a real one's pairing button is
     tw.shell.showAvailable(2);
     tw.frame();
-    const label = TestWindow.findText(tw.ui.root.?, "Discoverable") orelse return error.NoSwitch;
+    const label = TestWindow.findText(tw.ui.root.?, "Pairing") orelse return error.NoSwitch;
     _ = label;
     const sw = tw.find(kete.Switch) orelse return error.NoSwitch;
     tw.click(TestWindow.centre(sw));
-    try testing.expect(!m.discoverable);
+    try testing.expect(!m.pairing);
     tw.click(TestWindow.centre(sw));
-    try testing.expect(m.discoverable);
+    try testing.expect(m.pairing);
 }
 
 test "a Raspberry Pi is offered every device with a bus of its own, on the buses it has" {
