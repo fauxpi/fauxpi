@@ -735,10 +735,39 @@ pub const Model = union(Kind) {
 /// business, so all of it is in the controller (`bluetooth.zig`) — all but its pairing button,
 /// which is the one thing there is to work here.
 pub const BtDevice = struct {
+    /// How long its pairing button stays held. A real mouse or keyboard gives up after a
+    /// couple of minutes of nobody pairing with it, rather than waiting for ever.
+    pub const window_us: u64 = 2 * 60 * std.time.us_per_s;
+
     /// Whether its pairing button is held: while it is, an inquiry or a scan finds it and it
     /// pairs with a host that asks to. While it is not, it is still there to be connected to
     /// by a host that has paired with it before, as a real one is.
     pairing: bool = true,
+    /// When the window it is held for runs out, in the board's microseconds. Null while there
+    /// is none to run out: the button is up, or it has just been pressed and the board has
+    /// yet to tell the device what the time is.
+    until_us: ?u64 = null,
+
+    pub fn powerOn(self: *BtDevice) void {
+        self.until_us = null;
+    }
+
+    /// Presses or lets go of its pairing button. Pressing it starts the window afresh, as
+    /// pressing a real one again does.
+    pub fn hold(self: *BtDevice, on: bool) void {
+        self.pairing = on;
+        self.until_us = null;
+    }
+
+    /// Lets go of the button once its window has run out.
+    pub fn tick(self: *BtDevice, now_us: u64) void {
+        if (!self.pairing) return;
+        const until = self.until_us orelse {
+            self.until_us = now_us +| window_us;
+            return;
+        };
+        if (now_us >= until) self.hold(false);
+    }
 };
 
 /// Something to set on a device while it runs: a number, from `min` to `max`, or (`toggle`)
@@ -912,7 +941,7 @@ pub const PinDevice = struct {
                 m.variant = if (self.kind() == .apa102) .apa102 else .ws2812;
                 m.powerOn();
             },
-            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| m.powerOn(),
         }
     }
 
@@ -1599,7 +1628,7 @@ const seven_segment_inputs = [_]Input{
 };
 
 /// What can be set on a Bluetooth device: its pairing button, which a real one is held down on
-/// to let a new host find it and pair with it.
+/// to let a new host find it and pair with it, and which gives up after a couple of minutes.
 const bt_inputs = [_]Input{
     .{
         .label = "Pairing",
@@ -1615,7 +1644,7 @@ const bt_inputs = [_]Input{
         }.f,
         .set = struct {
             fn f(m: *Model, v: f32) void {
-                btOf(m).pairing = v >= 0.5;
+                btOf(m).hold(v >= 0.5);
             }
         }.f,
     },
@@ -2162,4 +2191,40 @@ test "devices are named by their kind, numbered if there is more than one" {
     try testing.expectEqualStrings("BMP280", label(&one, 0, &buf));
     const two = one ++ [_]PinDevice{.init(.bmp280, .i2c0, .{ .addr = 0x77 })};
     try testing.expectEqualStrings("BMP280 2", label(&two, 1, &buf));
+}
+
+test "a Bluetooth device's pairing button gives up after a couple of minutes, and is pressed again" {
+    var d: PinDevice = .init(.ble_keyboard, .bluetooth_le, .{});
+    const m = &d.model.ble_keyboard;
+    // It comes in range with its button held, as one freshly switched on does
+    try testing.expect(m.pairing);
+    d.powerOn();
+
+    // The window starts when the board first tells it the time, and it is held through it
+    d.tick(5_000_000);
+    d.tick(5_000_000 + BtDevice.window_us - 1);
+    try testing.expect(m.pairing);
+    d.tick(5_000_000 + BtDevice.window_us);
+    try testing.expect(!m.pairing);
+    // Let go of, it stays that way however long it runs
+    d.tick(5_000_000 + 10 * BtDevice.window_us);
+    try testing.expect(!m.pairing);
+
+    // Pressed again, it is held for a window of its own
+    m.hold(true);
+    d.tick(600_000_000);
+    d.tick(600_000_000 + BtDevice.window_us - 1);
+    try testing.expect(m.pairing);
+    d.tick(600_000_000 + BtDevice.window_us);
+    try testing.expect(!m.pairing);
+
+    // (Switched off and on again, it is held from when the board comes up)
+    m.hold(true);
+    d.tick(900_000_000);
+    d.powerOn();
+    d.tick(0);
+    d.tick(BtDevice.window_us - 1);
+    try testing.expect(m.pairing);
+    d.tick(BtDevice.window_us);
+    try testing.expect(!m.pairing);
 }
