@@ -26,12 +26,14 @@ pub const add_index = max_boxes;
 pub const add_label = "Add Device";
 const max_wires = 6;
 
-// Sizes, in board millimetres
-const name_size: f32 = 2.2;
-const label_size: f32 = 1.4;
-const box_h: f32 = 6;
+// Sizes, in board millimetres. A board is drawn to fit its panel and these are drawn at that
+// same scale, so they are what a box's text is read at: big enough to read at a glance, which
+// on a board as small as a Pico means a box deeper than the device it stands for.
+const name_size: f32 = 3.7;
+const label_size: f32 = 2.4;
+const box_h: f32 = 9.4;
 /// How far a box is from the board's edge, and the gap between boxes side by side.
-const box_gap: f32 = 9;
+const box_gap: f32 = 8;
 const box_space: f32 = 2.5;
 /// How far past the board's edge its pins' numbers go (the wires turn past them).
 const numbers_h: f32 = 2.8;
@@ -65,6 +67,12 @@ pub const Placed = struct {
         return p.name_buf[0..p.name_len];
     }
 
+    /// Whether its wires are named by the device's pin each is to: a device on one pin has the
+    /// one wire, which the box it comes from already names.
+    pub fn labelled(p: *const Placed) bool {
+        return p.wire_count > 1;
+    }
+
     /// From pin `pad` to the box at `x`, turning at `jog` (and from the board's other side, round
     /// its end at `round_x`, from `out_y` past its pins' numbers).
     pub const Wire = struct {
@@ -85,6 +93,30 @@ pub const Layout = struct {
 
     pub fn placed(l: *const Layout) []const Placed {
         return l.boxes[0..l.count];
+    }
+
+    /// How far its boxes reach around the board (in millimetres), to leave room for them: with
+    /// none, nothing.
+    pub fn bounds(l: *const Layout) ?board.Rect {
+        if (l.count == 0) return null;
+        var r = l.boxes[0].rect;
+        for (l.placed()[1..]) |*p| {
+            const x0 = @min(r.x, p.rect.x);
+            const y0 = @min(r.y, p.rect.y);
+            const x1 = @max(r.x + r.w, p.rect.x + p.rect.w);
+            const y1 = @max(r.y + r.h, p.rect.y + p.rect.h);
+            r = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+        }
+        return r;
+    }
+
+    /// Moves its boxes along the board by `dx` millimetres, their wires' ends with them: the
+    /// wires still run to the pins, which stay where they are.
+    pub fn shift(l: *Layout, dx: f32) void {
+        for (l.boxes[0..l.count]) |*p| {
+            p.rect.x += dx;
+            for (p.wires[0..p.wire_count]) |*w| w.x += dx;
+        }
     }
 
     /// The box at `mm`.
@@ -205,8 +237,11 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         }.lt);
 
         // Wide enough for its name and bus, and for its wires' labels side by side
-        var pitch: f32 = 3.6;
-        for (p.wires[0..p.wire_count]) |w| pitch = @max(pitch, canvas_mod.measure(font, label_size, w.label) + 1.4);
+        // (A device on one pin has nothing to tell apart, so its wire is not labelled)
+        var pitch: f32 = 4.4;
+        if (p.labelled()) {
+            for (p.wires[0..p.wire_count]) |w| pitch = @max(pitch, canvas_mod.measure(font, label_size, w.label) + 1.6);
+        }
         const title_w = canvas_mod.measure(font, name_size, p.name()) + 1.2 + canvas_mod.measure(font, label_size, d.bus.label());
         const w = @max(title_w + 4, @as(f32, @floatFromInt(p.wire_count)) * pitch + 1);
         // Over its pins; with none, along the board from its left end
@@ -355,15 +390,16 @@ pub fn paint(c: *Canvas, l: *const Layout, tr: Transform, theme: *const Theme, h
         const name_w = c.measureText(ns, p.name());
         const bus_w = c.measureText(ls, p.bus.label());
         const title_w = name_w + 1.2 * s + bus_w;
-        const base = if (p.wire_count == 0) r.y + r.h / 2 + ns * 0.36 else if (p.top) r.y + r.h * 0.42 + ns * 0.36 else r.y + r.h * 0.62 + ns * 0.36;
+        const labelled = p.labelled();
+        const base = if (!labelled) r.y + r.h / 2 + ns * 0.36 else if (p.top) r.y + r.h * 0.42 + ns * 0.36 else r.y + r.h * 0.62 + ns * 0.36;
         const x0 = r.x + (r.w - title_w) / 2;
         _ = c.drawText(ns, x0, base, p.name(), theme.on_surface);
         _ = c.drawText(ls, x0 + name_w + 1.2 * s, base, p.bus.label(), colour);
         const label_base = if (p.top) r.y + r.h - 0.6 * s else r.y + 0.6 * s + ls * 0.8;
-        for (p.wires[0..p.wire_count]) |w| {
+        if (labelled) for (p.wires[0..p.wire_count]) |w| {
             const x = tr.x + w.x * s;
             _ = c.drawText(ls, x - c.measureText(ls, w.label) / 2, label_base, w.label, theme.on_surface_variant);
-        }
+        };
         // A warning on its corner, away from the board
         if (warned) {
             const size = 2.6 * s;
@@ -380,6 +416,20 @@ const testing = std.testing;
 fn find(l: *const Layout, index: usize) *const Placed {
     for (l.placed()) |*p| if (p.index == index) return p;
     unreachable;
+}
+
+test "a device on one pin has no label on its wire: its box's name is the whole of it" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    const used: [BusId.all.len]u64 = @splat(0);
+    const devices = [_]PinDevice{
+        .init(.servo, .gpio, .{}),
+        .init(.encoder, .gpio, .{}),
+    };
+    const l = layout(&board.pico_2, .rp2, &devices, used, &font, false);
+    try testing.expect(!find(&l, 0).labelled());
+    try testing.expectEqual(@as(usize, 1), find(&l, 0).wire_count);
+    // (Its two are A and B, which are worth telling apart)
+    try testing.expect(find(&l, 1).labelled());
 }
 
 test "a device's box is over the pins the firmware has its bus on, on their side, its wires in their order" {
@@ -408,7 +458,11 @@ test "a device's box is over the pins the firmware has its bus on, on their side
     try testing.expectEqualStrings("SDA", i2c.wires[1].label);
     try testing.expect(i2c.wires[0].x < i2c.wires[1].x);
     const mid = (i2c.wires[0].pad[0] + i2c.wires[1].pad[0]) / 2;
-    try testing.expectApproxEqAbs(mid, i2c.rect.x + i2c.rect.w / 2, 0.01);
+    // On its own it is over the middle of its pins; here it is moved along, off the box by it
+    try testing.expect(i2c.rect.x + i2c.rect.w / 2 >= mid);
+    const alone = layout(&board.pico_2, .rp2, devices[0..1], used, &font, false);
+    const one = find(&alone, 0);
+    try testing.expectApproxEqAbs(mid, one.rect.x + one.rect.w / 2, 0.01);
     // SPI's four: RX, CS, SCK and TX
     try testing.expectEqual(@as(usize, 4), spi.wire_count);
     try testing.expectEqualStrings("RX", spi.wires[0].label);

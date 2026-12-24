@@ -149,6 +149,9 @@ pub const Shell = struct {
     device_tab: ?usize = null,
     /// How far the tabs are scrolled along, where there are more of them than fit.
     tab_scroll: timeline.PillScroll = .{},
+    /// How far the devices' boxes are scrolled along the board, in pixels (negative is along it
+    /// to the right), where there are more of them than fit across it.
+    device_scroll: f32 = 0,
     /// Whether the CPU's tab is there (the firmware has turned on its temperature sensor), and
     /// shown in place of a port's.
     cpu_available: bool = false,
@@ -1854,7 +1857,7 @@ const BoardDiagram = struct {
         const sz = c.constrain(self.size(c));
         if (n.childCount() > 0) {
             const tip = self.shell.board_tip orelse return sz;
-            const tr = drawing.boardTransform(self.shell.status.board_model.drawing(), .{ .x = 0, .y = 0, .w = sz.w, .h = sz.h });
+            const tr = self.transform(sz);
             const x = @max(0, tr.x + tip.rect.x * tr.scale);
             const y = @max(0, tr.y + tip.rect.y * tr.scale);
             const w = @max(1, @min(sz.w, tr.x + (tip.rect.x + tip.rect.w) * tr.scale) - x);
@@ -1872,40 +1875,80 @@ const BoardDiagram = struct {
 
     fn size(self: *const BoardDiagram, c: Constraints) Size {
         const w = if (c.boundedWidth()) c.max_w else 600;
-        const r = drawing.boardBoundsWithPeripherals(self.shell.status.board_model.drawing());
+        const r = self.bounds();
         return .{ .w = w, .h = @min(w * r.h / r.w, max_height) };
+    }
+
+    /// How far the drawing reaches, in board millimetres: the board and what is on it, and how
+    /// deep the devices' boxes are above and below it, so that they are not cut off. How far
+    /// they reach along it is not in this: where they do not fit they are scrolled.
+    fn bounds(self: *const BoardDiagram) board.Rect {
+        const sh = self.shell;
+        const d = sh.status.board_model.drawing();
+        const r = drawing.boardBoundsWithPeripherals(d);
+        const lay = self.deviceBoxes();
+        const b = lay.bounds() orelse return r;
+        const y0 = @min(r.y, b.y);
+        const y1 = @max(r.y + r.h, b.y + b.h);
+        return .{ .x = r.x, .y = y0, .w = r.w, .h = y1 - y0 };
+    }
+
+    /// Where the drawing goes in the widget.
+    fn transform(self: *const BoardDiagram, size_: Size) drawing.Transform {
+        return drawing.transformIn(self.bounds(), .{ .x = 0, .y = 0, .w = size_.w, .h = size_.h });
+    }
+
+    /// The devices' boxes, where they are before they are scrolled along.
+    fn deviceBoxes(self: *const BoardDiagram) device_drawing.Layout {
+        const sh = self.shell;
+        return device_drawing.layout(sh.status.board_model.drawing(), sh.chip(), sh.attached().slice(), sh.bus_pins_used, &sh.font, sh.canAttach());
+    }
+
+    /// The devices' boxes as they are drawn: scrolled along the board by as much of what the
+    /// shell holds as there is room to scroll, with how much that was.
+    fn scrolledLayout(self: *const BoardDiagram, size_: Size) struct { lay: device_drawing.Layout, by: f32 } {
+        var lay = self.deviceBoxes();
+        const tr = self.transform(size_);
+        const b = lay.bounds() orelse return .{ .lay = lay, .by = 0 };
+        const left = tr.x + b.x * tr.scale;
+        const right = tr.x + (b.x + b.w) * tr.scale;
+        // Scrolled no further than there is something to see: with room for all of them, not at
+        // all, and never past either end
+        const by = std.math.clamp(self.shell.device_scroll, @min(0, size_.w - right), @max(0, -left));
+        if (by != 0) lay.shift(by / tr.scale);
+        return .{ .lay = lay, .by = by };
     }
 
     pub fn paint(self: *const BoardDiagram, n: *WidgetNode, p: *kete.Painter) void {
         const sh = self.shell;
         const theme = Theme.fromKete(n.theme());
         var c: Canvas = .{ .painter = p, .font = &sh.font };
-        drawing.paintBoard(&c, sh.status.board_model.drawing(), .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, sh.status.*, .{
+        const tr_all = self.transform(n.size);
+        drawing.paintBoardAt(&c, sh.status.board_model.drawing(), tr_all.scale, tr_all.x, tr_all.y, sh.status.*, .{
             .theme = &theme,
             .font = &sh.font,
             .hovered = n.state(State).hovered,
         });
-        // The devices on its buses, by it
-        const d = sh.status.board_model.drawing();
-        const lay = device_drawing.layout(d, sh.chip(), sh.attached().slice(), sh.bus_pins_used, &sh.font, sh.canAttach());
-        const tr = drawing.boardTransform(d, .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
+        // The devices on its buses, by it: those scrolled past its ends are cut off there
+        const lay = self.scrolledLayout(n.size).lay;
+        const tr = tr_all;
         var warn: [device_drawing.max_boxes]bool = undefined;
         for (&warn, 0..) |*wb, i| wb.* = sh.deviceWarned(i);
+        const clipped = c.clipTo(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
+        defer c.restoreClip(clipped);
         device_drawing.paint(&c, &lay, .{ .scale = tr.scale, .x = tr.x, .y = tr.y }, &theme, n.state(State).hovered_device, warn);
     }
 
     /// The device (attached to a Pico's bus) whose box is at `pos` (or the box to add one,
     /// `device_drawing.add_index`), and where it is.
     fn deviceAt(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) ?struct { index: usize, rect: board.Rect } {
-        const sh = self.shell;
-        const lay = device_drawing.layout(sh.status.board_model.drawing(), sh.chip(), sh.attached().slice(), sh.bus_pins_used, &sh.font, sh.canAttach());
+        const lay = self.scrolledLayout(n.size).lay;
         const p = lay.at(self.toMm(n, pos)) orelse return null;
         return .{ .index = p.index, .rect = p.rect };
     }
 
     fn toMm(self: *const BoardDiagram, n: *const WidgetNode, pos: Point) [2]f32 {
-        const d = self.shell.status.board_model.drawing();
-        const tr = drawing.boardTransform(d, .{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h });
+        const tr = self.transform(n.size);
         return .{ (pos[0] - tr.x) / tr.scale, (pos[1] - tr.y) / tr.scale };
     }
 
@@ -1946,6 +1989,20 @@ const BoardDiagram = struct {
                 self.hover(n, null);
                 self.hoverDevice(n, null);
                 self.showTip(n, null);
+            },
+            .scroll => |sc| {
+                const by = if (sc.dx != 0) sc.dx else sc.dy;
+                if (by == 0) return false;
+                const s = self.scrolledLayout(n.size);
+                // (Scrolling down or right moves them along to the left)
+                self.shell.device_scroll = s.by - by * 24;
+                const after = self.scrolledLayout(n.size);
+                // (Held where it is: the wheel is the page's to scroll)
+                if (after.by == s.by) return false;
+                self.shell.device_scroll = after.by;
+                self.hoverDevice(n, if (self.deviceAt(n, sc.pos)) |dv| dv.index else null);
+                n.ui.needs_frame = true;
+                return true;
             },
             .press => |pr| return pr.button == .left and (self.targetAt(n, pr.pos) != null or self.deviceAt(n, pr.pos) != null),
             .release => |r| {
@@ -4109,4 +4166,63 @@ test "the devices to attach are listed under the group each is in" {
     tw.shell.openAttach();
     tw.shell.setAttachKind(0);
     try testing.expectEqual(@as(?pin_devices.Kind, null), tw.shell.attach_form.?.kind);
+}
+
+test "more devices than fit across the board are scrolled along it, and the board stays as it was" {
+    const tw = try TestWindow.create(1280, 800);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.frame();
+    const bare = tw.find(BoardDiagram).?.widget.as(BoardDiagram).?.transform(tw.find(BoardDiagram).?.size);
+
+    // A couple of devices fit: there is nothing to scroll, however far it is scrolled
+    for ([_]pin_devices.Kind{ .led, .bmp280 }) |k| tw.board.devices(.rp2).add(.init(k, if (k == .bmp280) .i2c0 else .gpio, .{}));
+    tw.frame();
+    tw.shell.device_scroll = -4000;
+    {
+        const node = tw.find(BoardDiagram).?;
+        try testing.expectEqual(@as(f32, 0), node.widget.as(BoardDiagram).?.scrolledLayout(node.size).by);
+    }
+    tw.shell.device_scroll = 0;
+
+    for ([_]pin_devices.Kind{ .servo, .mcp9808, .ssd1306, .ws2812, .encoder, .dht }) |k| {
+        tw.board.devices(.rp2).add(.init(k, switch (k) {
+            .mcp9808, .ssd1306 => .i2c1,
+            else => .gpio,
+        }, .{}));
+    }
+    tw.frame();
+    const node = tw.find(BoardDiagram).?;
+    const diagram = node.widget.as(BoardDiagram).?;
+    // The board is drawn no smaller for them
+    const full = diagram.transform(node.size);
+    try testing.expectEqual(bare.scale, full.scale);
+
+    // They do not fit: the last of them is past the end, and scrolled along it comes into view
+    const before = diagram.scrolledLayout(node.size);
+    try testing.expectEqual(@as(f32, 0), before.by);
+    const far = before.lay.placed()[before.lay.count - 1];
+    try testing.expect(full.x + (far.rect.x + far.rect.w) * full.scale > node.size.w);
+    // The one past the end is not there to be pressed until it is scrolled to
+    try testing.expect(tw.devicePoint(far.index) == null);
+
+    tw.shell.device_scroll = -4000;
+    const after = diagram.scrolledLayout(node.size);
+    try testing.expect(after.by < 0);
+    const moved = after.lay.placed()[after.lay.count - 1].rect;
+    try testing.expectApproxEqAbs(node.size.w, full.x + (moved.x + moved.w) * full.scale, 0.5);
+    // What is pressed where follows them along
+    tw.frame();
+    try testing.expect(tw.devicePoint(far.index) != null);
+
+    // The wheel over them is what scrolls them
+    tw.shell.device_scroll = 0;
+    tw.frame();
+    const over = tw.devicePoint(before.lay.placed()[0].index).?;
+    tw.ui.pointerScroll(over, 0, 10_000);
+    tw.frame();
+    try testing.expect(tw.shell.device_scroll < 0);
+    tw.ui.pointerScroll(over, 0, -10_000);
+    tw.frame();
+    try testing.expectEqual(@as(f32, 0), tw.shell.device_scroll);
 }

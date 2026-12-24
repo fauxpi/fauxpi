@@ -159,7 +159,21 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
     return r;
 }
 
-pub fn boardTransform(drawing: *const board.Board, box: Rect) struct { scale: f32, x: f32, y: f32 } {
+/// Where and how big something is drawn: a scale, and where its top left corner goes.
+pub const Transform = struct { scale: f32, x: f32, y: f32 };
+
+/// Where and how big to draw something `r` millimetres across in `box`: as big as fits, in the
+/// middle of it.
+pub fn transformIn(r: board.Rect, box: Rect) Transform {
+    const scale = @min(box.w / r.w, box.h / r.h);
+    return .{
+        .scale = scale,
+        .x = box.x + (box.w - r.w * scale) * 0.5 - r.x * scale,
+        .y = box.y + (box.h - r.h * scale) * 0.5 - r.y * scale,
+    };
+}
+
+pub fn boardTransform(drawing: *const board.Board, box: Rect) Transform {
     const r = boardBoundsWithPeripherals(drawing);
     const scale = @min(box.w / r.w, box.h / r.h);
     const x = box.x + (box.w - r.w * scale) * 0.5 - r.x * scale;
@@ -440,8 +454,23 @@ pub fn paintBoard(
     status: SystemStatus,
     look: Look,
 ) void {
-    const t = look.theme;
     const tr = boardTransform(b, box);
+    paintBoardAt(c, b, tr.scale, tr.x, tr.y, status, look);
+}
+
+/// Draws the board at a scale and place worked out already: where something else is drawn around
+/// it (a device's box), what it all comes to says how big it is.
+pub fn paintBoardAt(
+    c: *Canvas,
+    b: *const board.Board,
+    scale: f32,
+    at_x: f32,
+    at_y: f32,
+    status: SystemStatus,
+    look: Look,
+) void {
+    const t = look.theme;
+    const tr = .{ .scale = scale, .x = at_x, .y = at_y };
     const s = tr.scale;
     const ink = t.on_surface_variant;
 
