@@ -648,14 +648,16 @@ pub const Shell = struct {
 
     /// The GPIOs a device's `line` can be wired to: first (null) the chip's usual one, then the
     /// rest of its header's.
-    pub fn lineChoices(sh: *const Shell, line: pin_devices.Line, buf: *[49]?u6) []?u6 {
+    /// The pins a device's line can be on: the one it is on unless it is told otherwise (which
+    /// is the device's own, not the chip's), and then every other pin of the header.
+    pub fn lineChoices(sh: *const Shell, kind: pin_devices.Kind, line: pin_devices.Line, buf: *[49]?u6) []?u6 {
         buf[0] = null;
         var n: usize = 1;
         var m: u64 = switch (sh.chip()) {
             .rp2 => rp2.Board.header_pins,
             .bcm283x => Gpio.HEADER_PIN_MASK,
         };
-        m &= ~(@as(u64, 1) << sh.chip().defaultLine(line));
+        m &= ~(@as(u64, 1) << kind.defaultLine(sh.chip(), line));
         while (m != 0) : (m &= m - 1) {
             buf[n] = @intCast(@ctz(m));
             n += 1;
@@ -667,7 +669,7 @@ pub const Shell = struct {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         var buf: [49]?u6 = undefined;
-        const choices = sh.lineChoices(line, &buf);
+        const choices = sh.lineChoices(f.kind orelse return, line, &buf);
         if (idx < choices.len) f.lines[@backingInt(line)] = choices[idx];
     }
 
@@ -2163,68 +2165,82 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     // Nothing else to ask until there is a device to ask it of
     const kind = f.kind orelse return attachDialogFrame(cx, sh, under, &rows, n);
 
+    // A row with one thing in it asks nothing, so it is only there while the dialog is showing
+    // how a device that is already on the board is attached
+    const asking = !running;
+
     var bus_buf: [BusId.all.len]BusId = undefined;
     const buses = sh.busesFor(kind, &bus_buf);
-    const bus_options = cx.arena.alloc(kete.MenuItem, buses.len) catch return under;
-    for (buses, 0..) |b, i| bus_options[i] = .{ .label = b.label() };
-    rows[n] = settingRow(cx, "Bus", "", false, cx.make(kete.DropdownMenu{
-        .options = bus_options,
-        .selected = std.mem.indexOfScalar(BusId, buses, f.bus),
-        .on_selected = if (running) null else .of(sh, Shell.setAttachBus),
-        .width = attach_field_w,
-    }));
-    n += 1;
+    if (buses.len > 1 or !asking) {
+        const bus_options = cx.arena.alloc(kete.MenuItem, buses.len) catch return under;
+        for (buses, 0..) |b, i| bus_options[i] = .{ .label = b.label() };
+        rows[n] = settingRow(cx, "Bus", "", false, cx.make(kete.DropdownMenu{
+            .options = bus_options,
+            .selected = std.mem.indexOfScalar(BusId, buses, f.bus),
+            .on_selected = if (running) null else .of(sh, Shell.setAttachBus),
+            .width = attach_field_w,
+        }));
+        n += 1;
+    }
 
     // (A device bit-banged on two pins is at an address of its own just the same)
     if (f.bus.bus() == .i2c or (f.bus.bus() == .gpio and kind.bitBangable())) {
         const addrs = kind.i2cAddresses();
-        const addr_options = cx.arena.alloc(kete.MenuItem, addrs.len) catch return under;
-        for (addrs, 0..) |a, i| addr_options[i] = .{ .label = cx.fmt("0x{x}", .{a}) };
-        rows[n] = settingRow(cx, "Address", "", false, cx.make(kete.DropdownMenu{
-            .options = addr_options,
-            .selected = std.mem.indexOfScalar(u7, addrs, f.addr),
-            .on_selected = if (running) null else .of(sh, Shell.setAttachAddr),
-            .width = attach_field_w,
-        }));
-        n += 1;
+        if (addrs.len > 1 or !asking) {
+            const addr_options = cx.arena.alloc(kete.MenuItem, addrs.len) catch return under;
+            for (addrs, 0..) |a, i| addr_options[i] = .{ .label = cx.fmt("0x{x}", .{a}) };
+            rows[n] = settingRow(cx, "Address", "", false, cx.make(kete.DropdownMenu{
+                .options = addr_options,
+                .selected = std.mem.indexOfScalar(u7, addrs, f.addr),
+                .on_selected = if (running) null else .of(sh, Shell.setAttachAddr),
+                .width = attach_field_w,
+            }));
+            n += 1;
+        }
     }
 
     if (f.bus.bus() == .spi) {
         var cs_buf: [49]?u6 = undefined;
         const choices = sh.csChoices(f.bus, &cs_buf);
-        const cs_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
-        for (choices, 0..) |c, i| cs_options[i] = .{ .label = if (c) |pin|
-            cx.fmt("{s}", .{sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return under)})
-        else if (sh.chip().defaultCs(f.bus)) |ce0|
-            cx.fmt("CE0 (GPIO{d})", .{ce0})
-        else
-            cx.fmt("{s}'s", .{f.bus.label()}) };
-        rows[n] = settingRow(cx, "Chip Select", "", false, cx.make(kete.DropdownMenu{
-            .options = cs_options,
-            .selected = for (choices, 0..) |c, i| {
-                if (std.meta.eql(c, f.cs)) break i;
-            } else null,
-            .on_selected = if (running) null else .of(sh, Shell.setAttachCs),
-            .width = attach_field_w,
-        }));
-        n += 1;
+        if (choices.len > 1 or !asking) {
+            const cs_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
+            for (choices, 0..) |c, i| cs_options[i] = .{ .label = if (c) |pin|
+                cx.fmt("{s}", .{sh.chip().pinName(pin, cx.arena.alloc(u8, 8) catch return under)})
+            else if (sh.chip().defaultCs(f.bus)) |ce0|
+                cx.fmt("CE0 (GPIO{d})", .{ce0})
+            else
+                cx.fmt("{s}'s", .{f.bus.label()}) };
+            rows[n] = settingRow(cx, "Chip Select", "", false, cx.make(kete.DropdownMenu{
+                .options = cs_options,
+                .selected = for (choices, 0..) |c, i| {
+                    if (std.meta.eql(c, f.cs)) break i;
+                } else null,
+                .on_selected = if (running) null else .of(sh, Shell.setAttachCs),
+                .width = attach_field_w,
+            }));
+            n += 1;
+        }
     }
 
     // Its own pins: which GPIOs they are wired to
     inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, kind.lines(f.bus.bus()), l) != null) {
         var line_buf: [49]?u6 = undefined;
-        const choices = sh.lineChoices(l, &line_buf);
-        const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
-        for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse sh.chip().defaultLine(l), cx.arena.alloc(u8, 8) catch return under)}) };
-        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{kind.lineLabel(l)}), "", false, cx.make(kete.DropdownMenu{
-            .options = line_options,
-            .selected = for (choices, 0..) |c, i| {
-                if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
-            } else null,
-            .on_selected = if (running) null else .of(sh, Shell.lineSetter(l)),
-            .width = attach_field_w,
-        }));
-        n += 1;
+        const choices = sh.lineChoices(kind, l, &line_buf);
+        if (choices.len > 1 or !asking) {
+            const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
+            for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse kind.defaultLine(sh.chip(), l), cx.arena.alloc(u8, 8) catch return under)}) };
+            // (A device on one pin has only the one to name)
+            const row_label = if (kind.lines(f.bus.bus()).len > 1) cx.fmt("{s} Pin", .{kind.lineLabel(l)}) else "Pin";
+            rows[n] = settingRow(cx, row_label, "", false, cx.make(kete.DropdownMenu{
+                .options = line_options,
+                .selected = for (choices, 0..) |c, i| {
+                    if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
+                } else null,
+                .on_selected = if (running) null else .of(sh, Shell.lineSetter(l)),
+                .width = attach_field_w,
+            }));
+            n += 1;
+        }
     };
 
     return attachDialogFrame(cx, sh, under, &rows, n);
@@ -3972,7 +3988,7 @@ test "a Bluetooth device is added in range, with no wiring to set" {
     tw.frame();
 
     // Its radio, and nothing else to set: no address, no chip select, no pins
-    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bluetooth LE") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bluetooth LE Keyboard") != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") == null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Chip Select") == null);
     tw.shell.confirmAttach();
@@ -4225,4 +4241,37 @@ test "more devices than fit across the board are scrolled along it, and the boar
     tw.ui.pointerScroll(over, 0, -10_000);
     tw.frame();
     try testing.expectEqual(@as(f32, 0), tw.shell.device_scroll);
+}
+
+test "the Add Device dialog asks nothing that has only one answer" {
+    const tw = try TestWindow.create(1280, 800);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.frame();
+
+    // A servo is on a pin and nothing else: no bus to pick, and its one pin is just "Pin"
+    tw.shell.openAttach();
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .servo));
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bus") == null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Pin") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Data Pin") == null);
+
+    // A device of more than one bus, at more than one address, is asked both
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
+    tw.frame();
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Bus") != null);
+    try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") != null);
+    tw.shell.cancelAttach();
+
+    // A Bluetooth keyboard has one radio to be on: there is nothing to ask but what it is
+    const pi = try TestWindow.create(1280, 800);
+    defer pi.destroy();
+    pi.status.board_model = .pi_3_b_plus;
+    pi.frame();
+    pi.shell.openAttach();
+    pi.shell.setAttachKind(try kindRow(&pi.shell, .ble_keyboard));
+    pi.frame();
+    try testing.expect(TestWindow.findText(pi.ui.root.?, "Bluetooth LE Keyboard") != null);
+    try testing.expect(TestWindow.findText(pi.ui.root.?, "Bus") == null);
 }
