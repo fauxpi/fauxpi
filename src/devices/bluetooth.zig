@@ -709,7 +709,7 @@ pub const Controller = struct {
                 if (params.len >= 6) @memcpy(evt[3..9], params[0..6]);
                 evt[9] = 0x01; // ACL
                 const idx = self.peerIndexAt(params);
-                const answers = idx != null and self.peers[idx.?].answersInquiry();
+                const answers = idx != null and self.peers[idx.?].answersPage();
                 if (answers) blk: {
                     const link = self.openLink(idx.?, false) orelse break :blk;
                     std.mem.writeInt(u16, evt[1..3], link.handle, .little);
@@ -1002,7 +1002,7 @@ pub const Controller = struct {
                 // Scan interval and window, filter policy, then the address type and address
                 const addr: []const u8 = if (params.len >= 12) params[6..12] else &.{};
                 const idx = self.peerIndexAt(addr);
-                const answers = idx != null and self.peers[idx.?].advertises();
+                const answers = idx != null and self.peers[idx.?].answersLeConnection();
                 var handle: u16 = 0;
                 if (answers) {
                     if (self.openLink(idx.?, true)) |l| handle = l.handle;

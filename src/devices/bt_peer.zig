@@ -185,6 +185,10 @@ pub const Peer = struct {
     kind: Kind,
     /// Its address, least-significant octet first, as HCI carries it.
     addr: [6]u8,
+    /// Whether it is letting itself be found at the moment: a mouse or a keyboard is
+    /// discoverable while its pairing button is held, and quietly waiting to be connected to
+    /// the rest of the time.
+    discoverable: bool = true,
     /// The L2CAP channels open to it.
     channels: [max_channels]Channel = undefined,
     channel_count: usize = 0,
@@ -220,13 +224,26 @@ pub const Peer = struct {
     /// The address a `kind` of device is at, as `addressFor` works it out.
     pub const addressFor = @import("bt_peer.zig").addressFor;
 
-    /// Whether an inquiry finds it: only a classic device answers one.
+    /// Whether an inquiry finds it: only a classic device answers one, and only while it is
+    /// letting itself be found.
     pub fn answersInquiry(self: *const Peer) bool {
+        return self.discoverable and self.transport() == .bredr;
+    }
+
+    /// Whether an LE scan finds it: only an LE device advertises, and only while it is letting
+    /// itself be found.
+    pub fn advertises(self: *const Peer) bool {
+        return self.discoverable and self.transport() == .le;
+    }
+
+    /// Whether a connection to it gets through: one that is not letting itself be found is
+    /// still there to be connected to by whoever knows where it is, as a mouse that has been
+    /// paired once is.
+    pub fn answersPage(self: *const Peer) bool {
         return self.transport() == .bredr;
     }
 
-    /// Whether an LE scan finds it: only an LE device advertises.
-    pub fn advertises(self: *const Peer) bool {
+    pub fn answersLeConnection(self: *const Peer) bool {
         return self.transport() == .le;
     }
 
@@ -591,6 +608,18 @@ test "each device is found on its own radio" {
     // Both are the same kind of device, so they look alike to whoever finds them.
     try std.testing.expectEqual(classic.form().appearance(), le.form().appearance());
     try std.testing.expectEqual(classic.form().classOfDevice(), le.form().classOfDevice());
+}
+
+test "a device that is not letting itself be found is still there to be connected to" {
+    var classic: Peer = .{ .kind = .bt_keyboard, .addr = @splat(0), .discoverable = false };
+    var le: Peer = .{ .kind = .ble_keyboard, .addr = @splat(0), .discoverable = false };
+    // Neither answers an inquiry or advertises, as a mouse whose pairing button is not held
+    try std.testing.expect(!classic.answersInquiry() and !le.advertises());
+    // Both answer a host that has paired with them before and knows where they are
+    try std.testing.expect(classic.answersPage() and le.answersLeConnection());
+    classic.discoverable = true;
+    le.discoverable = true;
+    try std.testing.expect(classic.answersInquiry() and le.advertises());
 }
 
 test "the pairing method follows the two sides' capabilities" {

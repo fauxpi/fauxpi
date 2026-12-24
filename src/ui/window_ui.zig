@@ -248,6 +248,15 @@ pub const Shell = struct {
             const scale = std.math.pow(f32, 10, @floatFromInt(in.decimals));
             in.set(&d.model, std.math.clamp(@round(v * scale) / scale, in.min, in.max));
         }
+
+        /// What a switch sets: on is its most, off its least.
+        fn toggle(b: *InputBinding, on: bool) void {
+            const devices = b.shell.attached().slice();
+            if (b.device >= devices.len) return;
+            const d = &devices[b.device];
+            const in = d.kind().inputs()[b.input];
+            in.set(&d.model, if (on) in.max else in.min);
+        }
     };
 
     pub fn init(b: *BoardState, status: *SystemStatus, gpio: *Gpio, hdmi: Screen, dsi: Screen) !Shell {
@@ -2175,15 +2184,22 @@ fn devicePanel(cx: *BuildContext, sh: *Shell, i: usize) Widget {
         const b = &sh.input_bindings[i * Shell.max_inputs + k];
         b.* = .{ .shell = sh, .device = i, .input = k };
         const v = in.get(&d.model);
-        rows[n] = cx.make(kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
-            kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = in.label, .style = .{ .size = 14, .color = t.on_surface } }) },
-            kete.Expanded{ .child = cx.make(kete.Slider{ .value = v, .min = in.min, .max = in.max, .on_changed = .of(b, Shell.InputBinding.set) }) },
-            kete.SizedBox{ .width = 96, .child = cx.make(kete.Text{ .text = switch (in.decimals) {
-                0 => cx.fmt("{d:.0} {s}", .{ v, in.unit }),
-                1 => cx.fmt("{d:.1} {s}", .{ v, in.unit }),
-                else => cx.fmt("{d:.2} {s}", .{ v, in.unit }),
-            }, .style = .{ .size = 14, .color = t.on_surface } }) },
-        }) });
+        // One of two states is a switch; anything in between is a slider, with what it is set to
+        rows[n] = if (in.toggle)
+            cx.make(kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = in.label, .style = .{ .size = 14, .color = t.on_surface } }) },
+                kete.Switch{ .value = v >= (in.min + in.max) / 2, .on_changed = .of(b, Shell.InputBinding.toggle) },
+            }) })
+        else
+            cx.make(kete.Row{ .spacing = 16, .cross_axis_alignment = .center, .children = cx.makeAll(.{
+                kete.SizedBox{ .width = device_label_w, .child = cx.make(kete.Text{ .text = in.label, .style = .{ .size = 14, .color = t.on_surface } }) },
+                kete.Expanded{ .child = cx.make(kete.Slider{ .value = v, .min = in.min, .max = in.max, .on_changed = .of(b, Shell.InputBinding.set) }) },
+                kete.SizedBox{ .width = 96, .child = cx.make(kete.Text{ .text = switch (in.decimals) {
+                    0 => cx.fmt("{d:.0} {s}", .{ v, in.unit }),
+                    1 => cx.fmt("{d:.1} {s}", .{ v, in.unit }),
+                    else => cx.fmt("{d:.2} {s}", .{ v, in.unit }),
+                }, .style = .{ .size = 14, .color = t.on_surface } }) },
+            }) });
         n += 1;
     }
     var out_buf: [4]pin_devices.Output = undefined;
@@ -3893,4 +3909,24 @@ test "the tabs are scrolled along where there are more of them than fit, and sho
     tw.shell.showAvailable(0);
     tw.frame();
     try testing.expectEqual(@as(f32, 0), tw.shell.tab_scroll.offset);
+}
+
+test "a Bluetooth device is found while its switch has it letting itself be found" {
+    const tw = try TestWindow.create(1000, 700);
+    defer tw.destroy();
+    tw.status.board_model = .pi_zero_2_w;
+    tw.shell.sheet_open = false;
+    tw.board.devices(.bcm283x).add(.init(.bt_keyboard, .bluetooth, .{}));
+    const m = &tw.board.devices(.bcm283x).slice()[0].model.bt_keyboard;
+    try testing.expect(m.discoverable);
+    // Its tab: a switch, which is where a real one's pairing button is
+    tw.shell.showAvailable(2);
+    tw.frame();
+    const label = TestWindow.findText(tw.ui.root.?, "Discoverable") orelse return error.NoSwitch;
+    _ = label;
+    const sw = tw.find(kete.Switch) orelse return error.NoSwitch;
+    tw.click(TestWindow.centre(sw));
+    try testing.expect(!m.discoverable);
+    tw.click(TestWindow.centre(sw));
+    try testing.expect(m.discoverable);
 }

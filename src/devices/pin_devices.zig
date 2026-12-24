@@ -584,6 +584,7 @@ pub const Kind = enum {
             .pa1010d, .neo6m => &gps_inputs,
             .joystick => &joystick_inputs,
             .microphone => &microphone_inputs,
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &bt_inputs,
             .ds18b20 => &ds18b20_inputs,
             .dht => &dht_inputs,
             .seven_segment => &seven_segment_inputs,
@@ -643,11 +644,18 @@ pub const Model = union(Kind) {
     ble_keyboard: BtDevice,
 };
 
-/// A Bluetooth device, as the board sees it: nothing. What it does is the radio's business,
-/// so all of it is in the controller (`bluetooth.zig`) and none of it here.
-pub const BtDevice = struct {};
+/// A Bluetooth device, as the board sees it: next to nothing. What it does is the radio's
+/// business, so all of it is in the controller (`bluetooth.zig`) — all but whether it is
+/// letting itself be found, which is the one thing there is to work here.
+pub const BtDevice = struct {
+    /// Whether an inquiry or a scan finds it: its pairing button, in effect, which on a real
+    /// mouse or keyboard is held to make it discoverable. One that is not discoverable is
+    /// still there to be connected to by a host that has paired with it before.
+    discoverable: bool = true,
+};
 
-/// Something to set on a device while it runs: a number, from `min` to `max`.
+/// Something to set on a device while it runs: a number, from `min` to `max`, or (`toggle`)
+/// one of two states, which is 0 or 1 here and a switch where it is shown.
 pub const Input = struct {
     label: []const u8,
     unit: []const u8,
@@ -655,6 +663,8 @@ pub const Input = struct {
     max: f32,
     /// How many decimal places it is shown with (and set to).
     decimals: u8,
+    /// Whether it is on or off rather than anywhere in between.
+    toggle: bool = false,
     get: *const fn (*const Model) f32,
     set: *const fn (*Model, f32) void,
 };
@@ -1459,6 +1469,7 @@ const seven_segment_inputs = [_]Input{
         .min = 0,
         .max = 1,
         .decimals = 0,
+        .toggle = true,
         .get = struct {
             fn f(m: *const Model) f32 {
                 return if (sevenSegmentOf(@constCast(m)).pressed) 1 else 0;
@@ -1471,6 +1482,36 @@ const seven_segment_inputs = [_]Input{
         }.f,
     },
 };
+
+/// What can be set on a Bluetooth device: whether it is letting itself be found, as its pairing
+/// button does on a real one.
+const bt_inputs = [_]Input{
+    .{
+        .label = "Discoverable",
+        .unit = "",
+        .min = 0,
+        .max = 1,
+        .decimals = 0,
+        .toggle = true,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return if (btOf(@constCast(m)).discoverable) 1 else 0;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                btOf(m).discoverable = v >= 0.5;
+            }
+        }.f,
+    },
+};
+
+fn btOf(m: *Model) *BtDevice {
+    return switch (m.*) {
+        .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*b| b,
+        else => unreachable,
+    };
+}
 
 fn sevenSegmentOf(m: *Model) *SevenSegment {
     return switch (m.*) {
