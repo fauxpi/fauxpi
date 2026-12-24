@@ -481,10 +481,8 @@ pub fn Chip(comptime model: Model) type {
         rtc: Rtc = .{},
         trng: trng_mod.Trng = .{},
         hstx: hstx_mod.Hstx = .{},
-        /// The pins the HSTX drives (those its function is picked for), and whether it has been
-        /// said that the command expander is not simulated.
+        /// The pins the HSTX drives (those its function is picked for).
         hstx_pins: u64 = 0,
-        said_expand: bool = false,
         /// Core 1 is held powered off (PSM's FRCE_OFF.PROC1).
         core1_off: bool = false,
         /// The ROM's launch of core 1: how far through the sequence 0, 0, 1, VTOR, SP, entry it is,
@@ -1997,13 +1995,7 @@ pub fn Chip(comptime model: Model) type {
                 0x1800_0000 => self.ssi.write(off, v),
                 cfg.rtc => self.rtc.write(off, val, self.nowUs()),
                 cfg.trng => self.trng.write(off, val, self.cores[0].cycles),
-                cfg.hstx_ctrl => {
-                    self.hstx.writeCtrl(off, val);
-                    if (self.hstx.expanding() and !self.said_expand) {
-                        self.said_expand = true;
-                        self.print("rp2350: the HSTX command expander is not simulated; its words go out as they are\n", .{});
-                    }
-                },
+                cfg.hstx_ctrl => self.hstx.writeCtrl(off, val),
                 cfg.hstx_fifo => self.hstx.writeFifo(off, val),
                 // IO_QSPI: GPIO_QSPI_SS_CTRL's OUTOVER drives the flash's chip select
                 cfg.io_qspi => {
