@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const i2c_bus = @import("i2c_bus.zig");
+const uart_bus = @import("uart_bus.zig");
+const pin_watch = @import("pin_watch.zig");
 const calendar = @import("calendar.zig");
 const Clock = @import("clock.zig").Clock;
 
@@ -37,6 +39,9 @@ pub const Gps = struct {
     centi_metres: i32 = 4500,
     /// How many satellites it has, and so whether its fix is any good.
     satellites: u8 = 9,
+    /// Whose satellites its fix is of, as the sentences name it: a receiver that takes in more
+    /// than GPS says GN, one that is GPS alone says GP.
+    talker: []const u8 = "GN",
 
     /// The time it reports, in seconds since 2000-01-01, when the board's clock reads nothing.
     base_s: i64 = 852_076_800, // 2027-01-01 00:00:00 UTC
@@ -46,6 +51,8 @@ pub const Gps = struct {
     rates: [6]u8 = .{ 0, 1, 0, 1, 0, 0 },
 
     clock: ?Clock = null,
+    /// The line it is on, where it is on a UART rather than answering an I2C master.
+    line: ?uart_bus.Line = null,
     /// When it last started sending a set of sentences.
     sent_ms: u64 = 0,
     sent_any: bool = false,
@@ -126,25 +133,55 @@ pub const Gps = struct {
         const course = .{ @divTrunc(@abs(self.centi_course), 100), @mod(@abs(self.centi_course), 100) };
 
         if (self.rates[@backingInt(Sentence.rmc)] != 0) {
-            self.say("GNRMC,{d:0>2}{d:0>2}{d:0>2}.000,{s},{s},{s},{s},{s},{d:0>3}.{d:0>2},{d:0>3}.{d:0>2},{d:0>2}{d:0>2}{d:0>2},,,{s}", .{
-                t.h,    t.m,      t.s,      status,    lat,       ns,    lon,
-                ew,     knots[0], knots[1], course[0], course[1], t.day, t.month,
-                t.year, mode,
+            self.say("{s}RMC,{d:0>2}{d:0>2}{d:0>2}.000,{s},{s},{s},{s},{s},{d:0>3}.{d:0>2},{d:0>3}.{d:0>2},{d:0>2}{d:0>2}{d:0>2},,,{s}", .{
+                self.talker,
+                t.h,
+                t.m,
+                t.s,
+                status,
+                lat,
+                ns,
+                lon,
+                ew,
+                knots[0],
+                knots[1],
+                course[0],
+                course[1],
+                t.day,
+                t.month,
+                t.year,
+                mode,
             });
         }
         if (self.rates[@backingInt(Sentence.gga)] != 0) {
-            self.say("GNGGA,{d:0>2}{d:0>2}{d:0>2}.000,{s},{s},{s},{s},{d},{d:0>2},0.9,{d}.{d:0>2},M,0.0,M,,", .{
-                t.h,             t.m,                               t.s,                                lat,
-                ns,              lon,                               ew,                                 @intFromBool(self.hasFix()),
-                self.satellites, @divTrunc(self.centi_metres, 100), @mod(@abs(self.centi_metres), 100),
+            self.say("{s}GGA,{d:0>2}{d:0>2}{d:0>2}.000,{s},{s},{s},{s},{d},{d:0>2},0.9,{d}.{d:0>2},M,0.0,M,,", .{
+                self.talker,
+                t.h,
+                t.m,
+                t.s,
+                lat,
+                ns,
+                lon,
+                ew,
+                @intFromBool(self.hasFix()),
+                self.satellites,
+                @divTrunc(self.centi_metres, 100),
+                @mod(@abs(self.centi_metres), 100),
             });
         }
         if (self.rates[@backingInt(Sentence.gll)] != 0) {
-            self.say("GNGLL,{s},{s},{s},{s},{d:0>2}{d:0>2}{d:0>2}.000,{s},{s}", .{ lat, ns, lon, ew, t.h, t.m, t.s, status, mode });
+            self.say("{s}GLL,{s},{s},{s},{s},{d:0>2}{d:0>2}{d:0>2}.000,{s},{s}", .{ self.talker, lat, ns, lon, ew, t.h, t.m, t.s, status, mode });
         }
         if (self.rates[@backingInt(Sentence.vtg)] != 0) {
-            self.say("GNVTG,{d:0>3}.{d:0>2},T,,M,{d:0>3}.{d:0>2},N,{d:0>3}.{d:0>2},K,{s}", .{
-                course[0], course[1], knots[0], knots[1], @divTrunc(@abs(self.centi_knots) * 1852, 100_000), @mod(@divTrunc(@abs(self.centi_knots) * 1852, 1000), 100), mode,
+            self.say("{s}VTG,{d:0>3}.{d:0>2},T,,M,{d:0>3}.{d:0>2},N,{d:0>3}.{d:0>2},K,{s}", .{
+                self.talker,
+                course[0],
+                course[1],
+                knots[0],
+                knots[1],
+                @divTrunc(@abs(self.centi_knots) * 1852, 100_000),
+                @mod(@divTrunc(@abs(self.centi_knots) * 1852, 1000), 100),
+                mode,
             });
         }
     }
@@ -227,6 +264,41 @@ pub const Gps = struct {
 
     pub fn i2cDevice(self: *Gps) i2c_bus.Device {
         return i2c_bus.Device.of(Gps, self);
+    }
+
+    // ---- On a UART: it speaks when it likes, a set of sentences a second ----
+
+    pub fn wireUart(self: *Gps, line: uart_bus.Line) void {
+        self.line = line;
+    }
+
+    /// A byte of a command the host is sending it, which ends at its newline.
+    pub fn uartReceive(self: *Gps, b: u8) void {
+        _ = self.i2cWrite(b);
+    }
+
+    pub fn uartDevice(self: *Gps) uart_bus.Device {
+        return uart_bus.Device.of(Gps, self);
+    }
+
+    /// Sends a set of sentences whenever one is due. (Nothing here is about the pins: this is
+    /// how a device that speaks of its own accord is given the time of day.)
+    pub fn pinsPoll(self: *Gps, levels: u64, now_ns: u64) ?u64 {
+        _ = levels;
+        const line = self.line orelse return null;
+        const now_ms = now_ns / 1_000_000;
+        if (!self.sent_any or now_ms -| self.sent_ms >= self.period_ms) {
+            self.sent_ms = now_ms;
+            self.sent_any = true;
+            self.sendFix();
+            self.out_pos = self.out_len;
+            line.send(self.out[0..self.out_len]);
+        }
+        return (self.sent_ms + self.period_ms) * 1_000_000;
+    }
+
+    pub fn pinWatcher(self: *Gps) pin_watch.Watcher {
+        return .of(Gps, self);
     }
 };
 

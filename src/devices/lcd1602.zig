@@ -5,11 +5,17 @@
 //! its data lines D4 to D7 (P4 to P7): the LCD takes what is on them as E falls, in 4-bit mode
 //! a byte as two halves, the high first. It starts in 8-bit mode (with D0 to D3 low), as the
 //! usual initialisation (three 8-bit function sets, then a 4-bit one) expects.
+//! The same display is sold behind a serial backpack instead, which takes a byte stream on a
+//! UART: a byte is a character to show, unless 0xfe came before it, in which case it is one of
+//! the backpack's own commands (with its arguments after it), which the backpack turns into the
+//! LCD's.
+//!
 //! Its characters are its ROM's (the A00 one's ASCII, ¥ for \, the arrows, and °) or the eight it
 //! has in its CGRAM.
 
 const std = @import("std");
 const i2c_bus = @import("i2c_bus.zig");
+const uart_bus = @import("uart_bus.zig");
 
 pub const cols = 16;
 pub const rows = 2;
@@ -48,6 +54,16 @@ pub const Lcd1602 = struct {
 
     /// Changes when what it shows does.
     gen: u32 = 0,
+
+    /// The serial backpack's end of it: the command 0xfe began, if one did, and the arguments it
+    /// is still waiting for. Its brightness and contrast are kept but change nothing, as the
+    /// panel's lighting is not modelled that finely.
+    command: ?u8 = null,
+    args: [cols * rows]u8 = @splat(0),
+    args_got: u8 = 0,
+    args_want: u8 = 0,
+    brightness: u8 = 0xff,
+    contrast: u8 = 0x80,
 
     fn latch(self: *Lcd1602, pins: u8) void {
         const nibble: u4 = @truncate(pins >> 4);
@@ -167,6 +183,123 @@ pub const Lcd1602 = struct {
         };
     }
 
+    // ---- A serial backpack: a byte stream, 0xfe before each of its own commands ----
+
+    /// How many arguments the backpack's command `cmd` takes.
+    fn commandArgs(cmd: u8) u8 {
+        return switch (cmd) {
+            0x40 => cols * rows, // The splash screen, a character for each of its own
+            0x47, 0xd1 => 2, // Where to put the cursor; how big the display is
+            0x42, 0x50, 0x99 => 1, // On (for so many minutes); the contrast; the brightness
+            0xd0 => 3, // The backlight's colour, on the ones that have one
+            else => 0,
+        };
+    }
+
+    /// Tells the LCD what is on and what the cursor looks like, as its display control does.
+    fn showControl(self: *Lcd1602) void {
+        self.byte(0x08 | @as(u8, @intFromBool(self.display_on)) << 2 |
+            @as(u8, @intFromBool(self.cursor)) << 1 | @intFromBool(self.blink), false);
+    }
+
+    /// Does what the backpack's command `cmd` asks, its arguments in `args`.
+    fn backpackCommand(self: *Lcd1602, cmd: u8, args: []const u8) void {
+        switch (cmd) {
+            // On and off: the backlight and the display go together on these
+            0x42 => {
+                self.display_on = true;
+                self.showControl();
+            },
+            0x46 => {
+                self.display_on = false;
+                self.showControl();
+            },
+            0x58 => self.byte(0x01, false), // Clear
+            0x48 => self.byte(0x02, false), // Home
+            // Where to put the cursor: its column and row, from one
+            0x47 => if (args.len == 2) {
+                const col = @min(args[0], cols) -| 1;
+                const row: u8 = if (args[1] >= 2) 0x40 else 0;
+                self.byte(0x80 | row | col, false);
+            },
+            0x4c => self.byte(0x10, false), // The cursor back one
+            0x4d => self.byte(0x14, false), // And on one
+            0x4a, 0x4b => {
+                self.cursor = cmd == 0x4a;
+                self.showControl();
+            },
+            0x53, 0x54 => {
+                self.blink = cmd == 0x53;
+                self.showControl();
+            },
+            // Whether the display moves along as characters are written
+            0x51, 0x52 => self.byte(0x04 | 0x02 | @as(u8, @intFromBool(cmd == 0x51)), false),
+            0x99 => if (args.len == 1) {
+                self.brightness = args[0];
+            },
+            0x50 => if (args.len == 1) {
+                self.contrast = args[0];
+            },
+            // The splash screen, the display's size and its backlight's colour: it takes them
+            // and shows nothing different for them
+            0x40, 0xd0, 0xd1 => {},
+            else => {},
+        }
+    }
+
+    /// A byte the host has sent it.
+    pub fn uartReceive(self: *Lcd1602, b: u8) void {
+        if (self.args_want > 0) {
+            self.args[self.args_got] = b;
+            self.args_got += 1;
+            if (self.args_got < self.args_want) return;
+            const cmd = self.command.?;
+            const got = self.args_got;
+            self.command = null;
+            self.args_want = 0;
+            self.args_got = 0;
+            return self.backpackCommand(cmd, self.args[0..got]);
+        }
+        if (self.command != null) {
+            // (0xfe twice over: the second is the command)
+            const cmd = b;
+            self.command = cmd;
+            self.args_want = commandArgs(cmd);
+            self.args_got = 0;
+            if (self.args_want == 0) {
+                self.command = null;
+                self.backpackCommand(cmd, &.{});
+            }
+            return;
+        }
+        if (b == 0xfe) {
+            self.command = b;
+            return;
+        }
+        // A newline puts it at the start of the other row, as a terminal's does
+        if (b == '\n') return self.byte(0x80 | (if (self.addr & 0x40 != 0) @as(u8, 0) else 0x40), false);
+        if (b == '\r') return self.byte(0x80 | @as(u8, self.addr & 0x40), false);
+        self.byte(b, true);
+    }
+
+    /// It only listens: the backpack has nothing to say back.
+    pub fn wireUart(self: *Lcd1602, line: uart_bus.Line) void {
+        _ = self;
+        _ = line;
+    }
+
+    pub fn uartDevice(self: *Lcd1602) uart_bus.Device {
+        return uart_bus.Device.of(Lcd1602, self);
+    }
+
+    /// How a backpack leaves the LCD: two lines, and on.
+    pub fn powerOnSerial(self: *Lcd1602) void {
+        self.eight_bit = false;
+        self.two_lines = true;
+        self.display_on = true;
+        self.gen +%= 1;
+    }
+
     // ---- I2C, to the PCF8574: each byte written sets its pins; a read reads them ----
 
     pub fn i2cAcks(self: *Lcd1602, addr: u7) bool {
@@ -265,4 +398,36 @@ test "a 16 x 2 LCD takes its instructions and characters through its backpack, i
     try std.testing.expect(lcd.dotOf(lcd.charAt(0, 0), 0, 0) and !lcd.dotOf(lcd.charAt(0, 0), 1, 0));
     // Its backlight is P3
     try std.testing.expect(lcd.port & 0x08 != 0);
+}
+
+test "a serial backpack takes its own commands and shows what follows them" {
+    var lcd: Lcd1602 = .{};
+    lcd.powerOnSerial();
+    // As the example for it sets it up: on, 16 by 2, its contrast and brightness, no cursor
+    for ([_]u8{ 0xfe, 0x42, 0x00, 0xfe, 0xd1, 16, 2, 0xfe, 0x50, 155, 0xfe, 0x99, 255, 0xfe, 0x54, 0xfe, 0x4b }) |b| lcd.uartReceive(b);
+    try std.testing.expect(lcd.display_on);
+    try std.testing.expect(!lcd.cursor and !lcd.blink);
+
+    // A splash screen it keeps to itself, then a clear and a line on each row
+    for ([_]u8{ 0xfe, 0x40 }) |b| lcd.uartReceive(b);
+    for ("Hello LCD, from Pi Towers!      ") |b| lcd.uartReceive(b);
+    for ([_]u8{ 0xfe, 0x58 }) |b| lcd.uartReceive(b);
+    for ("Hi\nthere") |b| lcd.uartReceive(b);
+    try std.testing.expectEqualStrings("Hi              ", &[_]u8{
+        lcd.charAt(0, 0),  lcd.charAt(0, 1),  lcd.charAt(0, 2),  lcd.charAt(0, 3),
+        lcd.charAt(0, 4),  lcd.charAt(0, 5),  lcd.charAt(0, 6),  lcd.charAt(0, 7),
+        lcd.charAt(0, 8),  lcd.charAt(0, 9),  lcd.charAt(0, 10), lcd.charAt(0, 11),
+        lcd.charAt(0, 12), lcd.charAt(0, 13), lcd.charAt(0, 14), lcd.charAt(0, 15),
+    });
+    try std.testing.expectEqualStrings("there           ", &[_]u8{
+        lcd.charAt(1, 0),  lcd.charAt(1, 1),  lcd.charAt(1, 2),  lcd.charAt(1, 3),
+        lcd.charAt(1, 4),  lcd.charAt(1, 5),  lcd.charAt(1, 6),  lcd.charAt(1, 7),
+        lcd.charAt(1, 8),  lcd.charAt(1, 9),  lcd.charAt(1, 10), lcd.charAt(1, 11),
+        lcd.charAt(1, 12), lcd.charAt(1, 13), lcd.charAt(1, 14), lcd.charAt(1, 15),
+    });
+
+    // Where it puts the cursor, counted from one
+    for ([_]u8{ 0xfe, 0x47, 4, 1 }) |b| lcd.uartReceive(b);
+    lcd.uartReceive('!');
+    try std.testing.expectEqual(@as(u8, '!'), lcd.charAt(0, 3));
 }

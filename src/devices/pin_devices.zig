@@ -243,6 +243,7 @@ pub const Kind = enum {
     mcp9808,
     pcf8523,
     pa1010d,
+    neo6m,
     ht16k33,
     mpl3115a2,
     joystick,
@@ -261,6 +262,7 @@ pub const Kind = enum {
     ssd1306,
     ssd1309,
     lcd1602,
+    lcd_backpack,
     max7219,
     ssd1680,
     bt_mouse,
@@ -309,6 +311,7 @@ pub const Kind = enum {
             .mcp9808 => "MCP9808",
             .pcf8523 => "PCF8523",
             .pa1010d => "PA1010D",
+            .neo6m => "NEO-6M",
             .ht16k33 => "HT16K33",
             .mpl3115a2 => "MPL3115A2",
             .joystick => "Joystick",
@@ -327,6 +330,7 @@ pub const Kind = enum {
             .ssd1306 => "SSD1306",
             .ssd1309 => "SSD1309",
             .lcd1602 => "LCD1602",
+            .lcd_backpack => "LCD Backpack",
             .max7219 => "MAX7219",
             .ssd1680 => "SSD1680",
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => k.btKind().?.name(),
@@ -346,6 +350,7 @@ pub const Kind = enum {
             .mcp9808 => "Temperature sensor",
             .pcf8523 => "Real-time clock",
             .pa1010d => "GNSS receiver",
+            .neo6m => "GPS receiver on a serial line",
             .ht16k33 => "Four-digit alphanumeric display",
             .mpl3115a2 => "Altimeter and barometer",
             .joystick => "Two-axis analogue thumbstick",
@@ -363,6 +368,7 @@ pub const Kind = enum {
             .serial_flash => "512 Kbit flash memory",
             .ssd1306, .ssd1309 => "128 × 64 OLED display",
             .lcd1602 => "16 × 2 character LCD",
+            .lcd_backpack => "16 × 2 LCD on a serial line",
             .max7219 => "32 × 8 LED matrix",
             .ssd1680 => "2.13-inch e-paper display",
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => k.btKind().?.about(),
@@ -375,6 +381,7 @@ pub const Kind = enum {
             .bmp280, .bme280, .mpu9250 => &.{ .i2c, .spi, .gpio },
             .mpu6050, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .ht16k33, .mpl3115a2 => &.{ .i2c, .gpio },
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
+            .neo6m, .lcd_backpack => &.{.uart},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
             .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
@@ -384,7 +391,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
@@ -392,7 +399,7 @@ pub const Kind = enum {
             .hub75 => .{ hub75.width, hub75.height },
             .seven_segment => .{ seven_segment.width, seven_segment.height },
             .dvi => .{ dvi.width, dvi.height },
-            .lcd1602 => .{ lcd1602.width, lcd1602.height },
+            .lcd1602, .lcd_backpack => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
             .ssd1680 => .{ ssd1680.width, ssd1680.height },
         };
@@ -429,6 +436,7 @@ pub const Kind = enum {
             .mcp9808 => &.{ 0x18, 0x19, 0x1a, 0x1b },
             .pcf8523 => &.{0x68},
             .pa1010d => &.{0x10},
+            .neo6m, .lcd_backpack => &.{},
             // (one of eight its three address pins pick, of which these are the first few)
             .ht16k33 => &.{ 0x70, 0x71, 0x72, 0x73 },
             .mpl3115a2 => &.{0x60},
@@ -573,7 +581,7 @@ pub const Kind = enum {
             .lis3dh => accel_inputs[0..4],
             .mcp9808 => &mcp9808_inputs,
             .mpl3115a2 => &mpl_inputs,
-            .pa1010d => &gps_inputs,
+            .pa1010d, .neo6m => &gps_inputs,
             .joystick => &joystick_inputs,
             .microphone => &microphone_inputs,
             .ds18b20 => &ds18b20_inputs,
@@ -607,6 +615,7 @@ pub const Model = union(Kind) {
     mcp9808: Mcp9808,
     pcf8523: Pcf8523,
     pa1010d: Gps,
+    neo6m: Gps,
     ht16k33: ht16k33.Ht16k33,
     mpl3115a2: Mpl3115a2,
     joystick: Joystick,
@@ -625,6 +634,7 @@ pub const Model = union(Kind) {
     ssd1306: ssd13xx.Ssd13xx,
     ssd1309: ssd13xx.Ssd13xx,
     lcd1602: lcd1602.Lcd1602,
+    lcd_backpack: lcd1602.Lcd1602,
     max7219: max7219.Max7219,
     ssd1680: ssd1680.Ssd1680,
     bt_mouse: BtDevice,
@@ -745,6 +755,14 @@ pub const PinDevice = struct {
                 .centi_celsius = m.centi_celsius,
                 .i2c_addr = self.addr,
             },
+            .neo6m => |*m| m.* = .{
+                .micro_degrees = m.micro_degrees,
+                .centi_knots = m.centi_knots,
+                .centi_metres = m.centi_metres,
+                .satellites = m.satellites,
+                // (A GPS receiver and nothing more, so its sentences say GP)
+                .talker = "GP",
+            },
             .pa1010d => |*m| m.* = .{
                 .micro_degrees = m.micro_degrees,
                 .centi_knots = m.centi_knots,
@@ -771,6 +789,10 @@ pub const PinDevice = struct {
             .ssd1306 => |*m| m.* = .{ .i2c_addr = self.addr },
             .ssd1309 => |*m| m.* = .{ .variant = .ssd1309 },
             .lcd1602 => |*m| m.* = .{ .i2c_addr = self.addr },
+            .lcd_backpack => |*m| {
+                m.* = .{};
+                m.powerOnSerial();
+            },
             .max7219 => |*m| m.* = .{},
             .ssd1680 => |*m| m.powerOn(),
             .joystick => |*m| m.* = .{ .position = m.position, .pins = m.pins },
@@ -914,7 +936,7 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Brightness", .value = std.fmt.bufPrint(text, "{d}/16", .{@as(u8, m.brightness) + 1}) catch "" };
                 return buf[0..2];
             },
-            .pa1010d => |*m| {
+            .pa1010d, .neo6m => |*m| {
                 buf[0] = .{ .label = "Fix", .value = if (m.hasFix()) "Good" else "None" };
                 buf[1] = .{ .label = "Satellites", .value = std.fmt.bufPrint(text, "{d}", .{m.satellites}) catch "" };
                 return buf[0..2];
@@ -954,6 +976,10 @@ pub const PinDevice = struct {
             },
             .ssd1306, .ssd1309 => |*m| {
                 buf[0] = .{ .label = "Display", .value = if (m.on) "On" else "Off" };
+                return buf[0..1];
+            },
+            .lcd_backpack => |*m| {
+                buf[0] = .{ .label = "Display", .value = if (m.display_on) "On" else "Off" };
                 return buf[0..1];
             },
             .lcd1602 => |*m| {
@@ -1036,7 +1062,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
             .st7789 => |*m| m.render(out),
@@ -1044,7 +1070,7 @@ pub const PinDevice = struct {
             .dvi => |*m| m.render(out),
             .seven_segment => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
-            .lcd1602 => |*m| m.render(out),
+            .lcd1602, .lcd_backpack => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
             .ssd1680 => |*m| m.render(out),
         }
@@ -1058,13 +1084,13 @@ pub const PinDevice = struct {
             .mcp9808 => |*m| @as(u32, m.ambient()),
             .pcf8523 => |*m| @truncate(@as(u64, @bitCast(m.seconds()))),
             .mpl3115a2 => |*m| @as(u32, @intCast(m.count)) | (@as(u32, @intFromBool(m.overflowed)) << 8),
-            .pa1010d => |*m| @bitCast(m.micro_degrees[0] ^ m.micro_degrees[1] ^ @as(i32, m.satellites)),
+            .pa1010d, .neo6m => |*m| @bitCast(m.micro_degrees[0] ^ m.micro_degrees[1] ^ @as(i32, m.satellites)),
             .ina219, .ina228, .ina237, .ina260 => |*m| @as(u32, m.config) | (@as(u32, m.calibration) << 16),
             .mpu6050, .mpu9250 => |*m| @as(u32, m.pwr_mgmt_1) | (@as(u32, m.accel_config) << 8) | (@as(u32, m.gyro_config) << 16),
             .ssd1306, .ssd1309 => |*m| m.gen,
             // (its blinking moves on with the clock, so it is drawn again each time)
             .ht16k33 => |*m| m.gen +% @as(u32, @intFromBool(m.showing())),
-            .lcd1602 => |*m| m.gen,
+            .lcd1602, .lcd_backpack => |*m| m.gen,
             .max7219 => |*m| m.gen,
             .ssd1680 => |*m| m.gen,
             .joystick => |*m| @bitCast(m.position[0] ^ (m.position[1] << 12)),
@@ -1579,14 +1605,14 @@ fn gpsDegrees(comptime i: usize, comptime name: []const u8, comptime limit: f32)
 
 fn gps(m: *const Model) *const Gps {
     return switch (m.*) {
-        .pa1010d => |*s| s,
+        .pa1010d, .neo6m => |*s| s,
         else => unreachable,
     };
 }
 
 fn gpsOf(m: *Model) *Gps {
     return switch (m.*) {
-        .pa1010d => |*s| s,
+        .pa1010d, .neo6m => |*s| s,
         else => unreachable,
     };
 }
