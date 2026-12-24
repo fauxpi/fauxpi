@@ -538,9 +538,11 @@ pub const SmallPills = struct {
         height: f32,
         label_size: f32,
         least_width: f32,
+        /// The space either side of a label, where it needs more than the narrowest.
+        padding: f32,
 
-        pub const small: Metrics = .{ .height = toggle_h, .label_size = 12, .least_width = toggle_w };
-        pub const large: Metrics = .{ .height = 30, .label_size = 14, .least_width = 56 };
+        pub const small: Metrics = .{ .height = toggle_h, .label_size = 12, .least_width = toggle_w, .padding = 6 };
+        pub const large: Metrics = .{ .height = 30, .label_size = 14, .least_width = 56, .padding = 8 };
 
         /// Where the text sits in a choice's height.
         fn baseline(self: Metrics) f32 {
@@ -555,7 +557,7 @@ pub const SmallPills = struct {
 
     /// How wide a choice is: as wide as its label needs, or the narrowest.
     fn width(m: Metrics, font: *const canvas_mod.Font, label: []const u8) f32 {
-        return @max(m.least_width, @ceil(canvas_mod.measure(font, m.label_size, label)) + 16);
+        return @max(m.least_width, @ceil(canvas_mod.measure(font, m.label_size, label)) + 2 * m.padding);
     }
 
     /// Where choice `k` of `labels` is, in a pill at `x`, `y`.
@@ -796,9 +798,9 @@ test "a small pill's choices are as wide as the narrowest, unless their labels n
     const testing = std.testing;
     const font = try canvas_mod.Font.init(canvas_mod.fira_ttf);
     // (The timeline's toggle is drawn at fixed places: its labels fit)
-    for ([_][]const u8{ "Active", "All", "UART0", "UART1", "USB", "SPI0", "I2C1" }) |l| try testing.expectEqual(toggle_w, SmallPills.width(&font, l));
-    try testing.expect(SmallPills.width(&font, "BMP280 2") > toggle_w);
+    for ([_][]const u8{ "Active", "All", "UART0", "UART1", "USB", "SPI0", "I2C1" }) |l| try testing.expectEqual(toggle_w, SmallPills.width(.small, &font, l));
+    try testing.expect(SmallPills.width(.small, &font, "BMP280 2") > toggle_w);
     const labels = [_][]const u8{ "UART0", "BMP280 2", "USB" };
-    const r = SmallPills.segmentOf(&font, &labels, 0, 0, 2);
-    try testing.expectEqual(toggle_w + SmallPills.width(&font, "BMP280 2"), r.x);
+    const r = SmallPills.segmentOf(.small, &font, &labels, 0, 0, 2);
+    try testing.expectEqual(toggle_w + SmallPills.width(.small, &font, "BMP280 2"), r.x);
 }

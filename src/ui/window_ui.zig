@@ -3517,11 +3517,14 @@ test "a Pico 2's serial console shows what it printed, and what is typed goes to
     // it keeps each port's apart
     const pills = tw.find(timeline.SmallPills).?;
     try testing.expectEqual(@as(usize, 5), pills.widget.as(timeline.SmallPills).?.labels.len);
+    // (Where choice `k` of the pill is, as it is drawn: each is as wide as its own label needs)
     const pill = struct {
         fn at(n: *WidgetNode, k: usize) Point {
-            const r = timeline.SmallPills.segment(0, 0, k);
+            const w = n.widget.as(timeline.SmallPills).?;
+            const r = timeline.SmallPills.segmentOf(w.metrics, w.font, w.labels, 0, 0, k);
             const o = n.position();
-            return .{ o[0] + r.x + r.w / 2, o[1] + r.y + r.h / 2 };
+            const from: f32 = if (w.scroll) |sc| -sc.offset else 0;
+            return .{ o[0] + from + r.x + r.w / 2, o[1] + r.y + r.h / 2 };
         }
     }.at;
     tw.click(pill(pills, 1));
@@ -3721,6 +3724,9 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     for (0..2) |_| {
         tw.click(tw.devicePoint(device_drawing.add_index).?);
         try testing.expect(TestWindow.findText(tw.ui.root.?, "Add Device") != null);
+        // (It opens with nothing picked: what it is comes first)
+        tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
+        tw.frame();
         tw.click(TestWindow.centre(TestWindow.findText(tw.ui.root.?, "Add").?));
     }
     try testing.expect(tw.shell.attach_form == null);
@@ -3731,6 +3737,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     try testing.expect(tw.shell.events.save);
     // A third goes on the next bus with room: I2C1
     tw.shell.openAttach();
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
     try testing.expectEqual(BusId.i2c1, tw.shell.attach_form.?.bus);
     // Put on I2C0, it has no address left; on an SPI, it has none
     tw.shell.setAttachBus(0);
@@ -3743,6 +3750,7 @@ test "devices are attached to a Pico's buses while it is off, drawn by it with t
     tw.shell.confirmAttach();
     // Another on SPI0 is selected by a GPIO (SPI0's own taken)
     tw.shell.openAttach();
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
     tw.shell.setAttachBus(2);
     try testing.expectEqual(@as(?u6, 20), tw.shell.attach_form.?.cs);
     tw.frame();
@@ -3885,6 +3893,16 @@ test "Bluetooth devices can be added where the board has a radio, and not where 
     try testing.expectEqual(@as(usize, 4), wireless);
 }
 
+/// Where device `k` is in the dialog's list, to pick it as the dropdown does.
+fn kindRow(sh: *const Shell, k: pin_devices.Kind) !usize {
+    var buf: [Shell.max_rows]Shell.Row = undefined;
+    const rows = sh.attachableRows(&buf);
+    for (rows, 0..) |r, i| {
+        if (r == .device and r.device == k) return i;
+    }
+    return error.NoSuchDevice;
+}
+
 test "a Bluetooth device is added in range, with no wiring to set" {
     const tw = try TestWindow.create(1280, 764);
     defer tw.destroy();
@@ -3892,9 +3910,7 @@ test "a Bluetooth device is added in range, with no wiring to set" {
     tw.frame();
 
     tw.shell.openAttach();
-    var buf: [Shell.kind_count]pin_devices.Kind = undefined;
-    const kinds = tw.shell.attachableKinds(&buf);
-    const idx = std.mem.indexOfScalar(pin_devices.Kind, kinds, .ble_keyboard).?;
+    const idx = try kindRow(&tw.shell, .ble_keyboard);
     tw.shell.setAttachKind(idx);
     tw.frame();
 
@@ -3917,7 +3933,7 @@ test "a Bluetooth device is added in range, with no wiring to set" {
 
     // The classic keyboard is a different device, and can be in range beside it
     tw.shell.openAttach();
-    tw.shell.setAttachKind(std.mem.indexOfScalar(pin_devices.Kind, kinds, .bt_keyboard).?);
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bt_keyboard));
     try testing.expect(tw.shell.attachClash(&why) == null);
     tw.shell.confirmAttach();
     try testing.expectEqual(@as(usize, 2), tw.shell.attached().len);
@@ -4022,7 +4038,7 @@ test "a Raspberry Pi is offered every device with a bus of its own, on the buses
 
     // And it goes on, as the dialog does it
     tw.shell.openAttach();
-    tw.shell.setAttachKind(std.mem.indexOfScalar(pin_devices.Kind, kinds, .bmp280).?);
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
     tw.shell.confirmAttach();
     try testing.expectEqual(@as(usize, 1), tw.shell.attached().len);
     try testing.expectEqualStrings("BMP280", tw.shell.attached().slice()[0].kind().name());
@@ -4051,12 +4067,7 @@ test "the Add Device dialog asks what the device is before how it is wired" {
     try testing.expectEqual(@as(usize, 0), tw.shell.attached().len);
 
     // Picked, and the rest of it follows: an I2C device is on a bus, at an address
-    var row_buf: [Shell.max_rows]Shell.Row = undefined;
-    const rows = tw.shell.attachableRows(&row_buf);
-    const bmp = for (rows, 0..) |r, i| {
-        if (r == .device and r.device == .bmp280) break i;
-    } else return error.NoBmp280;
-    tw.shell.setAttachKind(bmp);
+    tw.shell.setAttachKind(try kindRow(&tw.shell, .bmp280));
     tw.frame();
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Bus") != null);
     try testing.expect(TestWindow.findText(tw.ui.root.?, "Address") != null);
