@@ -747,9 +747,13 @@ pub const BtDevice = struct {
     /// is none to run out: the button is up, or it has just been pressed and the board has
     /// yet to tell the device what the time is.
     until_us: ?u64 = null,
+    /// How much of the window is left, for its panel to show. A whole one until the board
+    /// says otherwise, and nothing at all while the button is up.
+    left_us: u64 = window_us,
 
     pub fn powerOn(self: *BtDevice) void {
         self.until_us = null;
+        self.left_us = if (self.pairing) window_us else 0;
     }
 
     /// Presses or lets go of its pairing button. Pressing it starts the window afresh, as
@@ -757,6 +761,7 @@ pub const BtDevice = struct {
     pub fn hold(self: *BtDevice, on: bool) void {
         self.pairing = on;
         self.until_us = null;
+        self.left_us = if (on) window_us else 0;
     }
 
     /// Lets go of the button once its window has run out.
@@ -764,9 +769,17 @@ pub const BtDevice = struct {
         if (!self.pairing) return;
         const until = self.until_us orelse {
             self.until_us = now_us +| window_us;
+            self.left_us = window_us;
             return;
         };
-        if (now_us >= until) self.hold(false);
+        if (now_us >= until) return self.hold(false);
+        self.left_us = until - now_us;
+    }
+
+    /// How long its pairing button has left, in whole seconds, rounded up so that it reads
+    /// 1 until it is really over.
+    pub fn secondsLeft(self: *const BtDevice) u32 {
+        return @intCast((self.left_us + std.time.us_per_s - 1) / std.time.us_per_s);
     }
 };
 
@@ -1201,8 +1214,14 @@ pub const PinDevice = struct {
                 buf[1] = .{ .label = "Turning", .value = if (m.speed == 0) "Not at all" else if (m.speed > 0) "Forwards" else "Backwards" };
                 return buf[0..2];
             },
-            // What a Bluetooth device is doing is the radio's to show, not the device's.
-            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => return buf[0..0],
+            // What a Bluetooth device is doing is the radio's to show, not the device's. All
+            // it has of its own is how long its pairing button has left, while it is held.
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| {
+                if (!m.pairing) return buf[0..0];
+                const left = m.secondsLeft();
+                buf[0] = .{ .label = "Pairing", .value = std.fmt.bufPrint(text, "Ends in {d}:{d:0>2}", .{ left / 60, left % 60 }) catch "" };
+                return buf[0..1];
+            },
         }
     }
 
@@ -1256,7 +1275,8 @@ pub const PinDevice = struct {
             .led, .rgb_led => |*m| m.gen,
             .servo => |*m| m.gen,
             .serial_flash => |*m| m.gen,
-            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
+            // (drawn again as each second of its pairing window goes)
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| m.secondsLeft(),
         };
     }
 
@@ -2209,6 +2229,24 @@ test "a Bluetooth device's pairing button gives up after a couple of minutes, an
     // Let go of, it stays that way however long it runs
     d.tick(5_000_000 + 10 * BtDevice.window_us);
     try testing.expect(!m.pairing);
+
+    // Its panel is told how long it has left, counted down to the second
+    m.hold(true);
+    d.tick(100_000_000);
+    try testing.expectEqual(@as(u32, 120), m.secondsLeft());
+    d.tick(100_000_000 + 90 * std.time.us_per_s);
+    try testing.expectEqual(@as(u32, 30), m.secondsLeft());
+    var buf: [4]Output = undefined;
+    var text: [64]u8 = undefined;
+    const out = d.outputs(&buf, &text);
+    try testing.expectEqual(@as(usize, 1), out.len);
+    try testing.expectEqualStrings("Pairing", out[0].label);
+    try testing.expectEqualStrings("Ends in 0:30", out[0].value);
+    // Let go of, it has nothing to say: the switch is up
+    m.hold(false);
+    try testing.expectEqual(@as(usize, 0), d.outputs(&buf, &text).len);
+    m.hold(true);
+    d.tick(200_000_000);
 
     // Pressed again, it is held for a window of its own
     m.hold(true);
