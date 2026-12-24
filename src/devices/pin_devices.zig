@@ -415,11 +415,26 @@ pub const Kind = enum {
         return k.canBeOn(.i2c);
     }
 
-    /// Whether `chip` has what it needs: a device on the GPIOs alone wants an RP2040's or
+    /// Whether `chip` has what it needs: a device on the GPIOs *alone* wants an RP2040's or
     /// RP2350's analogue inputs, or its PIO driving pins to the nanosecond, and a BCM283x has
-    /// neither.
+    /// neither. One with a bus of its own goes on either chip, the GPIOs being only one of the
+    /// places it can be (`chipBuses` says which of them this chip has).
     pub fn onChip(k: Kind, chip: Chip) bool {
-        return chip == .rp2 or !k.canBeOn(.gpio);
+        if (chip == .rp2) return true;
+        for (k.buses()) |b| if (b != .gpio) return true;
+        return false;
+    }
+
+    /// The buses it can be on, of those `chip` can put a device on: the GPIOs are a Pico's
+    /// alone.
+    pub fn chipBuses(k: Kind, chip: Chip, buf: *[4]Bus) []Bus {
+        var n: usize = 0;
+        for (k.buses()) |b| {
+            if (chip != .rp2 and b == .gpio) continue;
+            buf[n] = b;
+            n += 1;
+        }
+        return buf[0..n];
     }
 
     /// The I2C addresses it can be set to (by a pin of its own), the first its usual one.

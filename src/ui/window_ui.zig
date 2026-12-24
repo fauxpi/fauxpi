@@ -454,14 +454,17 @@ pub const Shell = struct {
     }
 
     /// The buses a device of kind `k` can be on.
-    pub fn busesFor(k: pin_devices.Kind, buf: *[BusId.all.len]BusId) []BusId {
+    pub fn busesFor(sh: *const Shell, k: pin_devices.Kind, buf: *[BusId.all.len]BusId) []BusId {
         if (k.btBus()) |id| {
             buf[0] = id;
             return buf[0..1];
         }
+        // (Only a Pico's pins are driven finely enough for a device on the GPIOs)
+        var bus_buf: [4]pin_devices.Bus = undefined;
+        const on = k.chipBuses(sh.chip(), &bus_buf);
         var n: usize = 0;
         for (BusId.all) |id| {
-            if (!k.canBeOn(id.bus())) continue;
+            if (std.mem.indexOfScalar(pin_devices.Bus, on, id.bus()) == null) continue;
             buf[n] = id;
             n += 1;
         }
@@ -529,10 +532,11 @@ pub const Shell = struct {
     /// Opens the dialog to attach a device (while the board is off, if there is room for one).
     pub fn openAttach(sh: *Shell) void {
         if (!sh.canAttach()) return;
-        const kind = std.enums.values(pin_devices.Kind)[0];
+        var kind_buf: [kind_count]pin_devices.Kind = undefined;
+        const kind = sh.attachableKinds(&kind_buf)[0];
         sh.attach_form = .{ .kind = kind, .bus = .i2c0, .addr = 0 };
         var buf: [BusId.all.len]BusId = undefined;
-        sh.placeAttach(busesFor(kind, &buf));
+        sh.placeAttach(sh.busesFor(kind, &buf));
     }
 
     /// Opens the dialog to change (or detach) the `i`th device; while the board is on, to show
@@ -574,14 +578,14 @@ pub const Shell = struct {
         f.kind = kinds[idx];
         f.lines = @splat(null);
         var buf: [BusId.all.len]BusId = undefined;
-        sh.placeAttach(busesFor(f.kind, &buf));
+        sh.placeAttach(sh.busesFor(f.kind, &buf));
     }
 
     pub fn setAttachBus(sh: *Shell, idx: usize) void {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
         var buf: [BusId.all.len]BusId = undefined;
-        const buses = busesFor(f.kind, &buf);
+        const buses = sh.busesFor(f.kind, &buf);
         if (idx >= buses.len or buses[idx] == f.bus) return;
         sh.placeAttach(buses[idx .. idx + 1]);
     }
@@ -2051,7 +2055,7 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     n += 1;
 
     var bus_buf: [BusId.all.len]BusId = undefined;
-    const buses = Shell.busesFor(f.kind, &bus_buf);
+    const buses = sh.busesFor(f.kind, &bus_buf);
     const bus_options = cx.arena.alloc(kete.MenuItem, buses.len) catch return under;
     for (buses, 0..) |b, i| bus_options[i] = .{ .label = b.label() };
     rows[n] = settingRow(cx, "Bus", "", false, cx.make(kete.DropdownMenu{
@@ -3930,3 +3934,41 @@ test "a Bluetooth device is found while its switch has it letting itself be foun
     tw.click(TestWindow.centre(sw));
     try testing.expect(m.discoverable);
 }
+
+test "a Raspberry Pi is offered every device with a bus of its own, on the buses it has" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    var buf: [Shell.kind_count]pin_devices.Kind = undefined;
+    const kinds = tw.shell.attachableKinds(&buf);
+    // Its I2C, SPI and UART devices are all there: far more than the handful on no other bus
+    try testing.expect(kinds.len > 20);
+    for ([_]pin_devices.Kind{ .bmp280, .mcp9808, .ssd1306, .lcd1602, .ssd1680, .neo6m, .bt_mouse }) |k| {
+        try testing.expect(std.mem.indexOfScalar(pin_devices.Kind, kinds, k) != null);
+    }
+    // A device that is on nothing but the pins wants a Pico: a Pi drives them too coarsely
+    for ([_]pin_devices.Kind{ .ws2812, .ds18b20, .dht, .seven_segment, .hub75, .dvi }) |k| {
+        try testing.expect(std.mem.indexOfScalar(pin_devices.Kind, kinds, k) == null);
+    }
+
+    // One that can be bit-banged on the pins is offered its buses, and not the pins
+    var bus_buf: [BusId.all.len]BusId = undefined;
+    const buses = tw.shell.busesFor(.bmp280, &bus_buf);
+    try testing.expect(std.mem.indexOfScalar(BusId, buses, .gpio) == null);
+    try testing.expect(std.mem.indexOfScalar(BusId, buses, .i2c1) != null);
+    try testing.expect(std.mem.indexOfScalar(BusId, buses, .spi0) != null);
+
+    // And it goes on, as the dialog does it
+    tw.shell.openAttach();
+    tw.shell.setAttachKind(std.mem.indexOfScalar(pin_devices.Kind, kinds, .bmp280).?);
+    tw.shell.confirmAttach();
+    try testing.expectEqual(@as(usize, 1), tw.shell.attached().len);
+    try testing.expectEqualStrings("BMP280", tw.shell.attached().slice()[0].kind().name());
+
+    // A Pico is still offered the lot, pins and all
+    tw.status.board_model = .pico_2;
+    const pico_kinds = tw.shell.attachableKinds(&buf);
+    try testing.expectEqual(Shell.kind_count - 4, pico_kinds.len); // (all but the Bluetooth four)
+    try testing.expect(std.mem.indexOfScalar(BusId, tw.shell.busesFor(.bmp280, &bus_buf), .gpio) != null);
+}
+
