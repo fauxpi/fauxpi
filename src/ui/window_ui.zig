@@ -433,10 +433,11 @@ pub const Shell = struct {
             n += 1;
         }
         const f = sh.attach_form orelse return devices[0..n];
-        var d: PinDevice = .init(f.kind, f.bus, .{ .addr = f.addr, .cs = f.cs });
+        const kind = f.kind;
+        var d: PinDevice = .init(kind, f.bus, .{ .addr = f.addr, .cs = f.cs });
         d.lines = f.lines;
         if (f.editing) |i| {
-            if (devices[i].kind() == f.kind) d.model = devices[i].model;
+            if (devices[i].kind() == kind) d.model = devices[i].model;
             d.powerOn();
             devices[i] = d;
         } else if (n < devices.len) {
@@ -493,6 +494,7 @@ pub const Shell = struct {
     /// device there) the first of GP20 to GP22 free (on a Pi, its CE1), then any GPIO.
     fn placeAttach(sh: *Shell, buses: []const BusId) void {
         const f = &(sh.attach_form orelse return);
+        const kind = f.kind;
         var why: [64]u8 = undefined;
         const spi_selects: []const ?u6 = switch (sh.chip()) {
             .rp2 => &.{ null, 20, 21, 22 },
@@ -500,13 +502,13 @@ pub const Shell = struct {
         };
         for (buses) |b| {
             f.bus = b;
-            f.addr = f.kind.usualAddress();
+            f.addr = kind.usualAddress();
             f.cs = null;
             switch (b.bus()) {
                 // Nothing to place: a device in range of the radio has no wiring at all, and
                 // one on the GPIOs is on the pins it is on.
                 .gpio, .bluetooth => if (sh.attachClash(&why) == null) return,
-                .i2c => for (f.kind.i2cAddresses()) |a| {
+                .i2c => for (kind.i2cAddresses()) |a| {
                     f.addr = a;
                     if (sh.attachClash(&why) == null) return;
                 },
@@ -525,7 +527,7 @@ pub const Shell = struct {
             }
         }
         f.bus = buses[0];
-        f.addr = f.kind.usualAddress();
+        f.addr = kind.usualAddress();
         f.cs = null;
     }
 
@@ -572,13 +574,50 @@ pub const Shell = struct {
     pub fn setAttachKind(sh: *Shell, idx: usize) void {
         if (sh.status.power_connected) return;
         const f = &(sh.attach_form orelse return);
-        var kind_buf: [kind_count]pin_devices.Kind = undefined;
-        const kinds = sh.attachableKinds(&kind_buf);
-        if (idx >= kinds.len or kinds[idx] == f.kind) return;
-        f.kind = kinds[idx];
+        var row_buf: [max_rows]Row = undefined;
+        const rows = sh.attachableRows(&row_buf);
+        if (idx >= rows.len) return;
+        const kind = switch (rows[idx]) {
+            .device => |k| k,
+            // A group's name is no device: it is there to read, not to pick
+            .group => return,
+        };
+        if (kind == f.kind) return;
+        f.kind = kind;
         f.lines = @splat(null);
         var buf: [BusId.all.len]BusId = undefined;
-        sh.placeAttach(sh.busesFor(f.kind, &buf));
+        sh.placeAttach(sh.busesFor(kind, &buf));
+    }
+
+    /// A row of the list of devices to attach: a group's name, or one of the devices in it.
+    pub const Row = union(enum) {
+        group: []const u8,
+        device: pin_devices.Kind,
+    };
+
+    /// The most rows that list has: every device, and each group's name.
+    pub const max_rows = kind_count + pin_devices.Group.all.len;
+
+    /// The devices there are to attach, each under the name of the group it is in: easier to
+    /// find one in than the whole lot in a row.
+    pub fn attachableRows(sh: *const Shell, buf: *[max_rows]Row) []Row {
+        var kind_buf: [kind_count]pin_devices.Kind = undefined;
+        const kinds = sh.attachableKinds(&kind_buf);
+        var n: usize = 0;
+        for (pin_devices.Group.all) |g| {
+            var any = false;
+            for (kinds) |k| {
+                if (k.group() != g) continue;
+                if (!any) {
+                    any = true;
+                    buf[n] = .{ .group = g.label() };
+                    n += 1;
+                }
+                buf[n] = .{ .device = k };
+                n += 1;
+            }
+        }
+        return buf[0..n];
     }
 
     pub fn setAttachBus(sh: *Shell, idx: usize) void {
@@ -2035,27 +2074,37 @@ fn fileErrorDialog(cx: *BuildContext, sh: *Shell, e: *const board_state.FileErro
 /// The dialog to attach a device to one of a Pico's buses (or change or detach one): what it is,
 /// its bus, and its address on it.
 fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
-    const t = cx.theme();
     const f = sh.attach_form.?;
     // (While the board is on, it shows how the device is attached: it can't be changed)
     const running = sh.status.power_connected;
     var rows: [6 + std.enums.values(pin_devices.Line).len]Widget = undefined;
     var n: usize = 0;
 
-    var kind_buf: [Shell.kind_count]pin_devices.Kind = undefined;
-    const kinds = sh.attachableKinds(&kind_buf);
-    const kind_options = cx.arena.alloc(kete.MenuItem, kinds.len) catch return under;
-    for (kinds, 0..) |k, i| kind_options[i] = .{ .label = k.name(), .description = k.about() };
+    // The devices to pick from, each under the name of the group it is in
+    var row_buf: [Shell.max_rows]Shell.Row = undefined;
+    const device_rows = sh.attachableRows(&row_buf);
+    const kind_options = cx.arena.alloc(kete.MenuItem, device_rows.len) catch return under;
+    var selected: ?usize = null;
+    for (device_rows, 0..) |row, i| kind_options[i] = switch (row) {
+        // A group's name reads as one: it is not there to be picked
+        .group => |label| .{ .label = label, .enabled = false },
+        .device => |k| blk: {
+            if (k == f.kind) selected = i;
+            break :blk .{ .label = k.name(), .description = k.about() };
+        },
+    };
     rows[n] = settingRow(cx, "Device", "", false, cx.make(kete.DropdownMenu{
         .options = kind_options,
-        .selected = std.mem.indexOfScalar(pin_devices.Kind, kinds, f.kind),
+        .selected = selected,
         .on_selected = if (running) null else .of(sh, Shell.setAttachKind),
         .width = attach_field_w,
     }));
     n += 1;
 
+    const kind = f.kind;
+
     var bus_buf: [BusId.all.len]BusId = undefined;
-    const buses = sh.busesFor(f.kind, &bus_buf);
+    const buses = sh.busesFor(kind, &bus_buf);
     const bus_options = cx.arena.alloc(kete.MenuItem, buses.len) catch return under;
     for (buses, 0..) |b, i| bus_options[i] = .{ .label = b.label() };
     rows[n] = settingRow(cx, "Bus", "", false, cx.make(kete.DropdownMenu{
@@ -2067,8 +2116,8 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     n += 1;
 
     // (A device bit-banged on two pins is at an address of its own just the same)
-    if (f.bus.bus() == .i2c or (f.bus.bus() == .gpio and f.kind.bitBangable())) {
-        const addrs = f.kind.i2cAddresses();
+    if (f.bus.bus() == .i2c or (f.bus.bus() == .gpio and kind.bitBangable())) {
+        const addrs = kind.i2cAddresses();
         const addr_options = cx.arena.alloc(kete.MenuItem, addrs.len) catch return under;
         for (addrs, 0..) |a, i| addr_options[i] = .{ .label = cx.fmt("0x{x}", .{a}) };
         rows[n] = settingRow(cx, "Address", "", false, cx.make(kete.DropdownMenu{
@@ -2102,12 +2151,12 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
     }
 
     // Its own pins: which GPIOs they are wired to
-    inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, f.kind.lines(f.bus.bus()), l) != null) {
+    inline for (comptime std.enums.values(pin_devices.Line)) |l| if (std.mem.indexOfScalar(pin_devices.Line, kind.lines(f.bus.bus()), l) != null) {
         var line_buf: [49]?u6 = undefined;
         const choices = sh.lineChoices(l, &line_buf);
         const line_options = cx.arena.alloc(kete.MenuItem, choices.len) catch return under;
         for (choices, 0..) |c, i| line_options[i] = .{ .label = cx.fmt("{s}", .{sh.chip().pinName(c orelse sh.chip().defaultLine(l), cx.arena.alloc(u8, 8) catch return under)}) };
-        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{f.kind.lineLabel(l)}), "", false, cx.make(kete.DropdownMenu{
+        rows[n] = settingRow(cx, cx.fmt("{s} Pin", .{kind.lineLabel(l)}), "", false, cx.make(kete.DropdownMenu{
             .options = line_options,
             .selected = for (choices, 0..) |c, i| {
                 if (std.meta.eql(c, f.lines[@backingInt(l)])) break i;
@@ -2118,14 +2167,23 @@ fn attachDialog(cx: *BuildContext, sh: *Shell, under: Widget) Widget {
         n += 1;
     };
 
+    return attachDialogFrame(cx, sh, under, &rows, n);
+}
+
+/// What the dialog is around its rows: why the device can't go on where it is being put, the
+/// button to take it off, and the dialog itself.
+fn attachDialogFrame(cx: *BuildContext, sh: *Shell, under: Widget, rows: []Widget, used: usize) Widget {
+    const f = sh.attach_form.?;
+    const running = sh.status.power_connected;
+    var n = used;
     var why_buf: [64]u8 = undefined;
     const why = if (running) null else sh.attachClash(&why_buf);
     if (running) {
-        rows[n] = cx.make(kete.Text{ .text = "It can't be changed while the board is on", .style = .{ .size = 13, .color = t.on_surface_variant } });
+        rows[n] = cx.make(kete.Text{ .text = "It can't be changed while the board is on", .style = .{ .size = 13, .color = cx.theme().on_surface_variant } });
         n += 1;
     }
     if (why) |text| {
-        rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}", .{text}), .style = .{ .size = 13, .color = t.@"error" } });
+        rows[n] = cx.make(kete.Text{ .text = cx.fmt("{s}", .{text}), .style = .{ .size = 13, .color = cx.theme().@"error" } });
         n += 1;
     }
     if (f.editing != null) {
@@ -3970,4 +4028,40 @@ test "a Raspberry Pi is offered every device with a bus of its own, on the buses
     const pico_kinds = tw.shell.attachableKinds(&buf);
     try testing.expectEqual(Shell.kind_count - 4, pico_kinds.len); // (all but the Bluetooth four)
     try testing.expect(std.mem.indexOfScalar(BusId, tw.shell.busesFor(.bmp280, &bus_buf), .gpio) != null);
+}
+
+test "the devices to attach are listed under the group each is in" {
+    const tw = try TestWindow.create(1280, 800);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    var row_buf: [Shell.max_rows]Shell.Row = undefined;
+    const rows = tw.shell.attachableRows(&row_buf);
+
+    // Every device there is, each after the name of its group and under no other
+    var kind_buf: [Shell.kind_count]pin_devices.Kind = undefined;
+    const kinds = tw.shell.attachableKinds(&kind_buf);
+    var devices: usize = 0;
+    var groups: usize = 0;
+    var group: ?pin_devices.Group = null;
+    for (rows) |r| switch (r) {
+        .group => |name| {
+            groups += 1;
+            group = for (pin_devices.Group.all) |g| {
+                if (std.mem.eql(u8, g.label(), name)) break g;
+            } else return error.NoSuchGroup;
+        },
+        .device => |k| {
+            devices += 1;
+            try testing.expectEqual(group.?, k.group());
+        },
+    };
+    try testing.expectEqual(kinds.len, devices);
+    try testing.expect(groups > 1 and groups <= pin_devices.Group.all.len);
+    // The first row is a group's name: the list opens with one, not with a device
+    try testing.expect(rows[0] == .group);
+    // Picking a group's name picks nothing: whatever was picked is still picked
+    tw.shell.openAttach();
+    const was = tw.shell.attach_form.?.kind;
+    tw.shell.setAttachKind(0);
+    try testing.expectEqual(was, tw.shell.attach_form.?.kind);
 }

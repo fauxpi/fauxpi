@@ -233,6 +233,30 @@ pub const Line = enum {
 pub const Lines = @import("pin_lines.zig").Lines;
 
 /// A kind of device there is to attach to a bus.
+/// What sort of thing a device is: how a list of them is grouped, so that one is easier to find
+/// among the many there are.
+pub const Group = enum {
+    sensor,
+    display,
+    light,
+    control,
+    other,
+    wireless,
+
+    pub const all = [_]Group{ .sensor, .display, .light, .control, .other, .wireless };
+
+    pub fn label(g: Group) []const u8 {
+        return switch (g) {
+            .sensor => "Sensors",
+            .display => "Displays",
+            .light => "Lights and Motors",
+            .control => "Controls",
+            .other => "Memory and Clocks",
+            .wireless => "Bluetooth",
+        };
+    }
+};
+
 pub const Kind = enum {
     bmp280,
     bme280,
@@ -417,6 +441,18 @@ pub const Kind = enum {
             .lcd1602, .lcd_backpack => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
             .ssd1680 => .{ ssd1680.width, ssd1680.height },
+        };
+    }
+
+    /// What sort of thing it is, to list the devices by.
+    pub fn group(k: Kind) Group {
+        return switch (k) {
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .mpl3115a2, .dht, .ds18b20, .pa1010d, .neo6m, .microphone => .sensor,
+            .ssd1306, .ssd1309, .ssd1680, .st7789, .lcd1602, .lcd_backpack, .max7219, .ht16k33, .hub75, .seven_segment, .dvi => .display,
+            .led, .rgb_led, .ws2812, .apa102, .servo => .light,
+            .joystick, .encoder, .ir_receiver => .control,
+            .pcf8523, .serial_flash => .other,
+            .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => .wireless,
         };
     }
 
