@@ -3971,4 +3971,3 @@ test "a Raspberry Pi is offered every device with a bus of its own, on the buses
     try testing.expectEqual(Shell.kind_count - 4, pico_kinds.len); // (all but the Bluetooth four)
     try testing.expect(std.mem.indexOfScalar(BusId, tw.shell.busesFor(.bmp280, &bus_buf), .gpio) != null);
 }
-

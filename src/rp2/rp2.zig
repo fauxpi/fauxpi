@@ -889,7 +889,7 @@ pub fn Chip(comptime model: Model) type {
         /// paces DMA, or (if a PIO state machine or a GPIO interrupt could see its pins) at any of
         /// its events.
         fn pwmWake(self: *const Self) ?u64 {
-            var see_pins = self.pios.busy();
+            var see_pins = self.pios.busy() or (self.pin_watcher_count != 0 and self.pwm_pins != 0);
             for (self.io_irqs.inte[0]) |e| see_pins = see_pins or e != 0;
             return self.pwm.nextEventOf(if (see_pins) 0xfff else self.pwm.wrapsWanted());
         }
@@ -1091,10 +1091,14 @@ pub fn Chip(comptime model: Model) type {
         /// Runs PIO and PWM up to system clock cycle `until`, in step: PIO up to each of PWM's events
         /// (so it sees PWM's outputs change when they do), then the event.
         fn catchUp(self: *Self, until: u64) void {
+            // A device on a PWM pin (an LED, a servo) is shown each edge where it falls, rather
+            // than wherever the core next stops: what it is being told is in the timing
+            const watching = self.pin_watcher_count != 0 and self.pwm_pins != 0;
             while (self.pwm.nextEvent()) |t| {
                 if (t > until) break;
                 self.pios.run(self, t);
                 self.pwm.run(self, t);
+                if (watching) self.pollPinWatchers(t * 1000 / cfg.cycles_per_us, true);
             }
             self.pios.run(self, until);
             self.pwm.run(self, until);
@@ -3362,4 +3366,52 @@ test "a display reads its D/C pin from a GPIO, and drives its BUSY pin" {
     try send(chip, false, 0x20);
     try std.testing.expectEqual(@as(u32, 1), d.model.ssd1680.updates);
     try std.testing.expect(d.model.ssd1680.black(0, 121));
+}
+
+test "a device on a PWM pin is shown its edges: an LED is lit by the duty cycle, a servo turns to the pulse" {
+    const led_dev = @import("../devices/led.zig");
+    const servo_dev = @import("../devices/servo.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+
+    // An LED on GP2 (slice 1, channel A) and a servo on GP4 (slice 2, channel A)
+    var led: led_dev.Led = .{};
+    led.channel_pins = .{ 2, 0, 0 };
+    var servo: servo_dev.Servo = .{};
+    servo.data_pin = 4;
+    try chip.attachPins(led.pinWatcher());
+    try chip.attachPins(servo.pinWatcher());
+
+    const io = Rp2350.cfg.io_bank0;
+    const pwm = Rp2350.cfg.pwm;
+    const mhz = Rp2350.cfg.cycles_per_us;
+    try chip.write32(0, io + 2 * 8 + 4, 4); // GP2 on PWM
+    try chip.write32(0, io + 4 * 8 + 4, 4); // GP4 on PWM
+    // The LED's slice: a kilohertz of 1000 counts, a quarter of them lit
+    try chip.write32(0, pwm + 1 * 0x14 + 0x10, mhz - 1);
+    try chip.write32(0, pwm + 1 * 0x14 + 0x0c, mhz / 4);
+    try chip.write32(0, pwm + 1 * 0x14 + 0x00, 1);
+    // The servo's: 20 ms between pulses, each 2 ms long, which is hard over one way. (The
+    // divider takes the counter down to a megahertz, so a count is a microsecond.)
+    try chip.write32(0, pwm + 2 * 0x14 + 0x04, mhz << 4);
+    try chip.write32(0, pwm + 2 * 0x14 + 0x10, 20_000 - 1);
+    try chip.write32(0, pwm + 2 * 0x14 + 0x0c, 2_000);
+    try chip.write32(0, pwm + 2 * 0x14 + 0x00, 1);
+    chip.pins_dirty = true;
+    chip.update();
+
+    // 60 ms of it, in steps a core would take between looks
+    const step = 16 * mhz;
+    while (chip.cores[0].cycles < 60_000 * mhz) {
+        chip.cores[0].cycles += step;
+        chip.update();
+    }
+
+    // The LED saw a quarter of the time high, whatever the core was doing meanwhile
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), led.brightness[0], 0.02);
+    // And the servo was asked for hard over: 2 ms, 90° from the middle
+    try std.testing.expect(servo.pulse_us != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 2000), servo.pulse_us.?, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 90), servo.target_deg, 0.5);
 }

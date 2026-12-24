@@ -27,6 +27,10 @@ const Ds18b20 = @import("ds18b20.zig").Ds18b20;
 const Dht = @import("dht.zig").Dht;
 const seven_segment = @import("seven_segment.zig");
 const SevenSegment = seven_segment.SevenSegment;
+const led_mod = @import("led.zig");
+const Led = led_mod.Led;
+const servo_mod = @import("servo.zig");
+const Servo = servo_mod.Servo;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
 const dvi = @import("dvi.zig");
@@ -255,6 +259,9 @@ pub const Kind = enum {
     ds18b20,
     dht,
     seven_segment,
+    led,
+    rgb_led,
+    servo,
     st7789,
     hub75,
     dvi,
@@ -323,6 +330,9 @@ pub const Kind = enum {
             .ds18b20 => "DS18B20",
             .dht => "DHT22",
             .seven_segment => "Seven-Segment",
+            .led => "LED",
+            .rgb_led => "RGB LED",
+            .servo => "Servo",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
             .dvi => "DVI Monitor",
@@ -362,6 +372,9 @@ pub const Kind = enum {
             .ds18b20 => "Thermometer on a 1-Wire bus",
             .dht => "Temperature and humidity sensor",
             .seven_segment => "LED digit and a push button",
+            .led => "A light on one pin",
+            .rgb_led => "A light with a pin a colour",
+            .servo => "An arm the pulse width turns",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
             .dvi => "640 \u{d7} 480 monitor on a DVI link",
@@ -383,7 +396,7 @@ pub const Kind = enum {
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .neo6m, .lcd_backpack => &.{.uart},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -398,6 +411,8 @@ pub const Kind = enum {
             .st7789 => .{ st7789.width, st7789.height },
             .hub75 => .{ hub75.width, hub75.height },
             .seven_segment => .{ seven_segment.width, seven_segment.height },
+            .led, .rgb_led => .{ led_mod.width, led_mod.height },
+            .servo => .{ servo_mod.width, servo_mod.height },
             .dvi => .{ dvi.width, dvi.height },
             .lcd1602, .lcd_backpack => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -458,7 +473,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -469,6 +484,12 @@ pub const Kind = enum {
             .seven_segment => switch (line) {
                 .data => "A",
                 .int => "Button",
+                else => line.label(),
+            },
+            .rgb_led => switch (line) {
+                .data => "Red",
+                .a => "Green",
+                .b => "Blue",
                 else => line.label(),
             },
             .ir_receiver => switch (line) {
@@ -506,6 +527,15 @@ pub const Kind = enum {
                 .int => 9,
                 else => chip.defaultLine(line),
             },
+            // Where a Pico has its own LED, so that the examples for it light this one too
+            .led => if (chip != .rp2) chip.defaultLine(line) else 25,
+            .rgb_led => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .data => 16,
+                .a => 17,
+                .b => 18,
+                else => chip.defaultLine(line),
+            },
+            .servo => if (chip != .rp2) chip.defaultLine(line) else 0,
             // The eight pins the chip's HSTX is on
             .dvi => if (chip != .rp2) chip.defaultLine(line) else 12,
             // On the pins a board calls its SPI: the controller's data out and the chip's own
@@ -568,6 +598,9 @@ pub const Kind = enum {
             .serial_flash => &.{ .data, .a, .clk, .cs },
             // (Its segments start at its data pin; the button is the one after the last of them)
             .seven_segment => &.{ .data, .int },
+            .led, .servo => &.{.data},
+            // (One a colour, in the order they are named)
+            .rgb_led => &.{ .data, .a, .b },
             // (Its lanes and its clock are the pin pairs from there, as a DVI socket has them)
             .dvi => &.{.data},
             .ir_receiver => &.{ .a, .data },
@@ -643,6 +676,9 @@ pub const Model = union(Kind) {
     ds18b20: Ds18b20,
     dht: Dht,
     seven_segment: SevenSegment,
+    led: Led,
+    rgb_led: Led,
+    servo: Servo,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
     dvi: dvi.Dvi,
@@ -827,6 +863,11 @@ pub const PinDevice = struct {
             .ds18b20 => |*m| m.powerOn(),
             .dht => |*m| m.powerOn(),
             .seven_segment => |*m| m.powerOn(),
+            .led, .rgb_led => |*m| {
+                m.beRgb(self.kind() == .rgb_led);
+                m.powerOn();
+            },
+            .servo => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
             .dvi => |*m| m.powerOn(),
@@ -1031,6 +1072,25 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Showing", .value = if (m.digit()) |d| std.fmt.bufPrint(text, "{d}", .{d}) catch "" else if (m.segments == 0) "Nothing" else "Not a digit" };
                 return buf[0..1];
             },
+            .led => |*m| {
+                buf[0] = .{ .label = "Lit", .value = std.fmt.bufPrint(text, "{d:.0} %", .{m.lit(0) * 100}) catch "" };
+                return buf[0..1];
+            },
+            .rgb_led => |*m| {
+                var used: usize = 0;
+                for ([_][]const u8{ "Red", "Green", "Blue" }, 0..) |name, c| {
+                    const value = std.fmt.bufPrint(text[used..], "{d:.0} %", .{m.lit(c) * 100}) catch "";
+                    used += value.len;
+                    buf[c] = .{ .label = name, .value = value };
+                }
+                return buf[0..3];
+            },
+            .servo => |*m| {
+                buf[0] = .{ .label = "Pulse", .value = if (m.pulse_us) |us| std.fmt.bufPrint(text, "{d:.2} ms", .{us / 1000}) catch "" else "None" };
+                const angle = std.fmt.bufPrint(text[buf[0].value.len..], "{d:.0}", .{m.angle_deg}) catch "";
+                buf[1] = .{ .label = "Angle", .value = angle };
+                return buf[0..2];
+            },
             .dht => |*m| {
                 const r = m.reading();
                 buf[0] = .{ .label = "Sending", .value = std.fmt.bufPrint(text, "{x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2}", .{ r[0], r[1], r[2], r[3], r[4] }) catch "" };
@@ -1091,6 +1151,8 @@ pub const PinDevice = struct {
             .hub75 => |*m| m.render(out),
             .dvi => |*m| m.render(out),
             .seven_segment => |*m| m.render(out),
+            .led, .rgb_led => |*m| m.render(out),
+            .servo => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602, .lcd_backpack => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -1126,6 +1188,8 @@ pub const PinDevice = struct {
             .hub75 => |*m| m.gen,
             .dvi => |*m| m.gen,
             .seven_segment => |*m| m.gen,
+            .led, .rgb_led => |*m| m.gen,
+            .servo => |*m| m.gen,
             .serial_flash => |*m| m.gen,
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => 0,
         };
