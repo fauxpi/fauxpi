@@ -42,6 +42,9 @@ pub const LocalIntc = struct {
     mailbox_nonzero_mask: [4]u4 = @splat(0),
 
     /// Latched per-core ARMv7 Generic Timer output lines (`[0]=CNTPS`, `[1]=CNTPNS`, `[2]=CNTHP`, `[3]=CNTV`).
+    /// Each core's four generic timer outputs. Set it through `Bcm2835.setCoreTimerLines`
+    /// and not here: a chip with a GIC takes its timer from the controller, so assigning this
+    /// on its own leaves a Pi 4 with no tick at all.
     core_timer_lines: [4]u4 = @splat(0),
 
     /// Secondary core (`1..3`) entry address written via `LOCAL_MAILBOX3_SET1..3`.

@@ -1360,7 +1360,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     }
                 }
                 if (!cpus[i].halted_spin) {
-                    soc.local_intc.core_timer_lines[i] = cpus[i].mmu.syncGenericTimer(soc.timer.counter);
+                    soc.setCoreTimerLines(@intCast(i), cpus[i].mmu.syncGenericTimer(soc.timer.counter));
                 }
             }
         }
@@ -1443,7 +1443,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         const next_cntpct = (soc.timer.counter * 96) / 5;
         for (0..num_cores) |i| {
             if (!cpus[i].halted_spin) {
-                soc.local_intc.core_timer_lines[i] = cpus[i].mmu.syncGenericTimerWithCntpct(next_cntpct);
+                soc.setCoreTimerLines(@intCast(i), cpus[i].mmu.syncGenericTimerWithCntpct(next_cntpct));
             }
         }
         soc.updateIrqs();
@@ -1556,7 +1556,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.usb.wakeIfPending();
                     for (0..num_cores) |i| {
                         if (!cpus[i].halted_spin) {
-                            soc.local_intc.core_timer_lines[i] = cpus[i].mmu.syncGenericTimer(soc.timer.counter);
+                            soc.setCoreTimerLines(@intCast(i), cpus[i].mmu.syncGenericTimer(soc.timer.counter));
                         }
                     }
                     soc.updateIrqs();
@@ -1623,7 +1623,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 }
                 for (0..num_cores) |i| {
                     if (!cpus[i].halted_spin) {
-                        soc.local_intc.core_timer_lines[i] = cpus[i].mmu.syncGenericTimer(soc.timer.counter);
+                        soc.setCoreTimerLines(@intCast(i), cpus[i].mmu.syncGenericTimer(soc.timer.counter));
                     }
                 }
                 soc.updateIrqs();
