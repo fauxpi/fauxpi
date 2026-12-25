@@ -3415,3 +3415,32 @@ test "a device on a PWM pin is shown its edges: an LED is lit by the duty cycle,
     try std.testing.expectApproxEqAbs(@as(f32, 2000), servo.pulse_us.?, 2);
     try std.testing.expectApproxEqAbs(@as(f32, 90), servo.target_deg, 0.5);
 }
+
+test "a button on a pin holds it down, and the pin's pull-up has it up again when it is let go" {
+    const button_dev = @import("../devices/button.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+
+    // A button on GP15, as a board wires one: to ground, with the pin pulled up
+    var button: button_dev.Button = .{};
+    button.wire(chip.devicePins(), .{ .data = 15 });
+    try chip.attachPins(button.pinWatcher());
+    const io = Rp2350.cfg.io_bank0;
+    try chip.write32(0, io + 15 * 8 + 4, 5); // GP15 on SIO
+    try chip.write32(0, Rp2350.cfg.pads + 4 + 15 * 4, 0x5a); // Input enabled, pulled up
+    chip.pins_dirty = true;
+    chip.update();
+
+    // Let go of, the pull has it high; pressed, the button holds it down
+    try std.testing.expect(chip.pinLevels() >> 15 & 1 != 0);
+    button.press(true);
+    chip.pins_dirty = true;
+    chip.update();
+    try std.testing.expect(chip.pinLevels() >> 15 & 1 == 0);
+    button.press(false);
+    chip.pins_dirty = true;
+    chip.update();
+    try std.testing.expect(chip.pinLevels() >> 15 & 1 != 0);
+    try std.testing.expectEqual(@as(u32, 1), button.presses);
+}

@@ -31,6 +31,8 @@ const led_mod = @import("led.zig");
 const Led = led_mod.Led;
 const servo_mod = @import("servo.zig");
 const Servo = servo_mod.Servo;
+const button_mod = @import("button.zig");
+const Button = button_mod.Button;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
 const dvi = @import("dvi.zig");
@@ -286,6 +288,7 @@ pub const Kind = enum {
     led,
     rgb_led,
     servo,
+    button,
     st7789,
     hub75,
     dvi,
@@ -357,6 +360,7 @@ pub const Kind = enum {
             .led => "LED",
             .rgb_led => "RGB LED",
             .servo => "Servo",
+            .button => "Button",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
             .dvi => "DVI Monitor",
@@ -399,6 +403,7 @@ pub const Kind = enum {
             .led => "A light on one pin",
             .rgb_led => "A light with a pin a colour",
             .servo => "An arm the pulse width turns",
+            .button => "A button that holds a pin down",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
             .dvi => "640 \u{d7} 480 monitor on a DVI link",
@@ -420,7 +425,7 @@ pub const Kind = enum {
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .neo6m, .lcd_backpack => &.{.uart},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -428,7 +433,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
@@ -450,7 +455,7 @@ pub const Kind = enum {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .mpl3115a2, .dht, .ds18b20, .pa1010d, .neo6m, .microphone => .sensor,
             .ssd1306, .ssd1309, .ssd1680, .st7789, .lcd1602, .lcd_backpack, .max7219, .ht16k33, .hub75, .seven_segment, .dvi => .display,
             .led, .rgb_led, .ws2812, .apa102, .servo => .light,
-            .joystick, .encoder, .ir_receiver => .control,
+            .joystick, .encoder, .ir_receiver, .button => .control,
             .pcf8523, .serial_flash => .other,
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => .wireless,
         };
@@ -509,7 +514,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -572,6 +577,8 @@ pub const Kind = enum {
                 else => chip.defaultLine(line),
             },
             .servo => if (chip != .rp2) chip.defaultLine(line) else 0,
+            // (the pin the examples that read a button have it on)
+            .button => if (chip != .rp2) chip.defaultLine(line) else 15,
             // The eight pins the chip's HSTX is on
             .dvi => if (chip != .rp2) chip.defaultLine(line) else 12,
             // On the pins a board calls its SPI: the controller's data out and the chip's own
@@ -634,7 +641,7 @@ pub const Kind = enum {
             .serial_flash => &.{ .data, .a, .clk, .cs },
             // (Its segments start at its data pin; the button is the one after the last of them)
             .seven_segment => &.{ .data, .int },
-            .led, .servo => &.{.data},
+            .led, .servo, .button => &.{.data},
             // (One a colour, in the order they are named)
             .rgb_led => &.{ .data, .a, .b },
             // (Its lanes and its clock are the pin pairs from there, as a DVI socket has them)
@@ -673,6 +680,7 @@ pub const Kind = enum {
             .dht => &dht_inputs,
             .seven_segment => &seven_segment_inputs,
             .encoder => &encoder_inputs,
+            .button => &button_inputs,
             else => &.{},
         };
     }
@@ -715,6 +723,7 @@ pub const Model = union(Kind) {
     led: Led,
     rgb_led: Led,
     servo: Servo,
+    button: Button,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
     dvi: dvi.Dvi,
@@ -946,6 +955,7 @@ pub const PinDevice = struct {
                 m.powerOn();
             },
             .servo => |*m| m.powerOn(),
+            .button => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
             .dvi => |*m| m.powerOn(),
@@ -1209,6 +1219,11 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Lit", .value = std.fmt.bufPrint(text, "{d} of {d}", .{ m.litCount(), led_strip.count }) catch "" };
                 return buf[0..1];
             },
+            .button => |*m| {
+                buf[0] = .{ .label = "Pin", .value = if (m.down) "Held down" else "Let go of" };
+                buf[1] = .{ .label = "Pressed", .value = std.fmt.bufPrint(text, "{d} times", .{m.presses}) catch "" };
+                return buf[0..2];
+            },
             .encoder => |*m| {
                 buf[0] = .{ .label = "Position", .value = std.fmt.bufPrint(text, "{d} steps", .{m.position}) catch "" };
                 buf[1] = .{ .label = "Turning", .value = if (m.speed == 0) "Not at all" else if (m.speed > 0) "Forwards" else "Backwards" };
@@ -1228,7 +1243,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
             .st7789 => |*m| m.render(out),
@@ -1274,6 +1289,7 @@ pub const PinDevice = struct {
             .seven_segment => |*m| m.gen,
             .led, .rgb_led => |*m| m.gen,
             .servo => |*m| m.gen,
+            .button => |*m| m.presses *% 2 +% @as(u32, @intFromBool(m.down)),
             .serial_flash => |*m| m.gen,
             // (drawn again as each second of its pairing window goes)
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| m.secondsLeft(),
@@ -1563,6 +1579,28 @@ const encoder_inputs = [_]Input{
         .set = struct {
             fn f(m: *Model, v: f32) void {
                 encoderOf(m).speed = @intFromFloat(@round(v));
+            }
+        }.f,
+    },
+};
+
+/// What can be set on a button: whether a finger is on it.
+const button_inputs = [_]Input{
+    .{
+        .label = "Pressed",
+        .unit = "",
+        .min = 0,
+        .max = 1,
+        .decimals = 0,
+        .toggle = true,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return if (@constCast(m).button.down) 1 else 0;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                m.button.press(v >= 0.5);
             }
         }.f,
     },
