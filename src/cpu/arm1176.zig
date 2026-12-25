@@ -2133,7 +2133,10 @@ pub fn Arm1176(comptime Bus: type) type {
                 const b3: u32 = try self.read8(bus, vaddr +% 3);
                 return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
             }
-            const aligned_val = bus.read32(paddr & ~@as(u32, 3));
+            const aligned_val = if (comptime @hasDecl(Bus, "read32Core"))
+                bus.read32Core(paddr & ~@as(u32, 3), self.mmu.core_id)
+            else
+                bus.read32(paddr & ~@as(u32, 3));
             if ((vaddr & 3) != 0) {
                 const rot: u5 = @as(u5, @truncate(vaddr & 3)) * 8;
                 return std.math.rotr(u32, aligned_val, rot);
@@ -2173,6 +2176,10 @@ pub fn Arm1176(comptime Bus: type) type {
             const paddr = try self.mmu.translate(bus.ram, vaddr, .write, priv != 0);
             if (paddr < bus.ram.len and (paddr & 3) == 0) {
                 std.mem.writeInt(u32, bus.ram[paddr..][0..4], val, .little);
+                return;
+            }
+            if (comptime @hasDecl(Bus, "write32Core")) {
+                bus.write32Core(paddr & ~@as(u32, 3), val, self.mmu.core_id);
                 return;
             }
             bus.write32(paddr & ~@as(u32, 3), val);

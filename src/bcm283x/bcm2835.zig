@@ -2784,3 +2784,121 @@ test "a chip with no EMMC2 says so rather than answering for one" {
     soc.write32(0x3f340000 + 0x04, 0xffff);
     try std.testing.expectEqual(@as(u32, 0), soc.emmc2.regs[1]);
 }
+
+test "a Pi 4 guest takes a GIC interrupt and acknowledges it on its own core" {
+    const arm1176 = @import("../cpu/arm1176.zig");
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+    const timer_ppi: u32 = 30; // CNTPNS, the one Linux ticks on
+
+    // Where the handler leaves what it read, and the two addresses it is handed
+    const result_addr: u32 = 0x8000;
+
+    // A guest that unmasks IRQs and waits, with a handler that acknowledges through the GIC.
+    // `msr daifclr, #2` then spin; the vector loads GICC_IAR, stores it, writes GICC_EOIR.
+    const entry: u64 = 0x1000;
+    std.mem.writeInt(u32, ram[0x1000..0x1004], 0xd50342ff, .little); // msr daifclr, #2
+    std.mem.writeInt(u32, ram[0x1004..0x1008], 0x14000000, .little); // b .
+
+    // IRQ vector: EL2h with SPx puts it at vbar + 0x200 + 0x080
+    const vbar: u64 = 0x2000;
+    const vec: usize = @intCast(vbar + 0x280);
+    std.mem.writeInt(u32, ram[vec..][0..4], 0xb9400001, .little); // ldr w1, [x0]  (GICC_IAR)
+    std.mem.writeInt(u32, ram[vec + 4 ..][0..4], 0xb9000041, .little); // str w1, [x2] (result)
+    std.mem.writeInt(u32, ram[vec + 8 ..][0..4], 0xb9000061, .little); // str w1, [x3] (GICC_EOIR)
+    std.mem.writeInt(u32, ram[vec + 12 ..][0..4], 0x14000000, .little); // b .
+
+    const Cpu = arm1176.Arm1176(Bcm2835);
+    var cpu: Cpu = .{};
+    cpu.initReset64(entry, 0);
+    cpu.mmu.vbar_el2 = vbar;
+    cpu.x[0] = gicc + 0x00c; // GICC_IAR
+    cpu.x[2] = result_addr;
+    cpu.x[3] = gicc + 0x010; // GICC_EOIR
+
+    // Bring the GIC up the way a kernel does, and let the timer PPI through
+    soc.write32(gicd + 0x000, 1); // GICD_CTLR enable
+    soc.write32(gicc + 0x004, 0xf0); // GICC_PMR, priority low enough to pass
+    soc.write32(gicc + 0x000, 1); // GICC_CTLR enable
+    soc.write32(gicd + 0x100, @as(u32, 1) << @intCast(timer_ppi)); // GICD_ISENABLER0
+
+    // Nothing is pending yet, so the guest should just be spinning with IRQs unmasked
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+    _ = cpu.runSteps(&soc, 8);
+    try std.testing.expectEqual(@as(u64, 0x1004), cpu.pc64);
+    try std.testing.expect((cpu.pstate & 0x80) == 0);
+
+    // The generic timer fires: CNTPNS is line 1 of the four the MMU tracks
+    soc.setCoreTimerLines(0, 0b0010);
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+
+    // Now the guest should vector, acknowledge, and find the timer's own ID
+    _ = cpu.runSteps(&soc, 64);
+    try std.testing.expectEqual(@as(u64, vbar + 0x28c), cpu.pc64); // reached the handler's spin
+    try std.testing.expectEqual(@as(u32, timer_ppi), std.mem.readInt(u32, ram[result_addr..][0..4], .little));
+
+    // The handler ended the interrupt but left the timer asserting, and a level interrupt
+    // whose source is still high comes straight back — which is what a kernel clearing the
+    // timer before its EOI is avoiding.
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+
+    // Once the timer stops asserting it goes quiet, and the next acknowledge is spurious
+    soc.setCoreTimerLines(0, 0);
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+    try std.testing.expectEqual(gic_mod.Gic400.SPURIOUS, soc.read32(gicc + 0x00c));
+}
+
+test "a guest acknowledges on the core it is running on, not on core 0" {
+    const arm1176 = @import("../cpu/arm1176.zig");
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+
+    // Bring up core 1's interface and its timer PPI. Both are banked, so they are written
+    // as core 1 rather than as whoever asked last.
+    soc.write32(gicd + 0x000, 1);
+    soc.write32Core(gicc + 0x004, 0xf0, 1);
+    soc.write32Core(gicc + 0x000, 1, 1);
+    soc.write32Core(gicd + 0x100, @as(u32, 1) << 30, 1);
+
+    // Core 1's timer fires and core 0's does not
+    soc.setCoreTimerLines(1, 0b0010);
+    try std.testing.expect(soc.hasPendingIrqForCore(1));
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // A guest on core 1 reads GICC_IAR with interrupts masked: one load, nothing else
+    std.mem.writeInt(u32, ram[0x1000..0x1004], 0xb9400001, .little); // ldr w1, [x0]
+    std.mem.writeInt(u32, ram[0x1004..0x1008], 0x14000000, .little); // b .
+
+    const Cpu = arm1176.Arm1176(Bcm2835);
+    var cpu: Cpu = .{};
+    cpu.initReset64(0x1000, 0);
+    cpu.mmu.core_id = 1;
+    cpu.x[0] = gicc + 0x00c;
+
+    // Leave the chip pointed at core 0, so that reading core 1's interface is the guest's
+    // own doing and not a leftover from the setting-up above
+    _ = soc.read32Core(gicc + 0x004, 0);
+
+    _ = cpu.runSteps(&soc, 4);
+
+    // Core 1 gets its own timer, where reading core 0's interface would have found nothing.
+    // Before the core travelled with the access every core drove core 0's.
+    try std.testing.expectEqual(@as(u64, 30), cpu.x[1]);
+    try std.testing.expect(!soc.hasPendingIrqForCore(1)); // active on core 1 now
+}

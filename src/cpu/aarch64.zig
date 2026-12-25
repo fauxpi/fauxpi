@@ -266,6 +266,9 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                 if (@as(usize, paddr) + 4 <= bus.ram.len) {
                     return std.mem.readInt(u32, bus.ram[paddr..][0..4], .little);
                 }
+                // Off RAM, so a peripheral: the core has to travel with it, the GIC's CPU
+                // interface being the same addresses banked behind whichever core is asking.
+                if (comptime @hasDecl(Bus, "read32Core")) return bus.read32Core(paddr, cpu.mmu.core_id);
                 return bus.read32(paddr);
             }
             const lo: u32 = try readData16(cpu, bus, vaddr);
@@ -365,6 +368,10 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                 const paddr = try cpu.mmu.translate64AtEl(bus.ram, vaddr, .write, currentEl(cpu));
                 if (@as(usize, paddr) + 4 <= bus.ram.len) {
                     std.mem.writeInt(u32, bus.ram[paddr..][0..4], val, .little);
+                    return;
+                }
+                if (comptime @hasDecl(Bus, "write32Core")) {
+                    bus.write32Core(paddr, val, cpu.mmu.core_id);
                     return;
                 }
                 bus.write32(paddr, val);
