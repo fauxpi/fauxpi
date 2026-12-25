@@ -37,6 +37,8 @@ const pot_mod = @import("potentiometer.zig");
 const Potentiometer = pot_mod.Potentiometer;
 const buzzer_mod = @import("buzzer.zig");
 const Buzzer = buzzer_mod.Buzzer;
+const range_mod = @import("range_finder.zig");
+const RangeFinder = range_mod.RangeFinder;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
 const dvi = @import("dvi.zig");
@@ -296,6 +298,7 @@ pub const Kind = enum {
     potentiometer,
     light_sensor,
     buzzer,
+    range_finder,
     st7789,
     hub75,
     dvi,
@@ -371,6 +374,7 @@ pub const Kind = enum {
             .potentiometer => "Potentiometer",
             .light_sensor => "Light Sensor",
             .buzzer => "Buzzer",
+            .range_finder => "HC-SR04",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
             .dvi => "DVI Monitor",
@@ -417,6 +421,7 @@ pub const Kind = enum {
             .potentiometer => "A knob on an analogue pin",
             .light_sensor => "A photoresistor on an analogue pin",
             .buzzer => "A piezo that sounds at the pin's rate",
+            .range_finder => "An ultrasonic range finder",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
             .dvi => "640 \u{d7} 480 monitor on a DVI link",
@@ -438,7 +443,7 @@ pub const Kind = enum {
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .neo6m, .lcd_backpack => &.{.uart},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -446,7 +451,7 @@ pub const Kind = enum {
     /// The size of the picture it shows, if it is a display (as `PinDevice.render` draws it).
     pub fn picture(k: Kind) ?[2]u16 {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .potentiometer, .light_sensor, .buzzer, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => null,
             .ssd1306, .ssd1309 => .{ ssd13xx.width, ssd13xx.height },
             .ht16k33 => .{ ht16k33.width, ht16k33.height },
             .ws2812, .apa102 => .{ led_strip.width, led_strip.height },
@@ -465,7 +470,7 @@ pub const Kind = enum {
     /// What sort of thing it is, to list the devices by.
     pub fn group(k: Kind) Group {
         return switch (k) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .mpl3115a2, .dht, .ds18b20, .pa1010d, .neo6m, .microphone, .light_sensor => .sensor,
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .mpl3115a2, .dht, .ds18b20, .pa1010d, .neo6m, .microphone, .light_sensor, .range_finder => .sensor,
             .ssd1306, .ssd1309, .ssd1680, .st7789, .lcd1602, .lcd_backpack, .max7219, .ht16k33, .hub75, .seven_segment, .dvi => .display,
             .led, .rgb_led, .ws2812, .apa102, .servo, .buzzer => .light,
             .joystick, .encoder, .ir_receiver, .button, .potentiometer => .control,
@@ -527,7 +532,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -549,6 +554,11 @@ pub const Kind = enum {
             .ir_receiver => switch (line) {
                 .a => "LED",
                 .data => "OUT",
+                else => line.label(),
+            },
+            .range_finder => switch (line) {
+                .data => "Trig",
+                .a => "Echo",
                 else => line.label(),
             },
             .serial_flash => switch (line) {
@@ -595,6 +605,12 @@ pub const Kind = enum {
             // (the first of the converter's own pins)
             .potentiometer, .light_sensor => if (chip != .rp2) chip.defaultLine(line) else 26,
             .buzzer => if (chip != .rp2) chip.defaultLine(line) else 16,
+            // (what it is set off by, and what it answers on)
+            .range_finder => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .data => 17,
+                .a => 16,
+                else => chip.defaultLine(line),
+            },
             // The eight pins the chip's HSTX is on
             .dvi => if (chip != .rp2) chip.defaultLine(line) else 12,
             // On the pins a board calls its SPI: the controller's data out and the chip's own
@@ -658,6 +674,7 @@ pub const Kind = enum {
             // (Its segments start at its data pin; the button is the one after the last of them)
             .seven_segment => &.{ .data, .int },
             .led, .servo, .button, .potentiometer, .light_sensor, .buzzer => &.{.data},
+            .range_finder => &.{ .data, .a },
             // (One a colour, in the order they are named)
             .rgb_led => &.{ .data, .a, .b },
             // (Its lanes and its clock are the pin pairs from there, as a DVI socket has them)
@@ -698,6 +715,7 @@ pub const Kind = enum {
             .encoder => &encoder_inputs,
             .button => &button_inputs,
             .potentiometer => &knob_inputs,
+            .range_finder => &range_inputs,
             .light_sensor => &light_inputs,
             else => &.{},
         };
@@ -745,6 +763,7 @@ pub const Model = union(Kind) {
     potentiometer: Potentiometer,
     light_sensor: Potentiometer,
     buzzer: Buzzer,
+    range_finder: RangeFinder,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
     dvi: dvi.Dvi,
@@ -982,6 +1001,7 @@ pub const PinDevice = struct {
                 m.powerOn();
             },
             .buzzer => |*m| m.powerOn(),
+            .range_finder => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
             .dvi => |*m| m.powerOn(),
@@ -1245,6 +1265,16 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Lit", .value = std.fmt.bufPrint(text, "{d} of {d}", .{ m.litCount(), led_strip.count }) catch "" };
                 return buf[0..1];
             },
+            .range_finder => |*m| {
+                const half = text.len / 2;
+                buf[0] = .{ .label = "Looking at", .value = if (m.distance_cm > range_mod.furthest_cm)
+                    "Nothing in range"
+                else
+                    std.fmt.bufPrint(text[0..half], "{d:.0} cm away", .{@max(m.distance_cm, range_mod.nearest_cm)}) catch "" };
+                buf[1] = .{ .label = "Echo", .value = if (m.echoing()) "Answering" else "Quiet" };
+                buf[2] = .{ .label = "Set off", .value = std.fmt.bufPrint(text[half..], "{d} times", .{m.pings}) catch "" };
+                return buf[0..3];
+            },
             .buzzer => |*m| {
                 if (!m.sounding()) {
                     buf[0] = .{ .label = "Sounding", .value = "Silent" };
@@ -1287,7 +1317,7 @@ pub const PinDevice = struct {
     /// Draws what it shows, if it is a display (`kind().picture()` in size), in `out`.
     pub fn render(self: *const PinDevice, out: []u32) void {
         switch (self.model) {
-            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .potentiometer, .light_sensor, .buzzer, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
+            .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .pcf8523, .pa1010d, .neo6m, .mpl3115a2, .joystick, .microphone, .encoder, .ir_receiver, .ds18b20, .dht, .serial_flash, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => {},
             .ssd1306, .ssd1309 => |*m| m.render(out),
             .ws2812, .apa102 => |*m| m.render(out),
             .st7789 => |*m| m.render(out),
@@ -1336,6 +1366,7 @@ pub const PinDevice = struct {
             .button => |*m| m.presses *% 2 +% @as(u32, @intFromBool(m.down)),
             .potentiometer, .light_sensor => |*m| @bitCast(m.position),
             .buzzer => |*m| m.gen,
+            .range_finder => |*m| m.gen,
             .serial_flash => |*m| m.gen,
             // (drawn again as each second of its pairing window goes)
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| m.secondsLeft(),
@@ -1670,6 +1701,28 @@ fn potOf(m: *Model) *Potentiometer {
         else => unreachable,
     };
 }
+
+/// What can be set on a range finder: how far away what it is looking at is. Past how far it
+/// can see, there is nothing there.
+const range_inputs = [_]Input{
+    .{
+        .label = "Distance",
+        .unit = "cm",
+        .min = 0,
+        .max = 500,
+        .decimals = 0,
+        .get = struct {
+            fn f(m: *const Model) f32 {
+                return @constCast(m).range_finder.distance_cm;
+            }
+        }.f,
+        .set = struct {
+            fn f(m: *Model, v: f32) void {
+                m.range_finder.distance_cm = v;
+            }
+        }.f,
+    },
+};
 
 /// What can be set on a button: whether a finger is on it.
 const button_inputs = [_]Input{
