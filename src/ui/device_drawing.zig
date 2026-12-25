@@ -203,7 +203,8 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         for (d.ownLines()) |line| {
             if (n == max_wires) break;
             const pd = padOf(b, d.linePin(chip, line)) orelse continue;
-            pads[n] = .{ .pad = pd, .label = line.label() };
+            // (what the device calls it: a range finder's Trig and Echo, a stepper's IN1)
+            pads[n] = .{ .pad = pd, .label = d.kind().lineLabel(line) };
             n += 1;
         }
         var on_top: usize = 0;
@@ -416,6 +417,20 @@ const testing = std.testing;
 fn find(l: *const Layout, index: usize) *const Placed {
     for (l.placed()) |*p| if (p.index == index) return p;
     unreachable;
+}
+
+test "a device's wires are labelled what the device calls its pins, not what the chip does" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    const used: [BusId.all.len]u64 = @splat(0);
+    const devices = [_]PinDevice{.init(.range_finder, .gpio, .{})};
+    const l = layout(&board.pico_2, .rp2, &devices, used, &font, false);
+    const p = find(&l, 0);
+    try testing.expectEqual(@as(usize, 2), p.wire_count);
+    var seen: [2][]const u8 = undefined;
+    for (p.wires[0..2], 0..) |w, i| seen[i] = w.label;
+    // (Which way round they come is where the pins are; both are there, under its own names)
+    try testing.expect(std.mem.eql(u8, seen[0], "Trig") or std.mem.eql(u8, seen[1], "Trig"));
+    try testing.expect(std.mem.eql(u8, seen[0], "Echo") or std.mem.eql(u8, seen[1], "Echo"));
 }
 
 test "a device on one pin has no label on its wire: its box's name is the whole of it" {
