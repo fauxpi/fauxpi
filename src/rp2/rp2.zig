@@ -3476,3 +3476,49 @@ test "the converter reads the knob on its pin where the knob is turned to" {
     knob.position = 0;
     try std.testing.expectEqual(@as(u32, 0), try convert(chip));
 }
+
+test "a buzzer on a PWM pin sounds at the note the firmware set the slice to" {
+    const buzzer_dev = @import("../devices/buzzer.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+
+    // A buzzer on GP16 (slice 0, channel A on the RP2350's pins)
+    var buzzer: buzzer_dev.Buzzer = .{};
+    buzzer.data_pin = 16;
+    try chip.attachPins(buzzer.pinWatcher());
+
+    const io = Rp2350.cfg.io_bank0;
+    const pwm = Rp2350.cfg.pwm;
+    const mhz = Rp2350.cfg.cycles_per_us;
+    const slice: u32 = @import("pwm.zig").channelOf(16).slice;
+    try chip.write32(0, io + 16 * 8 + 4, 4); // GP16 on PWM
+    // A megahertz of counts, 440 of them a cycle short of 2273: concert A
+    try chip.write32(0, pwm + slice * 0x14 + 0x04, mhz << 4);
+    try chip.write32(0, pwm + slice * 0x14 + 0x10, 2273 - 1);
+    try chip.write32(0, pwm + slice * 0x14 + 0x0c, 2273 / 2);
+    try chip.write32(0, pwm + slice * 0x14 + 0x00, 1);
+    chip.pins_dirty = true;
+    chip.update();
+
+    const step = 16 * mhz;
+    while (chip.cores[0].cycles < 100_000 * mhz) {
+        chip.cores[0].cycles += step;
+        chip.update();
+    }
+
+    try std.testing.expect(buzzer.sounding());
+    try std.testing.expectApproxEqAbs(@as(f32, 440), buzzer.hz, 1);
+    const n = buzzer.note().?;
+    try std.testing.expectEqualStrings("A", n.name);
+    try std.testing.expectEqual(@as(i32, 4), n.octave);
+
+    // The firmware stops driving it, and it goes quiet
+    try chip.write32(0, pwm + slice * 0x14 + 0x00, 0);
+    chip.pins_dirty = true;
+    while (chip.cores[0].cycles < 400_000 * mhz) {
+        chip.cores[0].cycles += step;
+        chip.update();
+    }
+    try std.testing.expect(!buzzer.sounding());
+}
