@@ -27,6 +27,7 @@ const pin_watch = @import("../devices/pin_watch.zig");
 const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
 const pwm_mod = @import("pwm.zig");
+const gic_mod = @import("gic400.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
 const smi_mod = @import("smi.zig");
@@ -41,8 +42,43 @@ pub const Bcm2835 = struct {
     pub const BUS_RAM_SIZE: usize = 1 << 30;
     /// Where the BCM2837's peripherals start in the ARM's physical address space, hiding the RAM there.
     pub const BCM2837_PERIPH_PHYS: u32 = 0x3f000000;
+    /// And the BCM2711's, which `bcm2711.dtsi` maps the VideoCore's `0x7e000000` to.
+    pub const BCM2711_PERIPH_PHYS: u32 = 0xfe000000;
+    /// Where the BCM2711 puts the ARM-local bus (`0x40000000`), the GIC and the L1 controller on it.
+    pub const BCM2711_LOCAL_PHYS: u32 = 0xff800000;
     pub const PERIPH_BASE: u32 = 0x20000000;
     pub const PERIPH_END: u32 = 0x21000000;
+
+    /// Which chip this is. They differ in where the ARM sees the peripherals, in whether there
+    /// is more than one core, and on the BCM2711 in what collects the peripherals' interrupts.
+    pub const SocKind = enum {
+        /// Pi 1, Zero and Zero W: one ARM1176, peripherals at `0x20000000`.
+        bcm2835,
+        /// Pi 3 and Zero 2 W: four Cortex-A53s, peripherals at `0x3f000000`.
+        bcm2837,
+        /// Pi 4: four Cortex-A72s, peripherals at `0xfe000000`, interrupts through a GIC-400.
+        bcm2711,
+
+        /// Where the ARM sees the peripherals, which is also the first RAM they hide.
+        pub fn periphPhys(self: SocKind) u32 {
+            return switch (self) {
+                .bcm2835 => PERIPH_BASE,
+                .bcm2837 => BCM2837_PERIPH_PHYS,
+                .bcm2711 => BCM2711_PERIPH_PHYS,
+            };
+        }
+
+        /// Whether it has more than one core, and the ARM-local peripherals that go with them.
+        pub fn isMulticore(self: SocKind) bool {
+            return self != .bcm2835;
+        }
+
+        /// Whether the peripherals' interrupts go through a GIC rather than the `armctrl`
+        /// controller.
+        pub fn hasGic(self: SocKind) bool {
+            return self == .bcm2711;
+        }
+    };
 
     pub const TIMER_BASE: u32 = 0x20003000;
     pub const TIMER_SIZE: u32 = 0x100;
@@ -56,10 +92,16 @@ pub const Bcm2835 = struct {
     vc_ram: []u8,
     /// The host memory behind `vc_ram`, sized for the largest board.
     ram_backing: []u8,
-    is_bcm2837: bool = false,
+    soc: SocKind = .bcm2835,
 
     intc: intc_mod.IntController = .{},
     local_intc: local_intc_mod.LocalIntc = .{},
+    /// The BCM2711's interrupt controller; left alone on the earlier chips.
+    gic: gic_mod.Gic400 = .{},
+    /// Which core is making the MMIO access in hand, for the GIC's CPU interface, whose
+    /// registers are the same addresses for every core and banked behind them. Only ever set
+    /// and read with the device lock held, or on a board running its cores one at a time.
+    mmio_core: u2 = 0,
     timer: timer_mod.SystemTimer = .{},
     arm_timer: timer_mod.ArmTimer = .{},
     mailbox: mailbox_mod.Mailbox = .{},
@@ -142,8 +184,9 @@ pub const Bcm2835 = struct {
         self.ram = ram;
         self.vc_ram = ram;
         self.ram_backing = ram;
-        self.is_bcm2837 = false;
+        self.soc = .bcm2835;
         self.intc = .{};
+        self.gic = .{};
         self.local_intc = .{};
         self.timer = .{};
         self.arm_timer = .{};
@@ -207,12 +250,12 @@ pub const Bcm2835 = struct {
         self.usb.hid.target_y = self.usb.hid.guest_y;
     }
 
-    /// Fits the memory map to a board with `ram_bytes` of SDRAM (after `is_bcm2837` is set), of which
+    /// Fits the memory map to a board with `ram_bytes` of SDRAM (after `soc` is set), of which
     /// the firmware gives the top `gpu_mem_bytes` to the VideoCore. Bus masters see all of it; the ARM
     /// sees the RAM below the peripherals, so the top 16 MiB of a 1 GiB BCM2837 board, in the
     /// VideoCore's share, lies under them.
     pub fn setBoardRam(self: *Bcm2835, ram_bytes: u32, gpu_mem_bytes: u32) void {
-        const arm_visible: u32 = @min(ram_bytes, if (self.is_bcm2837) BCM2837_PERIPH_PHYS else PERIPH_BASE);
+        const arm_visible: u32 = @min(ram_bytes, self.soc.periphPhys());
         self.vc_ram = self.ram_backing[0..@min(ram_bytes, self.ram_backing.len)];
         self.ram = self.vc_ram[0..@min(arm_visible, self.vc_ram.len)];
         self.mailbox.setMemorySplit(ram_bytes - gpu_mem_bytes, gpu_mem_bytes);
@@ -249,14 +292,21 @@ pub const Bcm2835 = struct {
     }
 
     inline fn computeIrqPendingForCore(self: *const Bcm2835, core_id: u2) bool {
-        if (self.is_bcm2837) {
+        // On a BCM2711 the peripherals and the generic timers reach a core through the GIC; the
+        // L1 controller is still there for the mailboxes that bring the secondary cores up.
+        if (self.soc.hasGic()) {
+            return self.gic.pendingForCore(core_id) or
+                self.local_intc.irqPendingForCore(core_id, false) != 0;
+        }
+        if (self.soc.isMulticore()) {
             return self.local_intc.irqPendingForCore(core_id, self.intc.hasPendingIrq()) != 0;
         }
         return core_id == 0 and self.intc.hasPendingIrq();
     }
 
     inline fn computeFiqPendingForCore(self: *const Bcm2835, core_id: u2) bool {
-        if (self.is_bcm2837) {
+        if (self.soc.hasGic()) return false; // nothing is routed to FIQ on a Pi 4
+        if (self.soc.isMulticore()) {
             return self.local_intc.fiqPendingForCore(core_id, self.intc.hasPendingFiq()) != 0;
         }
         return core_id == 0 and self.intc.hasPendingFiq();
@@ -307,12 +357,14 @@ pub const Bcm2835 = struct {
     pub fn setCoreTimerLines(self: *Bcm2835, core_id: u2, lines: u4) void {
         if (!self.smp.parallel) {
             self.local_intc.core_timer_lines[core_id] = lines;
+            if (self.soc.hasGic()) self.gic.setCoreTimerLines(core_id, lines);
             if (self.smp.wfi_mask.load(.monotonic) != 0) self.publishIrqSummary();
             return;
         }
         self.smp.device_lock.lock();
         defer self.smp.device_lock.unlock();
         self.local_intc.core_timer_lines[core_id] = lines;
+        if (self.soc.hasGic()) self.gic.setCoreTimerLines(core_id, lines);
         self.publishIrqSummary();
     }
 
@@ -334,6 +386,50 @@ pub const Bcm2835 = struct {
         self.smp.device_lock.lock();
         defer self.smp.device_lock.unlock();
         self.writeMmio32(addr, val);
+        self.publishIrqSummary();
+    }
+
+    /// Says which core the next MMIO access is on behalf of. The GIC's CPU interface is the
+    /// same addresses for every core, banked behind whichever is asking, so the core has to
+    /// travel with the access rather than being read off the address. Set under the device lock
+    /// where the cores run in parallel, so two of them cannot cross.
+    inline fn setMmioCore(self: *Bcm2835, core_id: u2) void {
+        if (self.soc.hasGic()) self.mmio_core = core_id;
+    }
+
+    /// `read32` and `write32` on behalf of a particular core: what an AArch64 core uses, so
+    /// that the GIC knows whose interface is being driven. Single-core chips have one answer
+    /// and go through the plain pair.
+    pub fn read32Core(self: *Bcm2835, raw_addr: u32, core_id: u2) u32 {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) return self.read32(raw_addr);
+        if (!self.smp.parallel) {
+            self.setMmioCore(core_id);
+            return self.cpuReadMmio32(addr & ~@as(u32, 3));
+        }
+        self.smp.device_lock.lock();
+        defer self.smp.device_lock.unlock();
+        self.setMmioCore(core_id);
+        const val = self.readMmio32(addr & ~@as(u32, 3));
+        self.publishIrqSummary();
+        return val;
+    }
+
+    pub fn write32Core(self: *Bcm2835, raw_addr: u32, val: u32, core_id: u2) void {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
+            self.write32(raw_addr, val);
+            return;
+        }
+        if (!self.smp.parallel) {
+            self.setMmioCore(core_id);
+            self.cpuWriteMmio32(addr & ~@as(u32, 3), val);
+            return;
+        }
+        self.smp.device_lock.lock();
+        defer self.smp.device_lock.unlock();
+        self.setMmioCore(core_id);
+        self.writeMmio32(addr & ~@as(u32, 3), val);
         self.publishIrqSummary();
     }
 
@@ -422,7 +518,7 @@ pub const Bcm2835 = struct {
     fn busWrite32Opaque(ctx: *anyopaque, raw_addr: u32, val: u32) void {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
         // DSI1 takes writes from the DMA engine only (see `Dsi1`)
-        const addr = normalizeAddr(raw_addr);
+        const addr = normalizeAddr(self.soc, raw_addr);
         if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) {
             self.dsi1.dmaWrite32((addr - dsi_mod.Dsi1.BASE_ADDR) & ~@as(u32, 3), val);
             self.updateIrqsBank2();
@@ -759,7 +855,7 @@ pub const Bcm2835 = struct {
 
     fn busReadFifoBulkOpaque(ctx: *anyopaque, raw_addr: u32, dst: []u8) bool {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
-        return switch (normalizeAddr(raw_addr)) {
+        return switch (normalizeAddr(self.soc, raw_addr)) {
             sdhost_mod.SdHost.BASE_ADDR + 0x40 => self.sdhost.tryReadDataBulk(dst),
             sdhost_mod.ArasanSdhci.BASE_ADDR + 0x20 => self.sdhci.tryReadDataBulk(&self.sdhost, dst),
             else => false,
@@ -768,7 +864,7 @@ pub const Bcm2835 = struct {
 
     fn busWriteFifoBulkOpaque(ctx: *anyopaque, raw_addr: u32, src: []const u8) bool {
         const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
-        return switch (normalizeAddr(raw_addr)) {
+        return switch (normalizeAddr(self.soc, raw_addr)) {
             sdhost_mod.SdHost.BASE_ADDR + 0x40 => self.sdhost.tryWriteDataBulk(src),
             sdhost_mod.ArasanSdhci.BASE_ADDR + 0x20 => self.sdhci.tryWriteDataBulk(&self.sdhost, src),
             hdmi_mod.Hdmi.HD_BASE + hdmi_mod.Hdmi.HD_MAI_DATA => self.hdmi.writeMaiDataBulk(src, &self.audio_fifo),
@@ -895,11 +991,52 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.sdhci.irqPending())) << 30);
     }
 
+    /// Which bank bit each of the BCM2711's shared peripheral interrupts comes from, as
+    /// `bcm2711.dtsi` assigns them. A device tree's `GIC_SPI n` is interrupt ID `n + 32`, so
+    /// the PL011's `GIC_SPI 121` is the 153 here.
+    const GicSpi = struct { bank: u2, bit: u5, id: u32 };
+    const gic_spis = [_]GicSpi{
+        .{ .bank = 0, .bit = 1, .id = 65 }, // mailbox: GIC_SPI 33
+        .{ .bank = 1, .bit = 0, .id = 96 }, // system timer 0..3: GIC_SPI 64..67
+        .{ .bank = 1, .bit = 1, .id = 97 },
+        .{ .bank = 1, .bit = 2, .id = 98 },
+        .{ .bank = 1, .bit = 3, .id = 99 },
+        .{ .bank = 1, .bit = 9, .id = 105 }, // USB: GIC_SPI 73
+        .{ .bank = 1, .bit = 16, .id = 112 }, // DMA 0..6: GIC_SPI 80..86
+        .{ .bank = 1, .bit = 17, .id = 113 },
+        .{ .bank = 1, .bit = 18, .id = 114 },
+        .{ .bank = 1, .bit = 19, .id = 115 },
+        .{ .bank = 1, .bit = 20, .id = 116 },
+        .{ .bank = 1, .bit = 21, .id = 117 },
+        .{ .bank = 1, .bit = 22, .id = 118 },
+        .{ .bank = 1, .bit = 29, .id = 125 }, // the AUX block (uart1, spi1, spi2): GIC_SPI 93
+        .{ .bank = 2, .bit = 1, .id = 129 }, // HVS: GIC_SPI 97
+        .{ .bank = 2, .bit = 17, .id = 145 }, // GPIO banks 0..3: GIC_SPI 113..116
+        .{ .bank = 2, .bit = 18, .id = 146 },
+        .{ .bank = 2, .bit = 19, .id = 147 },
+        .{ .bank = 2, .bit = 20, .id = 148 },
+        .{ .bank = 2, .bit = 21, .id = 149 }, // I2C: GIC_SPI 117
+        .{ .bank = 2, .bit = 22, .id = 150 }, // SPI0: GIC_SPI 118
+        .{ .bank = 2, .bit = 24, .id = 152 }, // SDHOST: GIC_SPI 120
+        .{ .bank = 2, .bit = 25, .id = 153 }, // UART0 (the PL011): GIC_SPI 121
+        .{ .bank = 2, .bit = 30, .id = 158 }, // EMMC2: GIC_SPI 126
+    };
+
+    /// Hands the peripherals' interrupt lines to the GIC, taking them from the same bank values
+    /// the `armctrl` controller is given so that there is one place a peripheral is polled.
+    fn updateGicSpis(self: *Bcm2835) void {
+        for (gic_spis) |m| {
+            const up = (self.intc.raw_level[m.bank] >> m.bit) & 1 != 0;
+            self.gic.setSpi(m.id, up);
+        }
+    }
+
     /// Updates all interrupt lines on `IntController` from peripheral states.
     pub fn updateIrqs(self: *Bcm2835) void {
         self.updateIrqsBank0();
         self.updateIrqsBank1();
         self.updateIrqsBank2();
+        if (self.soc.hasGic()) self.updateGicSpis();
     }
 
     /// Triggers 60 Hz vertical blanking on PixelValves and HVS.
@@ -1186,24 +1323,41 @@ pub const Bcm2835 = struct {
     /// `last_display_hash` for a frame left black by the Touch Display's backlight being off.
     const dark_display_hash: u64 = 1;
 
-    fn normalizeAddr(addr: u32) u32 {
-        // VideoCore bus addresses (0x7e000000..0x7effffff) and BCM2837 physical peripheral
-        // addresses (0x3f000000..0x3fffffff) map to 0x20000000..0x20ffffff.
+    /// Folds the addresses a peripheral answers at onto the one window the dispatch uses,
+    /// `0x20000000..0x20ffffff`: the VideoCore's own `0x7e000000`, and whichever physical base
+    /// this chip puts them at.
+    ///
+    /// Which base that is has to be the chip's own rather than all of them at once, because a
+    /// BCM2711 has real SDRAM where a BCM2837's peripherals are: the top 16 MiB of a 1 GiB Pi 4
+    /// is memory, and folding it would turn a load from it into a register read.
+    fn normalizeAddr(kind: SocKind, addr: u32) u32 {
         const top = addr & 0xFF000000;
-        if (top == 0x7E000000 or top == 0x3F000000) {
+        if (top == 0x7E000000 or top == kind.periphPhys()) {
             return 0x20000000 | (addr & 0x00FFFFFF);
+        }
+        // The BCM2711's ARM-local bus: `bcm2711.dtsi` maps 0x40000000 there to 0xff800000, so
+        // the L1 controller and the GIC answer at both.
+        if (kind == .bcm2711 and addr -% BCM2711_LOCAL_PHYS < 0x00800000) {
+            return 0x40000000 | (addr - BCM2711_LOCAL_PHYS);
         }
         return addr;
     }
 
-    inline fn isMmioAddr(addr: u32) bool {
+    inline fn isMmioAddr(self: *const Bcm2835, addr: u32) bool {
         return (addr -% PERIPH_BASE < (PERIPH_END - PERIPH_BASE)) or
-            (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE);
+            (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) or
+            (self.soc.hasGic() and isGicAddr(addr));
+    }
+
+    /// Whether `addr` (normalized onto the ARM-local bus) is one of the GIC's two windows.
+    inline fn isGicAddr(addr: u32) bool {
+        return (addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE) or
+            (addr -% gic_mod.Gic400.CPU_BASE < gic_mod.Gic400.CPU_SIZE);
     }
 
     pub fn read8(self: *Bcm2835, raw_addr: u32) u8 {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off < self.vc_ram.len) return self.vc_ram[ram_off];
             return 0;
@@ -1214,8 +1368,8 @@ pub const Bcm2835 = struct {
     }
 
     pub fn read16(self: *Bcm2835, raw_addr: u32) u16 {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off + 2 <= self.vc_ram.len) return std.mem.readInt(u16, self.vc_ram[ram_off..][0..2], .little);
             return 0;
@@ -1226,8 +1380,8 @@ pub const Bcm2835 = struct {
     }
 
     pub fn read32(self: *Bcm2835, raw_addr: u32) u32 {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off + 4 <= self.vc_ram.len) return std.mem.readInt(u32, self.vc_ram[ram_off..][0..4], .little);
             return 0;
@@ -1236,8 +1390,8 @@ pub const Bcm2835 = struct {
     }
 
     pub fn write8(self: *Bcm2835, raw_addr: u32, val: u8) void {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off < self.vc_ram.len) self.vc_ram[ram_off] = val;
             return;
@@ -1246,8 +1400,8 @@ pub const Bcm2835 = struct {
     }
 
     pub fn write16(self: *Bcm2835, raw_addr: u32, val: u16) void {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off + 2 <= self.vc_ram.len) std.mem.writeInt(u16, self.vc_ram[ram_off..][0..2], val, .little);
             return;
@@ -1256,8 +1410,8 @@ pub const Bcm2835 = struct {
     }
 
     pub fn write32(self: *Bcm2835, raw_addr: u32, val: u32) void {
-        const addr = normalizeAddr(raw_addr);
-        if (!isMmioAddr(addr)) {
+        const addr = normalizeAddr(self.soc, raw_addr);
+        if (!self.isMmioAddr(addr)) {
             const ram_off = addr & vc_bus.ramMask(self.vc_ram.len);
             if (ram_off + 4 <= self.vc_ram.len) std.mem.writeInt(u32, self.vc_ram[ram_off..][0..4], val, .little);
             return;
@@ -1341,6 +1495,12 @@ pub const Bcm2835 = struct {
                 },
                 .v3d => self.v3d.read32(addr - v3d_mod.V3d.BASE_ADDR),
             };
+        }
+        if (self.soc.hasGic() and isGicAddr(addr)) {
+            self.updateIrqs();
+            const dist = addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE;
+            const base = if (dist) gic_mod.Gic400.DIST_BASE else gic_mod.Gic400.CPU_BASE;
+            return self.gic.read32(self.mmio_core, dist, addr - base);
         }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.updateIrqs();
@@ -1533,6 +1693,12 @@ pub const Bcm2835 = struct {
             }
             return;
         }
+        if (self.soc.hasGic() and isGicAddr(addr)) {
+            const dist = addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE;
+            const base = if (dist) gic_mod.Gic400.DIST_BASE else gic_mod.Gic400.CPU_BASE;
+            self.gic.write32(self.mmio_core, dist, addr - base, val);
+            return;
+        }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.local_intc.write32(addr - local_intc_mod.LocalIntc.BASE_ADDR, val);
         }
@@ -1594,12 +1760,21 @@ test "Bcm2835 memory map follows the board's RAM" {
     try std.testing.expectEqual(@as(u32, 0x8765_4321), soc.read32(0xe000_0010));
 
     // 1 GiB BCM2837: the peripherals at 0x3f000000 hide the top 16 MiB from the ARM
-    soc.is_bcm2837 = true;
+    soc.soc = .bcm2837;
     soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 0x3f00_0000), soc.ram.len);
     try std.testing.expectEqual(@as(u32, 0x3c00_0000), soc.mailbox.vc_mem_base);
     try std.testing.expectEqual(@as(u32, 0x0400_0000), soc.mailbox.vc_mem_size);
     try std.testing.expectEqual(@as(u32, 0x7c10_0000), soc.mailbox.fb_bus_addr);
+
+    // 1 GiB BCM2711: its peripherals are at 0xfe000000, so none of the board is hidden
+    soc.soc = .bcm2711;
+    soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 0x4000_0000), soc.ram.len);
+    try std.testing.expectEqual(soc.vc_ram.len, soc.ram.len);
+    // The top of it reads back as the memory it is, rather than as a register
+    std.mem.writeInt(u32, ram[0x3f20_0004..][0..4], 0xfeed_face, .little);
+    try std.testing.expectEqual(@as(u32, 0xfeed_face), soc.read32(0x3f20_0004));
 
     // A bus master reaches RAM above 512 MiB through the 0xc0000000 alias
     std.mem.writeInt(u32, ram[0x3000_0010..][0..4], 0x1234_5678, .little);
@@ -2374,4 +2549,146 @@ test "software driving a pin lights an LED too, as much as the board's clock can
         }
     }
     try std.testing.expectApproxEqAbs(@as(f32, 0.33), led.lit(0), 0.03);
+}
+
+test "a BCM2711 answers for its peripherals where a Pi 4 has them" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+
+    // The GPIOs answer at 0xfe200000, where `bcm2711.dtsi` maps the VideoCore's 0x7e200000,
+    // and at the VideoCore address itself
+    const gpfsel1_vc = 0x7e200004;
+    const gpfsel1_pi4 = 0xfe200004;
+    soc.write32(gpfsel1_pi4, 1 << 21); // GPIO17 an output
+    try std.testing.expectEqual(gpio_mod.Gpio.Function.output, soc.gpio.getPinFunction(17));
+    try std.testing.expectEqual(soc.read32(gpfsel1_vc), soc.read32(gpfsel1_pi4));
+    // A BCM2837's window is RAM on a Pi 4, not a second way to the same register
+    try std.testing.expect(!soc.isMmioAddr(Bcm2835.normalizeAddr(soc.soc, 0x3f200004)));
+    try std.testing.expect(soc.isMmioAddr(Bcm2835.normalizeAddr(.bcm2837, 0x3f200004)));
+
+    // The GIC's two windows, which the `soc` node's third range puts at 0xff84.000
+    try std.testing.expectEqual(@as(u32, 0x0200_143b), soc.read32(0xff841008)); // GICD_IIDR
+    try std.testing.expectEqual(@as(u32, 0x0202_143b), soc.read32(0xff8420fc)); // GICC_IIDR
+    // The L1 controller is still there, at the bottom of the same range
+    try std.testing.expectEqual(soc.read32(0x40000000), soc.read32(0xff800000));
+}
+
+test "a peripheral's interrupt reaches a Pi 4's core through the GIC" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+
+    // System timer 0 is `GIC_SPI 64`, so interrupt ID 96
+    const id: u32 = 96;
+    const gicd = 0xff841000;
+    const gicc = 0xff842000;
+
+    // Brought up the way a kernel does: the distributor on, the core's interface on, the
+    // priority mask wide open, the line enabled and pointed at core 0
+    soc.write32(gicd + 0x000, 1);
+    soc.write32(gicc + 0x000, 1);
+    soc.write32(gicc + 0x004, 0xf0);
+    soc.write32(gicd + 0x100 + (id / 32) * 4, @as(u32, 1) << @intCast(id % 32));
+    soc.write32(gicd + 0x800 + id, 0x01);
+
+    soc.updateIrqs();
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // Arm compare 0 a millisecond out and let the clock reach it
+    soc.write32(0xfe00300c, 1000);
+    soc.timer.advance(1001, &soc.intc);
+    soc.updateIrqs();
+
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+    // Only the core it was pointed at
+    try std.testing.expect(!soc.hasPendingIrqForCore(1));
+    // Nothing goes to FIQ on a Pi 4
+    try std.testing.expect(!soc.hasPendingFiqForCore(0));
+
+    // The core takes it, and its acknowledge gives the ID the device tree promised
+    try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
+    soc.updateIrqs();
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // Clearing the match at the timer and finishing with it at the GIC leaves the core quiet
+    soc.write32(0xfe003000, 1); // CS bit 0, write-1-to-clear
+    soc.write32Core(gicc + 0x010, id, 0);
+    soc.updateIrqs();
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+}
+
+test "a Pi 4's generic timer reaches its own core and no other" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+    const gicd = 0xff841000;
+    const gicc = 0xff842000;
+
+    // Core 2's interface, and the non-secure physical timer: `GIC_PPI 14`, so ID 30
+    soc.write32(gicd + 0x000, 1);
+    soc.write32Core(gicc + 0x000, 1, 2);
+    soc.write32Core(gicc + 0x004, 0xf0, 2);
+    soc.write32Core(gicd + 0x100, @as(u32, 1) << 30, 2);
+
+    soc.setCoreTimerLines(2, 0b0010);
+    soc.updateIrqs();
+    try std.testing.expect(soc.hasPendingIrqForCore(2));
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+    try std.testing.expectEqual(@as(u32, 30), soc.read32Core(gicc + 0x00c, 2));
+
+    // A banked register is the asking core's own: core 0 never enabled it
+    try std.testing.expectEqual(@as(u32, 0), soc.read32Core(gicd + 0x100, 0));
+}
+
+test "each chip puts its peripherals and its interrupts where that chip has them" {
+    // The peripherals sit at 0xfe000000 on a BCM2711 rather than hiding the top of a 1 GiB
+    // board the way a BCM2837's at 0x3f000000 do (what that means for a whole gigabyte is
+    // checked where one is allocated: "Bcm2835 memory map follows the board's RAM")
+    try std.testing.expectEqual(@as(u32, 0xfe000000), Bcm2835.SocKind.bcm2711.periphPhys());
+    try std.testing.expectEqual(@as(u32, 0x3f000000), Bcm2835.SocKind.bcm2837.periphPhys());
+    try std.testing.expectEqual(@as(u32, 0x20000000), Bcm2835.SocKind.bcm2835.periphPhys());
+
+    // Four cores and a GIC on a BCM2711; four cores and no GIC on a BCM2837
+    try std.testing.expect(Bcm2835.SocKind.bcm2711.isMulticore() and Bcm2835.SocKind.bcm2711.hasGic());
+    try std.testing.expect(Bcm2835.SocKind.bcm2837.isMulticore() and !Bcm2835.SocKind.bcm2837.hasGic());
+    try std.testing.expect(!Bcm2835.SocKind.bcm2835.isMulticore() and !Bcm2835.SocKind.bcm2835.hasGic());
+}
+
+test "an earlier chip has no GIC in its map and routes as it always did" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2837;
+
+    // Writing where a Pi 4's GIC would be does not bring one up on a Pi 3
+    soc.write32(0xff841000, 1);
+    soc.write32(0xff842000, 1);
+    try std.testing.expect(!soc.gic.dist_enabled or !soc.soc.hasGic());
+
+    // A system timer match still reaches core 0 through the `armctrl` controller and the L1 one
+    soc.write32(0x3f00b210, 1 << 0); // enable GPU IRQ 0 (system timer 0)
+    soc.write32(0x40000040, 1 << 8); // route the GPU's interrupts to core 0
+    soc.local_intc.gpu_routing = 0;
+    soc.write32(0x3f00300c, 1000);
+    soc.timer.advance(1001, &soc.intc);
+    soc.updateIrqs();
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+    // And nothing was handed to the GIC on the way
+    try std.testing.expect(!soc.gic.pendingForCore(0));
 }

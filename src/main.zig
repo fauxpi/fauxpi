@@ -212,7 +212,7 @@ fn printUsage(sandboxed: bool) void {
     );
     host_posix.writeStdout(
         \\  --power             Start with the 5V power supply connected
-        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), pico-2
+        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), 4b, pico-2
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720; in the window,
         \\                      overriding the board settings)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
@@ -336,10 +336,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 opts.board_model = .pi_3_a_plus;
             } else if (std.mem.eql(u8, m, "3b+") or std.mem.eql(u8, m, "pi_3_b_plus")) {
                 opts.board_model = .pi_3_b_plus;
+            } else if (std.mem.eql(u8, m, "4b") or std.mem.eql(u8, m, "pi_4_b")) {
+                opts.board_model = .pi_4_b;
             } else if (std.mem.eql(u8, m, "pico-2") or std.mem.eql(u8, m, "pico_2")) {
                 opts.board_model = .pico_2;
             } else {
-                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ or pico-2)\n", .{m});
+                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+, 4b or pico-2)\n", .{m});
                 return 1;
             }
         } else if (std.mem.eql(u8, arg, "--touch-display")) {
@@ -520,7 +522,7 @@ fn loadGuestBoot(
     soc.mailbox.fb_allocated = true;
     soc.gpio.ext_mask = (soc.gpio.ext_mask & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_mask;
     soc.gpio.ext_level = (soc.gpio.ext_level & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_level;
-    soc.is_bcm2837 = board_model.isBcm2837();
+    soc.soc = board_model.soc();
     soc.setBoardRam(board_model.ramBytes(), loader.default_gpu_mem_bytes);
     soc.setHdmiConnected(true);
     soc.placeFirmwareFramebuffer();
@@ -532,7 +534,7 @@ fn loadGuestBoot(
     soc.sdhci.wireless_enabled = board_model.hasWireless();
     soc.sdhci.wifi.mac_address = wifi_mac_address;
     soc.sdhci.wifi.chip = switch (board_model) {
-        .pi_3_a_plus, .pi_3_b_plus => .cyw43455,
+        .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => .cyw43455,
         else => .cyw43430,
     };
     // Wi-Fi scans find one open access point, named after this machine
@@ -542,7 +544,7 @@ fn loadGuestBoot(
     syncWifiSecurity(soc, null, opts);
     soc.bt.enabled = board_model.hasWireless();
     soc.bt.chip = switch (board_model) {
-        .pi_3_a_plus, .pi_3_b_plus => .bcm4345c0,
+        .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => .bcm4345c0,
         else => .bcm43430a1,
     };
     soc.bt.bd_addr = bluetooth.hciOrder(bluetooth.addressFromWifiMac(wifi_mac_address));
@@ -587,7 +589,7 @@ fn resetCpusForBoard(
     board_model: ui_board_state.BoardModel,
     boot_res: loader.BootResult,
 ) void {
-    const is_a53 = board_model.isBcm2837() or boot_res.is_aarch64;
+    const is_a53 = board_model.isArmv8() or boot_res.is_aarch64;
     if (boot_res.is_aarch64) {
         cpus[0].initReset64(boot_res.entry_pc, boot_res.r0);
     } else {

@@ -248,7 +248,7 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
     for (drawing.parts) |p| {
         switch (p.kind) {
             .display => if (rectContainsMm(p.rect, pt)) return .{ .target = .dsi, .rect = p.rect },
-            .mini_hdmi, .hdmi => {
+            .mini_hdmi, .micro_hdmi, .hdmi => {
                 const hdmi_hit: board.Rect = .{
                     .x = p.rect.x,
                     .y = p.rect.y,
@@ -348,7 +348,7 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         }
     }.f;
     return switch (target) {
-        .hdmi => if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
+        .hdmi => if (has(drawing, .micro_hdmi)) "Micro HDMI" else if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
         .dsi => "Display (DSI)",
         .audio => "Audio",
         .power => "Power",
@@ -501,7 +501,7 @@ pub fn paintBoardAt(
     var usb_double_idx: usize = 0;
     for (b.parts) |part| {
         const part_hovered = switch (part.kind) {
-            .mini_hdmi, .hdmi => look.hovered == .hdmi,
+            .mini_hdmi, .micro_hdmi, .hdmi => look.hovered == .hdmi,
             .display => look.hovered == .dsi,
             .audio => look.hovered == .audio,
             .power => look.hovered == .power,
@@ -620,7 +620,7 @@ pub fn paintBoardAt(
 
     // 4. HDMI, Power, and 3.5 mm Audio cables & plugs on the bottom edge
     for (b.parts) |part| {
-        const is_hdmi = (part.kind == .mini_hdmi or part.kind == .hdmi);
+        const is_hdmi = (part.kind == .mini_hdmi or part.kind == .micro_hdmi or part.kind == .hdmi);
         if (part.kind == .power and part.faces == .right) {
             const hovered = look.hovered == .power;
             drawRightPlugAndCable(c, map(tr, part.rect), max_x, s, if (hovered) t.primary else ink, t.primary, t.surface, .bolt, status.power_connected, hovered);
@@ -667,7 +667,7 @@ fn partOverhangsBoard(b: *const board.Board, part: *const board.Part) bool {
 
 fn partRadius(part: *const board.Part, s: f32) Radii {
     return switch (part.kind) {
-        .usb, .usb_double, .ethernet, .hdmi, .mini_hdmi, .power, .usb_otg, .micro_sd => .all(0.4 * s),
+        .usb, .usb_double, .ethernet, .hdmi, .mini_hdmi, .micro_hdmi, .power, .usb_otg, .micro_sd => .all(0.4 * s),
         .antenna, .camera, .display => .all(0.3 * s),
         else => .all(0.6 * s),
     };
@@ -710,7 +710,7 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
                     c.strokeCircle(center, @max(1.0, 0.6 * s), line_w, ink);
             };
         },
-        .usb, .usb_double, .ethernet, .hdmi, .mini_hdmi, .power, .usb_otg, .micro_sd => {
+        .usb, .usb_double, .ethernet, .hdmi, .mini_hdmi, .micro_hdmi, .power, .usb_otg, .micro_sd => {
             c.strokeRoundedRect(r, .all(0.4 * s), line_w, ink);
             const e = part.faces orelse return;
             const ports: usize = if (part.kind == .usb_double) 2 else 1;

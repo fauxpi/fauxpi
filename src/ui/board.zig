@@ -35,6 +35,8 @@ pub const Kind = enum {
     ethernet,
     hdmi,
     mini_hdmi,
+    /// The 4 B's pair of HDMI sockets, smaller again than a Zero's mini one.
+    micro_hdmi,
     /// 3.5 mm jack: sound, and composite video on later boards.
     audio,
     camera,
@@ -174,6 +176,40 @@ pub const pi3_b_plus: Board = .{ .width = 85, .height = 56, .holes = &b_plus_hol
     chip(.pmic, 15.5, 37, 5),
 }) };
 
+// --- The 4 B layout (85 × 56) ----------------------------------------------------
+//
+// The same outline and mounting holes as a B+, with the connectors moved about: Ethernet and
+// USB have swapped ends, the one full-size HDMI has become two micro ones, and the power is a
+// USB-C socket.
+
+pub const pi4_b: Board = .{
+    .width = 85,
+    .height = 56,
+    .holes = &b_plus_holes,
+    .parts = &[_]Part{
+        header(.gpio, 32.5, 3.5, 20),
+        facing(at(.power, 11.2, 54.1, 9, 4.4), .bottom),
+        facing(at(.micro_hdmi, 26, 53.3, 7.8, 5.4), .bottom),
+        facing(at(.micro_hdmi, 39.5, 53.3, 7.8, 5.4), .bottom),
+        facing(at(.audio, 54, 50.5, 7, 14), .bottom),
+        at(.camera, 45, 11.5, 4, 22),
+        at(.display, 3.6, 28, 4, 22),
+        under(facing(at(.micro_sd, 6.5, 28, 15, 12), .left)),
+        at(.act_led, 2.0, 43.0, 1.8, 1.2),
+        at(.pwr_led, 2.0, 46.2, 1.8, 1.2),
+        // Ethernet is at this end now, with the two pairs of USB sockets below it
+        facing(at(.ethernet, 76.3, 10.25, 21.6, 15.9), .right),
+        facing(at(.usb_double, 78.4, 27, 17.4, 13.1), .right),
+        facing(at(.usb_double, 78.4, 45, 17.4, 13.1), .right),
+        lidded(chip(.soc, 27, 24.6, 15)),
+        chip(.ram, 45, 32, 10),
+        at(.wireless_can, 13.5, 11.5, 12, 10),
+        chip(.pmic, 15.5, 37, 5),
+        // The VL805, which puts the USB sockets on the PCIe bus rather than on the SoC
+        chip(.usb_ethernet, 62, 32, 8),
+    },
+};
+
 // --- The A+ layout (65 × 56): the 1 A+ and 3 A+ ---------------------------------
 
 fn aPlus(comptime extra: []const Part) [10 + extra.len]Part {
@@ -308,6 +344,7 @@ pub const BoardModel = enum {
     pi_1_b_plus,
     pi_3_a_plus,
     pi_3_b_plus,
+    pi_4_b,
     pi_zero,
     pi_zero_w,
     pi_zero_2_w,
@@ -321,6 +358,7 @@ pub const BoardModel = enum {
         .pi_1_b_plus,
         .pi_3_a_plus,
         .pi_3_b_plus,
+        .pi_4_b,
         .pi_zero,
         .pi_zero_w,
         .pi_zero_2_w,
@@ -350,6 +388,7 @@ pub const BoardModel = enum {
             .pi_1_b_plus => "Raspberry Pi 1 Model B+",
             .pi_3_a_plus => "Raspberry Pi 3 Model A+",
             .pi_3_b_plus => "Raspberry Pi 3 Model B+",
+            .pi_4_b => "Raspberry Pi 4 Model B",
             .pi_zero => "Raspberry Pi Zero",
             .pi_zero_w => "Raspberry Pi Zero W",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W",
@@ -366,6 +405,7 @@ pub const BoardModel = enum {
             .pi_1_b_plus => "Raspberry Pi Model B Plus Rev 1.2",
             .pi_3_a_plus => "Raspberry Pi 3 Model A Plus Rev 1.0",
             .pi_3_b_plus => "Raspberry Pi 3 Model B Plus Rev 1.3",
+            .pi_4_b => "Raspberry Pi 4 Model B Rev 1.1",
             .pi_zero => "Raspberry Pi Zero Rev 1.3",
             .pi_zero_w => "Raspberry Pi Zero W Rev 1.1",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W Rev 1.0",
@@ -382,6 +422,8 @@ pub const BoardModel = enum {
             .pi_1_b_plus => 0x00900032,
             .pi_3_a_plus => 0x009020e0,
             .pi_3_b_plus => 0x00a020d3,
+            // Type 0x11 (4 B), processor 3 (BCM2711), memory field 2 (1 GiB), revision 1.1
+            .pi_4_b => 0x00a03111,
             .pi_zero => 0x00900093,
             .pi_zero_w => 0x009000c1,
             .pi_zero_2_w => 0x00902120,
@@ -429,19 +471,28 @@ pub const BoardModel = enum {
                 .isp = .mhz(250, 400),
                 .sdram = .mhz(400, 500),
             },
+            // A 4 B idles its cores at 600 MHz and runs them at 1500, with LPDDR4 at 3200
+            .pi_4_b => .{
+                .arm = .mhz(600, 1500),
+                .core = .mhz(200, 500),
+                .v3d = .mhz(270, 500),
+                .h264 = .mhz(270, 500),
+                .isp = .mhz(270, 500),
+                .sdram = .mhz(3200, 3200),
+            },
         };
     }
 
     pub fn hasWireless(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pico, .pico_2 => false,
-            .pi_3_a_plus, .pi_3_b_plus, .pi_zero_w, .pi_zero_2_w, .pico_w, .pico_2_w => true,
+            .pi_3_a_plus, .pi_3_b_plus, .pi_4_b, .pi_zero_w, .pi_zero_2_w, .pico_w, .pico_2_w => true,
         };
     }
 
     pub fn hasHeadphoneJack(self: BoardModel) bool {
         return switch (self) {
-            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus => true,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => true,
             .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
         };
     }
@@ -450,7 +501,7 @@ pub const BoardModel = enum {
         return switch (self) {
             .pi_1_b_plus => .lan9514,
             .pi_3_b_plus => .lan7515,
-            .pi_1_a_plus, .pi_3_a_plus, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => .external,
+            .pi_1_a_plus, .pi_3_a_plus, .pi_4_b, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => .external,
         };
     }
 
@@ -461,16 +512,25 @@ pub const BoardModel = enum {
     /// Whether it has the DSI display connector (the Zeros have none).
     pub fn hasDisplayConnector(self: BoardModel) bool {
         return switch (self) {
-            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus => true,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => true,
             .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
         };
     }
 
-    pub fn isBcm2837(self: BoardModel) bool {
+    /// Which SoC it carries, which is what decides where the ARM sees the peripherals, how many
+    /// cores there are and what collects the peripherals' interrupts.
+    pub fn soc(self: BoardModel) @import("../bcm283x/bcm2835.zig").Bcm2835.SocKind {
         return switch (self) {
-            .pi_3_a_plus, .pi_3_b_plus, .pi_zero_2_w => true,
-            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pi_zero_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
+            .pi_4_b => .bcm2711,
+            .pi_3_a_plus, .pi_3_b_plus, .pi_zero_2_w => .bcm2837,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pi_zero_w, .pico, .pico_w, .pico_2, .pico_2_w => .bcm2835,
         };
+    }
+
+    /// Whether its processor is an ARMv8 one, which is what says a 64-bit kernel can run on it
+    /// and that the firmware looks for `kernel7.img` rather than `kernel.img`.
+    pub fn isArmv8(self: BoardModel) bool {
+        return self.soc().isMulticore();
     }
 
     pub fn drawing(self: BoardModel) *const Board {
@@ -483,6 +543,7 @@ pub const BoardModel = enum {
             .pi_1_b_plus => "pi_1_b_plus",
             .pi_3_a_plus => "pi_3_a_plus",
             .pi_3_b_plus => "pi_3_b_plus",
+            .pi_4_b => "pi_4_b",
             .pi_zero => "pi_zero",
             .pi_zero_w => "pi_zero_w",
             .pi_zero_2_w => "pi_zero_2_w",
@@ -508,6 +569,7 @@ pub fn forModel(bm: BoardModel) *const Board {
         .pi_1_b_plus => &pi1_b_plus,
         .pi_3_a_plus => &pi3_a_plus,
         .pi_3_b_plus => &pi3_b_plus,
+        .pi_4_b => &pi4_b,
         .pi_zero => &pi_zero,
         .pi_zero_w => &pi_zero_w,
         .pi_zero_2_w => &pi_zero_2_w,

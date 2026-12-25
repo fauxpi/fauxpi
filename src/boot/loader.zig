@@ -77,10 +77,20 @@ pub const BootConfig = struct {
         return parseForModel(text, .pi_zero);
     }
 
+    /// The 32-bit kernel the firmware looks for on `board_model`.
+    fn default32(board_model: BoardModel) []const u8 {
+        return switch (board_model.soc()) {
+            .bcm2711 => "kernel7l.img",
+            .bcm2837 => "kernel7.img",
+            .bcm2835 => "kernel.img",
+        };
+    }
+
     pub fn parseForModel(text: []const u8, board_model: BoardModel) BootConfig {
         var cfg: BootConfig = .{
-            // The firmware starts a 32-bit kernel unless `arm_64bit=1`: `kernel7.img` on BCM2837 boards
-            .kernel = if (board_model.isBcm2837()) "kernel7.img" else "kernel.img",
+            // The firmware starts a 32-bit kernel unless `arm_64bit=1`: `kernel7.img` on BCM2837
+            // boards, and the LPAE `kernel7l.img` on a BCM2711
+            .kernel = default32(board_model),
         };
         var section_active = true;
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -106,6 +116,8 @@ pub const BootConfig = struct {
                     (board_model == .pi_3_a_plus or board_model == .pi_3_b_plus or board_model == .pi_zero_2_w)
                 else if (std.mem.eql(u8, sec, "pi3+"))
                     (board_model == .pi_3_a_plus or board_model == .pi_3_b_plus)
+                else if (std.mem.eql(u8, sec, "pi4"))
+                    (board_model == .pi_4_b)
                 else
                     false;
                 continue;
@@ -133,8 +145,8 @@ pub const BootConfig = struct {
             } else if (std.mem.eql(u8, key, "arm_64bit")) {
                 const is_64 = std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
                 cfg.arm_64bit = is_64;
-                if (!cfg.kernel_explicit and board_model.isBcm2837()) {
-                    cfg.kernel = if (is_64) "kernel8.img" else "kernel7.img";
+                if (!cfg.kernel_explicit and board_model.isArmv8()) {
+                    cfg.kernel = if (is_64) "kernel8.img" else default32(board_model);
                 }
             } else if (std.mem.eql(u8, key, "kernel_address")) {
                 cfg.kernel_address = std.fmt.parseInt(u32, val, 0) catch null;
@@ -256,6 +268,7 @@ pub fn dtbCandidatesForModel(board_model: BoardModel) []const []const u8 {
         .pi_zero_w => &.{"bcm2708-rpi-zero-w.dtb"},
         .pi_1_a_plus, .pi_1_b_plus => &.{"bcm2708-rpi-b-plus.dtb"},
         .pi_3_a_plus, .pi_3_b_plus => &.{"bcm2710-rpi-3-b-plus.dtb"},
+        .pi_4_b => &.{"bcm2711-rpi-4-b.dtb"},
         .pi_zero_2_w => &.{"bcm2710-rpi-zero-2-w.dtb"},
         .pico, .pico_w, .pico_2, .pico_2_w => &.{}, // boot from their flash
     };
@@ -324,11 +337,11 @@ pub fn loadFromSdImageWithDisplay(
     const kernel_bytes = blk: {
         const kernel_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ cfg.os_prefix, cfg.kernel });
         if (fs.readFileAlloc(alloc, kernel_path)) |kb| break :blk kb else |err| {
-            if (board_model.isBcm2837() and !cfg.kernel_explicit) {
+            if (board_model.isArmv8() and !cfg.kernel_explicit) {
                 const fallbacks: []const []const u8 = if (cfg.arm_64bit orelse false)
-                    &.{ "kernel7.img", "kernel.img" }
+                    &.{ "kernel7l.img", "kernel7.img", "kernel.img" }
                 else
-                    &.{ "kernel.img", "kernel8.img" };
+                    &.{ "kernel7.img", "kernel.img", "kernel8.img" };
                 for (fallbacks) |fb_name| {
                     const fallback_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ cfg.os_prefix, fb_name });
                     if (fs.readFileAlloc(alloc, fallback_path)) |kb| {
@@ -336,7 +349,7 @@ pub fn loadFromSdImageWithDisplay(
                         break :blk kb;
                     } else |_| {}
                 }
-            } else if (!board_model.isBcm2837() and !cfg.kernel_explicit) {
+            } else if (!board_model.isArmv8() and !cfg.kernel_explicit) {
                 const k8_path = try std.fmt.allocPrint(alloc, "{s}kernel8.img", .{cfg.os_prefix});
                 if (fs.readFileAlloc(alloc, k8_path)) |_| {
                     return error.Requires64BitBoard;
@@ -347,7 +360,7 @@ pub fn loadFromSdImageWithDisplay(
         }
     };
 
-    const boot64 = board_model.isBcm2837() and (cfg.arm_64bit orelse std.mem.eql(u8, kernel_name, "kernel8.img"));
+    const boot64 = board_model.isArmv8() and (cfg.arm_64bit orelse std.mem.eql(u8, kernel_name, "kernel8.img"));
 
     const dtb_bytes = blk: {
         if (cfg.device_tree) |dt_override| {
@@ -932,6 +945,8 @@ fn expectedBoot(board: BoardModel) ?struct { kernel: []const u8, dtb: []const u8
         .pi_zero_w => .{ .kernel = "kernel.img", .dtb = "bcm2708-rpi-zero-w.dtb" },
         .pi_3_a_plus => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-3-b-plus.dtb" },
         .pi_3_b_plus => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-3-b-plus.dtb" },
+        // A 4 B's 32-bit kernel is the LPAE one
+        .pi_4_b => .{ .kernel = "kernel7l.img", .dtb = "bcm2711-rpi-4-b.dtb" },
         .pi_zero_2_w => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-zero-2-w.dtb" },
         .pico, .pico_w, .pico_2, .pico_2_w => null, // boot from their flash
     };
@@ -968,11 +983,20 @@ fn testCard(alloc: std.mem.Allocator, config_txt: []const u8, prefix: []const u8
 }
 
 /// Boots every Raspberry Pi board from `card`, checking each gets its kernel and device tree.
-fn expectEveryBoardBoots(alloc: std.mem.Allocator, card: []const u8, initramfs: bool) !void {
+/// `overrides` is for a card whose `config.txt` names a kernel for some board itself.
+fn expectEveryBoardBoots(
+    alloc: std.mem.Allocator,
+    card: []const u8,
+    initramfs: bool,
+    overrides: []const struct { board: BoardModel, kernel: []const u8 },
+) !void {
     const ram = try alloc.alloc(u8, 0x0800_0000);
     var booted: usize = 0;
     for (BoardModel.all) |board| {
-        const want = expectedBoot(board) orelse continue;
+        var want = expectedBoot(board) orelse continue;
+        for (overrides) |o| {
+            if (o.board == board) want.kernel = o.kernel;
+        }
         errdefer std.debug.print("board {t} did not boot as expected\n", .{board});
         @memset(ram, 0);
 
@@ -992,14 +1016,14 @@ fn expectEveryBoardBoots(alloc: std.mem.Allocator, card: []const u8, initramfs: 
         try std.testing.expect(std.mem.indexOf(u8, chosen.getStringProp("bootargs").?, "rdinit=/os/init") != null);
         booted += 1;
     }
-    try std.testing.expectEqual(@as(usize, 7), booted);
+    try std.testing.expectEqual(@as(usize, 8), booted);
 }
 
 test "every Raspberry Pi board boots from a card with Raspberry Pi's boot files" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try expectEveryBoardBoots(a, try testCard(a, "", ""), false);
+    try expectEveryBoardBoots(a, try testCard(a, "", ""), false, &.{});
 }
 
 test "every Raspberry Pi board boots Dazzle's card, from its OS slot" {
@@ -1021,7 +1045,10 @@ test "every Raspberry Pi board boots Dazzle's card, from its OS slot" {
         \\camera_auto_detect=1
         \\
     ;
-    try expectEveryBoardBoots(a, try testCard(a, config_txt, "slot-a/"), true);
+    // Its `[pi4]` section names a kernel of its own for a 4 B, in place of the LPAE default
+    try expectEveryBoardBoots(a, try testCard(a, config_txt, "slot-a/"), true, &.{
+        .{ .board = .pi_4_b, .kernel = "kernel7.img" },
+    });
 }
 
 test "each board's device tree is one the Raspberry Pi kernel builds" {
