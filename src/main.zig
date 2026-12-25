@@ -76,6 +76,14 @@ pub const app_audio = @import("app/audio.zig");
 const Bcm2835 = bcm2835.Bcm2835;
 const Cpu = arm1176.Arm1176(Bcm2835);
 
+/// What a finished run leaves behind for a test to read. A test drives the whole simulator, so
+/// it has no chip of its own to look at and no stdout it can watch: this is where what UART0
+/// sent is left for it.
+pub const RunObserved = struct {
+    uart_tx: [256]u8 = @splat(0),
+    uart_tx_len: usize = 0,
+};
+
 const CliOptions = struct {
     sd_path: ?[]const u8 = null,
     board_model: ?ui_board_state.BoardModel = null,
@@ -100,6 +108,11 @@ const CliOptions = struct {
     pico_devices: [8]headless.PinDevice = undefined,
     pico_device_count: usize = 0,
     max_steps: u64 = 0,
+    /// Filled in when the run ends, for a test. Never set from the command line.
+    observed: ?*RunObserved = null,
+    /// A card the caller already holds, used in place of reading `sd_path`: a test builds one
+    /// and has no reason to put it on the filesystem first. Never set from the command line.
+    sd_image: ?[]const u8 = null,
     sequential_cores: bool = false,
     strict: bool = false,
     clock: ClockMode = .realtime,
@@ -1057,7 +1070,9 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     var sd_image_buf: ?[]u8 = null;
     defer if (sd_image_buf) |b| gpa.free(b);
     if (opts.headless) {
-        if (opts.sd_path) |sd_path| {
+        if (opts.sd_image) |img| {
+            sd_image_buf = try gpa.dupe(u8, img);
+        } else if (opts.sd_path) |sd_path| {
             if (qcow2.Qcow2Disk.openExistingFile(gpa, sd_path)) |disk| {
                 headless_qcow2 = disk;
             } else |_| {
@@ -1078,9 +1093,22 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
 
     const soc = try gpa.create(Bcm2835);
     defer gpa.destroy(soc);
+    // The reset below does not write every field before reading it: it frees the user programs
+    // V3D has queued, keeps the model of a touch display that is attached and re-attaches a
+    // BMP280 if one is, so a fresh allocation must say that none of that is there. The system
+    // hands over pages that already read as zero, but an allocator is free to hand back memory
+    // that something else has used, and a stale pointer here would be followed.
+    @memset(std.mem.asBytes(soc), 0);
     // (Its reset keeps where what the UARTs send goes)
     soc.uart0 = .{};
     soc.aux_uart = .{};
+    // Headless, what the UARTs send goes to stdout. A test reads it from `observed` instead and
+    // must have it off: a test binary's stdout carries the build runner's protocol, so a guest
+    // printing on it does not reach the terminal, it wedges the run.
+    if (opts.observed != null) {
+        soc.uart0.stdout_enabled = false;
+        soc.aux_uart.stdout_enabled = false;
+    }
     soc.initInPlace(ram, opts.width, opts.height);
     soc.usb.hid.net.io = threaded.io();
     soc.sdhci.wifi.net.io = threaded.io();
@@ -1718,6 +1746,12 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         try file.writeStreamingAll(threaded.io(), report.written());
     }
 
+    if (opts.observed) |o| {
+        const sent = soc.uart0.tx_log[0..@min(soc.uart0.tx_log_len, o.uart_tx.len)];
+        @memcpy(o.uart_tx[0..sent.len], sent);
+        o.uart_tx_len = sent.len;
+    }
+
     if (opts.headless) {
         if (cpus[0].is_aarch64) {
             std.debug.print(
@@ -1831,4 +1865,44 @@ test "RealtimeClock follows the host clock and absorbs long host stalls" {
     const after_stall = guest_us + RealtimeClock.max_step_us;
     try testing.expectEqual(@as(u64, 0), clock.ticks(11_001_500_000, after_stall));
     try testing.expectEqual(@as(u64, 1000), clock.ticks(11_002_500_000, after_stall));
+}
+
+test "a Pi 4 boots and takes its first interrupt" {
+    const mkimage = @import("mkimage");
+    const gpa = std.testing.allocator;
+    // The tree and the card it goes on are built once and thrown away together
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A card of the test's own making: the firmware's settings, the boot test's kernel, and a
+    // device tree only so that the loader finds one, this guest never reading it.
+    var tree = try fdt.Tree.initEmpty(arena);
+    try tree.root.setStringProp(arena, "model", "Raspberry Pi 4 Model B");
+
+    const card = try mkimage.build(arena, .{}, &.{
+        .{ .name = "config.txt", .data = "arm_64bit=1\nkernel=kernel8.img\nenable_uart=1\n" },
+        .{ .name = "kernel8.img", .data = @embedFile("pi4_kernel") },
+        .{ .name = "bcm2711-rpi-4-b.dtb", .data = try tree.serialize(arena) },
+    });
+
+    var observed: RunObserved = .{};
+    try runSimulator(gpa, .empty, .{
+        .sd_image = card,
+        .board_model = .pi_4_b,
+        .headless = true,
+        .power = true,
+        .clock = .instructions,
+        .sequential_cores = true,
+        // The timer is armed 2000 ticks out, which the guest reaches in a few hundred
+        // instructions; the rest is room for it to count all the way out and say it never
+        // came, so that a Pi 4 with no tick fails here rather than running on.
+        .max_steps = 800_000,
+        .observed = &observed,
+    });
+
+    // 'W' is the guest waiting with interrupts unmasked; 'Y' is the ID it acknowledged being
+    // the 30 that `bcm2711.dtsi` gives the EL1 physical timer. 'WT' is what a Pi 4 said before
+    // its timer line reached the GIC: it waited, and the tick a kernel schedules on never came.
+    try std.testing.expectEqualStrings("WY\n", observed.uart_tx[0..observed.uart_tx_len]);
 }

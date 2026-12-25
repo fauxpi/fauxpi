@@ -62,6 +62,11 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("build_info", build_info);
     // The benchmark's SD card image builder, for tests that boot a card.
     test_mod.addImport("mkimage", b.createModule(.{ .root_source_file = b.path("bench/mkimage.zig"), .target = target, .optimize = .Debug }));
+    // The Pi 4 boot test's kernel, for the test that puts it on a card and boots a Pi 4 with it.
+    const pi4_kernel = addPi4BootKernel(b);
+    test_mod.addAnonymousImport("pi4_kernel", .{ .root_source_file = pi4_kernel.getOutput() });
+    b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/bench/kernel8.img)")
+        .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "bench/kernel8.img").step);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -82,6 +87,25 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = programs_mod })).step);
 
     addBench(b, exe);
+}
+
+/// The Pi 4 boot test's guest (bench/baremetal64): a bare-metal `kernel8.img` for the Pi 4's
+/// Cortex-A72, raw rather than an arm64 `Image`, so the firmware starts it at `0x80000`.
+fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
+    const aarch64 = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a72 },
+    });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("bench/baremetal64/boot.zig"),
+        .target = aarch64,
+        .optimize = .ReleaseSmall,
+    });
+    const guest = b.addExecutable(.{ .name = "fauxpi-pi4-boot", .root_module = mod });
+    guest.setLinkerScript(b.path("bench/baremetal64/link.ld"));
+    guest.entry = .{ .symbol_name = "_start" };
+    return b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel8.img" });
 }
 
 /// The benchmark (bench/): a bare-metal kernel.img for the Pi Zero that runs tests of the CPU, the
