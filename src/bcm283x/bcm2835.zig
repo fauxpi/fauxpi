@@ -46,6 +46,9 @@ pub const Bcm2835 = struct {
     pub const BCM2711_PERIPH_PHYS: u32 = 0xfe000000;
     /// Where the BCM2711 puts the ARM-local bus (`0x40000000`), the GIC and the L1 controller on it.
     pub const BCM2711_LOCAL_PHYS: u32 = 0xff800000;
+    /// The BCM2711's own SD controller (`brcm,bcm2711-emmc2`, `mmc@7e340000`), which is what a
+    /// Pi 4 boots its card from: `bcm2711-rpi-4-b.dts` turns SDHOST off and this on.
+    pub const EMMC2_BASE: u32 = 0x20340000;
     pub const PERIPH_BASE: u32 = 0x20000000;
     pub const PERIPH_END: u32 = 0x21000000;
 
@@ -119,6 +122,9 @@ pub const Bcm2835 = struct {
     dma: dma_mod.DmaController = .{},
     sdhost: sdhost_mod.SdHost = .{},
     sdhci: sdhost_mod.ArasanSdhci = .{},
+    /// The BCM2711's EMMC2. The same kind of controller as `sdhci` at an address of its own,
+    /// holding the card rather than the radio; left alone on the earlier chips.
+    emmc2: sdhost_mod.ArasanSdhci = emmc2Reset(),
     bsc0: i2c_mod.BscController = i2c_mod.BscController.init(false, 1280, 720),
     bsc1: i2c_mod.BscController = i2c_mod.BscController.init(false, 1280, 720),
     bsc2: i2c_mod.BscController = i2c_mod.BscController.init(true, 1280, 720),
@@ -187,6 +193,7 @@ pub const Bcm2835 = struct {
         self.soc = .bcm2835;
         self.intc = .{};
         self.gic = .{};
+        self.emmc2 = emmc2Reset();
         self.local_intc = .{};
         self.timer = .{};
         self.arm_timer = .{};
@@ -858,6 +865,7 @@ pub const Bcm2835 = struct {
         return switch (normalizeAddr(self.soc, raw_addr)) {
             sdhost_mod.SdHost.BASE_ADDR + 0x40 => self.sdhost.tryReadDataBulk(dst),
             sdhost_mod.ArasanSdhci.BASE_ADDR + 0x20 => self.sdhci.tryReadDataBulk(&self.sdhost, dst),
+            EMMC2_BASE + 0x20 => self.soc == .bcm2711 and self.emmc2.tryReadDataBulk(&self.sdhost, dst),
             else => false,
         };
     }
@@ -867,6 +875,7 @@ pub const Bcm2835 = struct {
         return switch (normalizeAddr(self.soc, raw_addr)) {
             sdhost_mod.SdHost.BASE_ADDR + 0x40 => self.sdhost.tryWriteDataBulk(src),
             sdhost_mod.ArasanSdhci.BASE_ADDR + 0x20 => self.sdhci.tryWriteDataBulk(&self.sdhost, src),
+            EMMC2_BASE + 0x20 => self.soc == .bcm2711 and self.emmc2.tryWriteDataBulk(&self.sdhost, src),
             hdmi_mod.Hdmi.HD_BASE + hdmi_mod.Hdmi.HD_MAI_DATA => self.hdmi.writeMaiDataBulk(src, &self.audio_fifo),
             pwm_mod.Pwm.BASE_ADDR + pwm_mod.Pwm.PWM_FIF1 => self.pwm.writeFif1Bulk(src, &self.audio_fifo, self.audio_connected),
             audio_mod.I2sPcm.BASE_ADDR + audio_mod.I2sPcm.REG_FIFO_A => self.i2s.writeFifoBulk(src, &self.audio_fifo, self.audio_connected),
@@ -899,6 +908,7 @@ pub const Bcm2835 = struct {
         thermal,
         aux_uart,
         sdhci,
+        emmc2,
         hvs,
         bsc1,
         bsc2,
@@ -939,6 +949,7 @@ pub const Bcm2835 = struct {
             .{ .base = pm_mod.Thermal.BASE_ADDR, .size = pm_mod.Thermal.SIZE, .tag = .thermal },
             .{ .base = uart_mod.AuxMiniUart.BASE_ADDR, .size = uart_mod.AuxMiniUart.SIZE, .tag = .aux_uart },
             .{ .base = sdhost_mod.ArasanSdhci.BASE_ADDR, .size = sdhost_mod.ArasanSdhci.SIZE, .tag = .sdhci },
+            .{ .base = EMMC2_BASE, .size = sdhost_mod.ArasanSdhci.SIZE, .tag = .emmc2 },
             .{ .base = hvs_mod.Hvs.BASE_ADDR, .size = hvs_mod.Hvs.SIZE, .tag = .hvs },
             .{ .base = i2c_mod.BscController.BSC1_BASE, .size = i2c_mod.BscController.SIZE, .tag = .bsc1 },
             .{ .base = i2c_mod.BscController.BSC2_BASE, .size = i2c_mod.BscController.SIZE, .tag = .bsc2 },
@@ -988,7 +999,7 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.i2s.irqPending())) << 23) |
             (@as(u32, @intFromBool(self.sdhost.irqPending())) << 24) |
             (@as(u32, @intFromBool(self.uart0.irqPending())) << 25) |
-            (@as(u32, @intFromBool(self.sdhci.irqPending())) << 30);
+            (@as(u32, @intFromBool(self.sdhci.irqPending() or (self.soc == .bcm2711 and self.emmc2.irqPending()))) << 30);
     }
 
     /// Which bank bit each of the BCM2711's shared peripheral interrupts comes from, as
@@ -1323,6 +1334,12 @@ pub const Bcm2835 = struct {
     /// `last_display_hash` for a frame left black by the Touch Display's backlight being off.
     const dark_display_hash: u64 = 1;
 
+    /// EMMC2 as it comes up: the card is on it and no radio is, which is how a Pi 4 is wired.
+    /// `bcm2711-rpi-4-b.dts` marks it `broken-cd`, there being no card-detect line to read.
+    fn emmc2Reset() sdhost_mod.ArasanSdhci {
+        return .{ .routed_to_sd_card = true, .routed_to_wifi = false };
+    }
+
     /// Folds the addresses a peripheral answers at onto the one window the dispatch uses,
     /// `0x20000000..0x20ffffff`: the VideoCore's own `0x7e000000`, and whichever physical base
     /// this chip puts them at.
@@ -1482,6 +1499,13 @@ pub const Bcm2835 = struct {
                     break :blk v;
                 } else 0,
                 .sdhci => if (addr -% sdhost_mod.ArasanSdhci.BASE_ADDR < sdhost_mod.ArasanSdhci.SIZE) self.sdhci.read32WithSd(addr - sdhost_mod.ArasanSdhci.BASE_ADDR, &self.sdhost) else 0,
+                .emmc2 => blk: {
+                    if (self.soc != .bcm2711) {
+                        self.reportUnmappedMmio(addr);
+                        break :blk 0;
+                    }
+                    break :blk if (addr -% EMMC2_BASE < sdhost_mod.ArasanSdhci.SIZE) self.emmc2.read32WithSd(addr - EMMC2_BASE, &self.sdhost) else 0;
+                },
                 .hvs => self.hvs.read32(addr - hvs_mod.Hvs.BASE_ADDR),
                 .bsc1 => if (addr -% i2c_mod.BscController.BSC1_BASE < i2c_mod.BscController.SIZE) self.bsc1.read32(addr - i2c_mod.BscController.BSC1_BASE) else 0,
                 .bsc2 => if (addr -% i2c_mod.BscController.BSC2_BASE < i2c_mod.BscController.SIZE) self.bsc2.read32(addr - i2c_mod.BscController.BSC2_BASE) else 0,
@@ -1647,6 +1671,12 @@ pub const Bcm2835 = struct {
                     self.spiSelects();
                     self.pumpBt();
                     self.updateIrqsBank1();
+                },
+                .emmc2 => if (self.soc != .bcm2711) {
+                    self.reportUnmappedMmio(addr);
+                } else if (addr -% EMMC2_BASE < sdhost_mod.ArasanSdhci.SIZE) {
+                    self.emmc2.write32WithSd(addr - EMMC2_BASE, val, &self.sdhost);
+                    self.updateIrqsBank2();
                 },
                 .sdhci => if (addr -% sdhost_mod.ArasanSdhci.BASE_ADDR < sdhost_mod.ArasanSdhci.SIZE) {
                     const offset = addr - sdhost_mod.ArasanSdhci.BASE_ADDR;
@@ -2691,4 +2721,66 @@ test "an earlier chip has no GIC in its map and routes as it always did" {
     try std.testing.expect(soc.hasPendingIrqForCore(0));
     // And nothing was handed to the GIC on the way
     try std.testing.expect(!soc.gic.pendingForCore(0));
+}
+
+test "a Pi 4 reads its card through EMMC2, where its device tree puts the controller" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var disk: [2048]u8 = @splat(0);
+    // Something to find in sector 1
+    std.mem.writeInt(u32, disk[512..516], 0xc0ffee01, .little);
+    std.mem.writeInt(u32, disk[1020..1024], 0xc0ffee02, .little);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+    soc.sdhost.attachMutableSlice(&disk);
+
+    // The card is on EMMC2 and no radio is, which is how `bcm2711-rpi-4-b.dts` wires it
+    try std.testing.expect(soc.emmc2.routed_to_sd_card);
+    try std.testing.expect(!soc.emmc2.routed_to_wifi);
+
+    // `mmc@7e340000`, which the ARM sees at 0xfe340000
+    const emmc2 = 0xfe340000;
+    soc.write32(emmc2 + 0x34, 0xffffffff); // INT_ENABLE
+    soc.write32(emmc2 + 0x38, 0xffffffff); // SIGNAL_ENABLE
+    soc.write32(emmc2 + 0x04, (1 << 16) | 512); // one block of 512
+    soc.write32(emmc2 + 0x08, 1); // sector 1
+    // CMD17, READ_SINGLE_BLOCK, reading into the buffer rather than over DMA
+    soc.write32(emmc2 + 0x0c, (17 << 24) | (0x3a << 16) | 0x0010);
+
+    // The card's sector comes back a word at a time from the buffer register
+    try std.testing.expectEqual(@as(u32, 0xc0ffee01), soc.read32(emmc2 + 0x20));
+    var i: usize = 1;
+    var last: u32 = 0;
+    while (i < 128) : (i += 1) last = soc.read32(emmc2 + 0x20);
+    try std.testing.expectEqual(@as(u32, 0xc0ffee02), last);
+
+    // And it answers at its VideoCore address too, as every peripheral does
+    try std.testing.expectEqual(soc.read32(0x7e340004), soc.read32(emmc2 + 0x04));
+
+    // The Arasan controller is still its own thing at 0x7e300000, untouched by any of that
+    try std.testing.expect(soc.sdhci.routed_to_wifi);
+}
+
+test "a chip with no EMMC2 says so rather than answering for one" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2837;
+
+    // A Pi 3 has nothing at 0x7e340000: reading it is an unemulated peripheral, as it was
+    // before the BCM2711's controller was mapped there
+    try std.testing.expect(!soc.unmapped_mmio_used);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0x3f340000 + 0x04));
+    try std.testing.expect(soc.unmapped_mmio_used);
+
+    // And writing it changes nothing in the controller the chip does not have
+    soc.write32(0x3f340000 + 0x04, 0xffff);
+    try std.testing.expectEqual(@as(u32, 0), soc.emmc2.regs[1]);
 }
