@@ -3444,3 +3444,35 @@ test "a button on a pin holds it down, and the pin's pull-up has it up again whe
     try std.testing.expect(chip.pinLevels() >> 15 & 1 != 0);
     try std.testing.expectEqual(@as(u32, 1), button.presses);
 }
+
+test "the converter reads the knob on its pin where the knob is turned to" {
+    const pot_dev = @import("../devices/potentiometer.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+
+    // A knob on GP26, the converter's first input, turned a quarter of the way round
+    var knob: pot_dev.Potentiometer = .{ .position = 250 };
+    knob.wire(chip.devicePins(), .{ .data = 26 });
+    try chip.attachAnalog(26, knob.analogSource());
+
+    const adc = Rp2350.cfg.adc;
+    const mhz = Rp2350.cfg.cycles_per_us;
+    const convert = struct {
+        fn f(c: anytype) !u32 {
+            // Enabled, on input 0 (GP26), one conversion; it takes a couple of microseconds
+            try c.write32(0, adc + 0x00, 1);
+            try c.write32(0, adc + 0x00, 1 | 4);
+            c.cores[0].cycles += 10 * mhz;
+            c.update();
+            return try c.read32(0, adc + 0x04) & 0xfff;
+        }
+    }.f;
+
+    // A quarter of 3.3 V, as twelve bits of it
+    try std.testing.expectApproxEqAbs(@as(f32, 4095.0) / 4, @as(f32, @floatFromInt(try convert(chip))), 8);
+    knob.position = 1000;
+    try std.testing.expectApproxEqAbs(@as(f32, 4095), @as(f32, @floatFromInt(try convert(chip))), 8);
+    knob.position = 0;
+    try std.testing.expectEqual(@as(u32, 0), try convert(chip));
+}
