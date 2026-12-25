@@ -39,6 +39,8 @@ const buzzer_mod = @import("buzzer.zig");
 const Buzzer = buzzer_mod.Buzzer;
 const range_mod = @import("range_finder.zig");
 const RangeFinder = range_mod.RangeFinder;
+const stepper_mod = @import("stepper.zig");
+const Stepper = stepper_mod.Stepper;
 const st7789 = @import("st7789.zig");
 const hub75 = @import("hub75.zig");
 const dvi = @import("dvi.zig");
@@ -299,6 +301,7 @@ pub const Kind = enum {
     light_sensor,
     buzzer,
     range_finder,
+    stepper,
     st7789,
     hub75,
     dvi,
@@ -375,6 +378,7 @@ pub const Kind = enum {
             .light_sensor => "Light Sensor",
             .buzzer => "Buzzer",
             .range_finder => "HC-SR04",
+            .stepper => "Stepper Motor",
             .st7789 => "ST7789",
             .hub75 => "HUB75",
             .dvi => "DVI Monitor",
@@ -422,6 +426,7 @@ pub const Kind = enum {
             .light_sensor => "A photoresistor on an analogue pin",
             .buzzer => "A piezo that sounds at the pin's rate",
             .range_finder => "An ultrasonic range finder",
+            .stepper => "A geared motor on four coils",
             .st7789 => "240 \u{d7} 240 colour LCD",
             .hub75 => "128 \u{d7} 64 LED matrix panel",
             .dvi => "640 \u{d7} 480 monitor on a DVI link",
@@ -443,7 +448,7 @@ pub const Kind = enum {
             .ssd1306, .lcd1602 => &.{ .i2c, .gpio },
             .neo6m, .lcd_backpack => &.{.uart},
             .ssd1309, .max7219, .ssd1680 => &.{.spi},
-            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
+            .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .stepper, .st7789, .hub75, .serial_flash, .dvi => &.{.gpio},
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{.bluetooth},
         };
     }
@@ -460,6 +465,7 @@ pub const Kind = enum {
             .seven_segment => .{ seven_segment.width, seven_segment.height },
             .led, .rgb_led => .{ led_mod.width, led_mod.height },
             .servo => .{ servo_mod.width, servo_mod.height },
+            .stepper => .{ stepper_mod.width, stepper_mod.height },
             .dvi => .{ dvi.width, dvi.height },
             .lcd1602, .lcd_backpack => .{ lcd1602.width, lcd1602.height },
             .max7219 => .{ max7219.width, max7219.height },
@@ -472,7 +478,7 @@ pub const Kind = enum {
         return switch (k) {
             .bmp280, .bme280, .mpu6050, .mpu9250, .ina219, .ina228, .ina237, .ina260, .lis3dh, .mma8451, .mcp9808, .mpl3115a2, .dht, .ds18b20, .pa1010d, .neo6m, .microphone, .light_sensor, .range_finder => .sensor,
             .ssd1306, .ssd1309, .ssd1680, .st7789, .lcd1602, .lcd_backpack, .max7219, .ht16k33, .hub75, .seven_segment, .dvi => .display,
-            .led, .rgb_led, .ws2812, .apa102, .servo, .buzzer => .light,
+            .led, .rgb_led, .ws2812, .apa102, .servo, .buzzer, .stepper => .light,
             .joystick, .encoder, .ir_receiver, .button, .potentiometer => .control,
             .pcf8523, .serial_flash => .other,
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => .wireless,
@@ -532,7 +538,7 @@ pub const Kind = enum {
             .ssd1306 => &.{ 0x3c, 0x3d },
             // (A PCF8574's, or a PCF8574A's, as the backpacks are set)
             .lcd1602 => &.{ 0x27, 0x3f },
-            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
+            .ssd1309, .max7219, .ssd1680, .joystick, .microphone, .encoder, .ws2812, .apa102, .ir_receiver, .ds18b20, .dht, .seven_segment, .led, .rgb_led, .servo, .button, .potentiometer, .light_sensor, .buzzer, .range_finder, .stepper, .st7789, .hub75, .serial_flash, .dvi, .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => &.{},
         };
     }
 
@@ -559,6 +565,13 @@ pub const Kind = enum {
             .range_finder => switch (line) {
                 .data => "Trig",
                 .a => "Echo",
+                else => line.label(),
+            },
+            .stepper => switch (line) {
+                .data => "IN1",
+                .clk => "IN2",
+                .a => "IN3",
+                .b => "IN4",
                 else => line.label(),
             },
             .serial_flash => switch (line) {
@@ -605,6 +618,14 @@ pub const Kind = enum {
             // (the first of the converter's own pins)
             .potentiometer, .light_sensor => if (chip != .rp2) chip.defaultLine(line) else 26,
             .buzzer => if (chip != .rp2) chip.defaultLine(line) else 16,
+            // (four pins in a row, clear of the buses' own)
+            .stepper => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
+                .data => 10,
+                .clk => 11,
+                .a => 12,
+                .b => 13,
+                else => chip.defaultLine(line),
+            },
             // (what it is set off by, and what it answers on)
             .range_finder => if (chip != .rp2) chip.defaultLine(line) else switch (line) {
                 .data => 17,
@@ -675,6 +696,7 @@ pub const Kind = enum {
             .seven_segment => &.{ .data, .int },
             .led, .servo, .button, .potentiometer, .light_sensor, .buzzer => &.{.data},
             .range_finder => &.{ .data, .a },
+            .stepper => &.{ .data, .clk, .a, .b },
             // (One a colour, in the order they are named)
             .rgb_led => &.{ .data, .a, .b },
             // (Its lanes and its clock are the pin pairs from there, as a DVI socket has them)
@@ -764,6 +786,7 @@ pub const Model = union(Kind) {
     light_sensor: Potentiometer,
     buzzer: Buzzer,
     range_finder: RangeFinder,
+    stepper: Stepper,
     st7789: st7789.St7789,
     hub75: hub75.Hub75,
     dvi: dvi.Dvi,
@@ -1002,6 +1025,7 @@ pub const PinDevice = struct {
             },
             .buzzer => |*m| m.powerOn(),
             .range_finder => |*m| m.powerOn(),
+            .stepper => |*m| m.powerOn(),
             .st7789 => |*m| m.powerOn(),
             .hub75 => |*m| m.powerOn(),
             .dvi => |*m| m.powerOn(),
@@ -1265,6 +1289,13 @@ pub const PinDevice = struct {
                 buf[0] = .{ .label = "Lit", .value = std.fmt.bufPrint(text, "{d} of {d}", .{ m.litCount(), led_strip.count }) catch "" };
                 return buf[0..1];
             },
+            .stepper => |*m| {
+                const half = text.len / 2;
+                buf[0] = .{ .label = "Turned to", .value = std.fmt.bufPrint(text[0..half], "{d:.1}\u{b0}", .{m.angleDeg()}) catch "" };
+                buf[1] = .{ .label = "Steps", .value = std.fmt.bufPrint(text[half..], "{d}", .{m.steps()}) catch "" };
+                buf[2] = .{ .label = "Coils", .value = if (m.holding) "Holding" else "Off" };
+                return buf[0..3];
+            },
             .range_finder => |*m| {
                 const half = text.len / 2;
                 buf[0] = .{ .label = "Looking at", .value = if (m.distance_cm > range_mod.furthest_cm)
@@ -1326,6 +1357,7 @@ pub const PinDevice = struct {
             .seven_segment => |*m| m.render(out),
             .led, .rgb_led => |*m| m.render(out),
             .servo => |*m| m.render(out),
+            .stepper => |*m| m.render(out),
             .ht16k33 => |*m| m.render(out),
             .lcd1602, .lcd_backpack => |*m| m.render(out),
             .max7219 => |*m| m.render(out),
@@ -1367,6 +1399,7 @@ pub const PinDevice = struct {
             .potentiometer, .light_sensor => |*m| @bitCast(m.position),
             .buzzer => |*m| m.gen,
             .range_finder => |*m| m.gen,
+            .stepper => |*m| m.gen,
             .serial_flash => |*m| m.gen,
             // (drawn again as each second of its pairing window goes)
             .bt_mouse, .bt_keyboard, .ble_mouse, .ble_keyboard => |*m| m.secondsLeft(),

@@ -3522,3 +3522,45 @@ test "a buzzer on a PWM pin sounds at the note the firmware set the slice to" {
     }
     try std.testing.expect(!buzzer.sounding());
 }
+
+test "a stepper on four SIO pins follows the sequence the firmware drives them in" {
+    const stepper_dev = @import("../devices/stepper.zig");
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    chip.boot();
+
+    var motor: stepper_dev.Stepper = .{};
+    motor.wire(chip.devicePins(), .{ .data = 10, .clk = 11, .a = 12, .b = 13 });
+    try chip.attachPins(motor.pinWatcher());
+
+    const io = Rp2350.cfg.io_bank0;
+    const sio: u32 = 0xd000_0000;
+    for ([_]u32{ 10, 11, 12, 13 }) |pin| try chip.write32(0, io + pin * 8 + 4, 5); // SIO
+    try chip.write32(0, sio + 0x38, 0xf << 10); // Those four as outputs
+    chip.pins_dirty = true;
+    chip.update();
+
+    // Wave drive forwards: a coil at a time. The first pattern is only where it is; the seven
+    // after it are a step each.
+    for ([_]u32{ 1, 2, 4, 8, 1, 2, 4, 8 }) |bits| {
+        try chip.write32(0, sio + 0x10, @as(u32, bits) << 10); // GPIO_OUT
+        chip.pins_dirty = true;
+        chip.update();
+    }
+    try std.testing.expectEqual(@as(i64, 7), motor.steps());
+    try std.testing.expect(motor.holding);
+
+    // And back the other way, which takes it back where it started
+    for ([_]u32{ 4, 2, 1, 8, 4, 2, 1 }) |bits| {
+        try chip.write32(0, sio + 0x10, @as(u32, bits) << 10);
+        chip.pins_dirty = true;
+        chip.update();
+    }
+    try std.testing.expectEqual(@as(i64, 0), motor.steps());
+
+    // The coils let go of: it holds nothing
+    try chip.write32(0, sio + 0x10, 0);
+    chip.pins_dirty = true;
+    chip.update();
+    try std.testing.expect(!motor.holding);
+}
