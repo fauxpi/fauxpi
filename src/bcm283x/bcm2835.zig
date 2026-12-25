@@ -2902,3 +2902,71 @@ test "a guest acknowledges on the core it is running on, not on core 0" {
     try std.testing.expectEqual(@as(u64, 30), cpu.x[1]);
     try std.testing.expect(!soc.hasPendingIrqForCore(1)); // active on core 1 now
 }
+
+test "a Pi 4 core rings another core through the GIC and that core takes it" {
+    const arm1176 = @import("../cpu/arm1176.zig");
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+    const sgi: u32 = 3; // one of the IDs Linux rings between cores with
+    const result_addr: u32 = 0x8000;
+
+    soc.write32(gicd + 0x000, 1); // GICD_CTLR
+
+    // Core 1 is listening: its own interface up and that SGI enabled, both banked to it
+    soc.write32Core(gicc + 0x004, 0xf0, 1);
+    soc.write32Core(gicc + 0x000, 1, 1);
+    soc.write32Core(gicd + 0x100, @as(u32, 1) << @intCast(sgi), 1);
+
+    // Core 0's guest: one store to GICD_SGIR naming core 1, then spin
+    std.mem.writeInt(u32, ram[0x1000..0x1004], 0xb9000001, .little); // str w1, [x0]
+    std.mem.writeInt(u32, ram[0x1004..0x1008], 0x14000000, .little); // b .
+
+    // Core 1's guest: spin with interrupts open; its vector acknowledges and records
+    std.mem.writeInt(u32, ram[0x3000..0x3004], 0xd50342ff, .little); // msr daifclr, #2
+    std.mem.writeInt(u32, ram[0x3004..0x3008], 0x14000000, .little); // b .
+    const vbar1: u64 = 0x4000;
+    const vec: usize = @intCast(vbar1 + 0x280);
+    std.mem.writeInt(u32, ram[vec..][0..4], 0xb9400001, .little); // ldr w1, [x0]  (GICC_IAR)
+    std.mem.writeInt(u32, ram[vec + 4 ..][0..4], 0xb9000041, .little); // str w1, [x2]
+    std.mem.writeInt(u32, ram[vec + 8 ..][0..4], 0xb9000061, .little); // str w1, [x3]  (EOIR)
+    std.mem.writeInt(u32, ram[vec + 12 ..][0..4], 0x14000000, .little); // b .
+
+    const Cpu = arm1176.Arm1176(Bcm2835);
+    var cpu0: Cpu = .{};
+    cpu0.initReset64(0x1000, 0);
+    cpu0.x[0] = gicd + 0xf00; // GICD_SGIR
+    cpu0.x[1] = (@as(u64, 0b0010) << 16) | sgi; // target list: core 1 alone, filter 0
+
+    var cpu1: Cpu = .{};
+    cpu1.initReset64(0x3000, 0);
+    cpu1.mmu.core_id = 1;
+    cpu1.mmu.vbar_el2 = vbar1;
+    cpu1.x[0] = gicc + 0x00c;
+    cpu1.x[2] = result_addr;
+    cpu1.x[3] = gicc + 0x010;
+
+    // Core 1 is waiting and nothing has rung yet
+    _ = cpu1.runSteps(&soc, 8);
+    try std.testing.expect(!soc.hasPendingIrqForCore(1));
+    try std.testing.expectEqual(@as(u64, 0x3004), cpu1.pc64);
+
+    // Core 0 rings it
+    _ = cpu0.runSteps(&soc, 4);
+    try std.testing.expect(soc.hasPendingIrqForCore(1));
+    try std.testing.expect(!soc.hasPendingIrqForCore(0)); // and not itself
+
+    // Core 1 wakes into its handler and acknowledges its own doorbell
+    _ = cpu1.runSteps(&soc, 64);
+    try std.testing.expectEqual(sgi, std.mem.readInt(u32, ram[result_addr..][0..4], .little));
+
+    // An SGI is edge-like: once taken and ended it does not come back on its own
+    try std.testing.expect(!soc.hasPendingIrqForCore(1));
+}
