@@ -495,12 +495,25 @@ pub const Kind = enum {
         return k.canBeOn(.i2c);
     }
 
+    /// Whether what it is told by a pin is paced by a PWM channel, which a BCM283x drives as
+    /// exactly as an RP2 does: an LED is as bright as its pin is high for, and a servo is sent
+    /// where to go by how long it is held there, both of which hardware PWM is what drives on a
+    /// Raspberry Pi. Everything else on the GPIOs alone is told by a pin the software itself
+    /// moves, which only PIO follows closely enough.
+    pub fn pwmDriven(k: Kind) bool {
+        return switch (k) {
+            .led, .rgb_led, .servo => true,
+            else => false,
+        };
+    }
+
     /// Whether `chip` has what it needs: a device on the GPIOs *alone* wants an RP2040's or
-    /// RP2350's analogue inputs, or its PIO driving pins to the nanosecond, and a BCM283x has
-    /// neither. One with a bus of its own goes on either chip, the GPIOs being only one of the
-    /// places it can be (`chipBuses` says which of them this chip has).
+    /// RP2350's analogue inputs, or its PIO driving pins to the nanosecond, which a BCM283x has
+    /// neither of — unless a PWM channel is what paces it (`pwmDriven`), which both chips have.
+    /// One with a bus of its own goes on either chip, the GPIOs being only one of the places it
+    /// can be (`chipBuses` says which of them this chip has).
     pub fn onChip(k: Kind, chip: Chip) bool {
-        if (chip == .rp2) return true;
+        if (chip == .rp2 or k.pwmDriven()) return true;
         for (k.buses()) |b| if (b != .gpio) return true;
         return false;
     }
@@ -510,7 +523,7 @@ pub const Kind = enum {
     pub fn chipBuses(k: Kind, chip: Chip, buf: *[4]Bus) []Bus {
         var n: usize = 0;
         for (k.buses()) |b| {
-            if (chip != .rp2 and b == .gpio) continue;
+            if (chip != .rp2 and b == .gpio and !k.pwmDriven()) continue;
             buf[n] = b;
             n += 1;
         }
@@ -2476,4 +2489,34 @@ test "a Bluetooth device's pairing button gives up after a couple of minutes, an
     try testing.expect(m.pairing);
     d.tick(BtDevice.window_us);
     try testing.expect(!m.pairing);
+}
+
+test "an LED and a servo go on a Raspberry Pi's GPIOs, and a bit-banged protocol does not" {
+    var buf: [4]Bus = undefined;
+
+    // What a PWM channel paces goes on either chip
+    for ([_]Kind{ .led, .rgb_led, .servo }) |k| {
+        try std.testing.expect(k.pwmDriven());
+        try std.testing.expect(k.onChip(.bcm283x));
+        try std.testing.expect(k.onChip(.rp2));
+        try std.testing.expect(std.mem.indexOfScalar(Bus, k.chipBuses(.bcm283x, &buf), .gpio) != null);
+    }
+
+    // A protocol the software has to time to the nanosecond, and anything wanting an analogue
+    // input, stays on a Pico
+    for ([_]Kind{ .ws2812, .apa102, .dht, .ds18b20, .ir_receiver, .joystick, .microphone, .seven_segment, .dvi, .hub75 }) |k| {
+        try std.testing.expect(!k.pwmDriven());
+        try std.testing.expect(!k.onChip(.bcm283x));
+        try std.testing.expect(k.onChip(.rp2));
+        try std.testing.expectEqual(@as(usize, 0), k.chipBuses(.bcm283x, &buf).len);
+    }
+
+    // One with a bus of its own is on either chip, the GPIOs being a Pico's alone for it
+    try std.testing.expect(Kind.bmp280.onChip(.bcm283x));
+    try std.testing.expect(std.mem.indexOfScalar(Bus, Kind.bmp280.chipBuses(.bcm283x, &buf), .gpio) == null);
+    try std.testing.expect(std.mem.indexOfScalar(Bus, Kind.bmp280.chipBuses(.rp2, &buf), .gpio) != null);
+
+    // A Pi wires an LED to GPIO18, which is PWM0's at ALT5: hardware PWM without rewiring it
+    try std.testing.expectEqual(@as(u6, 18), Kind.led.defaultLine(.bcm283x, .data));
+    try std.testing.expectEqual(@as(u6, 18), Kind.servo.defaultLine(.bcm283x, .data));
 }

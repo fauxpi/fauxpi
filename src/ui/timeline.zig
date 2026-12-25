@@ -142,6 +142,7 @@ const Box = struct {
             .spi => if (sdk) 0xa22c6f else 0xd83a94,
             .i2c => if (sdk) 0x1d6089 else 0x439ed6,
             .adc => 0x2e7d32,
+            .pwm => 0xb06000,
         }) };
     }
 

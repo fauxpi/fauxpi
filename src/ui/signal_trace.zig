@@ -19,13 +19,14 @@ pub const SignalTrace = struct {
     quiet_inputs: u64 = 0,
 
     /// The bus a pin is set up for, and which of its lines it is (as the Pico's pinout names
-    /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA"); or the ADC's input it is ("ADC0").
+    /// them: "UART0 TX", "SPI1 CSn", "I2C0 SDA"); or the ADC's input it is ("ADC0"), or the PWM
+    /// channel driving it ("PWM0").
     pub const Role = struct {
         bus: Bus = .none,
         instance: u1 = 0,
         line: u2 = 0,
 
-        pub const Bus = enum(u3) { none, uart, spi, i2c, adc };
+        pub const Bus = enum(u3) { none, uart, spi, i2c, adc, pwm };
 
         /// Whether it is on the pin the Pico's SDK has for it by default (as the Pico's pinout
         /// marks them): UART0 on GP0 and GP1, I2C0 on GP4 and GP5, SPI0 on GP16 to GP19.
@@ -36,8 +37,8 @@ pub const SignalTrace = struct {
                 .uart => pin == r.line,
                 .i2c => pin == 4 + @as(u6, r.line),
                 .spi => pin == 16 + @as(u6, r.line),
-                // (Its inputs are on their pins only)
-                .adc => true,
+                // (Its inputs, and a PWM channel's outputs, are on their pins only)
+                .adc, .pwm => true,
             };
         }
 
@@ -45,6 +46,7 @@ pub const SignalTrace = struct {
             const bus, const lines = switch (r.bus) {
                 .none => return "",
                 .adc => return std.fmt.bufPrint(buf, "ADC{d}", .{r.line}) catch "",
+                .pwm => return std.fmt.bufPrint(buf, "PWM{d}", .{r.instance}) catch "",
                 .uart => .{ "UART", [4][]const u8{ "TX", "RX", "CTS", "RTS" } },
                 .spi => .{ "SPI", [4][]const u8{ "RX", "CSn", "SCK", "TX" } },
                 .i2c => .{ "I2C", [4][]const u8{ "SDA", "SCL", "", "" } },

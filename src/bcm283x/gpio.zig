@@ -77,6 +77,11 @@ pub const Gpio = struct {
     /// anything else outside.
     dev_mask: u64 = 0,
     dev_level: u64 = 0,
+    /// Pins the chip drives through an alt function rather than as plain outputs (a PWM
+    /// channel's), at `alt_level`. Like an output, this is the chip's own end of the pin, so it
+    /// is what the pin is at whatever is pulling it.
+    alt_mask: u64 = 0,
+    alt_level: u64 = 0,
 
     /// The edges detected and latched (GPEDS, less its level detects, which are not latched:
     /// `eventStatus`)
@@ -138,6 +143,8 @@ pub const Gpio = struct {
                 0, 1 => .{ .bus = .i2c, .instance = 0, .line = @intCast(pin) },
                 2, 3 => .{ .bus = .i2c, .instance = 1, .line = @intCast(pin - 2) },
                 7, 8 => .{ .bus = .spi, .instance = 0, .line = 1 },
+                12 => .{ .bus = .pwm, .instance = 0 },
+                13 => .{ .bus = .pwm, .instance = 1 },
                 9 => .{ .bus = .spi, .instance = 0, .line = 0 },
                 10 => .{ .bus = .spi, .instance = 0, .line = 3 },
                 11 => .{ .bus = .spi, .instance = 0, .line = 2 },
@@ -153,6 +160,8 @@ pub const Gpio = struct {
             },
             .alt5 => switch (pin) {
                 14, 15 => .{ .bus = .uart, .instance = 1, .line = @intCast(pin - 14) },
+                18 => .{ .bus = .pwm, .instance = 0 },
+                19 => .{ .bus = .pwm, .instance = 1 },
                 else => .{},
             },
             else => .{},
@@ -183,7 +192,7 @@ pub const Gpio = struct {
         t.record(.{
             .at_us = if (self.clock_us) |c| c.* else 0,
             .levels = (self.effectiveLevels() | idle_high) & HEADER_PIN_MASK,
-            .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask | self.dev_mask) & HEADER_PIN_MASK),
+            .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask | self.dev_mask | self.alt_mask) & HEADER_PIN_MASK),
             .outputs = outputs,
             .inputs = inputs,
         });
@@ -222,6 +231,8 @@ pub const Gpio = struct {
     /// to BCM283x power-on hardware defaults while preserving external hardware connections.
     pub fn resetSocState(self: *Gpio) void {
         self.gpfsel = @splat(0);
+        self.alt_mask = 0;
+        self.alt_level = 0;
         self.refreshMasks();
         self.out_level = 0;
         self.pull_up_mask = DEFAULT_PULL_UP_MASK;
@@ -241,9 +252,10 @@ pub const Gpio = struct {
 
     pub fn effectiveLevels(self: *const Gpio) u64 {
         const out_mask = self.out_mask;
+        const alt = self.alt_mask & ~out_mask;
         const outside = self.ext_mask | self.dev_mask;
         const input_levels = (self.pull_up_mask & ~outside) | (self.ext_level & self.ext_mask & ~self.dev_mask) | (self.dev_level & self.dev_mask);
-        return (self.out_level & out_mask) | (input_levels & ~out_mask);
+        return (self.out_level & out_mask) | (self.alt_level & alt) | (input_levels & ~out_mask & ~alt);
     }
 
     pub fn getPinFunction(self: *const Gpio, pin: u6) Function {
@@ -336,6 +348,25 @@ pub const Gpio = struct {
         }
         self.updateEdgeEvents(prev, self.effectiveLevels());
         self.changed();
+    }
+
+    /// The chip drives the pins in `mask` through an alt function to `levels` (a PWM channel's
+    /// output on the pins `GPFSEL` has given it), and lets the others go. Whether the header's
+    /// pins changed, for a device watching them.
+    pub fn driveAlt(self: *Gpio, mask: u64, levels: u64) bool {
+        const new_level = (self.alt_level & ~mask) | (levels & mask);
+        if (mask == self.alt_mask and new_level == self.alt_level) return false;
+        const prev = self.effectiveLevels();
+        self.alt_mask = mask;
+        self.alt_level = new_level;
+        const now = self.effectiveLevels();
+        if (now == prev) return false;
+        self.updateEdgeEvents(prev, now);
+        if (((prev ^ now) & HEADER_PIN_MASK) != 0) {
+            self.changed();
+            return true;
+        }
+        return false;
     }
 
     /// A device on the header drives GPIO `pin` high or low (or, null, lets it go).

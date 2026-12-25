@@ -1422,7 +1422,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 soc.timer.usUntilNextMatch(16),
                 @min(
                     soc.arm_timer.usUntilNextMatch(16),
-                    soc.pm.usUntilWatchdogExpire(16),
+                    @min(soc.pm.usUntilWatchdogExpire(16), soc.usUntilPwmEdge(16)),
                 ),
             );
             for (0..num_cores) |i| {
@@ -1437,6 +1437,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         soc.arm_timer.advance(timer_ticks, &soc.intc);
         soc.pm.advance(timer_ticks);
         soc.advanceAudio(timer_ticks);
+        soc.advancePwm();
         const next_cntpct = (soc.timer.counter * 96) / 5;
         for (0..num_cores) |i| {
             if (!cpus[i].halted_spin) {
@@ -1481,7 +1482,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        soc.pm.usUntilWatchdogExpire(1_000_000),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1547,6 +1548,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.arm_timer.advance(jump, &soc.intc);
                     soc.pm.advance(jump);
                     soc.advanceAudio(jump);
+                    soc.advancePwm();
                     soc.usb.pollNetwork(soc.vc_ram);
                     soc.sdhci.wifi.pollNetwork();
                     soc.usb.wakeIfPending();
@@ -1563,7 +1565,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        soc.pm.usUntilWatchdogExpire(1_000_000),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1591,7 +1593,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        soc.pm.usUntilWatchdogExpire(1_000_000),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1612,6 +1614,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 soc.arm_timer.advance(jump, &soc.intc);
                 soc.pm.advance(jump);
                 soc.advanceAudio(jump);
+                soc.advancePwm();
                 if (soc.timer.counter -| last_guest_vblank_us >= 16_667) {
                     last_guest_vblank_us = soc.timer.counter;
                     soc.triggerVblank();

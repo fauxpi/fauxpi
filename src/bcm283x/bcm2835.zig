@@ -26,6 +26,7 @@ const analog_pin = @import("../devices/analog_pin.zig");
 const pin_watch = @import("../devices/pin_watch.zig");
 const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
+const pwm_mod = @import("pwm.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
 const smi_mod = @import("smi.zig");
@@ -114,7 +115,11 @@ pub const Bcm2835 = struct {
     last_output: Output = .hdmi,
     audio_fifo: audio_mod.AudioFifo = .{},
     vchiq: audio_mod.Vchiq = .{},
-    pwm: audio_mod.PwmAudio = .{},
+    pwm: pwm_mod.Pwm = .{},
+    /// Devices watching the pins (an LED, a servo), which a PWM channel driving one of its pins
+    /// is shown every edge of.
+    pin_watchers: [8]pin_watch.Watcher = undefined,
+    pin_watcher_count: usize = 0,
     i2s: audio_mod.I2sPcm = .{},
     spi0: spi_mod.Spi0 = .{},
     smi: smi_mod.Smi = .{},
@@ -177,6 +182,7 @@ pub const Bcm2835 = struct {
         self.i2s = .{};
         self.spi0 = .{};
         self.spi_device_count = 0;
+        self.pin_watcher_count = 0;
         self.spi_logging = false;
         self.smi = .{};
         self.mphi = .{};
@@ -494,11 +500,90 @@ pub const Bcm2835 = struct {
         return error.NoAnalogInputs;
     }
 
-    /// Nor has it PIO, which is what drives the pins finely enough for a device that watches them
-    /// pulse by pulse.
+    /// Puts a device that watches the pins on them; `chip` keeps a pointer to it. It is shown
+    /// them at once, so that it starts from how they are.
+    ///
+    /// It has no PIO to drive a pin to the nanosecond from software, so a device that needs
+    /// that is kept off the board (`Kind.onChip`); what it does have is the PWM channels, whose
+    /// edges follow from their registers rather than from where a slice of guest instructions
+    /// happens to end, and so are exact however coarsely the board's own clock moves.
     pub fn attachPins(self: *Bcm2835, watcher: pin_watch.Watcher) !void {
-        _ = .{ self, watcher };
-        return error.NotOnGpio;
+        if (self.pin_watcher_count == self.pin_watchers.len) return error.TooManyDevices;
+        self.pin_watchers[self.pin_watcher_count] = watcher;
+        self.pin_watcher_count += 1;
+        self.pin_watchers[self.pin_watcher_count - 1].poll(self.gpio.effectiveLevels(), self.nowNs());
+    }
+
+    /// How long the board has been running, in nanoseconds: its microseconds, which is as fine
+    /// as its own clock goes. A PWM edge is placed between them, from the channel's own count.
+    pub fn nowNs(self: *const Bcm2835) u64 {
+        return self.timer.counter * 1000;
+    }
+
+    /// Shows every watcher the pins as they are at `at_ns`.
+    fn pollPinWatchers(self: *Bcm2835, at_ns: u64) void {
+        if (self.pin_watcher_count == 0) return;
+        const levels = self.gpio.effectiveLevels();
+        for (self.pin_watchers[0..self.pin_watcher_count]) |*w| w.poll(levels, at_ns);
+    }
+
+    /// What `Pwm.advance` calls as a channel moves: the pins it drives move with it, and a
+    /// device watching one of them is shown that at the moment it happens.
+    pub fn pwmEdge(self: *Bcm2835, at_ns: u64, out: [2]bool) void {
+        self.applyPwmPins(out);
+        self.pollPinWatchers(at_ns);
+    }
+
+    /// Drives each pin `GPFSEL` has given to a PWM channel to what that channel is putting out.
+    fn applyPwmPins(self: *Bcm2835, out: [2]bool) void {
+        var mask: u64 = 0;
+        var levels: u64 = 0;
+        for (pwm_mod.Pwm.pins) |p| {
+            const want: gpio_mod.Gpio.Function = switch (p.alt) {
+                .alt0 => .alt0,
+                .alt5 => .alt5,
+            };
+            if (self.gpio.getPinFunction(p.pin) != want) continue;
+            const bit = @as(u64, 1) << p.pin;
+            mask |= bit;
+            if (out[p.channel]) levels |= bit;
+        }
+        _ = self.gpio.driveAlt(mask, levels);
+    }
+
+    /// Whether a device is watching a pin a PWM channel is driving, which is what makes it worth
+    /// following the channels edge by edge rather than simply taking them on.
+    fn watchingPwmPins(self: *const Bcm2835) bool {
+        if (self.pin_watcher_count == 0) return false;
+        return self.gpio.alt_mask != 0;
+    }
+
+    /// Runs the PWM channels up to the board's time now, driving the pins they have been given
+    /// and showing a device on one of them every edge as it falls.
+    ///
+    /// Every watcher is then shown the pins once more, whether a channel moved or not: software
+    /// driving a pin itself is the other way a device is told anything, and what reaches it that
+    /// way is only as fine as the board's clock, which moves a slice of guest instructions at a
+    /// time. That is close enough for what these devices do with a pin — an LED cares about how
+    /// much of the time it is high, not when — and far too coarse for a protocol timed to the
+    /// nanosecond, which is why those devices are kept off the board (`Kind.onChip`).
+    pub fn advancePwm(self: *Bcm2835) void {
+        // (A pin only picked up its channel when GPFSEL was written, which the channels know
+        // nothing of: settle the pins first, so that `watchingPwmPins` sees them)
+        self.applyPwmPins(self.pwm.outputs());
+        self.pwm.advance(self.cprman.pwmClockHz(), self.nowNs(), self.watchingPwmPins(), self);
+        self.applyPwmPins(self.pwm.outputs());
+        self.pollPinWatchers(self.nowNs());
+    }
+
+    /// When a PWM channel next moves a pin a device is watching, in microseconds on the board's
+    /// clock: a core asleep must be woken for it.
+    pub fn usUntilPwmEdge(self: *const Bcm2835, max_us: u64) u64 {
+        if (!self.watchingPwmPins()) return max_us;
+        const at_ns = self.pwm.nextEdgeNs(self.cprman.pwmClockHz()) orelse return max_us;
+        const now_ns = self.nowNs();
+        if (at_ns <= now_ns) return 1;
+        return @max(@min((at_ns - now_ns) / 1000, max_us), 1);
     }
 
     /// Puts a device on UART `instance`'s line (UART0, the PL011, or UART1, the mini UART), on
@@ -687,7 +772,7 @@ pub const Bcm2835 = struct {
             sdhost_mod.SdHost.BASE_ADDR + 0x40 => self.sdhost.tryWriteDataBulk(src),
             sdhost_mod.ArasanSdhci.BASE_ADDR + 0x20 => self.sdhci.tryWriteDataBulk(&self.sdhost, src),
             hdmi_mod.Hdmi.HD_BASE + hdmi_mod.Hdmi.HD_MAI_DATA => self.hdmi.writeMaiDataBulk(src, &self.audio_fifo),
-            audio_mod.PwmAudio.BASE_ADDR + audio_mod.PwmAudio.PWM_FIF1 => self.pwm.writeFif1Bulk(src, &self.audio_fifo, self.audio_connected),
+            pwm_mod.Pwm.BASE_ADDR + pwm_mod.Pwm.PWM_FIF1 => self.pwm.writeFif1Bulk(src, &self.audio_fifo, self.audio_connected),
             audio_mod.I2sPcm.BASE_ADDR + audio_mod.I2sPcm.REG_FIFO_A => self.i2s.writeFifoBulk(src, &self.audio_fifo, self.audio_connected),
             else => false,
         };
@@ -754,7 +839,7 @@ pub const Bcm2835 = struct {
             .{ .base = pv_mod.PixelValve.PV0_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv0 },
             .{ .base = pv_mod.PixelValve.PV1_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv1 },
             .{ .base = dsi_mod.Dsi1.BASE_ADDR, .size = dsi_mod.Dsi1.SIZE, .tag = .dsi1 },
-            .{ .base = audio_mod.PwmAudio.BASE_ADDR, .size = audio_mod.PwmAudio.SIZE, .tag = .pwm },
+            .{ .base = pwm_mod.Pwm.BASE_ADDR, .size = pwm_mod.Pwm.SIZE, .tag = .pwm },
             .{ .base = pm_mod.Thermal.BASE_ADDR, .size = pm_mod.Thermal.SIZE, .tag = .thermal },
             .{ .base = uart_mod.AuxMiniUart.BASE_ADDR, .size = uart_mod.AuxMiniUart.SIZE, .tag = .aux_uart },
             .{ .base = sdhost_mod.ArasanSdhci.BASE_ADDR, .size = sdhost_mod.ArasanSdhci.SIZE, .tag = .sdhci },
@@ -1232,7 +1317,7 @@ pub const Bcm2835 = struct {
                 .pv0 => if (addr -% pv_mod.PixelValve.PV0_BASE < pv_mod.PixelValve.SIZE) self.pv0.read32(addr - pv_mod.PixelValve.PV0_BASE) else 0,
                 .pv1 => if (addr -% pv_mod.PixelValve.PV1_BASE < pv_mod.PixelValve.SIZE) self.pv1.read32(addr - pv_mod.PixelValve.PV1_BASE) else 0,
                 .dsi1 => if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) self.dsi1.read32(addr - dsi_mod.Dsi1.BASE_ADDR) else 0,
-                .pwm => if (addr -% audio_mod.PwmAudio.BASE_ADDR < audio_mod.PwmAudio.SIZE) self.pwm.read32(addr - audio_mod.PwmAudio.BASE_ADDR) else 0,
+                .pwm => if (addr -% pwm_mod.Pwm.BASE_ADDR < pwm_mod.Pwm.SIZE) self.pwm.read32(addr - pwm_mod.Pwm.BASE_ADDR) else 0,
                 .thermal => if (addr -% pm_mod.Thermal.BASE_ADDR < pm_mod.Thermal.SIZE) self.thermal.read32(addr - pm_mod.Thermal.BASE_ADDR) else 0,
                 .aux_uart => if (addr -% uart_mod.AuxMiniUart.BASE_ADDR < uart_mod.AuxMiniUart.SIZE) blk: {
                     const v = self.aux_uart.read32(addr - uart_mod.AuxMiniUart.BASE_ADDR);
@@ -1391,8 +1476,8 @@ pub const Bcm2835 = struct {
                 },
                 // DSI1 drops writes from the ARM (see `Dsi1`)
                 .dsi1 => if (addr -% dsi_mod.Dsi1.BASE_ADDR < dsi_mod.Dsi1.SIZE) self.dsi1.armWrite32(addr - dsi_mod.Dsi1.BASE_ADDR, val),
-                .pwm => if (addr -% audio_mod.PwmAudio.BASE_ADDR < audio_mod.PwmAudio.SIZE) {
-                    self.pwm.write32(addr - audio_mod.PwmAudio.BASE_ADDR, val, &self.audio_fifo, self.audio_connected);
+                .pwm => if (addr -% pwm_mod.Pwm.BASE_ADDR < pwm_mod.Pwm.SIZE) {
+                    self.pwm.write32(addr - pwm_mod.Pwm.BASE_ADDR, val, &self.audio_fifo, self.audio_connected);
                 },
                 .thermal => if (addr -% pm_mod.Thermal.BASE_ADDR < pm_mod.Thermal.SIZE) {
                     self.thermal.write32(addr - pm_mod.Thermal.BASE_ADDR, val);
@@ -2136,4 +2221,157 @@ test "devices on the header's UARTs: what the SoC sends reaches them, and what t
     try std.testing.expectEqual(@as(u8, ' '), lcd.charAt(0, 2));
     // (The console still has it: a device on the line does not take it away)
     try std.testing.expect(std.mem.indexOf(u8, soc.aux_uart.console.buf[0..soc.aux_uart.console.len], "Hi") != null);
+}
+
+test "hardware PWM lights an LED at the duty cycle set and sends a servo where its pulse asks" {
+    const led_mod = @import("../devices/led.zig");
+    const servo_mod = @import("../devices/servo.zig");
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    // An LED on GPIO18 (PWM0 at ALT5) and a servo on GPIO19 (PWM1 at ALT5), as they would be
+    // wired on the header
+    var led: led_mod.Led = .{};
+    led.channel_pins[0] = 18;
+    var arm: servo_mod.Servo = .{};
+    arm.data_pin = 19;
+    try soc.attachPins(led.pinWatcher());
+    try soc.attachPins(arm.pinWatcher());
+
+    // The PWM clock at 1 MHz: the crystal over 19.2, which is how pigpio sets it up
+    const cm = cprman_mod.Cprman.BASE_ADDR;
+    soc.write32(cm + cprman_mod.Cprman.CM_PWMDIV, 0x5a000000 | (19 << 12) | 819);
+    soc.write32(cm + cprman_mod.Cprman.CM_PWMCTL, 0x5a000000 | cprman_mod.Cprman.CM_ENAB | 1);
+    try std.testing.expectApproxEqRel(@as(f64, 1_000_000), @as(f64, @floatFromInt(soc.cprman.pwmClockHz())), 0.001);
+
+    // GPIO18 and GPIO19 to ALT5, which hands them to the two channels
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x04, (2 << 24) | (2 << 27)); // GPFSEL1
+    try std.testing.expectEqual(gpio_mod.Gpio.Function.alt5, soc.gpio.getPinFunction(18));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("PWM0", soc.gpio.roleOf(18).name(&buf));
+    try std.testing.expectEqualStrings("PWM1", soc.gpio.roleOf(19).name(&buf));
+
+    // Channel 1 a 1 kHz carrier a quarter high; channel 2 a 50 Hz frame with a 1.5 ms pulse
+    const pwm = pwm_mod.Pwm.BASE_ADDR;
+    soc.write32(pwm + pwm_mod.Pwm.PWM_RNG1, 1000);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_DAT1, 250);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_RNG2, 20_000);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_DAT2, 1_500);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_CTL, 0x8181); // PWEN and MSEN, both channels
+
+    const run = struct {
+        fn forUs(s: *Bcm2835, us: u64) void {
+            var left = us;
+            while (left > 0) : (left -= @min(left, 200)) {
+                s.timer.advance(@min(left, 200), &s.intc);
+                s.advancePwm();
+            }
+        }
+    }.forUs;
+
+    // A quarter of the way up, once the LED has a whole window of it to go on
+    run(&soc, 60_000);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), led.lit(0), 0.03);
+    // And the middle of the servo's travel, from its 1.5 ms pulse
+    try std.testing.expectApproxEqAbs(@as(f32, 0), arm.target_deg, 1);
+    try std.testing.expect(arm.pulse_us.? > 1480 and arm.pulse_us.? < 1520);
+
+    // Three quarters, and hard over: the pin follows the registers
+    soc.write32(pwm + pwm_mod.Pwm.PWM_DAT1, 750);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_DAT2, 2_000);
+    run(&soc, 60_000);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), led.lit(0), 0.03);
+    try std.testing.expectApproxEqAbs(@as(f32, 90), arm.target_deg, 1);
+
+    // The arm takes its own time getting there, as a real one does
+    try std.testing.expect(arm.angle_deg < 90);
+    var t: u64 = 0;
+    while (t < 400_000) : (t += 16_000) arm.tick(t);
+    try std.testing.expectApproxEqAbs(@as(f32, 90), arm.angle_deg, 0.5);
+
+    // GPIO18 taken back off the channel: the pin is an input again, and the LED goes out
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x04, 2 << 27); // GPFSEL1: 19 still ALT5, 18 an input
+    run(&soc, 60_000);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), led.lit(0), 0.03);
+    // While the servo, still on its channel, keeps being told where to go
+    try std.testing.expectApproxEqAbs(@as(f32, 90), arm.target_deg, 1);
+}
+
+test "a PWM pin reads back on GPLEV and shows on the timeline as the chip's" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    const cm = cprman_mod.Cprman.BASE_ADDR;
+    soc.write32(cm + cprman_mod.Cprman.CM_PWMDIV, 0x5a000000 | (19 << 12) | 819);
+    soc.write32(cm + cprman_mod.Cprman.CM_PWMCTL, 0x5a000000 | cprman_mod.Cprman.CM_ENAB | 1);
+    // GPIO12 is PWM0's at ALT0
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x04, 4 << 6); // GPFSEL1: GPIO12 ALT0
+    const pwm = pwm_mod.Pwm.BASE_ADDR;
+    soc.write32(pwm + pwm_mod.Pwm.PWM_RNG1, 1000);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_DAT1, 400);
+    soc.write32(pwm + pwm_mod.Pwm.PWM_CTL, 0x81);
+
+    const gplev0 = gpio_mod.Gpio.BASE_ADDR + 0x34;
+    const bit: u32 = 1 << 12;
+
+    // It starts the period high, and is low once the count passes DAT
+    soc.timer.advance(100, &soc.intc);
+    soc.advancePwm();
+    try std.testing.expect(soc.read32(gplev0) & bit != 0);
+    soc.timer.advance(400, &soc.intc);
+    soc.advancePwm();
+    try std.testing.expect(soc.read32(gplev0) & bit == 0);
+    // And high again as it wraps
+    soc.timer.advance(600, &soc.intc);
+    soc.advancePwm();
+    try std.testing.expect(soc.read32(gplev0) & bit != 0);
+
+    // Whatever is pulling it: a PWM channel is the chip's own end of the pin
+    soc.gpio.setExternalPin(12, false);
+    try std.testing.expect(soc.read32(gplev0) & bit != 0);
+
+    // A reset takes the channel off it
+    soc.gpio.resetSocState();
+    try std.testing.expectEqual(@as(u64, 0), soc.gpio.alt_mask);
+}
+
+test "software driving a pin lights an LED too, as much as the board's clock can show" {
+    const led_mod = @import("../devices/led.zig");
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    var led: led_mod.Led = .{};
+    led.channel_pins[0] = 17;
+    try soc.attachPins(led.pinWatcher());
+
+    // GPIO17 a plain output, toggled by software at 100 Hz a third of the time high: what
+    // gpiozero's PWMLED does without a hardware PWM pin under it
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x04, 1 << 21); // GPFSEL1: GPIO17 output
+    const gpset0 = gpio_mod.Gpio.BASE_ADDR + 0x1c;
+    const gpclr0 = gpio_mod.Gpio.BASE_ADDR + 0x28;
+
+    var cycle: usize = 0;
+    while (cycle < 12) : (cycle += 1) {
+        soc.write32(gpset0, 1 << 17);
+        // (A slice of guest instructions at a time, as the board's clock moves)
+        for (0..33) |_| {
+            soc.timer.advance(100, &soc.intc);
+            soc.advancePwm();
+        }
+        soc.write32(gpclr0, 1 << 17);
+        for (0..67) |_| {
+            soc.timer.advance(100, &soc.intc);
+            soc.advancePwm();
+        }
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 0.33), led.lit(0), 0.03);
 }
