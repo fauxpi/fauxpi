@@ -801,7 +801,7 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.pv0.irqPending())) << 13) |
             (@as(u32, @intFromBool(self.pv1.irqPending())) << 14) |
             (@as(u32, @intFromBool(self.smi.irqPending())) << 16) |
-            (@as(u32, @intFromBool(self.gpio.irqPending())) << 20) |
+            (@as(u32, self.gpio.irqLines()) << 17) |
             (@as(u32, @intFromBool(self.bsc0.irqPending() or self.bsc1.irqPending() or self.bsc2.irqPending())) << 21) |
             (@as(u32, @intFromBool(self.spi0.irqPending())) << 22) |
             (@as(u32, @intFromBool(self.i2s.irqPending())) << 23) |

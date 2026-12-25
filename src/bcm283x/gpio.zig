@@ -56,6 +56,14 @@ pub const Gpio = struct {
 
     /// Function select registers GPFSEL0..5
     gpfsel: [6]u32 = @splat(0),
+    /// The pins `gpfsel` makes outputs, and those it leaves inputs, kept as it is written: a
+    /// guest bit-banging a pin writes GPSET and GPCLR millions of times, and each needs them.
+    out_mask: u64 = 0,
+    in_mask: u64 = (@as(u64, 1) << 54) - 1,
+    /// What each header pin's function makes it, and the header's UART TX lines (which idle
+    /// high), kept the same way: both follow `gpfsel` alone.
+    header_roles: [28]SignalTrace.Role = @splat(.{}),
+    idle_high: u64 = 0,
     /// Output levels driven by GPSET / GPCLR
     out_level: u64 = 0,
     /// Pull-up and pull-down masks (initialized to BCM2835 power-on defaults)
@@ -70,7 +78,8 @@ pub const Gpio = struct {
     dev_mask: u64 = 0,
     dev_level: u64 = 0,
 
-    /// Event detect status and edge/level enables
+    /// The edges detected and latched (GPEDS, less its level detects, which are not latched:
+    /// `eventStatus`)
     gpeds: u64 = 0,
     gpren: u64 = 0,
     gpfen: u64 = 0,
@@ -88,6 +97,31 @@ pub const Gpio = struct {
     clock_us: ?*const u64 = null,
 
     pub const HEADER_PIN_MASK: u64 = 0x0fff_ffff;
+
+    /// Recomputes what `gpfsel` makes of each pin: `out_mask`, `in_mask`, and the header's
+    /// roles. Called wherever `gpfsel` is written, and nowhere else.
+    fn refreshMasks(self: *Gpio) void {
+        var out: u64 = 0;
+        var in: u64 = 0;
+        var idle: u64 = 0;
+        for (0..54) |p| {
+            const bit = @as(u64, 1) << @intCast(p);
+            switch (self.getPinFunction(@intCast(p))) {
+                .output => out |= bit,
+                .input => in |= bit,
+                else => {},
+            }
+            if (p < 28) {
+                const role = self.roleOf(@intCast(p));
+                self.header_roles[p] = role;
+                // (A UART's TX idles high: what it sends isn't followed bit by bit)
+                if (role.bus == .uart and role.line == 0) idle |= bit;
+            }
+        }
+        self.out_mask = out;
+        self.in_mask = in;
+        self.idle_high = idle;
+    }
 
     /// The header's pins changed (or may have): the window shows them again, and they are
     /// recorded.
@@ -138,14 +172,10 @@ pub const Gpio = struct {
     /// drives (outputs, and its buses' lines), which are inputs (to drive), and what each is.
     pub fn record(self: *Gpio) void {
         const t = self.trace orelse return;
-        const inputs = self.pinsWith(.input);
+        const inputs = self.in_mask & HEADER_PIN_MASK;
         const outputs = HEADER_PIN_MASK & ~inputs;
-        // (A UART's TX idles high: what it sends isn't followed bit by bit)
-        var idle_high: u64 = 0;
-        for (0..28) |p| {
-            t.roles[p] = self.roleOf(@intCast(p));
-            if (t.roles[p].bus == .uart and t.roles[p].line == 0) idle_high |= @as(u64, 1) << @intCast(p);
-        }
+        const idle_high = self.idle_high & HEADER_PIN_MASK;
+        t.roles[0..28].* = self.header_roles;
         // (Inputs as at reset: neither watched for edges nor pulled otherwise)
         const watched = self.gpren | self.gpfen | self.gphen | self.gplen | self.gparen | self.gpafen;
         const pulled = (self.pull_up_mask ^ DEFAULT_PULL_UP_MASK) | (self.pull_down_mask ^ DEFAULT_PULL_DOWN_MASK);
@@ -192,6 +222,7 @@ pub const Gpio = struct {
     /// to BCM283x power-on hardware defaults while preserving external hardware connections.
     pub fn resetSocState(self: *Gpio) void {
         self.gpfsel = @splat(0);
+        self.refreshMasks();
         self.out_level = 0;
         self.pull_up_mask = DEFAULT_PULL_UP_MASK;
         self.pull_down_mask = DEFAULT_PULL_DOWN_MASK;
@@ -209,12 +240,7 @@ pub const Gpio = struct {
     }
 
     pub fn effectiveLevels(self: *const Gpio) u64 {
-        var out_mask: u64 = 0;
-        for (0..54) |p| {
-            if (self.getPinFunction(@intCast(p)) == .output) {
-                out_mask |= (@as(u64, 1) << @intCast(p));
-            }
-        }
+        const out_mask = self.out_mask;
         const outside = self.ext_mask | self.dev_mask;
         const input_levels = (self.pull_up_mask & ~outside) | (self.ext_level & self.ext_mask & ~self.dev_mask) | (self.dev_level & self.dev_mask);
         return (self.out_level & out_mask) | (input_levels & ~out_mask);
@@ -234,6 +260,7 @@ pub const Gpio = struct {
         const old = self.getPinFunction(pin);
         self.gpfsel[reg_idx] = (self.gpfsel[reg_idx] & ~(@as(u32, 7) << shift)) | (@as(u32, @backingInt(func)) << shift);
         if (old != func) {
+            self.refreshMasks();
             if (pin < 28) {
                 self.ext_mask &= ~(@as(u64, 1) << pin);
             }
@@ -367,13 +394,37 @@ pub const Gpio = struct {
         const risen = ~prev & curr;
         const fallen = prev & ~curr;
         self.gpeds |= (risen & (self.gpren | self.gparen)) |
-            (fallen & (self.gpfen | self.gpafen)) |
-            (curr & self.gphen) |
-            (~curr & self.gplen);
+            (fallen & (self.gpfen | self.gpafen));
+    }
+
+    /// GPEDS as the hardware presents it: the edges latched, and the pins a level detect is
+    /// enabled on whose level matches it now. A level detect is not latched, so it is set the
+    /// moment it is enabled on a pin already at that level, and sets again after GPEDS is
+    /// written to clear it while the level holds (BCM2835 ARM Peripherals section 6.3).
+    pub fn eventStatus(self: *const Gpio) u64 {
+        const levels = self.effectiveLevels();
+        return self.gpeds | (levels & self.gphen) | (~levels & self.gplen);
     }
 
     pub fn irqPending(self: *const Gpio) bool {
-        return self.gpeds != 0;
+        return self.eventStatus() != 0;
+    }
+
+    /// The GPIO controller's four interrupt lines, `gpio_int[0..3]`, as bits 0 to 3: one a bank
+    /// of pins, then one for any of them. The block is built for three banks of 32, but a
+    /// BCM2835 has 54 pins in two, and its second bank's line is mirrored onto the third's, so
+    /// a bank 0 event shows on `gpio_int[0]` and `[3]`, and a bank 1 event on `[1]`, `[2]` and
+    /// `[3]` (bcm283x.dtsi, which is what `pinctrl-bcm2835` is written against: it takes the
+    /// first three lines and leaves the any-bank one alone).
+    pub fn irqLines(self: *const Gpio) u4 {
+        const events = self.eventStatus();
+        const bank0: u32 = @truncate(events);
+        const bank1: u32 = @truncate(events >> 32);
+        var lines: u4 = 0;
+        if (bank0 != 0) lines |= 1 << 0;
+        if (bank1 != 0) lines |= (1 << 1) | (1 << 2);
+        if (events != 0) lines |= 1 << 3;
+        return lines;
     }
 
     pub fn read32(self: *const Gpio, offset: u32) u32 {
@@ -382,8 +433,8 @@ pub const Gpio = struct {
             0x00, 0x04, 0x08, 0x0c, 0x10, 0x14 => self.gpfsel[offset / 4],
             0x34 => @truncate(levels), // GPLEV0
             0x38 => @truncate(levels >> 32), // GPLEV1
-            0x40 => @truncate(self.gpeds), // GPEDS0
-            0x44 => @truncate(self.gpeds >> 32), // GPEDS1
+            0x40 => @truncate(self.eventStatus()), // GPEDS0
+            0x44 => @truncate(self.eventStatus() >> 32), // GPEDS1
             0x4c => @truncate(self.gpren), // GPREN0
             0x50 => @truncate(self.gpren >> 32), // GPREN1
             0x58 => @truncate(self.gpfen), // GPFEN0
@@ -410,6 +461,7 @@ pub const Gpio = struct {
                 const reg_idx = offset / 4;
                 const old_reg = self.gpfsel[reg_idx];
                 self.gpfsel[reg_idx] = val;
+                if (old_reg != val) self.refreshMasks();
                 if (old_reg != val and reg_idx < 3) {
                     const diff = old_reg ^ val;
                     for (0..10) |sub| {
@@ -454,32 +506,32 @@ pub const Gpio = struct {
                 self.gpren = (self.gpren & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x50 => self.gpren = (self.gpren & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x50 => self.gpren = (self.gpren & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x58 => {
                 self.gpfen = (self.gpfen & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x5c => self.gpfen = (self.gpfen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x5c => self.gpfen = (self.gpfen & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x64 => {
                 self.gphen = (self.gphen & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x68 => self.gphen = (self.gphen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x68 => self.gphen = (self.gphen & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x70 => {
                 self.gplen = (self.gplen & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x74 => self.gplen = (self.gplen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x74 => self.gplen = (self.gplen & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x7c => {
                 self.gparen = (self.gparen & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x80 => self.gparen = (self.gparen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x80 => self.gparen = (self.gparen & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x88 => {
                 self.gpafen = (self.gpafen & 0xFFFFFFFF00000000) | val;
                 self.record();
             },
-            0x8c => self.gpafen = (self.gpafen & 0x00000000FFFFFFFF) | (@as(u64, val) << 32),
+            0x8c => self.gpafen = (self.gpafen & 0x00000000FFFFFFFF) | (@as(u64, val & 0x3fffff) << 32),
             0x94 => self.gppud = val,
             0x98 => {
                 self.gppudclk[0] = val;
@@ -541,4 +593,82 @@ test "the header's pins are recorded as they change, each with what its function
     try std.testing.expect(t.latest().levels & (1 << 22) != 0);
     g.driveHeader(0, 0);
     try std.testing.expect(!g.getPinLevel(22));
+}
+
+test "a level detect is not latched: it is set while the level matches, however it is cleared" {
+    var g: Gpio = .{};
+    // GPIO20 held high by its pull-up, GPIO21 low by its pull-down
+    g.setPinMode(20, .input_pull_up);
+    g.setPinMode(21, .input_pull_down);
+
+    // Enabling high-level detect on a pin already high sets GPEDS at once
+    g.write32(0x64, 1 << 20); // GPHEN0
+    try std.testing.expectEqual(@as(u32, 1 << 20), g.read32(0x40)); // GPEDS0
+    try std.testing.expect(g.irqPending());
+
+    // Writing it back clears nothing while the level holds
+    g.write32(0x40, 1 << 20);
+    try std.testing.expectEqual(@as(u32, 1 << 20), g.read32(0x40));
+
+    // It goes once the pin does
+    g.driveHeader(1 << 20, 0);
+    try std.testing.expectEqual(@as(u32, 0), g.read32(0x40));
+
+    // And low-level detect the same way round
+    g.write32(0x70, 1 << 21); // GPLEN0
+    try std.testing.expectEqual(@as(u32, 1 << 21), g.read32(0x40));
+    g.driveHeader((1 << 20) | (1 << 21), 1 << 21);
+    try std.testing.expectEqual(@as(u32, 0), g.read32(0x40));
+}
+
+test "an edge detect is latched until GPEDS is written" {
+    var g: Gpio = .{};
+    g.setPinMode(22, .input_pull_down);
+    g.write32(0x4c, 1 << 22); // GPREN0
+    g.driveHeader(1 << 22, 1 << 22);
+    try std.testing.expectEqual(@as(u32, 1 << 22), g.read32(0x40));
+    // It stays after the pin falls again, being an edge
+    g.driveHeader(1 << 22, 0);
+    try std.testing.expectEqual(@as(u32, 1 << 22), g.read32(0x40));
+    g.write32(0x40, 1 << 22); // W1C
+    try std.testing.expectEqual(@as(u32, 0), g.read32(0x40));
+}
+
+test "each bank of pins raises its own interrupt line, bank 1's mirrored onto the third" {
+    var g: Gpio = .{};
+    try std.testing.expectEqual(@as(u4, 0), g.irqLines());
+
+    // A bank 0 event (GPIO22) shows on gpio_int[0] and the any-bank gpio_int[3]
+    g.setPinMode(22, .input_pull_down);
+    g.write32(0x4c, 1 << 22); // GPREN0
+    g.driveHeader(1 << 22, 1 << 22);
+    try std.testing.expectEqual(@as(u4, 0b1001), g.irqLines());
+    g.write32(0x40, 1 << 22);
+    try std.testing.expectEqual(@as(u4, 0), g.irqLines());
+
+    // A bank 1 event (GPIO40) shows on gpio_int[1], [2] and [3]
+    g.setPinMode(40, .input_pull_down);
+    g.write32(0x50, 1 << (40 - 32)); // GPREN1
+    g.setExternalPin(40, true);
+    try std.testing.expectEqual(@as(u4, 0b1110), g.irqLines());
+}
+
+test "the pins GPFSEL makes outputs and inputs are kept as it is written" {
+    var g: Gpio = .{};
+    try std.testing.expectEqual(@as(u64, 0), g.out_mask);
+    try std.testing.expectEqual((@as(u64, 1) << 54) - 1, g.in_mask);
+
+    g.write32(0x04, (1 << 21) | (4 << 12)); // GPFSEL1: GPIO17 output, GPIO14 ALT0
+    try std.testing.expectEqual(@as(u64, 1) << 17, g.out_mask);
+    try std.testing.expect(g.in_mask & (1 << 17) == 0);
+    try std.testing.expect(g.in_mask & (1 << 14) == 0); // an alt function is neither
+    try std.testing.expect(g.in_mask & (1 << 16) != 0);
+
+    g.setPinFunction(17, .input);
+    try std.testing.expectEqual(@as(u64, 0), g.out_mask);
+    try std.testing.expect(g.in_mask & (1 << 17) != 0);
+
+    g.resetSocState();
+    try std.testing.expectEqual(@as(u64, 0), g.out_mask);
+    try std.testing.expectEqual((@as(u64, 1) << 54) - 1, g.in_mask);
 }
