@@ -975,6 +975,7 @@ pub const Bcm2835 = struct {
         self.intc.raw_level[0] = (@as(u32, @intFromBool(self.arm_timer.irqPending())) << 0) |
             (@as(u32, @intFromBool(self.mailbox.irqPending())) << 1) |
             (@as(u32, @intFromBool(self.vchiq.irqPending())) << 2);
+        if (self.soc.hasGic()) self.updateGicSpisBank(0);
     }
 
     pub inline fn updateIrqsBank1(self: *Bcm2835) void {
@@ -983,6 +984,7 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.v3d.irqPending())) << 10) |
             (self.dma.irqLines() << 16) |
             (@as(u32, @intFromBool(self.aux_uart.irqPending())) << 29);
+        if (self.soc.hasGic()) self.updateGicSpisBank(1);
     }
 
     pub inline fn updateIrqsBank2(self: *Bcm2835) void {
@@ -1000,6 +1002,7 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.sdhost.irqPending())) << 24) |
             (@as(u32, @intFromBool(self.uart0.irqPending())) << 25) |
             (@as(u32, @intFromBool(self.sdhci.irqPending() or (self.soc == .bcm2711 and self.emmc2.irqPending()))) << 30);
+        if (self.soc.hasGic()) self.updateGicSpisBank(2);
     }
 
     /// Which bank bit each of the BCM2711's shared peripheral interrupts comes from, as
@@ -1035,10 +1038,31 @@ pub const Bcm2835 = struct {
 
     /// Hands the peripherals' interrupt lines to the GIC, taking them from the same bank values
     /// the `armctrl` controller is given so that there is one place a peripheral is polled.
-    fn updateGicSpis(self: *Bcm2835) void {
-        for (gic_spis) |m| {
-            const up = (self.intc.raw_level[m.bank] >> m.bit) & 1 != 0;
-            self.gic.setSpi(m.id, up);
+    /// The lines of one bank, picked out at compile time so that refreshing a bank walks only
+    /// its own and not all three banks' worth.
+    fn gicSpisOf(comptime bank: u2) []const GicSpi {
+        comptime {
+            @setEvalBranchQuota(4000);
+            var out: [gic_spis.len]GicSpi = undefined;
+            var n: usize = 0;
+            for (gic_spis) |m| {
+                if (m.bank == bank) {
+                    out[n] = m;
+                    n += 1;
+                }
+            }
+            const final = out[0..n].*;
+            return &final;
+        }
+    }
+
+    /// Hands one bank's lines to the GIC. Every place that refreshes a bank calls this, because
+    /// a chip with a GIC takes its shared interrupts from the controller and not from the bank
+    /// summary: a bank refreshed without it leaves the GIC on the last thing it was told.
+    inline fn updateGicSpisBank(self: *Bcm2835, comptime bank: u2) void {
+        const level = self.intc.raw_level[bank];
+        inline for (comptime gicSpisOf(bank)) |m| {
+            self.gic.setSpi(m.id, (level >> m.bit) & 1 != 0);
         }
     }
 
@@ -1047,7 +1071,6 @@ pub const Bcm2835 = struct {
         self.updateIrqsBank0();
         self.updateIrqsBank1();
         self.updateIrqsBank2();
-        if (self.soc.hasGic()) self.updateGicSpis();
     }
 
     /// Triggers 60 Hz vertical blanking on PixelValves and HVS.
@@ -2969,4 +2992,44 @@ test "a Pi 4 core rings another core through the GIC and that core takes it" {
 
     // An SGI is edge-like: once taken and ended it does not come back on its own
     try std.testing.expect(!soc.hasPendingIrqForCore(1));
+}
+
+test "a peripheral's interrupt reaches the GIC off its own register write, with no help" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var disk: [2048]u8 = @splat(0);
+    var soc = Bcm2835.init(ram, 1920, 1080);
+    soc.soc = .bcm2711;
+    soc.sdhost.attachMutableSlice(&disk);
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+    const id: u32 = 158; // EMMC2, `GIC_SPI 126`
+
+    soc.write32(gicd + 0x000, 1);
+    soc.write32(gicc + 0x000, 1);
+    soc.write32(gicc + 0x004, 0xf0);
+    soc.write32(gicd + 0x100 + (id / 32) * 4, @as(u32, 1) << @intCast(id % 32));
+    // ITARGETSR is a byte per ID, so ID 158 is the third byte of the word at 0x89c
+    soc.write32(gicd + 0x800 + (id & ~@as(u32, 3)), @as(u32, 0x01) << @intCast((id % 4) * 8));
+
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // A card command and nothing else. Deliberately no `updateIrqs` anywhere in this test:
+    // a guest never calls it, it only writes registers, and the bank refresh that a write
+    // does on its way through is the one chance the GIC gets to hear about the line.
+    const emmc2 = Bcm2835.BCM2711_PERIPH_PHYS + 0x340000;
+    soc.write32(emmc2 + 0x34, 0xffffffff); // INT_ENABLE
+    soc.write32(emmc2 + 0x38, 0xffffffff); // SIGNAL_ENABLE
+    soc.write32(emmc2 + 0x04, (1 << 16) | 512);
+    soc.write32(emmc2 + 0x08, 1);
+    soc.write32(emmc2 + 0x0c, (17 << 24) | (0x3a << 16) | 0x0010); // CMD17
+
+    try std.testing.expect(soc.emmc2.irqPending());
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+    try std.testing.expect(!soc.hasPendingIrqForCore(1)); // only where it was pointed
+    try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
 }
