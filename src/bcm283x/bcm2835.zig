@@ -1439,7 +1439,7 @@ pub const Bcm2835 = struct {
             if (ram_off < self.vc_ram.len) self.vc_ram[ram_off] = val;
             return;
         }
-        self.cpuWriteMmio32(addr & ~@as(u32, 3), val);
+        self.cpuWriteMmioNarrow(addr, val, 1);
     }
 
     pub fn write16(self: *Bcm2835, raw_addr: u32, val: u16) void {
@@ -1449,7 +1449,35 @@ pub const Bcm2835 = struct {
             if (ram_off + 2 <= self.vc_ram.len) std.mem.writeInt(u16, self.vc_ram[ram_off..][0..2], val, .little);
             return;
         }
-        self.cpuWriteMmio32(addr & ~@as(u32, 3), val);
+        self.cpuWriteMmioNarrow(addr, val, 2);
+    }
+
+    /// A write narrower than a word. The chip's registers are words and take such a write as a
+    /// whole one, which is what a byte or halfword store to any of them has always come to here.
+    /// The GIC's priority and target bytes are the exception: one byte to an interrupt, each
+    /// writable on its own, so a store to one has to leave the three beside it alone. Linux sets
+    /// an interrupt's affinity with exactly that store, and collapsed to a word it landed in the
+    /// wrong lane and cleared the other three interrupts' targets, which stopped the GIC from
+    /// delivering them to any core at all.
+    inline fn cpuWriteMmioNarrow(self: *Bcm2835, addr: u32, val: u32, bytes: u5) void {
+        const word = addr & ~@as(u32, 3);
+        if (self.soc.hasGic() and isGicAddr(addr)) {
+            const dist = addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE;
+            const base = if (dist) gic_mod.Gic400.DIST_BASE else gic_mod.Gic400.CPU_BASE;
+            if (gic_mod.Gic400.takesBytes(dist, addr - base)) {
+                const shift: u5 = @intCast((addr & 3) * 8);
+                const width: u32 = switch (bytes) {
+                    1 => 0xff,
+                    2 => 0xffff,
+                    else => 0xffff_ffff,
+                };
+                const lane = width << shift;
+                const old = self.gic.read32(self.mmio_core, dist, word - base);
+                self.cpuWriteMmio32(word, (old & ~lane) | ((val & width) << shift));
+                return;
+            }
+        }
+        self.cpuWriteMmio32(word, val);
     }
 
     pub fn write32(self: *Bcm2835, raw_addr: u32, val: u32) void {
@@ -3035,4 +3063,44 @@ test "a peripheral's interrupt reaches the GIC off its own register write, with 
     try std.testing.expect(soc.hasPendingIrqForCore(0));
     try std.testing.expect(!soc.hasPendingIrqForCore(1)); // only where it was pointed
     try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
+}
+
+test "a byte written to an interrupt's target leaves the three beside it alone" {
+    // Linux gives an interrupt its affinity with a single byte stored to its own target, and the
+    // GIC's targets are a byte to an interrupt for that reason. Taken as a write of the whole
+    // word, such a store cleared the other three interrupts in it, leaving the GIC nowhere to
+    // deliver them: a Pi 4's firmware mailbox raised its line and was never answered.
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    const dist = gic_mod.Gic400.DIST_BASE;
+    const cpu = gic_mod.Gic400.CPU_BASE;
+    soc.write32(dist + 0x000, 1); // the distributor
+    soc.write32(cpu + 0x000, 1); // this core's interface
+    soc.write32(cpu + 0x004, 0xf0); // and a mask that lets every priority through
+    soc.write32(dist + 0x400 + 64, 0xa0a0a0a0); // 64..67 at a priority the mask passes
+    soc.write32(dist + 0x100 + (65 / 32) * 4, @as(u32, 1) << (65 % 32)); // the mailbox's line, on
+
+    // The kernel's own opening move: every interrupt in the word to core 0
+    soc.write32(dist + 0x800 + 64, 0x0101_0101);
+    try std.testing.expectEqual(@as(u8, 1), soc.gic.targets[65]);
+
+    // Then one byte, to 65's target alone
+    soc.write8(dist + 0x800 + 65, 1);
+    for (64..68) |id| try std.testing.expectEqual(@as(u8, 1), soc.gic.targets[id]);
+
+    // A byte goes to the interrupt it is addressed to and to no other
+    soc.write8(dist + 0x800 + 66, 2);
+    try std.testing.expectEqual(@as(u8, 2), soc.gic.targets[66]);
+    try std.testing.expectEqual(@as(u8, 1), soc.gic.targets[65]);
+    try std.testing.expectEqual(@as(u8, 1), soc.gic.targets[67]);
+
+    // And with a core to deliver it to, the line reaches one
+    soc.gic.setSpi(65, true);
+    try std.testing.expect(soc.gic.pendingForCore(0));
 }

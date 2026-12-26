@@ -105,6 +105,13 @@ pub const Gic400 = struct {
 
     /// Puts a peripheral's line at `active`. A level-sensitive interrupt is pending for as long
     /// as the line is up; an edge-triggered one latches as the line rises.
+    /// Whether the register at `offset` is one that takes a write a byte at a time. The
+    /// distributor's priority and target registers hold a byte per interrupt, and the
+    /// architecture has each of those bytes writable on its own; the rest of the GIC is words.
+    pub fn takesBytes(dist: bool, offset: u32) bool {
+        return dist and offset >= 0x400 and offset < 0xc00;
+    }
+
     pub fn setSpi(self: *Gic400, id: u32, active: bool) void {
         std.debug.assert(id >= SPI_BASE and id < IDS);
         const w = id / 32;
