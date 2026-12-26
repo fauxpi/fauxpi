@@ -169,6 +169,7 @@ const tests = [_]Test{
     // What only a Pi 4 runs, after them
     .{ .name = "linux_boot64", .run = bootOnly },
     .{ .name = "linux_v3d", .run = v3dCard },
+    .{ .name = "linux_vc4", .run = vc4Card },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.
@@ -194,17 +195,9 @@ fn bootOnly(p: Params, r: *Result) void {
 fn v3dCard(p: Params, r: *Result) void {
     _ = p;
     const start = now();
-    const fd = openCard();
+    const fd = openDriverCard("v3d");
     defer _ = linux.close(fd);
     r.add("card_us", now() - start);
-
-    // The driver that claimed it, which on a Pi 4 is v3d and not vc4
-    var name: [16]u8 = @splat(0);
-    var version: DrmVersion = .{ .name_len = name.len, .name = @intFromPtr(&name) };
-    must(ioctl(fd, drmIowr(0x00, DrmVersion), &version), "DRM_IOCTL_VERSION");
-    if (!std.mem.eql(u8, name[0..version.name_len], "v3d")) {
-        fail("/dev/dri/card0 is {s}, not v3d", .{name[0..version.name_len]});
-    }
 
     // The hub's identity: the technology version and revision the driver reads as one number, and
     // which it checks against the device tree, so 42 here is the core answering for itself
@@ -227,6 +220,123 @@ fn v3dCard(p: Params, r: *Result) void {
     r.add("v3d_ip_revision", (v3dParam(fd, 3) >> 8) & 0xff);
     r.add("v3d_slices", slices);
     r.add("v3d_qpus", slices * qpus_a_slice);
+}
+
+/// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the
+/// board has, which socket a monitor is in, and what modes that monitor offers -- which it can
+/// only know from an EDID read over the socket's own DDC bus.
+fn vc4Card(p: Params, r: *Result) void {
+    _ = p;
+    const start = now();
+    const fd = openDriverCard("vc4");
+    defer _ = linux.close(fd);
+    r.add("card_us", now() - start);
+
+    var res: CardRes = .{};
+    must(ioctl(fd, drmIowr(0xA0, CardRes), &res), "MODE_GETRESOURCES");
+    const crtcs = res.count_crtcs;
+    var connector_ids: [8]u32 = undefined;
+    res.count_crtcs = 0;
+    res.count_encoders = 0;
+    res.count_fbs = 0;
+    res.count_connectors = @min(res.count_connectors, connector_ids.len);
+    res.connector_id_ptr = @intFromPtr(&connector_ids);
+    must(ioctl(fd, drmIowr(0xA0, CardRes), &res), "MODE_GETRESOURCES");
+    if (res.count_connectors == 0) fail("the card has no connectors", .{});
+
+    var connected: u32 = 0;
+    var mode_count: u32 = 0;
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var edid_bytes: u32 = 0;
+    for (connector_ids[0..res.count_connectors]) |id| {
+        var conn: GetConnector = .{ .connector_id = id };
+        must(ioctl(fd, drmIowr(0xA7, GetConnector), &conn), "MODE_GETCONNECTOR");
+        if (conn.connection != 1) continue; // 1 is connected, 2 disconnected, 3 unknown
+        connected += 1;
+        if (conn.count_modes == 0) continue;
+        var modes: [32]ModeInfo = undefined;
+        var prop_ids: [64]u32 = undefined;
+        var prop_vals: [64]u64 = undefined;
+        conn.count_modes = @min(conn.count_modes, modes.len);
+        conn.count_props = @min(conn.count_props, prop_ids.len);
+        conn.count_encoders = 0;
+        conn.modes_ptr = @intFromPtr(&modes);
+        conn.props_ptr = @intFromPtr(&prop_ids);
+        conn.prop_values_ptr = @intFromPtr(&prop_vals);
+        must(ioctl(fd, drmIowr(0xA7, GetConnector), &conn), "MODE_GETCONNECTOR");
+        mode_count = conn.count_modes;
+        width = modes[0].hdisplay;
+        height = modes[0].vdisplay;
+        edid_bytes = connectorEdid(fd, prop_ids[0..conn.count_props], prop_vals[0..conn.count_props]);
+    }
+    if (connected == 0) fail("no output says anything is plugged into it", .{});
+    // The kernel makes up a handful of standard modes for a connected output whose EDID it could
+    // not read, so a mode count alone proves nothing: the blob it kept is the proof.
+    if (edid_bytes == 0) fail("no EDID came back over the socket's DDC bus", .{});
+    if (mode_count == 0) fail("the monitor offered no mode", .{});
+
+    r.add("vc4_crtcs", crtcs);
+    r.add("vc4_connectors", res.count_connectors);
+    r.add("vc4_connected", connected);
+    r.add("vc4_modes", mode_count);
+    r.add("vc4_edid_bytes", edid_bytes);
+    r.add("vc4_width", width);
+    r.add("vc4_height", height);
+}
+
+/// How many bytes of EDID the kernel kept for a connector, which is zero unless the monitor
+/// answered for one. The first block starts with a fixed eight-byte header, so a blob that does
+/// not begin with it did not come from a monitor.
+fn connectorEdid(fd: i32, prop_ids: []const u32, prop_vals: []const u64) u32 {
+    for (prop_ids, prop_vals) |id, value| {
+        var prop: GetProperty = .{ .prop_id = id };
+        if (ioctl(fd, drmIowr(0xAA, GetProperty), &prop) != .SUCCESS) continue;
+        const name = std.mem.sliceTo(&prop.name, 0);
+        if (!std.mem.eql(u8, name, "EDID")) continue;
+        if (value == 0) return 0; // the property is there, but holds no blob
+        var blob: GetBlob = .{ .blob_id = @intCast(value) };
+        if (ioctl(fd, drmIowr(0xAC, GetBlob), &blob) != .SUCCESS) return 0;
+        if (blob.length < 128) return 0;
+        var bytes: [256]u8 = undefined;
+        blob.length = @min(blob.length, bytes.len);
+        blob.data = @intFromPtr(&bytes);
+        must(ioctl(fd, drmIowr(0xAC, GetBlob), &blob), "MODE_GETPROPBLOB");
+        const header = [_]u8{ 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+        if (!std.mem.eql(u8, bytes[0..8], &header)) {
+            fail("the EDID the kernel read does not start like one", .{});
+        }
+        return blob.length;
+    }
+    return 0;
+}
+
+/// Opens the card a named driver claimed, waiting (up to 10 s) for it to appear. A Pi 4 runs two
+/// of them -- vc4 for the display and v3d for the 3D core -- and they are handed their minor
+/// numbers in whatever order they bind, so neither can be counted on to be card0.
+fn openDriverCard(want: []const u8) i32 {
+    const cards = [_][:0]const u8{
+        "/dev/dri/card0",
+        "/dev/dri/card1",
+        "/dev/dri/card2",
+        "/dev/dri/card3",
+    };
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        for (cards) |path| {
+            const rc = linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NONBLOCK = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            const fd: i32 = @intCast(rc);
+            var name: [16]u8 = @splat(0);
+            var version: DrmVersion = .{ .name_len = name.len, .name = @intFromPtr(&name) };
+            if (ioctl(fd, drmIowr(0x00, DrmVersion), &version) == .SUCCESS and
+                std.mem.eql(u8, name[0..version.name_len], want)) return fd;
+            _ = linux.close(fd);
+        }
+        if (tries == 1000) fail("no /dev/dri card is {s}'s", .{want});
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
 }
 
 /// One of the V3D driver's parameters, which for the identity ones is the register read back.
@@ -380,6 +490,22 @@ pub const GetConnector = extern struct {
     mm_height: u32 = 0,
     subpixel: u32 = 0,
     pad: u32 = 0,
+};
+
+pub const GetProperty = extern struct {
+    values_ptr: u64 = 0,
+    enum_blob_ptr: u64 = 0,
+    prop_id: u32,
+    flags: u32 = 0,
+    name: [32]u8 = @splat(0),
+    count_values: u32 = 0,
+    count_enum_blobs: u32 = 0,
+};
+
+pub const GetBlob = extern struct {
+    blob_id: u32,
+    length: u32 = 0,
+    data: u64 = 0,
 };
 
 pub const GetEncoder = extern struct {
