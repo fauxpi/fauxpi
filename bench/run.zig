@@ -403,8 +403,8 @@ pub fn main(init: std.process.Init) !u8 {
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Pi 4 Linux (--board=4b):\n", .{});
-            for (bench_tests.linux_pi4) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            std.debug.print("64-bit Linux (--board=3b+ or 4b):\n", .{});
+            for (bench_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
         } else if (std.mem.eql(u8, a, "--v3d")) {
@@ -438,7 +438,7 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("unknown option {s}\n{s}", .{ a, usage });
             return 2;
         } else {
-            if (isTestIn(&bench_tests.linux_pi4, a) and !isTestIn(&bench_tests.linux, a)) {
+            if (isTestIn(&bench_tests.linux64, a) and !isTestIn(&bench_tests.linux, a)) {
                 o.linux = true;
                 o.board = .four_b;
             } else if (isTestIn(&bench_tests.linux, a)) {
@@ -459,10 +459,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     const list: []const bench_tests.Test = if (o.board.is64())
-        &bench_tests.linux_pi4
+        &bench_tests.linux64
     else if (o.linux) &bench_tests.linux else &bench_tests.all;
     for (o.tests.items) |t| if (!isTestIn(list, t)) {
-        const which = if (o.board.is64()) "Pi 4 Linux" else if (o.linux) "Linux" else "bare-metal";
+        const which = if (o.board.is64()) "64-bit Linux" else if (o.linux) "Linux" else "bare-metal";
         std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, which });
         return 2;
     };

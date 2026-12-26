@@ -135,7 +135,7 @@ comptime {
     for (tests[0..bench_tests.linux.len], bench_tests.linux) |t, known| {
         if (!std.mem.eql(u8, t.name, known.name)) @compileError("bench/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
     }
-    for (bench_tests.linux_pi4) |known| {
+    for (bench_tests.linux64) |known| {
         var found = false;
         for (tests) |t| {
             if (std.mem.eql(u8, t.name, known.name)) found = true;
@@ -166,7 +166,7 @@ const tests = [_]Test{
     .{ .name = "kms_v3d_stress", .run = features.stress },
     .{ .name = "kms_planes", .run = features.planes },
     // What only a Pi 4 runs, after them
-    .{ .name = "pi4_boot", .run = bootOnly },
+    .{ .name = "linux_boot64", .run = bootOnly },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.

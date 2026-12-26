@@ -177,7 +177,7 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     init64_mod.addImport("scene", linux64_scene);
     init64_mod.addImport("bench_tests", tests_mod);
     const init64 = b.addExecutable(.{ .name = "init64", .root_module = init64_mod });
-    b.step("bench-init64", "Build the Pi 4 Linux benchmark's init (zig-out/bench/init64)")
+    b.step("bench-init64", "Build the 64-bit Linux benchmark's init (zig-out/bench/init64)")
         .dependOn(&b.addInstallFile(init64.getEmittedBin(), "bench/init64").step);
 
     const host = b.graph.host;

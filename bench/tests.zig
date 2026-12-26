@@ -99,9 +99,9 @@ pub const linux = [_]Test{
 /// What a Pi 4 runs of that suite. Its graphics are a VideoCore VI, which FauxPi does not model,
 /// so none of the drawing is here, and `linux_boot` opens vc4's card so it is not either: a Pi 4
 /// measures the boot itself instead.
-pub const linux_pi4 = [_]Test{
-    .{ .name = "pi4_boot", .about = "Linux booting to init on a Pi 4 (four cores behind the GIC)" },
+pub const linux64 = [_]Test{
+    .{ .name = "linux_boot64", .about = "Linux booting to init on a 64-bit board (cores behind the GIC)" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
-    .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET" },
+    .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET on a Pi 4 and a USB chip on a 3 B+" },
 };
