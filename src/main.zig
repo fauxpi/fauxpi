@@ -56,6 +56,7 @@ pub const vc4_gpu_draw = @import("vc4/gpu_draw.zig");
 pub const vc4_qpu_to_shader = @import("vc4/qpu_to_shader.zig");
 pub const vc4_metal_renderer = @import("vc4/metal_renderer.zig");
 pub const vc4_v3d = @import("vc4/v3d.zig");
+pub const vc4_v3d42 = @import("vc4/v3d42.zig");
 pub const profile = @import("profile.zig");
 pub const vc4_hvs = @import("vc4/hvs.zig");
 pub const vc4_pv = @import("vc4/pixelvalve.zig");
