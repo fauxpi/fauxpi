@@ -672,6 +672,15 @@ pub fn Hazard3(comptime Bus: type) type {
                     0x302 => {
                         self.mstatus = (self.mstatus & ~mstatus_mie) |
                             (if (self.mstatus & mstatus_mpie != 0) mstatus_mie else 0) | mstatus_mpie;
+                        // Where the handler asked for it, the preemption levels move back a
+                        // place as well, so that what the interrupted code could be
+                        // interrupted by it can be interrupted by again
+                        if (self.meicontext & 1 != 0) {
+                            const ppreempt = self.meicontext >> 24 & 0xf;
+                            const pppreempt = self.meicontext >> 28 & 0xf;
+                            self.meicontext = (self.meicontext & 0x0000_ffff) |
+                                (ppreempt << 16) | (pppreempt << 24);
+                        }
                         return self.mepc;
                     },
                     // WFI
@@ -1824,4 +1833,39 @@ test "the RISC-V core blocks until an event, as the Arm side waits on one" {
     core.step(&bus);
     try std.testing.expect(core.sleep == .awake);
     try std.testing.expect(!core.event);
+}
+
+test "a RISC-V interrupt handler's preemption level comes back with mret" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+
+    // A handler's three steps: ask which interrupt it is, which raises the level that may
+    // interrupt it, then hand the level back on the way out
+    for ([_]u32{
+        a.addi(1, 0, 1),
+        a.csrrw(2, 0xbe4, 1), //       meinext, asking it to move the context on
+        a.csrrs(0, 0xbe5, 1), //       meicontext.mreteirq: give the level back on mret
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    core.irq_enabled = 1 << 5;
+    core.irq_priority[5] = 3;
+    core.setIrqLevels(1 << 5);
+    for (0..10) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+    // Only something above priority 3 may interrupt it now
+    try std.testing.expectEqual(@as(u32, 4), core.meicontext >> 16 & 0x1f);
+    try std.testing.expect(!core.externalPending());
+
+    // And on the way out it is back to where it was, so the same interrupt is through again
+    core.halted = null;
+    core.mepc = start;
+    core.pc = start;
+    std.mem.writeInt(u32, bus.mem[0x100..][0..4], a.mret(), .little);
+    core.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), core.meicontext >> 16 & 0x1f);
+    try std.testing.expect(core.externalPending());
 }
