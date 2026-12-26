@@ -19,6 +19,9 @@ const usage =
     \\  --linux           The Linux tests: a minimal Raspberry Pi kernel for the Pi Zero (built
     \\                    once, into ~/.cache/fauxpi-bench, with arm-linux-gnueabihf-gcc), and init
     \\                    drawing through vc4 and KMS; naming one of them does too
+    \\  --linux-pi4       The same on a Pi 4 Model B: a 64-bit kernel (built with
+    \\                    aarch64-linux-gnu-gcc) and a 64-bit init, booting on four cores behind
+    \\                    the GIC. Only the tests that do not draw: FauxPi has no VideoCore VI
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
     \\                    the pinned commit, fetched once)
     \\  --v3d <mode>      Where V3D draws: gpu (default), gpu-fragments, cpu, or all (each in turn);
@@ -67,6 +70,20 @@ const linux_config_txt =
 
 const linux_cmdline_txt = "console=ttyAMA0,115200 cma=64M loglevel=3\n";
 
+const pi4_config_txt =
+    \\# FauxPi's Pi 4 Linux benchmark: a 64-bit kernel, init in an initramfs. No vc4 overlay:
+    \\# a Pi 4 draws with a VideoCore VI, which FauxPi does not model.
+    \\kernel=kernel8.img
+    \\arm_64bit=1
+    \\enable_uart=1
+    \\initramfs initramfs.cpio followkernel
+    \\
+;
+
+// A Pi 4 is given the early console as well: its PL011 is at 0xfe201000, and without it nothing
+// of the boot is seen before the driver registers ttyAMA0.
+const pi4_cmdline_txt = "console=ttyAMA0,115200 earlycon=pl011,0xfe201000 keep_bootcon loglevel=7\n";
+
 /// The Raspberry Pi kernel the Linux tests build: rpi-6.18.y as of 2026-11-03.
 const linux_repo = "https://github.com/raspberrypi/linux.git";
 const linux_commit = "a4985478de14b3a83c8e04fed68377c1bdae735d";
@@ -104,11 +121,57 @@ fn runOk(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     }
 }
 
-/// The Linux kernel for the tests, its device tree and vc4's overlay: built (once, for a
-/// configuration) from `--linux-src`, or the pinned commit fetched into the cache.
+/// What building the kernel for a board comes to: what to build it for, the fragment to configure
+/// it with, where the build goes and what comes out of it. A Pi 4's is a 64-bit kernel and has no
+/// vc4 overlay, FauxPi having no VideoCore VI for one to drive.
+const KernelBuild = struct {
+    arch: []const u8,
+    cross: []const u8,
+    /// The configuration fragment `make tinyconfig` is merged with.
+    config: []const u8,
+    /// Where in the cache the build goes, a board to a directory.
+    out_dir: []const u8,
+    /// Where the kernel and the device trees are built, under it.
+    boot_dir: []const u8,
+    /// What make builds the kernel as, and what the firmware looks for on the card.
+    image_file: []const u8,
+    image_name: []const u8,
+    /// The device tree, under `<boot_dir>/dts`; it goes on the card under its own name.
+    dtb: []const u8,
+    /// An overlay to build beside it, under `<boot_dir>/dts` as well, or none.
+    overlay: ?[]const u8,
+};
+
+fn kernelBuild(o: Options) KernelBuild {
+    return if (o.linux_pi4) .{
+        .arch = "ARCH=arm64",
+        .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
+        .config = o.linux_pi4_config,
+        .out_dir = "linux-build-pi4",
+        .boot_dir = "arch/arm64/boot",
+        .image_file = "Image",
+        .image_name = "kernel8.img",
+        .dtb = "broadcom/bcm2711-rpi-4-b.dtb",
+        .overlay = null,
+    } else .{
+        .arch = "ARCH=arm",
+        .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
+        .config = o.linux_config,
+        .out_dir = "linux-build",
+        .boot_dir = "arch/arm/boot",
+        .image_file = "zImage",
+        .image_name = "kernel.img",
+        .dtb = "broadcom/bcm2708-rpi-zero.dtb",
+        .overlay = "overlays/vc4-kms-v3d.dtbo",
+    };
+}
+
+/// The Linux kernel for the tests, its device tree and (on the Zero) vc4's overlay: built (once,
+/// for a configuration) from `--linux-src`, or the pinned commit fetched into the cache.
 fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8) ![]const NamedFile {
     const cwd = std.Io.Dir.cwd();
-    const fragment = try cwd.readFileAlloc(io, o.linux_config, arena, .limited(1 << 20));
+    const kb = kernelBuild(o);
+    const fragment = try cwd.readFileAlloc(io, kb.config, arena, .limited(1 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(fragment, &digest, .{});
     const stamp_text = try std.fmt.allocPrint(arena, "{s} {s}\n", .{ o.linux_src orelse linux_commit, std.fmt.bytesToHex(digest, .lower) });
@@ -125,21 +188,21 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u
         };
         break :blk dir;
     };
-    const out = try std.fs.path.join(arena, &.{ cache, "linux-build" });
+    const out = try std.fs.path.join(arena, &.{ cache, kb.out_dir });
     const stamp = try std.fs.path.join(arena, &.{ out, "fauxpi-bench.stamp" });
-    const zimage = try std.fs.path.join(arena, &.{ out, "arch/arm/boot/zImage" });
-    const dtb = try std.fs.path.join(arena, &.{ out, "arch/arm/boot/dts/broadcom/bcm2708-rpi-zero.dtb" });
-    const overlay = try std.fs.path.join(arena, &.{ out, "arch/arm/boot/dts/overlays/vc4-kms-v3d.dtbo" });
+    const dts = try std.fs.path.join(arena, &.{ out, kb.boot_dir, "dts" });
+    const image = try std.fs.path.join(arena, &.{ out, kb.boot_dir, kb.image_file });
+    const dtb = try std.fs.path.join(arena, &.{ dts, kb.dtb });
     const built = if (cwd.readFileAlloc(io, stamp, arena, .limited(4096))) |old| std.mem.eql(u8, old, stamp_text) else |_| false;
     if (!built) {
-        std.debug.print("building the kernel (tinyconfig and {s}), once: a minute or two\n", .{o.linux_config});
+        std.debug.print("building the kernel (tinyconfig and {s}), once: a minute or two\n", .{kb.config});
         try cwd.createDirPath(io, out);
         const o_arg = try std.fmt.allocPrint(arena, "O={s}", .{out});
         const jobs = try std.fmt.allocPrint(arena, "-j{d}", .{std.Thread.getCpuCount() catch 4});
-        const make: []const []const u8 = &.{ "make", "-s", "-C", src, o_arg, "ARCH=arm", "CROSS_COMPILE=arm-linux-gnueabihf-" };
+        const make: []const []const u8 = &.{ "make", "-s", "-C", src, o_arg, kb.arch, kb.cross };
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{"tinyconfig"} }));
         const dot_config = try std.fs.path.join(arena, &.{ out, ".config" });
-        try runOk(arena, io, &.{ try std.fs.path.join(arena, &.{ src, "scripts/kconfig/merge_config.sh" }), "-m", "-O", out, dot_config, o.linux_config });
+        try runOk(arena, io, &.{ try std.fs.path.join(arena, &.{ src, "scripts/kconfig/merge_config.sh" }), "-m", "-O", out, dot_config, kb.config });
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{"olddefconfig"} }));
         // Every option set took effect (one whose dependencies aren't met is dropped quietly).
         const config = try cwd.readFileAlloc(io, dot_config, arena, .limited(1 << 20));
@@ -151,14 +214,20 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u
                 return error.KernelConfig;
             }
         }
-        try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{ jobs, "zImage", "broadcom/bcm2708-rpi-zero.dtb", "overlays/vc4-kms-v3d.dtbo" } }));
+        var targets: std.ArrayList([]const u8) = .empty;
+        try targets.appendSlice(arena, &.{ jobs, kb.image_file, kb.dtb });
+        if (kb.overlay) |ov| try targets.append(arena, ov);
+        try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, targets.items }));
         try cwd.writeFile(io, .{ .sub_path = stamp, .data = stamp_text });
     }
-    return try arena.dupe(NamedFile, &.{
-        .{ .name = "kernel.img", .data = try cwd.readFileAlloc(io, zimage, arena, .limited(64 << 20)) },
-        .{ .name = "bcm2708-rpi-zero.dtb", .data = try cwd.readFileAlloc(io, dtb, arena, .limited(1 << 20)) },
-        .{ .name = "overlays/vc4-kms-v3d.dtbo", .data = try cwd.readFileAlloc(io, overlay, arena, .limited(1 << 20)) },
+    var files: std.ArrayList(NamedFile) = .empty;
+    try files.append(arena, .{ .name = kb.image_name, .data = try cwd.readFileAlloc(io, image, arena, .limited(64 << 20)) });
+    try files.append(arena, .{ .name = std.fs.path.basename(kb.dtb), .data = try cwd.readFileAlloc(io, dtb, arena, .limited(1 << 20)) });
+    if (kb.overlay) |ov| try files.append(arena, .{
+        .name = ov,
+        .data = try cwd.readFileAlloc(io, try std.fs.path.join(arena, &.{ dts, ov }), arena, .limited(1 << 20)),
     });
+    return files.items;
 }
 
 const Options = struct {
@@ -169,6 +238,10 @@ const Options = struct {
     linux_config: []const u8 = "",
     linux: bool = false,
     linux_src: ?[]const u8 = null,
+    /// The same tests on a Pi 4: a 64-bit kernel, and the 64-bit init to boot into.
+    linux_pi4: bool = false,
+    init64: []const u8 = "",
+    linux_pi4_config: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
     scale: u32 = 100,
@@ -207,8 +280,15 @@ pub fn main(init: std.process.Init) !u8 {
             o.mkimage = a["--mkimage=".len..];
         } else if (std.mem.startsWith(u8, a, "--init=")) {
             o.init = a["--init=".len..];
+        } else if (std.mem.startsWith(u8, a, "--init64=")) {
+            o.init64 = a["--init64=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config=")) {
             o.linux_config = a["--linux-config=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-pi4-config=")) {
+            o.linux_pi4_config = a["--linux-pi4-config=".len..];
+        } else if (std.mem.eql(u8, a, "--linux-pi4")) {
+            o.linux = true;
+            o.linux_pi4 = true;
         } else if (std.mem.eql(u8, a, "--linux")) {
             o.linux = true;
         } else if (std.mem.eql(u8, a, "--linux-src")) {
@@ -221,6 +301,8 @@ pub fn main(init: std.process.Init) !u8 {
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            std.debug.print("Pi 4 Linux (--linux-pi4):\n", .{});
+            for (bench_tests.linux_pi4) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             return 0;
         } else if (std.mem.eql(u8, a, "--v3d")) {
             const m = value(args, &i, a);
@@ -253,7 +335,10 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("unknown option {s}\n{s}", .{ a, usage });
             return 2;
         } else {
-            if (isTestIn(&bench_tests.linux, a)) {
+            if (isTestIn(&bench_tests.linux_pi4, a) and !isTestIn(&bench_tests.linux, a)) {
+                o.linux = true;
+                o.linux_pi4 = true;
+            } else if (isTestIn(&bench_tests.linux, a)) {
                 o.linux = true;
             } else if (!isTestIn(&bench_tests.all, a)) {
                 std.debug.print("no test named {s} (--list lists them)\n", .{a});
@@ -266,9 +351,16 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("run this with zig build bench\n", .{});
         return 2;
     }
-    const list: []const bench_tests.Test = if (o.linux) &bench_tests.linux else &bench_tests.all;
+    if (o.linux_pi4 and o.image != null) {
+        std.debug.print("--image writes a card for a Pi Zero and its firmware, not for a Pi 4\n", .{});
+        return 2;
+    }
+    const list: []const bench_tests.Test = if (o.linux_pi4)
+        &bench_tests.linux_pi4
+    else if (o.linux) &bench_tests.linux else &bench_tests.all;
     for (o.tests.items) |t| if (!isTestIn(list, t)) {
-        std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, if (o.linux) "Linux" else "bare-metal" });
+        const which = if (o.linux_pi4) "Pi 4 Linux" else if (o.linux) "Linux" else "bare-metal";
+        std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, which });
         return 2;
     };
     if (o.tests.items.len == 0) for (list) |t| try o.tests.append(arena, t.name);
@@ -276,7 +368,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cwd = std.Io.Dir.cwd();
     // The guest: the bare-metal kernel.img, or Linux's init (and the kernel, built).
-    const kernel = try cwd.readFileAlloc(io, if (o.linux) o.init else o.kernel, arena, .limited(16 << 20));
+    const guest = if (o.linux_pi4) o.init64 else if (o.linux) o.init else o.kernel;
+    const kernel = try cwd.readFileAlloc(io, guest, arena, .limited(16 << 20));
     const cache = try cacheDir(arena, init.environ_map);
     try cwd.createDirPath(io, cache);
 
@@ -382,7 +475,11 @@ fn patch(arena: std.mem.Allocator, kernel: []const u8, name: []const u8, o: Opti
 fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8, path: []const u8, kernel: []const u8, files: []const NamedFile) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
-    const boot: []const NamedFile = if (o.linux) &.{
+    const boot: []const NamedFile = if (o.linux_pi4) &.{
+        .{ .name = "config.txt", .data = pi4_config_txt },
+        .{ .name = "cmdline.txt", .data = pi4_cmdline_txt },
+        .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
+    } else if (o.linux) &.{
         .{ .name = "config.txt", .data = linux_config_txt },
         .{ .name = "cmdline.txt", .data = linux_cmdline_txt },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
@@ -447,7 +544,7 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8, 
     defer stderr_file.close(io);
     const boot_start = now(io);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ o.fauxpi, "--headless", "--sd", image, "--model", "zero", "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode },
+        .argv = &.{ o.fauxpi, "--headless", "--sd", image, "--model", if (o.linux_pi4) "4b" else "zero", "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .{ .file = stderr_file },

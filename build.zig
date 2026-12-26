@@ -160,6 +160,26 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     const install_init = b.addInstallFile(init.getEmittedBin(), "bench/init");
     b.step("bench-init", "Build the Linux benchmark's init (zig-out/bench/init)").dependOn(&install_init.step);
 
+    // The same init for a Pi 4: a 64-bit kernel, so a 64-bit userspace to boot into.
+    const arm64_linux = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a72 },
+    });
+    const linux64_qpu = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
+    const linux64_scene = b.createModule(.{ .root_source_file = b.path("bench/scene.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
+    linux64_scene.addImport("qpu", linux64_qpu);
+    const init64_mod = b.createModule(.{
+        .root_source_file = b.path("bench/linux/init.zig"),
+        .target = arm64_linux,
+        .optimize = .ReleaseFast,
+    });
+    init64_mod.addImport("scene", linux64_scene);
+    init64_mod.addImport("bench_tests", tests_mod);
+    const init64 = b.addExecutable(.{ .name = "init64", .root_module = init64_mod });
+    b.step("bench-init64", "Build the Pi 4 Linux benchmark's init (zig-out/bench/init64)")
+        .dependOn(&b.addInstallFile(init64.getEmittedBin(), "bench/init64").step);
+
     const host = b.graph.host;
     const mkimage = b.addExecutable(.{ .name = "fauxpi-mkimage", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/mkimage.zig"),
@@ -179,7 +199,9 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     run.addPrefixedFileArg("--kernel=", kernel_img.getOutput());
     run.addPrefixedFileArg("--mkimage=", mkimage.getEmittedBin());
     run.addPrefixedFileArg("--init=", init.getEmittedBin());
+    run.addPrefixedFileArg("--init64=", init64.getEmittedBin());
     run.addPrefixedFileArg("--linux-config=", b.path("bench/linux/bench.config"));
+    run.addPrefixedFileArg("--linux-pi4-config=", b.path("bench/linux/pi4.config"));
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
