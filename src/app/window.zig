@@ -176,6 +176,8 @@ pub const Window = struct {
     pub fn displayPixels(self: *Window) []u32 {
         return switch (self.status.shownDisplay()) {
             .hdmi => self.hdmi_fb,
+            // Nothing renders into the second HDMI, so it is handed nowhere to render
+            .hdmi1 => self.hdmi_fb[0..0],
             .dsi => self.dsi_fb,
         };
     }

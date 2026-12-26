@@ -101,6 +101,8 @@ pub const Shell = struct {
     /// The text font, to measure what the drawings write.
     font: canvas_mod.Font,
     hdmi: Screen,
+    /// A Pi 4's second HDMI output. Nothing draws into it yet, so it stays at no signal.
+    hdmi1: Screen,
     /// The Touch Display's picture.
     dsi: Screen,
 
@@ -188,7 +190,8 @@ pub const Shell = struct {
         cpu,
         device: usize,
     };
-    pub const max_tabs = 3 + num_ports + 1 + board_state.max_pin_devices;
+    // HDMI0, HDMI1, DSI and the pins, then each port's, the CPU's, and each device's
+    pub const max_tabs = 4 + num_ports + 1 + board_state.max_pin_devices;
 
     pub const PiView = enum { display, pins };
 
@@ -271,6 +274,8 @@ pub const Shell = struct {
             .gpio = gpio,
             .font = try canvas_mod.Font.init(canvas_mod.fira_ttf),
             .hdmi = hdmi,
+            // The second socket's picture, which nothing fills in: that is its no signal
+            .hdmi1 = .{ .width = hdmi.width, .height = hdmi.height },
             .dsi = dsi,
         };
     }
@@ -282,6 +287,7 @@ pub const Shell = struct {
     } {
         return switch (sh.status.shownDisplay()) {
             .hdmi => &sh.hdmi,
+            .hdmi1 => &sh.hdmi1,
             .dsi => &sh.dsi,
         };
     }
@@ -304,6 +310,11 @@ pub const Shell = struct {
                 // What is shown may change
                 st.display_active = false;
                 sh.gpio.setExternalPin(46, !st.hdmi_connected);
+            },
+            .hdmi1 => {
+                // Its own cable, and nothing behind it yet
+                st.hdmi1_connected = !st.hdmi1_connected;
+                st.display_active = false;
             },
             .dsi => {
                 st.dsi_connected = !st.dsi_connected;
@@ -985,6 +996,10 @@ pub const Shell = struct {
                 buf[n] = .{ .display = .hdmi };
                 n += 1;
             }
+            if (sh.status.hdmi1PluggedIn()) {
+                buf[n] = .{ .display = .hdmi1 };
+                n += 1;
+            }
             if (sh.status.dsiPluggedIn()) {
                 buf[n] = .{ .display = .dsi };
                 n += 1;
@@ -1537,7 +1552,12 @@ fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.T
     for (tabs, 0..) |tab, i| {
         if (shown != null and std.meta.eql(shown.?, tab)) selected = i;
         labels[i] = switch (tab) {
-            .display => |o| if (o == .hdmi) "HDMI" else "DSI",
+            .display => |o| switch (o) {
+                // A board with two sockets numbers them; one is just HDMI
+                .hdmi => if (sh.status.board_model.hdmiPorts() > 1) "HDMI0" else "HDMI",
+                .hdmi1 => "HDMI1",
+                .dsi => "DSI",
+            },
             .pins => "GPIO",
             .port => |port| all_labels[@backingInt(port)],
             .cpu => "CPU",
@@ -3399,6 +3419,36 @@ test "a Raspberry Pi's tabs: its displays (the Touch Display's once plugged in),
     // A Zero has no display connector: HDMI is shown, whatever was plugged in
     tw.status.board_model = .pi_zero_2_w;
     try testing.expectEqual(board_state.DisplayOutput.hdmi, tw.status.shownDisplay());
+}
+
+test "a Pi 4's two HDMI sockets plug in one at a time" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    tw.status.board_model = .pi_4_b;
+    tw.frame();
+    var buf: [Shell.max_tabs][]const u8 = undefined;
+
+    // One cable to start with, and a board with two sockets numbers them
+    try testing.expect(tw.status.hdmi_connected);
+    try testing.expect(!tw.status.hdmi1_connected);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI0", "GPIO" }), tabLabels(tw, &buf));
+
+    // The second socket is a cable of its own and leaves the first where it is
+    tw.click(tw.targetPoint(.hdmi1).?);
+    try testing.expect(tw.status.hdmi_connected);
+    try testing.expect(tw.status.hdmi1_connected);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI0", "HDMI1", "GPIO" }), tabLabels(tw, &buf));
+
+    // Pulling the first out leaves the second in
+    tw.click(tw.targetPoint(.hdmi).?);
+    try testing.expect(!tw.status.hdmi_connected);
+    try testing.expect(tw.status.hdmi1_connected);
+
+    // Nothing is behind the second one yet, so its tab shows no picture
+    tw.shell.showAvailable(1);
+    tw.frame();
+    try testing.expectEqual(board_state.DisplayOutput.hdmi1, tw.status.shownDisplay());
+    try testing.expect(!tw.status.display_active);
 }
 
 test "a Raspberry Pi's UART has a tab once it is used, its console taking the keyboard" {

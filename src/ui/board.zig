@@ -70,7 +70,17 @@ pub const Part = struct {
     pins: [2]u8 = .{ 0, 0 },
     /// For a row of pins: their numbers, shown beside them.
     numbers: ?Numbering = null,
+    /// Which one it is, where a board has more than one of a kind: a Pi 4's two HDMI sockets
+    /// are HDMI0 and HDMI1, and plug in one at a time.
+    index: u8 = 0,
 };
+
+/// The `n`th of its kind, for a board with more than one.
+fn nth(p: Part, n: u8) Part {
+    var q = p;
+    q.index = n;
+    return q;
+}
 
 /// A row of pins' numbers: the first's (the leftmost's), what each next adds, and the edge of the
 /// row they are shown past.
@@ -194,7 +204,7 @@ pub const pi4_b: Board = .{
         header(.gpio, 32.5, 3.5, 20),
         facing(at(.power, 11.2, 54.1, 9, 4.4), .bottom),
         facing(at(.micro_hdmi, 26, 53.3, 7.8, 5.4), .bottom),
-        facing(at(.micro_hdmi, 39.5, 53.3, 7.8, 5.4), .bottom),
+        nth(facing(at(.micro_hdmi, 39.5, 53.3, 7.8, 5.4), .bottom), 1),
         facing(at(.audio, 55.5, 50.5, 7, 14), .bottom),
         at(.camera, 47, 44.5, 4, 22),
         at(.display, 3.6, 28, 4, 22),
@@ -514,6 +524,16 @@ pub const BoardModel = enum {
     }
 
     /// Whether it has the DSI display connector (the Zeros have none).
+    /// How many HDMI sockets the board has. A Pi 4 has two, told apart as HDMI0 and HDMI1;
+    /// every other Pi has the one, which is just HDMI.
+    pub fn hdmiPorts(self: BoardModel) u8 {
+        return switch (self) {
+            .pi_4_b => 2,
+            .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_zero, .pi_zero_w, .pi_zero_2_w => 1,
+            .pico, .pico_w, .pico_2, .pico_2_w => 0,
+        };
+    }
+
     pub fn hasDisplayConnector(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => true,

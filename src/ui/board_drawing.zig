@@ -26,8 +26,19 @@ const orange: Color = .rgb(0xfb8c00);
 const line_w: f32 = 1.25;
 const heavy_w: f32 = 1.75;
 
+/// How many HDMI sockets a drawing has: two means they are HDMI0 and HDMI1 and not just HDMI.
+fn hdmiSockets(drawing: *const board.Board) u8 {
+    var n: u8 = 0;
+    for (drawing.parts) |p| {
+        if (p.kind == .hdmi or p.kind == .mini_hdmi or p.kind == .micro_hdmi) n += 1;
+    }
+    return n;
+}
+
 pub const InteractiveTarget = enum {
     hdmi,
+    /// A Pi 4's second HDMI socket, which plugs in on its own.
+    hdmi1,
     /// The Touch Display's ribbon cable, and the display connector it goes in.
     dsi,
     audio,
@@ -255,7 +266,7 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
                     .w = p.rect.w,
                     .h = hl.bottom_cable_max_y - p.rect.y,
                 };
-                if (rectContainsMm(hdmi_hit, pt)) return .{ .target = .hdmi, .rect = hdmi_hit };
+                if (rectContainsMm(hdmi_hit, pt)) return .{ .target = if (p.index == 1) .hdmi1 else .hdmi, .rect = hdmi_hit };
             },
             .power => {
                 // Its cable runs off the right, or the bottom
@@ -348,7 +359,8 @@ pub fn describe(drawing: *const board.Board, target: InteractiveTarget) []const 
         }
     }.f;
     return switch (target) {
-        .hdmi => if (has(drawing, .micro_hdmi)) "Micro HDMI" else if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
+        .hdmi => if (hdmiSockets(drawing) > 1) "HDMI0" else if (has(drawing, .micro_hdmi)) "Micro HDMI" else if (has(drawing, .mini_hdmi)) "Mini HDMI" else "HDMI",
+        .hdmi1 => "HDMI1",
         .dsi => "Display (DSI)",
         .audio => "Audio",
         .power => "Power",
@@ -501,7 +513,7 @@ pub fn paintBoardAt(
     var usb_double_idx: usize = 0;
     for (b.parts) |part| {
         const part_hovered = switch (part.kind) {
-            .mini_hdmi, .micro_hdmi, .hdmi => look.hovered == .hdmi,
+            .mini_hdmi, .micro_hdmi, .hdmi => look.hovered == (if (part.index == 1) InteractiveTarget.hdmi1 else .hdmi),
             .display => look.hovered == .dsi,
             .audio => look.hovered == .audio,
             .power => look.hovered == .power,
@@ -634,12 +646,14 @@ pub fn paintBoardAt(
             else if (is_audio)
                 (look.hovered == .audio)
             else
-                (look.hovered == .hdmi);
+                (look.hovered == (if (part.index == 1) InteractiveTarget.hdmi1 else .hdmi));
             const icon: Icon = if (is_power) .bolt else if (is_audio) .headphones else .monitor;
             const connected = if (is_power)
                 status.power_connected
             else if (is_audio)
                 status.audio_connected
+            else if (part.index == 1)
+                status.hdmi1PluggedIn()
             else
                 status.hdmi_connected;
             drawBottomCable(

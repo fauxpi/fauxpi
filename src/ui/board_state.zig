@@ -120,7 +120,12 @@ pub const SystemStatus = struct {
     dhcp_enabled: bool = true,
     hdmi_width: u16 = 1280,
     hdmi_height: u16 = 720,
+    /// HDMI0's cable. On a Pi 4 this is the socket nearer the USB-C, and the only one of the
+    /// two with a display behind it.
     hdmi_connected: bool = true,
+    /// HDMI1's cable, on a board that has a second socket. Nothing drives it yet, so its tab
+    /// shows no signal; it is here so that it plugs in and out on its own.
+    hdmi1_connected: bool = false,
     /// The Touch Display's ribbon cable is in the display (DSI) connector.
     dsi_connected: bool = false,
     /// The display shown when both are connected.
@@ -145,15 +150,22 @@ pub const SystemStatus = struct {
 
     /// The display the window shows: the one connected, or the one chosen if both are.
     pub fn shownDisplay(self: *const SystemStatus) DisplayOutput {
+        if (self.shown_display == .hdmi1 and self.hdmi1PluggedIn()) return .hdmi1;
         if (!self.dsiPluggedIn()) return .hdmi;
         if (!self.hdmi_connected) return .dsi;
-        return self.shown_display;
+        return if (self.shown_display == .hdmi1) .hdmi else self.shown_display;
+    }
+
+    /// Whether a second HDMI cable is in, on a board with a second socket to put it in.
+    pub fn hdmi1PluggedIn(self: *const SystemStatus) bool {
+        return self.hdmi1_connected and self.board_model.hdmiPorts() > 1;
     }
 
     /// Whether the shown display is plugged in.
     pub fn shownDisplayConnected(self: *const SystemStatus) bool {
         return switch (self.shownDisplay()) {
             .hdmi => self.hdmi_connected,
+            .hdmi1 => self.hdmi1PluggedIn(),
             .dsi => true,
         };
     }
@@ -162,6 +174,8 @@ pub const SystemStatus = struct {
 /// The board's display outputs.
 pub const DisplayOutput = enum {
     hdmi,
+    /// A Pi 4's second HDMI socket.
+    hdmi1,
     /// The Touch Display, on the display connector.
     dsi,
 
@@ -742,6 +756,7 @@ pub const BoardState = struct {
         selected_sd_card: ?[]const u8 = null,
         sd_connected: ?bool = null,
         hdmi_connected: ?bool = null,
+        hdmi1_connected: ?bool = null,
         dsi_connected: ?bool = null,
         shown_display: ?[]const u8 = null,
         hdmi_resolution: ?[]const u8 = null,
@@ -841,6 +856,7 @@ pub const BoardState = struct {
             \\  "selected_sd_card": "{s}",
             \\  "sd_connected": {},
             \\  "hdmi_connected": {},
+            \\  "hdmi1_connected": {},
             \\  "dsi_connected": {},
             \\  "shown_display": "{s}",
             \\  "hdmi_resolution": "{d}x{d}",
@@ -864,6 +880,7 @@ pub const BoardState = struct {
                 esc_name_buf[0..esc_len],
                 status.sd_connected,
                 status.hdmi_connected,
+                status.hdmi1_connected,
                 status.dsi_connected,
                 status.shown_display.id(),
                 self.hdmi_size[0],
@@ -936,6 +953,7 @@ pub const BoardState = struct {
 
         if (cfg.dhcp_enabled) |v| status.dhcp_enabled = v;
         if (cfg.hdmi_connected) |v| status.hdmi_connected = v;
+        if (cfg.hdmi1_connected) |v| status.hdmi1_connected = v;
         if (cfg.dsi_connected) |v| status.dsi_connected = v;
         if (cfg.hdmi_resolution) |v| for (hdmi_resolutions) |r| {
             var buf: [16]u8 = undefined;

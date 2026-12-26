@@ -1269,13 +1269,16 @@ pub const Bcm2835 = struct {
 
     /// Composites the current frame of `output` (`outputSize` pixels) only if the display list,
     /// V3D output, or scanout RAM changed.
+    /// What rendering a frame came to: whether the output has a picture, and whether it moved.
+    pub const DisplayFrame = struct { active: bool, changed: bool };
+
     pub fn renderDisplayFrameIfChanged(
         self: *Bcm2835,
         output: Output,
         out_argb: []u32,
         force_redraw: bool,
         cpu_was_active: bool,
-    ) struct { active: bool, changed: bool } {
+    ) DisplayFrame {
         const size = self.outputSize(output);
         const width: u32 = size.width;
         const height: u32 = size.height;

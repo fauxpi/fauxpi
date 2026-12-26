@@ -661,9 +661,12 @@ fn wifiSecurity(w: ?*const window.Window, opts: CliOptions) struct { security: c
     }, .password = password };
 }
 
-fn socOutput(d: ui_board_state.DisplayOutput) Bcm2835.Output {
+/// Which of the chip's outputs a display is, where the chip has one: a Pi 4's second HDMI
+/// socket is a socket and nothing behind it, so it is none of them.
+fn socOutput(d: ui_board_state.DisplayOutput) ?Bcm2835.Output {
     return switch (d) {
         .hdmi => .hdmi,
+        .hdmi1 => null,
         .dsi => .dsi,
     };
 }
@@ -1705,12 +1708,15 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
 
                 const prev_display_active = w.status.display_active;
                 const disp_pixels = w.displayPixels();
-                const disp_res = soc.renderDisplayFrameIfChanged(
-                    socOutput(w.status.shownDisplay()),
-                    disp_pixels,
-                    !prev_display_active,
-                    frame_active_us > 0,
-                );
+                const disp_res = if (socOutput(w.status.shownDisplay())) |out|
+                    soc.renderDisplayFrameIfChanged(
+                        out,
+                        disp_pixels,
+                        !prev_display_active,
+                        frame_active_us > 0,
+                    )
+                else
+                    Bcm2835.DisplayFrame{ .active = false, .changed = false };
                 w.status.display_active = disp_res.active;
                 const hdmi_changed = disp_res.changed or (disp_res.active != prev_display_active);
                 if (disp_res.changed) {
