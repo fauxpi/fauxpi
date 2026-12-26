@@ -3865,3 +3865,38 @@ test "an image says which of the RP2350's pairs of cores it is for, and is start
     }
     try std.testing.expectEqual(@as(u32, 7), chip.cores[0].x[5]);
 }
+
+test "a RISC-V program looks a boot ROM function up and calls it" {
+    const a = h3.asm32;
+    const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+
+    // The ROM keeps the address of rom_table_lookup in a halfword at 0x16. 'P3' is popcount,
+    // and the mask says a function for these cores rather than a piece of data.
+    const code: u32 = 'P' | @as(u32, '3') << 8;
+    for ([_]u32{
+        a.lbu(5, 0, 0x16),
+        a.lbu(6, 0, 0x17),
+        a.slli(6, 6, 8),
+        a.bitOp(0x00, 6, 5, 5, 6), //  or: x5 = the lookup's address
+        a.lui(10, (code + 0x800) & 0xffff_f000),
+        a.addi(10, 10, @bitCast(code -% ((code + 0x800) & 0xffff_f000))),
+        a.addi(11, 0, 4), //           a1 = the mask
+        a.jalr(1, 5, 0), //            a0 = the stub for it
+        a.addi(6, 10, 0),
+        a.addi(10, 0, 0xff), //        popcount(0xff)
+        a.jalr(1, 6, 0),
+        a.addi(7, 10, 0), //           x7 = what it answered
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], insn, .little);
+
+    chip.boot();
+    for (0..200) |_| {
+        chip.step();
+        if (chip.cores[0].halted != null) break;
+    }
+    const core = &chip.cores[0];
+    try std.testing.expect(core.halted == .breakpoint);
+    try std.testing.expect(core.x[6] != 0); // it found a stub
+    try std.testing.expectEqual(@as(u32, 8), core.x[7]);
+}
