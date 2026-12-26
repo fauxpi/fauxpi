@@ -46,6 +46,13 @@ pub const Node = struct {
         return std.mem.sliceTo(raw, 0);
     }
 
+    /// The property as the single cell it is, if it is one.
+    pub fn getU32Prop(self: *const Node, name: []const u8) ?u32 {
+        const raw = self.getProp(name) orelse return null;
+        if (raw.len != 4) return null;
+        return std.mem.readInt(u32, raw[0..4], .big);
+    }
+
     pub fn setProp(self: *Node, allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
         const val_copy = try allocator.dupe(u8, value);
         for (self.props.items) |*p| {
@@ -364,7 +371,17 @@ pub const Tree = struct {
     ) !void {
         // 1. Memory size (the VideoCore's share starts at `arm_ram_size`)
         const mem_node = self.findNode("/memory@0") orelse self.findNode("/memory") orelse try self.findOrCreateNode("/memory@0");
-        try mem_node.setCellsProp(self.allocator, "reg", &.{ 0, arm_ram_size });
+        // How wide an address and a size are is the root's to say, and a 64-bit Pi's tree asks for
+        // two cells of address where a 32-bit one asks for one. Written to the wrong width the size
+        // is read as the far half of the address, leaving the kernel with no memory at all, which it
+        // does not get far without: it panics on its first page table.
+        const addr_cells = self.root.getU32Prop("#address-cells") orelse 1;
+        const size_cells = self.root.getU32Prop("#size-cells") orelse 1;
+        var reg: [4]u32 = @splat(0);
+        const cells = @min(reg.len, addr_cells + size_cells);
+        // The size goes in the last cell: big-endian, and the ARM's share is under 4 GiB.
+        reg[cells - 1] = arm_ram_size;
+        try mem_node.setCellsProp(self.allocator, "reg", reg[0..cells]);
 
         // 2. /chosen bootargs, initrd, and rng-seed (initializes kernel CRNG immediately at boot)
         const chosen = try self.findOrCreateNode("/chosen");
