@@ -80,9 +80,9 @@ const pi4_config_txt =
     \\
 ;
 
-// A Pi 4 is given the early console as well: its PL011 is at 0xfe201000, and without it nothing
-// of the boot is seen before the driver registers ttyAMA0.
-const pi4_cmdline_txt = "console=ttyAMA0,115200 earlycon=pl011,0xfe201000 keep_bootcon loglevel=7\n";
+// A Pi 4's console is its mini UART at 0xfe215040 (its serial0), not the PL011 a Zero consoles on.
+// The early console is given as well, so that a boot that never reaches the driver still says so.
+const pi4_cmdline_txt = "console=ttyS0,115200 earlycon=uart8250,mmio32,0xfe215040 loglevel=3\n";
 
 /// The Raspberry Pi kernel the Linux tests build: rpi-6.18.y as of 2026-11-03.
 const linux_repo = "https://github.com/raspberrypi/linux.git";
