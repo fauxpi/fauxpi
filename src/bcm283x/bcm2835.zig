@@ -151,6 +151,7 @@ pub const Bcm2835 = struct {
     /// hotplug interrupts.
     aon_intc: hdmi_pi4_mod.AonIntc = .{},
     /// The two sockets' DDC buses, which a monitor's EDID would be read over.
+    /// Socket 0's bus, whose EDID `initInPlace` fills in for the display the board has.
     ddc0: hdmi_pi4_mod.HdmiI2c = .{},
     ddc1: hdmi_pi4_mod.HdmiI2c = .{},
     /// The two HDMI transmitters a BCM2711 has, and the one window they share.
@@ -253,9 +254,9 @@ pub const Bcm2835 = struct {
         self.v3d42.init();
         self.dvp = .{};
         self.aon_intc = .{};
-        self.ddc0 = .{};
+        self.ddc0 = hdmi_pi4_mod.HdmiI2c.init(true, display_width, display_height);
         self.ddc1 = .{};
-        self.hdmi_tx0 = .{ .socket = 0 };
+        self.hdmi_tx0 = .{ .socket = 0, .connected = true };
         self.hdmi_tx1 = .{ .socket = 1 };
         self.hdmi_hd = .{};
         self.hvs = .{};
@@ -318,6 +319,8 @@ pub const Bcm2835 = struct {
             .display_width = display_width,
             .display_height = display_height,
             .bsc2 = i2c_mod.BscController.init(true, display_width, display_height),
+            .ddc0 = hdmi_pi4_mod.HdmiI2c.init(true, display_width, display_height),
+            .hdmi_tx0 = .{ .socket = 0, .connected = true },
         };
         soc.mailbox.fb_width = display_width;
         soc.mailbox.fb_height = display_height;
@@ -1157,6 +1160,9 @@ pub const Bcm2835 = struct {
         if (self.hdmi.connected == connected) return;
         self.hdmi.connected = connected;
         self.bsc2.has_hdmi_edid = connected;
+        // A BCM2711 reads the same monitor through its own socket's hotplug bit and DDC bus
+        self.hdmi_tx0.connected = connected;
+        self.ddc0.has_edid = connected;
         // GPIO 46 (BCM2835) and GPIO 28 (BCM2837) are HDMI_HPD_N (active-low: 0 = connected, 1 = disconnected)
         self.gpio.setExternalPin(46, !connected);
         self.gpio.setExternalPin(28, !connected);
@@ -3173,25 +3179,27 @@ test "a Pi 4's HDMI sockets answer for their clocks, interrupts and DDC buses" {
     try std.testing.expectEqual(@as(u32, 0), soc.read32(aon + 0x00));
     try std.testing.expect(!soc.aon_intc.irqPending());
 
-    // Each socket's DDC bus: the firmware is told to let go of it, and then a transfer on the
-    // empty bus comes back with the controller stopped and nothing having acknowledged
-    for ([_]struct { auto: u32, bsc: u32 }{
-        .{ .auto = 0xfef00b00, .bsc = 0xfef04500 },
-        .{ .auto = 0xfef05b00, .bsc = 0xfef09500 },
-    }) |ddc| {
-        soc.write32(ddc.auto + hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0, hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0_RELEASE_BSC);
-        try std.testing.expectEqual(
-            hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0_RELEASE_BSC,
-            soc.read32(ddc.auto + hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0),
-        );
-
-        soc.write32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.CHIP_ADDRESS, 0x50 << 1);
-        soc.write32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.IIC_ENABLE, hdmi_pi4_mod.HdmiI2c.IIC_EN_ENABLE);
-        const status = soc.read32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.IIC_ENABLE);
-        try std.testing.expect((status & hdmi_pi4_mod.HdmiI2c.IIC_EN_INTRP) != 0);
-        try std.testing.expect((status & hdmi_pi4_mod.HdmiI2c.IIC_EN_NOACK) != 0);
+    // Each socket's DDC bus is taken off the firmware's automatic reader first
+    const I2c = hdmi_pi4_mod.HdmiI2c;
+    for ([_]u32{ 0xfef00b00, 0xfef05b00 }) |auto| {
+        soc.write32(auto + I2c.AUTO_CTRL0, I2c.AUTO_CTRL0_RELEASE_BSC);
+        try std.testing.expectEqual(I2c.AUTO_CTRL0_RELEASE_BSC, soc.read32(auto + I2c.AUTO_CTRL0));
     }
     try std.testing.expect(soc.ddc0.bscReleased() and soc.ddc1.bscReleased());
+
+    // A transfer on each: socket 0 has the board's monitor on it and answers, socket 1 is empty
+    // and acknowledges nothing. Either way the controller has stopped by the time the driver
+    // looks, rather than leaving it to poll until its hundred milliseconds run out
+    for ([_]struct { bsc: u32, acked: bool }{
+        .{ .bsc = 0xfef04500, .acked = true },
+        .{ .bsc = 0xfef09500, .acked = false },
+    }) |ddc| {
+        soc.write32(ddc.bsc + I2c.CHIP_ADDRESS, 0x50 << 1);
+        soc.write32(ddc.bsc + I2c.IIC_ENABLE, I2c.IIC_EN_ENABLE);
+        const status = soc.read32(ddc.bsc + I2c.IIC_ENABLE);
+        try std.testing.expect((status & I2c.IIC_EN_INTRP) != 0);
+        try std.testing.expectEqual(ddc.acked, (status & I2c.IIC_EN_NOACK) == 0);
+    }
     try std.testing.expect(!soc.unmapped_mmio_used);
 
     // Those pages hold a good deal that no node of the device tree claims, and reading one of
@@ -3215,13 +3223,33 @@ test "a Pi 4's two HDMI transmitters and five pixelvalves answer where the drive
     var soc = Bcm2835.init(ram, 1280, 720);
     soc.soc = .bcm2711;
 
-    // Each socket's hotplug bit lives in its own `hdmi` window, and both sockets come up empty
-    // because no EDID is modelled for a monitor to offer over their DDC buses
+    // Each socket's hotplug bit lives in its own `hdmi` window. The board's monitor is in
+    // socket 0; socket 1 is empty, as a Pi 4 with one screen plugged in
+    const connected = hdmi_pi4_mod.HdmiTx.HOTPLUG_CONNECTED;
+    try std.testing.expectEqual(connected, soc.read32(0xfef008a8));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef058a8));
+
+    // Pulling the cable out is felt in the socket the monitor was in, and nowhere else
+    soc.setHdmiConnected(false);
     try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef008a8));
+    try std.testing.expect(!soc.ddc0.has_edid);
+    soc.setHdmiConnected(true);
+    try std.testing.expectEqual(connected, soc.read32(0xfef008a8));
     try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef058a8));
-    soc.hdmi_tx0.connected = true;
-    try std.testing.expectEqual(hdmi_pi4_mod.HdmiTx.HOTPLUG_CONNECTED, soc.read32(0xfef008a8));
-    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef058a8));
+
+    // And the monitor answers for its EDID over that socket's DDC bus: a write of the offset
+    // wanted, then a read from there, the first bytes of which are an EDID's own header
+    const I2c = hdmi_pi4_mod.HdmiI2c;
+    soc.write32(0xfef04500 + I2c.CHIP_ADDRESS, 0x50 << 1);
+    soc.write32(0xfef04500 + I2c.CNT_REG, 1);
+    soc.write32(0xfef04500 + I2c.DATA_IN, 0);
+    soc.write32(0xfef04500 + I2c.IIC_ENABLE, I2c.IIC_EN_ENABLE);
+    soc.write32(0xfef04500 + I2c.IIC_ENABLE, 0);
+    soc.write32(0xfef04500 + I2c.CHIP_ADDRESS, (0x50 << 1) | 1);
+    soc.write32(0xfef04500 + I2c.CNT_REG, 8);
+    soc.write32(0xfef04500 + I2c.IIC_ENABLE, I2c.IIC_EN_ENABLE);
+    try std.testing.expectEqual(@as(u32, 0xffff_ff00), soc.read32(0xfef04500 + I2c.DATA_OUT));
+    try std.testing.expectEqual(@as(u32, 0x00ff_ffff), soc.read32(0xfef04500 + I2c.DATA_OUT + 4));
 
     // A phy register of socket 0's is not a phy register of socket 1's, though their two
     // colour-space converters are neighbours in the same page

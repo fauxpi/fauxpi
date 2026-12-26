@@ -18,6 +18,7 @@
 //! is modelled for the controller to read.
 
 const std = @import("std");
+const i2c_mod = @import("../bcm283x/i2c.zig");
 
 /// The display video path (`brcm,brcm2711-dvp`) at `0x7ef00000`: two clock gates and six resets,
 /// which the kernel's clock framework claims long before anything wants a picture.
@@ -155,6 +156,22 @@ pub const HdmiI2c = struct {
 
     bsc: [BSC_SIZE / 4]u32 = @splat(0),
     auto_regs: [AUTO_SIZE / 4]u32 = @splat(0),
+    /// What a monitor in this socket answers with at address 0x50. The same 256 bytes the
+    /// VideoCore IV's DDC offers, so that both generations describe the same screen.
+    edid: [256]u8 = @splat(0),
+    /// Whether there is a monitor on the bus at all. An empty socket acknowledges nothing.
+    has_edid: bool = false,
+    /// Where the last write left the read pointer. A monitor's EDID is read by writing the
+    /// byte offset wanted and then reading from there, and the pointer carries on across the
+    /// several transfers a 128-byte block takes.
+    edid_offset: u8 = 0,
+
+    pub fn init(has_edid: bool, width: u16, height: u16) HdmiI2c {
+        return .{
+            .has_edid = has_edid,
+            .edid = i2c_mod.BscController.buildHdmiEdid(width, height),
+        };
+    }
 
     pub fn readBsc(self: *const HdmiI2c, offset: u32) u32 {
         return self.bsc[offset / 4];
@@ -162,15 +179,46 @@ pub const HdmiI2c = struct {
 
     pub fn writeBsc(self: *HdmiI2c, offset: u32, val: u32) void {
         if (offset == IIC_ENABLE and (val & IIC_EN_ENABLE) != 0) {
-            // Starting a transfer finishes it, there being nothing on the bus to hold it up: the
-            // enable bit falls, the interrupt bit says the controller has stopped, and the no-ack
-            // bit says why. Merely storing the write would leave the driver polling for the
-            // interrupt bit until its hundred milliseconds ran out, and reporting a controller
-            // that had hung rather than a socket with nothing in it.
-            self.bsc[offset / 4] = (val & ~IIC_EN_ENABLE) | IIC_EN_INTRP | IIC_EN_NOACK;
+            // Starting a transfer finishes it, nothing here taking any time over it: the enable
+            // bit falls and the interrupt bit says the controller has stopped. Merely storing
+            // the write would leave the driver polling for that bit until its hundred
+            // milliseconds ran out, and reporting a controller that had hung.
+            self.runTransfer();
+            const acked = self.answers();
+            self.bsc[offset / 4] = (val & ~IIC_EN_ENABLE) | IIC_EN_INTRP |
+                (if (acked) @as(u32, 0) else IIC_EN_NOACK);
             return;
         }
         self.bsc[offset / 4] = val;
+    }
+
+    /// Whether anything on the bus answers to the address the driver put in `CHIP_ADDRESS`. A
+    /// monitor answers at 0x50 for its EDID and at 0x30 for the segment pointer an EDID longer
+    /// than two blocks needs; an empty socket answers nowhere.
+    fn answers(self: *const HdmiI2c) bool {
+        const target: u8 = @truncate(self.bsc[CHIP_ADDRESS / 4] >> 1);
+        return self.has_edid and (target == 0x50 or target == 0x30);
+    }
+
+    /// Moves the bytes of a transfer the moment it is started.
+    fn runTransfer(self: *HdmiI2c) void {
+        if (!self.answers()) return;
+        const reading = (self.bsc[CHIP_ADDRESS / 4] & 1) != 0;
+        const len = @min(self.bsc[CNT_REG / 4] & 0x3f, 4 * 8);
+        if (reading) {
+            // The bytes come back packed four to a word, least significant first, which is how
+            // the driver unpacks them.
+            var i: u32 = 0;
+            while (i < len) : (i += 1) {
+                if (i % 4 == 0) self.bsc[DATA_OUT / 4 + i / 4] = 0;
+                self.bsc[DATA_OUT / 4 + i / 4] |=
+                    @as(u32, self.edid[self.edid_offset]) << @intCast((i % 4) * 8);
+                self.edid_offset +%= 1;
+            }
+        } else if (len >= 1) {
+            // A write to a monitor is the byte offset to read from next.
+            self.edid_offset = @truncate(self.bsc[DATA_IN / 4]);
+        }
     }
 
     pub fn readAuto(self: *const HdmiI2c, offset: u32) u32 {
@@ -429,4 +477,55 @@ test "the shared window says the firmware left no picture running" {
     hd.write32(HdmiHd.MAI_CTL, 0x1234);
     try std.testing.expectEqual(@as(u32, 0x1234), hd.read32(HdmiHd.MAI_CTL));
     try std.testing.expectEqual(@as(u32, 0), hd.read32(HdmiHd.FRAME_COUNT));
+}
+
+test "a monitor in the socket answers for its EDID over the DDC bus" {
+    var ddc = HdmiI2c.init(true, 1280, 720);
+
+    // What the kernel does: write the offset wanted, then read from there. A 128-byte block
+    // takes four transfers of 32 bytes, and the pointer carries on between them.
+    ddc.writeBsc(HdmiI2c.CHIP_ADDRESS, 0x50 << 1);
+    ddc.writeBsc(HdmiI2c.CNT_REG, 1);
+    ddc.writeBsc(HdmiI2c.DATA_IN, 0);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
+    try std.testing.expectEqual(@as(u32, 0), ddc.readBsc(HdmiI2c.IIC_ENABLE) & HdmiI2c.IIC_EN_NOACK);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, 0);
+
+    ddc.writeBsc(HdmiI2c.CHIP_ADDRESS, (0x50 << 1) | 1);
+    ddc.writeBsc(HdmiI2c.CNT_REG, 32);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
+    try std.testing.expectEqual(@as(u32, 0), ddc.readBsc(HdmiI2c.IIC_ENABLE) & HdmiI2c.IIC_EN_NOACK);
+
+    // The first eight bytes of any EDID are 00 FF FF FF FF FF FF 00, packed four to a word
+    // least significant byte first.
+    try std.testing.expectEqual(@as(u32, 0xffff_ff00), ddc.readBsc(HdmiI2c.DATA_OUT));
+    try std.testing.expectEqual(@as(u32, 0x00ff_ffff), ddc.readBsc(HdmiI2c.DATA_OUT + 4));
+
+    // The next transfer carries on from byte 32, not from the start again.
+    try std.testing.expectEqual(@as(u8, 32), ddc.edid_offset);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, 0);
+
+    // And a fresh offset moves the pointer: the kernel reads the second block this way, which
+    // is a different four bytes from the header it would see if the offset went nowhere.
+    ddc.writeBsc(HdmiI2c.CHIP_ADDRESS, 0x50 << 1);
+    ddc.writeBsc(HdmiI2c.CNT_REG, 1);
+    ddc.writeBsc(HdmiI2c.DATA_IN, 0x80);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, 0);
+    ddc.writeBsc(HdmiI2c.CHIP_ADDRESS, (0x50 << 1) | 1);
+    ddc.writeBsc(HdmiI2c.CNT_REG, 4);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
+    const second = std.mem.readInt(u32, ddc.edid[0x80..0x84], .little);
+    try std.testing.expect(second != 0xffff_ff00);
+    try std.testing.expectEqual(second, ddc.readBsc(HdmiI2c.DATA_OUT));
+    try std.testing.expectEqual(@as(u8, 0x84), ddc.edid_offset);
+    ddc.writeBsc(HdmiI2c.IIC_ENABLE, 0);
+
+    // A socket with nothing in it acknowledges neither address.
+    var empty: HdmiI2c = .{};
+    empty.writeBsc(HdmiI2c.CHIP_ADDRESS, (0x50 << 1) | 1);
+    empty.writeBsc(HdmiI2c.CNT_REG, 32);
+    empty.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
+    try std.testing.expect((empty.readBsc(HdmiI2c.IIC_ENABLE) & HdmiI2c.IIC_EN_NOACK) != 0);
+    try std.testing.expectEqual(@as(u32, 0), empty.readBsc(HdmiI2c.DATA_OUT));
 }
