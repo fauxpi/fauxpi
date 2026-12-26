@@ -488,3 +488,33 @@ test "a frame from the network is announced in the chip's own index" {
     try std.testing.expectEqual(@as(u32, 0), g.read32(Genet.RDMA_RINGS + Genet.RING_HOST_INDEX));
     try std.testing.expect(g.irqPending1());
 }
+
+test "the receive ring comes round to its first descriptor again" {
+    var g: Genet = undefined;
+    g.init();
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    // Four descriptors, each with its own buffer a kilobyte apart
+    const ring_len = 4;
+    g.write32(Genet.UMAC_CMD, Genet.CMD_RX_EN, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, ring_len * Genet.DESC_WORDS - 1, &ram);
+    for (0..ring_len) |i| {
+        g.write32(Genet.RDMA_DESC + @as(u32, @intCast(i)) * Genet.DESC_WORDS * 4 + 4, 0x2000 + @as(u32, @intCast(i)) * 0x400, &ram);
+    }
+
+    // More frames than the ring holds, taken as they arrive: each should land in the next
+    // descriptor and come round to the first, and the two indices should stay in step.
+    var frame: [60]u8 = @splat(0);
+    for (0..10) |n| {
+        frame[0] = @intCast(n);
+        g.net.enqueueRxFrame(&frame);
+        g.poll(&ram);
+        try std.testing.expectEqual(@as(u32, @intCast(n + 1)), g.read32(Genet.RDMA_RINGS + Genet.RING_CHIP_INDEX));
+        // The frame is in the descriptor the ring has come round to
+        const at = 0x2000 + (n % ring_len) * 0x400 + Genet.RX_PAD;
+        try std.testing.expectEqual(@as(u8, @intCast(n)), ram[at]);
+        // The driver takes it, which is what makes room for the next
+        g.write32(Genet.RDMA_RINGS + Genet.RING_HOST_INDEX, @intCast(n + 1), &ram);
+    }
+}
