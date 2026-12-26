@@ -19,9 +19,11 @@ pub const Genet = struct {
     pub const BASE_ADDR: u32 = 0xfd58_0000;
     pub const SIZE: u32 = 0x1_0000;
 
-    /// `GIC_SPI 157`, the first of the two the device tree gives it: everything modelled here is
-    /// reported on it, through the first interrupt block.
-    pub const IRQ_ID: u32 = 32 + 157;
+    /// `GIC_SPI 157` and `GIC_SPI 158`, as the device tree gives them: one for each interrupt
+    /// block. The first block reports the default ring and everything that is not a ring; the
+    /// second reports the four priority transmit rings, a bit to a ring.
+    pub const IRQ_ID_0: u32 = 32 + 157;
+    pub const IRQ_ID_1: u32 = 32 + 158;
 
     // The blocks, as offsets into the window.
     const SYS_REV_CTRL = 0x000;
@@ -44,10 +46,10 @@ pub const Genet = struct {
     const L2_CPU_MASK_SET = 0x10;
     const L2_CPU_MASK_CLEAR = 0x14;
 
-    /// What the first block reports, of the lines this models.
-    const IRQ_RXDMA_DONE: u32 = 1 << 13;
-    const IRQ_TXDMA_DONE: u32 = 1 << 16;
+    /// The first block reports that the link came up. The DMA is all in the second, which gives
+    /// a transmit ring the bit of its own index and a receive ring that bit sixteen along.
     const IRQ_LINK_UP: u32 = 1 << 4;
+    const IRQ1_RX_SHIFT: u5 = 16;
 
     /// 256 descriptors of three words each come before a DMA block's ring registers.
     const DESC_COUNT = 256;
@@ -65,15 +67,27 @@ pub const Genet = struct {
     const TDMA_REGS = TDMA_RINGS + RINGS_SIZE;
 
     // A ring's own registers.
-    const RING_CONS_INDEX = 0x08;
-    const RING_PROD_INDEX = 0x0c;
+    /// The two index registers a ring has. The chip owns the first and the driver the second,
+    /// whichever way the ring runs: on a transmit ring the chip's is the consumer index and the
+    /// driver's the producer, and on a receive ring it is the other way about. The driver's own
+    /// names say so -- `RDMA_PROD_INDEX` is spelled `TDMA_CONS_INDEX` -- and reading them the
+    /// same way round for both directions leaves each side watching the other's index instead of
+    /// its own, so a received frame is announced in the register the driver takes for its own and
+    /// nothing is ever collected.
+    const RING_CHIP_INDEX = 0x08;
+    const RING_HOST_INDEX = 0x0c;
     const RING_BUF_SIZE = 0x10;
     const RING_START_ADDR = 0x14;
     const RING_END_ADDR = 0x1c;
     const RING_WRITE_PTR = 0x2c;
 
-    /// The ring the driver sends and receives on when it is not using the four priority ones.
-    const DEFAULT_RING = 16;
+    /// The receive ring. The chip has seventeen, but a v5's parameters give it one queue, so the
+    /// driver makes just this one and has it span every descriptor.
+    const RX_RING = 0;
+
+    // A DMA block's own registers, after its rings.
+    const DMA_CTRL = 0x04;
+    const DMA_STATUS = 0x08;
 
     // A descriptor's length and status word.
     const DESC_OWN: u32 = 0x8000;
@@ -81,6 +95,28 @@ pub const Genet = struct {
     const DESC_SOP: u32 = 0x2000;
     const DESC_LEN_SHIFT: u5 = 16;
     const DESC_LEN_MASK: u32 = 0x0fff;
+
+    // What `UMAC_CMD` has to say before anything moves.
+    const CMD_TX_EN: u32 = 1 << 0;
+    const CMD_RX_EN: u32 = 1 << 1;
+
+    /// GENET puts a 64-byte status block at the front of every buffer, in both directions: the
+    /// driver turns both on (`TBUF_64B_EN` and `RBUF_64B_EN`) when it opens the interface and
+    /// never turns them off, so the chip skips the block on the way out and writes one on the way
+    /// in. `RBUF_ALIGN_2B` puts two more bytes in front of a received frame, so that its IP header
+    /// lands on a four-byte boundary; the driver reserves the two together and reads the frame's
+    /// length out of the block rather than out of the descriptor.
+    const STATUS_BLOCK = 64;
+    const RX_PAD = STATUS_BLOCK + 2;
+
+    /// Where in the block the driver says what it wants checksummed, and what it says there. The
+    /// start and the place to put the answer are both counted from the frame, not from the block.
+    const TSB_CSUM_INFO = 52;
+    const CSUM_LV: u32 = 1 << 31;
+    const CSUM_START_SHIFT: u5 = 16;
+    const CSUM_START_MASK: u32 = 0x7fff;
+    const CSUM_OFFSET_MASK: u32 = 0x7fff;
+    const CSUM_PROTO_UDP: u32 = 0x8000;
 
     /// Every register in the window, so that one the driver touches and this does not model reads
     /// back what was written to it rather than zero.
@@ -157,12 +193,20 @@ pub const Genet = struct {
         self.word(INTRL2_0 + L2_CPU_STAT).* |= bits;
     }
 
-    /// Whether the first interrupt block is asking for the line: a status bit the mask does not
-    /// cover. The mask registers hold a 1 for a line that is masked off.
-    pub fn irqPending(self: *const Genet) bool {
-        const stat = self.words[(INTRL2_0 + L2_CPU_STAT) / 4];
-        const mask = self.words[(INTRL2_0 + L2_CPU_MASK_STATUS) / 4];
+    /// Whether an interrupt block is asking for its line: a status bit the mask does not cover.
+    /// The mask registers hold a 1 for a line that is masked off.
+    fn blockPending(self: *const Genet, block: u32) bool {
+        const stat = self.words[(block + L2_CPU_STAT) / 4];
+        const mask = self.words[(block + L2_CPU_MASK_STATUS) / 4];
         return stat & ~mask != 0;
+    }
+
+    pub fn irqPending(self: *const Genet) bool {
+        return self.blockPending(INTRL2_0);
+    }
+
+    pub fn irqPending1(self: *const Genet) bool {
+        return self.blockPending(INTRL2_1);
     }
 
     pub fn read32(self: *Genet, offset: u32) u32 {
@@ -204,12 +248,20 @@ pub const Genet = struct {
             INTRL2_1 + L2_CPU_CLEAR => self.word(INTRL2_1 + L2_CPU_STAT).* &= ~val,
             INTRL2_1 + L2_CPU_MASK_SET => self.word(INTRL2_1 + L2_CPU_MASK_STATUS).* |= val,
             INTRL2_1 + L2_CPU_MASK_CLEAR => self.word(INTRL2_1 + L2_CPU_MASK_STATUS).* &= ~val,
+            // Enabling or halting the DMA is done where it is asked for, and the status register
+            // says so by reading as the inverse: a bit set there is a ring that has stopped. The
+            // driver waits for that after clearing the control register and gives up if it never
+            // comes, which leaves it unable to bring the interface up at all.
+            TDMA_REGS + DMA_CTRL, RDMA_REGS + DMA_CTRL => {
+                self.word(offset).* = val;
+                self.word(offset - DMA_CTRL + DMA_STATUS).* = ~val;
+            },
             else => {
                 self.word(offset).* = val;
                 // Sending is what bumping a transmit ring's producer index means
                 if (offset >= TDMA_RINGS and offset < TDMA_REGS) {
                     const ring = (offset - TDMA_RINGS) / RING_SIZE;
-                    if ((offset - TDMA_RINGS) % RING_SIZE == RING_PROD_INDEX) self.transmit(@intCast(ring), ram);
+                    if ((offset - TDMA_RINGS) % RING_SIZE == RING_HOST_INDEX) self.transmit(@intCast(ring), ram);
                 }
             },
         }
@@ -254,10 +306,10 @@ pub const Genet = struct {
     /// Sends whatever the driver has put in a transmit ring since it last said so, and tells it
     /// the descriptors are its own again.
     fn transmit(self: *Genet, ring: u32, ram: []u8) void {
-        if (self.read32(UMAC_CMD) & 1 == 0) return; // the transmitter is off
+        if (self.read32(UMAC_CMD) & CMD_TX_EN == 0) return;
         const span = self.ringSpan(TDMA_RINGS, ring);
-        const prod = self.ringWord(TDMA_RINGS, ring, RING_PROD_INDEX).* & 0xffff;
-        var cons = self.ringWord(TDMA_RINGS, ring, RING_CONS_INDEX).* & 0xffff;
+        const prod = self.ringWord(TDMA_RINGS, ring, RING_HOST_INDEX).* & 0xffff;
+        var cons = self.ringWord(TDMA_RINGS, ring, RING_CHIP_INDEX).* & 0xffff;
         var guard: u32 = 0;
         while (cons != prod and guard < DESC_COUNT) : (guard += 1) {
             const index = span.first + (cons % span.count);
@@ -270,40 +322,67 @@ pub const Genet = struct {
                 self.tx_len += len;
             }
             if (status & DESC_EOP != 0) {
-                if (self.tx_len >= 14) self.net.handleTxFrame(self.tx_frame[0..self.tx_len]);
+                self.send();
                 self.tx_len = 0;
             }
             cons = (cons +% 1) & 0xffff;
         }
-        self.ringWord(TDMA_RINGS, ring, RING_CONS_INDEX).* = cons;
-        self.setIrq(IRQ_TXDMA_DONE);
+        self.ringWord(TDMA_RINGS, ring, RING_CHIP_INDEX).* = cons;
+        self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << @intCast(ring);
+    }
+
+    /// Puts the gathered frame on the network: past the status block the driver puts in front of
+    /// it, and with the checksum that block asks for worked out.
+    fn send(self: *Genet) void {
+        if (self.tx_len < STATUS_BLOCK + 14) return;
+        const info = std.mem.readInt(u32, self.tx_frame[TSB_CSUM_INFO..][0..4], .little);
+        const frame = self.tx_frame[STATUS_BLOCK..self.tx_len];
+        if (info & CSUM_LV != 0) {
+            const from = (info >> CSUM_START_SHIFT) & CSUM_START_MASK;
+            const at = info & CSUM_OFFSET_MASK;
+            if (from < frame.len and at + 2 <= frame.len) {
+                // The host's stack has already put the pseudo-header's share where the checksum
+                // goes and left the rest to the chip, so summing from `from` to the end over that
+                // very word is what finishes it.
+                var sum = net_mod.VirtualNetwork.internetChecksum(frame[from..]);
+                // A UDP checksum of zero means there is none, so the real one is sent as ~0
+                if (sum == 0 and info & CSUM_PROTO_UDP != 0) sum = 0xffff;
+                std.mem.writeInt(u16, frame[at..][0..2], sum, .big);
+            }
+        }
+        self.net.handleTxFrame(frame);
     }
 
     /// Hands the driver whatever the network has for it, a frame to a descriptor of the receive
     /// ring, and moves the ring's producer index on so that it looks.
     pub fn poll(self: *Genet, ram: []u8) void {
         self.net.poll();
-        if (self.read32(UMAC_CMD) & 2 == 0) return; // the receiver is off
-        const ring = DEFAULT_RING;
-        const span = self.ringSpan(RDMA_RINGS, ring);
+        if (self.read32(UMAC_CMD) & CMD_RX_EN == 0) return;
+        const span = self.ringSpan(RDMA_RINGS, RX_RING);
         var delivered = false;
         while (self.net.hasRxFrame()) {
-            const prod = self.ringWord(RDMA_RINGS, ring, RING_PROD_INDEX).* & 0xffff;
-            const cons = self.ringWord(RDMA_RINGS, ring, RING_CONS_INDEX).* & 0xffff;
+            const prod = self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* & 0xffff;
+            const cons = self.ringWord(RDMA_RINGS, RX_RING, RING_HOST_INDEX).* & 0xffff;
             // Full while the driver has not taken what it was given
             if ((prod -% cons) & 0xffff >= span.count) break;
             const frame = self.net.peekRxFrame() orelse break;
             const index = span.first + (prod % span.count);
             const addr = self.descWord(RDMA_DESC, index, 1).* & vc_bus.ramMask(ram.len);
-            if (addr == 0 or addr + frame.len > ram.len) break;
-            @memcpy(ram[addr..][0..frame.len], frame);
-            self.descWord(RDMA_DESC, index, 0).* =
-                (@as(u32, @intCast(frame.len)) << DESC_LEN_SHIFT) | DESC_OWN | DESC_SOP | DESC_EOP;
+            const total = RX_PAD + frame.len;
+            if (addr == 0 or addr + total > ram.len) break;
+            // The status block goes at the front of the buffer, and the driver reads the length
+            // and the flags out of its first word rather than out of the descriptor. A checksum
+            // of zero in it says the chip checked nothing, and the host's stack does it instead.
+            const length_status = (@as(u32, @intCast(total)) << DESC_LEN_SHIFT) | DESC_SOP | DESC_EOP;
+            @memset(ram[addr..][0..RX_PAD], 0);
+            std.mem.writeInt(u32, ram[addr..][0..4], length_status, .little);
+            @memcpy(ram[addr + RX_PAD ..][0..frame.len], frame);
+            self.descWord(RDMA_DESC, index, 0).* = length_status | DESC_OWN;
             self.net.dropRxFrame();
-            self.ringWord(RDMA_RINGS, ring, RING_PROD_INDEX).* = (prod +% 1) & 0xffff;
+            self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* = (prod +% 1) & 0xffff;
             delivered = true;
         }
-        if (delivered) self.setIrq(IRQ_RXDMA_DONE);
+        if (delivered) self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << (IRQ1_RX_SHIFT + RX_RING);
     }
 };
 
@@ -351,4 +430,61 @@ test "the line is asked for only by what the mask lets through" {
     g.write32(0x200 + 0x08, 0xffff_ffff, &.{});
     g.write32(0x200 + 0x14, 0xffff_ffff, &.{});
     try std.testing.expect(!g.irqPending());
+}
+
+test "a frame the driver sends goes out past its status block" {
+    var g: Genet = undefined;
+    g.init();
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    // Bring the MAC up, and give the ring one descriptor at the start of the block
+    g.write32(Genet.UMAC_CMD, Genet.CMD_TX_EN | Genet.CMD_RX_EN, &ram);
+    g.write32(Genet.TDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
+    g.write32(Genet.TDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
+
+    // A broadcast ARP, behind the 64-byte status block the driver puts in front of every frame
+    const frame_at: u32 = 0x1000;
+    var frame: [46]u8 = @splat(0xaa);
+    @memcpy(frame[0..14], &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 3, 4, 5, 6, 7, 0x08, 0x06 });
+    @memcpy(ram[frame_at + Genet.STATUS_BLOCK ..][0..frame.len], &frame);
+    g.write32(Genet.TDMA_DESC + 4, frame_at, &ram);
+    g.write32(Genet.TDMA_DESC, ((Genet.STATUS_BLOCK + frame.len) << 16) | Genet.DESC_SOP | Genet.DESC_EOP, &ram);
+
+    // Writing the driver's index is what sends it
+    g.write32(Genet.TDMA_RINGS + Genet.RING_HOST_INDEX, 1, &ram);
+
+    // The chip has taken the descriptor back, and says so on the second block's bit for the ring
+    try std.testing.expectEqual(@as(u32, 1), g.read32(Genet.TDMA_RINGS + Genet.RING_CHIP_INDEX));
+    try std.testing.expect(g.irqPending1());
+}
+
+test "a frame from the network is announced in the chip's own index" {
+    var g: Genet = undefined;
+    g.init();
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    g.write32(Genet.UMAC_CMD, Genet.CMD_TX_EN | Genet.CMD_RX_EN, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
+    const buf_at: u32 = 0x2000;
+    g.write32(Genet.RDMA_DESC + 4, buf_at, &ram);
+
+    var frame: [46]u8 = @splat(0xbb);
+    @memcpy(frame[0..14], &[_]u8{ 2, 3, 4, 5, 6, 7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x08, 0x06 });
+    g.net.enqueueRxFrame(&frame);
+    g.poll(&ram);
+
+    // The frame sits past the status block and its two bytes of alignment, and its length is in
+    // the block's first word, where the driver reads it: the descriptor alone is not enough.
+    try std.testing.expectEqual(
+        @as(u32, ((Genet.RX_PAD + frame.len) << 16) | Genet.DESC_SOP | Genet.DESC_EOP),
+        std.mem.readInt(u32, ram[buf_at..][0..4], .little),
+    );
+    try std.testing.expectEqualSlices(u8, &frame, ram[buf_at + Genet.RX_PAD ..][0..frame.len]);
+
+    // Announced in the chip's index, which on a receive ring is the producer: put in the driver's
+    // and it would be overwriting the very index the driver uses to say what it has taken.
+    try std.testing.expectEqual(@as(u32, 1), g.read32(Genet.RDMA_RINGS + Genet.RING_CHIP_INDEX));
+    try std.testing.expectEqual(@as(u32, 0), g.read32(Genet.RDMA_RINGS + Genet.RING_HOST_INDEX));
+    try std.testing.expect(g.irqPending1());
 }

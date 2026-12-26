@@ -1827,7 +1827,8 @@ pub const Bcm2835 = struct {
 
     fn updateGenetIrq(self: *Bcm2835) void {
         if (!self.soc.hasGenet()) return;
-        self.gic.setSpi(genet_mod.Genet.IRQ_ID, self.genet.irqPending());
+        self.gic.setSpi(genet_mod.Genet.IRQ_ID_0, self.genet.irqPending());
+        self.gic.setSpi(genet_mod.Genet.IRQ_ID_1, self.genet.irqPending1());
     }
 };
 
