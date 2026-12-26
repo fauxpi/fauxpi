@@ -261,3 +261,172 @@ test "the firmware is told to let go of a DDC bus" {
     try std.testing.expect(ddc.bscReleased());
     try std.testing.expectEqual(HdmiI2c.AUTO_CTRL0_RELEASE_BSC, ddc.readAuto(HdmiI2c.AUTO_CTRL0));
 }
+
+/// One socket's HDMI transmitter (`brcm,bcm2711-hdmi0` and `-hdmi1`): the nine windows the
+/// kernel's `vc4_hdmi` driver maps, scattered across four pages rather than gathered into one.
+///
+/// A BCM2711 splits a transmitter up far more than the VideoCore IV's single block in `hdmi.zig`
+/// does. `hdmi` holds the state machine, the video timings and the hotplug bit; `dvp` the clock
+/// stop and the VEC crossbar; `phy` the transmitter's analogue side, its PLL and its lane
+/// mapping; `rm` the rate manager; `packet` the RAM the infoframes are written into and
+/// `metadata` the HDR ones; `csc` the colour-space converter, which sits with the *other*
+/// socket's rather than with its own; and `cec` the consumer-electronics-control registers.
+/// A tenth window, `hd`, holds the audio interface and the video enable, and is the one piece
+/// the two sockets share -- which is why the driver maps it by hand rather than claiming it.
+///
+/// What is here is enough for the driver to bind and for a connector to report an empty socket.
+/// Every register keeps what was written to it; the hotplug bit is the one that answers for
+/// itself, and it says nothing is plugged in, because no EDID is modelled for a monitor to
+/// offer. Setting a mode would go a good deal further than this.
+pub const HdmiTx = struct {
+    pub const HDMI_BASE: u32 = 0x20f00700;
+    pub const HDMI_SIZE: u32 = 0x300;
+    pub const DVP_BASE: u32 = 0x20f00300;
+    pub const DVP_SIZE: u32 = 0x200;
+    pub const PHY_BASE: u32 = 0x20f00f00;
+    pub const PHY_SIZE: u32 = 0x80;
+    pub const RM_BASE: u32 = 0x20f00f80;
+    pub const RM_SIZE: u32 = 0x80;
+    pub const PACKET_BASE: u32 = 0x20f01b00;
+    pub const PACKET_SIZE: u32 = 0x200;
+    pub const METADATA_BASE: u32 = 0x20f01f00;
+    pub const METADATA_SIZE: u32 = 0x400;
+    pub const CSC_BASE: u32 = 0x20f00200;
+    pub const CSC_SIZE: u32 = 0x80;
+    pub const CEC_BASE: u32 = 0x20f04300;
+    pub const CEC_SIZE: u32 = 0x100;
+
+    /// How far socket 1's windows are from socket 0's.
+    pub const SOCKET_STRIDE: u32 = 0x5000;
+    /// All but the colour-space converter, that is, whose two instances are neighbours.
+    pub const CSC_STRIDE: u32 = 0x80;
+
+    /// `hdmi`: whether a monitor is pulling the hotplug line up. The connector's detect reads
+    /// this and nothing else, so it is what decides whether the socket looks empty.
+    pub const HOTPLUG: u32 = 0x1a8;
+    /// `hdmi`: bit 0 of it.
+    pub const HOTPLUG_CONNECTED: u32 = 1 << 0;
+
+    const Window = struct { base: u32, size: u32, at: u32 };
+
+    /// Each socket's windows and where each one's words live in `regs`.
+    const WINDOWS: [2][8]Window = blk: {
+        const shape = [_]struct { base: u32, size: u32, stride: u32 }{
+            .{ .base = HDMI_BASE, .size = HDMI_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = DVP_BASE, .size = DVP_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = PHY_BASE, .size = PHY_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = RM_BASE, .size = RM_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = PACKET_BASE, .size = PACKET_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = METADATA_BASE, .size = METADATA_SIZE, .stride = SOCKET_STRIDE },
+            .{ .base = CSC_BASE, .size = CSC_SIZE, .stride = CSC_STRIDE },
+            .{ .base = CEC_BASE, .size = CEC_SIZE, .stride = SOCKET_STRIDE },
+        };
+        var out: [2][8]Window = undefined;
+        for (0..2) |socket| {
+            var at: u32 = 0;
+            for (shape, 0..) |w, i| {
+                out[socket][i] = .{
+                    .base = w.base + if (socket == 0) 0 else w.stride,
+                    .size = w.size,
+                    .at = at,
+                };
+                at += w.size / 4;
+            }
+        }
+        break :blk out;
+    };
+
+    const REG_WORDS: u32 = blk: {
+        var n: u32 = 0;
+        for (WINDOWS[0]) |w| n += w.size / 4;
+        break :blk n;
+    };
+
+    regs: [REG_WORDS]u32 = @splat(0),
+    /// Which of the board's two sockets this is, which is what places its windows.
+    socket: u1,
+    /// Whether anything is plugged into it.
+    connected: bool = false,
+
+    /// Where `addr` lands in this socket's registers, or null if it is in one of the pages but
+    /// not in a window of this socket's.
+    pub fn wordFor(self: *const HdmiTx, addr: u32) ?u32 {
+        for (WINDOWS[self.socket]) |w| {
+            const off = addr -% w.base;
+            if (off < w.size) return w.at + off / 4;
+        }
+        return null;
+    }
+
+    pub fn read32(self: *const HdmiTx, word: u32) u32 {
+        if (word == WINDOWS[self.socket][0].at + HOTPLUG / 4) {
+            return if (self.connected) HOTPLUG_CONNECTED else 0;
+        }
+        return self.regs[word];
+    }
+
+    pub fn write32(self: *HdmiTx, word: u32, val: u32) void {
+        self.regs[word] = val;
+    }
+};
+
+/// The `hd` window at `0x7ef20000`, the one both sockets share: the audio interface the MAI DMA
+/// feeds, the frame counter, and the video enable the driver reads on bind to find out whether
+/// the firmware left a picture running. Nothing here has left one, so it reads back disabled.
+pub const HdmiHd = struct {
+    pub const BASE_ADDR: u32 = 0x20f20000;
+    pub const SIZE: u32 = 0x100;
+
+    pub const DVP_CTL: u32 = 0x00;
+    pub const MAI_CTL: u32 = 0x10;
+    pub const VID_CTL: u32 = 0x44;
+    pub const FRAME_COUNT: u32 = 0x60;
+
+    /// `VID_CTL`: scanout is running. The driver takes a set bit on bind to mean the firmware
+    /// has a display up that it must take over rather than start from nothing.
+    pub const VID_CTL_ENABLE: u32 = 1 << 31;
+
+    regs: [SIZE / 4]u32 = @splat(0),
+
+    pub fn read32(self: *const HdmiHd, offset: u32) u32 {
+        return self.regs[offset / 4];
+    }
+
+    pub fn write32(self: *HdmiHd, offset: u32, val: u32) void {
+        self.regs[offset / 4] = val;
+    }
+};
+
+test "a socket with nothing in it says so, and the two sockets are different windows" {
+    var hdmi0: HdmiTx = .{ .socket = 0 };
+    var hdmi1: HdmiTx = .{ .socket = 1 };
+
+    // Socket 0's hotplug bit is in its own `hdmi` window at 0x7ef008a8, socket 1's 0x5000 on.
+    const hp0 = hdmi0.wordFor(HdmiTx.HDMI_BASE + HdmiTx.HOTPLUG).?;
+    const hp1 = hdmi1.wordFor(HdmiTx.HDMI_BASE + HdmiTx.SOCKET_STRIDE + HdmiTx.HOTPLUG).?;
+    try std.testing.expectEqual(@as(u32, 0), hdmi0.read32(hp0));
+    hdmi0.connected = true;
+    try std.testing.expectEqual(HdmiTx.HOTPLUG_CONNECTED, hdmi0.read32(hp0));
+    try std.testing.expectEqual(@as(u32, 0), hdmi1.read32(hp1));
+
+    // Neither socket answers for the other's windows, the shared converters aside.
+    try std.testing.expect(hdmi0.wordFor(HdmiTx.HDMI_BASE + HdmiTx.SOCKET_STRIDE) == null);
+    try std.testing.expect(hdmi1.wordFor(HdmiTx.HDMI_BASE) == null);
+    try std.testing.expect(hdmi0.wordFor(HdmiTx.CSC_BASE) != null);
+    try std.testing.expect(hdmi1.wordFor(HdmiTx.CSC_BASE + HdmiTx.CSC_STRIDE) != null);
+    try std.testing.expect(hdmi0.wordFor(HdmiTx.CSC_BASE + HdmiTx.CSC_STRIDE) == null);
+
+    // A phy register is its own word, and keeps what the driver puts in it.
+    const phy = hdmi0.wordFor(HdmiTx.PHY_BASE + 0x1c).?;
+    hdmi0.write32(phy, 0xdeadbeef);
+    try std.testing.expectEqual(@as(u32, 0xdeadbeef), hdmi0.read32(phy));
+    try std.testing.expectEqual(HdmiTx.HOTPLUG_CONNECTED, hdmi0.read32(hp0));
+}
+
+test "the shared window says the firmware left no picture running" {
+    var hd: HdmiHd = .{};
+    try std.testing.expectEqual(@as(u32, 0), hd.read32(HdmiHd.VID_CTL) & HdmiHd.VID_CTL_ENABLE);
+    hd.write32(HdmiHd.MAI_CTL, 0x1234);
+    try std.testing.expectEqual(@as(u32, 0x1234), hd.read32(HdmiHd.MAI_CTL));
+    try std.testing.expectEqual(@as(u32, 0), hd.read32(HdmiHd.FRAME_COUNT));
+}

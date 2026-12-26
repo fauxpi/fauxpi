@@ -10,6 +10,14 @@ pub const PixelValve = struct {
     pub const PV2_BASE: u32 = 0x20807000;
     pub const SIZE: u32 = 0x100;
 
+    /// A BCM2711 has five of these rather than three, and moves all but the first two: its
+    /// pixelvalve 2 drives HDMI socket 0 from `0x7e20a000` instead of the VideoCore IV's
+    /// `0x7e807000`, its 3 drives the composite output from `0x7ec12000`, and its 4 drives
+    /// HDMI socket 1 from `0x7e216000`. The registers are laid out the same way.
+    pub const PV2_2711_BASE: u32 = 0x2020a000;
+    pub const PV3_2711_BASE: u32 = 0x20c12000;
+    pub const PV4_2711_BASE: u32 = 0x20216000;
+
     pub const PV_CONTROL_EN: u32 = 1 << 0;
     pub const PV_VCONTROL_VIDEN: u32 = 1 << 0;
     pub const PV_INT_VFP_START: u32 = 1 << 7;

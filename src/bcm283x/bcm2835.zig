@@ -153,10 +153,17 @@ pub const Bcm2835 = struct {
     /// The two sockets' DDC buses, which a monitor's EDID would be read over.
     ddc0: hdmi_pi4_mod.HdmiI2c = .{},
     ddc1: hdmi_pi4_mod.HdmiI2c = .{},
+    /// The two HDMI transmitters a BCM2711 has, and the one window they share.
+    hdmi_tx0: hdmi_pi4_mod.HdmiTx = .{ .socket = 0 },
+    hdmi_tx1: hdmi_pi4_mod.HdmiTx = .{ .socket = 1 },
+    hdmi_hd: hdmi_pi4_mod.HdmiHd = .{},
     hvs: hvs_mod.Hvs = .{},
     pv0: pv_mod.PixelValve = .{},
     pv1: pv_mod.PixelValve = .{},
     pv2: pv_mod.PixelValve = .{},
+    /// The two extra pixelvalves a BCM2711 has; left alone on the earlier chips.
+    pv3: pv_mod.PixelValve = .{},
+    pv4: pv_mod.PixelValve = .{},
     hdmi: hdmi_mod.Hdmi = .{},
     txp: hdmi_mod.Txp = .{},
     dsi1: dsi_mod.Dsi1 = .{},
@@ -248,10 +255,15 @@ pub const Bcm2835 = struct {
         self.aon_intc = .{};
         self.ddc0 = .{};
         self.ddc1 = .{};
+        self.hdmi_tx0 = .{ .socket = 0 };
+        self.hdmi_tx1 = .{ .socket = 1 };
+        self.hdmi_hd = .{};
         self.hvs = .{};
         self.pv0 = .{};
         self.pv1 = .{};
         self.pv2 = .{};
+        self.pv3 = .{};
+        self.pv4 = .{};
         self.hdmi = .{};
         self.txp = .{};
         self.dsi1 = .{};
@@ -949,6 +961,9 @@ pub const Bcm2835 = struct {
         usb,
         v3d,
         pi4_hdmi,
+        pv2_2711,
+        pv3,
+        pv4,
     };
 
     const MMIO_PAGE_TABLE: [4096]MmioPage = blk: {
@@ -1001,6 +1016,13 @@ pub const Bcm2835 = struct {
             .{ .base = hdmi_pi4_mod.HdmiI2c.DDC0_BSC_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
             .{ .base = hdmi_pi4_mod.HdmiI2c.DDC1_AUTO_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
             .{ .base = hdmi_pi4_mod.HdmiI2c.DDC1_BSC_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = hdmi_pi4_mod.HdmiTx.PACKET_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = (hdmi_pi4_mod.HdmiTx.PACKET_BASE + hdmi_pi4_mod.HdmiTx.SOCKET_STRIDE) & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = hdmi_pi4_mod.HdmiHd.BASE_ADDR, .size = hdmi_pi4_mod.HdmiHd.SIZE, .tag = .pi4_hdmi },
+            // A BCM2711's three moved pixelvalves, which answer only on that chip.
+            .{ .base = pv_mod.PixelValve.PV2_2711_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv2_2711 },
+            .{ .base = pv_mod.PixelValve.PV3_2711_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv3 },
+            .{ .base = pv_mod.PixelValve.PV4_2711_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv4 },
         };
         for (entries) |e| {
             const first_page = (e.base - PERIPH_BASE) >> 12;
@@ -1501,6 +1523,25 @@ pub const Bcm2835 = struct {
     const Dvp = hdmi_pi4_mod.Dvp;
     const AonIntc = hdmi_pi4_mod.AonIntc;
     const HdmiI2c = hdmi_pi4_mod.HdmiI2c;
+    const HdmiTx = hdmi_pi4_mod.HdmiTx;
+    const HdmiHd = hdmi_pi4_mod.HdmiHd;
+
+    /// One of the pixelvalves only a BCM2711 has at that address.
+    fn readPi4PixelValve(self: *Bcm2835, pv: *pv_mod.PixelValve, base: u32, addr: u32) u32 {
+        if (self.soc != .bcm2711 or addr -% base >= pv_mod.PixelValve.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return 0;
+        }
+        return pv.read32(addr - base);
+    }
+
+    fn writePi4PixelValve(self: *Bcm2835, pv: *pv_mod.PixelValve, base: u32, addr: u32, val: u32) void {
+        if (self.soc != .bcm2711 or addr -% base >= pv_mod.PixelValve.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return;
+        }
+        pv.write32(addr - base, val);
+    }
 
     /// The BCM2711's HDMI block, whose pages hold several devices apiece. Everything in them that
     /// is not one of the four modelled here is a transmitter register, and saying so is the point:
@@ -1513,7 +1554,11 @@ pub const Bcm2835 = struct {
             HdmiI2c.DDC1_BSC_BASE...HdmiI2c.DDC1_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc1.readBsc(addr - HdmiI2c.DDC1_BSC_BASE),
             HdmiI2c.DDC0_AUTO_BASE...HdmiI2c.DDC0_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc0.readAuto(addr - HdmiI2c.DDC0_AUTO_BASE),
             HdmiI2c.DDC1_AUTO_BASE...HdmiI2c.DDC1_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc1.readAuto(addr - HdmiI2c.DDC1_AUTO_BASE),
-            else => {},
+            HdmiHd.BASE_ADDR...HdmiHd.BASE_ADDR + HdmiHd.SIZE - 1 => return self.hdmi_hd.read32(addr - HdmiHd.BASE_ADDR),
+            else => {
+                if (self.hdmi_tx0.wordFor(addr)) |w| return self.hdmi_tx0.read32(w);
+                if (self.hdmi_tx1.wordFor(addr)) |w| return self.hdmi_tx1.read32(w);
+            },
         };
         self.reportUnmappedMmio(addr);
         return 0;
@@ -1527,7 +1572,11 @@ pub const Bcm2835 = struct {
             HdmiI2c.DDC1_BSC_BASE...HdmiI2c.DDC1_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc1.writeBsc(addr - HdmiI2c.DDC1_BSC_BASE, val),
             HdmiI2c.DDC0_AUTO_BASE...HdmiI2c.DDC0_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc0.writeAuto(addr - HdmiI2c.DDC0_AUTO_BASE, val),
             HdmiI2c.DDC1_AUTO_BASE...HdmiI2c.DDC1_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc1.writeAuto(addr - HdmiI2c.DDC1_AUTO_BASE, val),
-            else => {},
+            HdmiHd.BASE_ADDR...HdmiHd.BASE_ADDR + HdmiHd.SIZE - 1 => return self.hdmi_hd.write32(addr - HdmiHd.BASE_ADDR, val),
+            else => {
+                if (self.hdmi_tx0.wordFor(addr)) |w| return self.hdmi_tx0.write32(w, val);
+                if (self.hdmi_tx1.wordFor(addr)) |w| return self.hdmi_tx1.write32(w, val);
+            },
         };
         self.reportUnmappedMmio(addr);
     }
@@ -1638,6 +1687,9 @@ pub const Bcm2835 = struct {
                 .asb => if (addr -% pm_mod.AsbBridge.BASE_ADDR < pm_mod.AsbBridge.SIZE) self.asb.read32(addr - pm_mod.AsbBridge.BASE_ADDR) else 0,
                 .rpivid_asb => self.readRpividAsb(addr),
                 .pi4_hdmi => self.readPi4Hdmi(addr),
+                .pv2_2711 => self.readPi4PixelValve(&self.pv2, pv_mod.PixelValve.PV2_2711_BASE, addr),
+                .pv3 => self.readPi4PixelValve(&self.pv3, pv_mod.PixelValve.PV3_2711_BASE, addr),
+                .pv4 => self.readPi4PixelValve(&self.pv4, pv_mod.PixelValve.PV4_2711_BASE, addr),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.updateIrqs();
@@ -1755,6 +1807,9 @@ pub const Bcm2835 = struct {
                 },
                 .rpivid_asb => self.writeRpividAsb(addr, val),
                 .pi4_hdmi => self.writePi4Hdmi(addr, val),
+                .pv2_2711 => self.writePi4PixelValve(&self.pv2, pv_mod.PixelValve.PV2_2711_BASE, addr, val),
+                .pv3 => self.writePi4PixelValve(&self.pv3, pv_mod.PixelValve.PV3_2711_BASE, addr, val),
+                .pv4 => self.writePi4PixelValve(&self.pv4, pv_mod.PixelValve.PV4_2711_BASE, addr, val),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.intc.write32(addr - INTC_BASE, val);
@@ -3139,15 +3194,62 @@ test "a Pi 4's HDMI sockets answer for their clocks, interrupts and DDC buses" {
     try std.testing.expect(soc.ddc0.bscReleased() and soc.ddc1.bscReleased());
     try std.testing.expect(!soc.unmapped_mmio_used);
 
-    // The transmitters themselves are not modelled, and reading one says so rather than
-    // handing a display driver a phy made of zeroes without a word
-    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef00f00));
+    // Those pages hold a good deal that no node of the device tree claims, and reading one of
+    // its gaps says so rather than handing a driver zeroes without a word
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef00e00));
     try std.testing.expect(soc.unmapped_mmio_used);
 
     // Nor has an earlier chip anything in that corner of its peripheral window
     var older = Bcm2835.init(ram, 1280, 720);
     older.soc = .bcm2837;
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3ff00004));
+    try std.testing.expect(older.unmapped_mmio_used);
+}
+
+test "a Pi 4's two HDMI transmitters and five pixelvalves answer where the driver maps them" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    // Each socket's hotplug bit lives in its own `hdmi` window, and both sockets come up empty
+    // because no EDID is modelled for a monitor to offer over their DDC buses
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef008a8));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef058a8));
+    soc.hdmi_tx0.connected = true;
+    try std.testing.expectEqual(hdmi_pi4_mod.HdmiTx.HOTPLUG_CONNECTED, soc.read32(0xfef008a8));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef058a8));
+
+    // A phy register of socket 0's is not a phy register of socket 1's, though their two
+    // colour-space converters are neighbours in the same page
+    soc.write32(0xfef00f1c, 0xa5a5a5a5); // hdmi0 phy PLL_CTL_0
+    try std.testing.expectEqual(@as(u32, 0xa5a5a5a5), soc.read32(0xfef00f1c));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef05f1c));
+    soc.write32(0xfef00200, 1); // hdmi0 CSC_CTL
+    soc.write32(0xfef00280, 2); // hdmi1 CSC_CTL
+    try std.testing.expectEqual(@as(u32, 1), soc.read32(0xfef00200));
+    try std.testing.expectEqual(@as(u32, 2), soc.read32(0xfef00280));
+
+    // The window the two share, where the driver looks on bind to see whether the firmware
+    // left a picture running
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef20044));
+
+    // The three pixelvalves a BCM2711 moves, each its own scanout generator
+    soc.write32(0xfe20a010, 1920); // pixelvalve2 HORZB, driving HDMI socket 0
+    soc.write32(0xfec12010, 720); // pixelvalve3, driving the composite output
+    soc.write32(0xfe216010, 1280); // pixelvalve4, driving HDMI socket 1
+    try std.testing.expectEqual(@as(u32, 1920), soc.pv2.horzb);
+    try std.testing.expectEqual(@as(u32, 720), soc.pv3.horzb);
+    try std.testing.expectEqual(@as(u32, 1280), soc.pv4.horzb);
+    try std.testing.expect(!soc.unmapped_mmio_used);
+
+    // The earlier chips have three pixelvalves, and none of them in those places
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.soc = .bcm2837;
+    try std.testing.expectEqual(@as(u32, 0), older.read32(0x3f20a010));
     try std.testing.expect(older.unmapped_mmio_used);
 }
 
