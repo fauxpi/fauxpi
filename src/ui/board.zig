@@ -181,6 +181,10 @@ pub const pi3_b_plus: Board = .{ .width = 85, .height = 56, .holes = &b_plus_hol
 // The same outline and mounting holes as a B+, with the connectors moved about: Ethernet and
 // USB have swapped ends, the one full-size HDMI has become two micro ones, and the power is a
 // USB-C socket.
+//
+// Along the bottom these are the mechanical drawing's own chain, which runs from the 3.5 hole:
+// +7.7 to the power, +14.8 to the first HDMI, +13.5 to the second, +7.5 to the camera; the AV
+// jack sits 6 back from the 61.5 hole. A Pi 4's camera is not where a B+'s is.
 
 pub const pi4_b: Board = .{
     .width = 85,
@@ -191,8 +195,8 @@ pub const pi4_b: Board = .{
         facing(at(.power, 11.2, 54.1, 9, 4.4), .bottom),
         facing(at(.micro_hdmi, 26, 53.3, 7.8, 5.4), .bottom),
         facing(at(.micro_hdmi, 39.5, 53.3, 7.8, 5.4), .bottom),
-        facing(at(.audio, 54, 50.5, 7, 14), .bottom),
-        at(.camera, 45, 11.5, 4, 22),
+        facing(at(.audio, 55.5, 50.5, 7, 14), .bottom),
+        at(.camera, 47, 44.5, 4, 22),
         at(.display, 3.6, 28, 4, 22),
         under(facing(at(.micro_sd, 6.5, 28, 15, 12), .left)),
         at(.act_led, 2.0, 43.0, 1.8, 1.2),
@@ -202,7 +206,7 @@ pub const pi4_b: Board = .{
         facing(at(.usb_double, 78.4, 27, 17.4, 13.1), .right),
         facing(at(.usb_double, 78.4, 45, 17.4, 13.1), .right),
         lidded(chip(.soc, 27, 24.6, 15)),
-        chip(.ram, 45, 32, 10),
+        chip(.ram, 45, 24.6, 10),
         at(.wireless_can, 13.5, 11.5, 12, 10),
         chip(.pmic, 15.5, 37, 5),
         // The VL805, which puts the USB sockets on the PCIe bus rather than on the SoC
@@ -623,6 +627,26 @@ test "every part is on or at the edge of its board" {
             try testing.expect(p.rect.x + p.rect.w > 0 and p.rect.x < b.width);
             try testing.expect(p.rect.y + p.rect.h > 0 and p.rect.y < b.height);
             try testing.expect(p.rect.x >= -18 and p.rect.x + p.rect.w <= b.width + 3);
+        }
+    }
+}
+
+test "nothing is mounted through the pin header" {
+    // The camera connector on a Pi 4 was once given the wireless can's y and came out across
+    // the header, which the bounds test above could not see: it was still on the board.
+    for (BoardModel.all) |bm| {
+        const b = forModel(bm);
+        const h = for (b.parts) |p| {
+            if (p.kind == .gpio or p.kind == .gpio_holes) break p.rect;
+        } else continue;
+        for (b.parts) |p| {
+            if (p.underside or p.kind == .gpio or p.kind == .gpio_holes) continue;
+            const across_x = @max(p.rect.x, h.x) < @min(p.rect.x + p.rect.w, h.x + h.w);
+            const across_y = @max(p.rect.y, h.y) < @min(p.rect.y + p.rect.h, h.y + h.h);
+            if (across_x and across_y) {
+                std.debug.print("{s}: {s} is across the pin header\n", .{ @tagName(bm), @tagName(p.kind) });
+                return error.PartAcrossHeader;
+            }
         }
     }
 }
