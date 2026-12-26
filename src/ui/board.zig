@@ -194,7 +194,8 @@ pub const pi3_b_plus: Board = .{ .width = 85, .height = 56, .holes = &b_plus_hol
 //
 // Along the bottom these are the mechanical drawing's own chain, which runs from the 3.5 hole:
 // +7.7 to the power, +14.8 to the first HDMI, +13.5 to the second, +7.5 to the camera; the AV
-// jack sits 6 back from the 61.5 hole. A Pi 4's camera is not where a B+'s is.
+// jack sits 6 back from the 61.5 hole. A Pi 4's camera is not where a B+'s is. The SoC is
+// the drawing's 25.75 from that same hole, and the RAM beside it, not where a B+ has them.
 
 pub const pi4_b: Board = .{
     .width = 85,
@@ -215,7 +216,7 @@ pub const pi4_b: Board = .{
         facing(at(.ethernet, 76.3, 10.25, 21.6, 15.9), .right),
         facing(at(.usb_double, 78.4, 27, 17.4, 13.1), .right),
         facing(at(.usb_double, 78.4, 45, 17.4, 13.1), .right),
-        lidded(chip(.soc, 27, 24.6, 15)),
+        lidded(chip(.soc, 29.25, 24.6, 15)),
         chip(.ram, 45, 24.6, 10),
         at(.wireless_can, 13.5, 11.5, 12, 10),
         chip(.pmic, 15.5, 37, 5),
