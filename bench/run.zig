@@ -20,11 +20,12 @@ const usage =
     \\  --linux           The Linux tests: a minimal Raspberry Pi kernel for the Pi Zero (built
     \\                    once, into ~/.cache/fauxpi-bench, with arm-linux-gnueabihf-gcc), and init
     \\                    drawing through vc4 and KMS; naming one of them does too
-    \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. The
-    \\                    first three share one 32-bit kernel and differ by device tree; a 4b needs
-    \\                    a 64-bit one (aarch64-linux-gnu-gcc) and a 64-bit init, and runs only the
-    \\                    tests that do not draw, FauxPi having no VideoCore VI. Only a board with
-    \\                    an Ethernet socket (1b+, 3b+, 4b) can run the networking test
+    \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. A
+    \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ takes a 32-bit ARMv7 one of
+    \\                    its own, an ARMv6 image hanging on a Cortex-A53; and a 4b a 64-bit one
+    \\                    (aarch64-linux-gnu-gcc) with a 64-bit init, running only the tests that
+    \\                    do not draw, FauxPi having no VideoCore VI. Only a board with an Ethernet
+    \\                    socket (1b+, 3b+, 4b) can run the networking test
     \\  --linux-pi4       Short for --board=4b
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
     \\                    the pinned commit, fetched once)
@@ -62,24 +63,36 @@ const config_txt =
     \\
 ;
 
-const linux_config_txt =
-    \\# FauxPi's Linux benchmark: a minimal Raspberry Pi kernel, init in an initramfs, vc4 for KMS.
-    \\kernel=kernel.img
-    \\arm_64bit=0
-    \\enable_uart=1
-    \\initramfs initramfs.cpio followkernel
-    \\dtoverlay=vc4-kms-v3d
-    \\
-;
-
 /// The one test a board must have an Ethernet socket to run.
 const network_test = "linux_network";
 
-/// Which board the Linux suite boots on. A Zero and a 1 B+ are the same BCM2835 and a 3 B+ runs
-/// the very same 32-bit kernel on one of its four cores; only a Pi 4 needs a 64-bit one. What else
-/// differs is the device tree, which UART the console is on, and whether the board has an Ethernet
-/// socket at all: a Zero has none, a 1 B+ and a 3 B+ reach theirs through a USB chip (an SMSC9512
-/// and a LAN7515), and a Pi 4 has GENET in the chip itself.
+/// One of the benchmark's three kernels, named as Raspberry Pi OS names its own. An ARMv6 image
+/// and an ARMv7 one cannot be one image: a V6 kernel hangs looking a Cortex-A53 up in its processor
+/// table, before it has a console to say so on, which is why a board with those cores takes `v7`
+/// and not the Zero's kernel.
+const Kernel = enum {
+    v6,
+    v7,
+    arm64,
+
+    fn is64(self: Kernel) bool {
+        return self == .arm64;
+    }
+
+    /// What the firmware looks for on the card, and what the benchmark writes it there as.
+    fn imageName(self: Kernel) []const u8 {
+        return switch (self) {
+            .v6 => "kernel.img",
+            .v7 => "kernel7.img",
+            .arm64 => "kernel8.img",
+        };
+    }
+};
+
+/// Which board the Linux suite boots on. What differs is the kernel, the device tree, which UART
+/// the console is on, and whether the board has an Ethernet socket at all: a Zero has none, a 1 B+
+/// and a 3 B+ reach theirs through a USB chip (an SMSC9512 and a LAN7515), and a Pi 4 has GENET in
+/// the chip itself.
 const Board = enum {
     zero,
     b_plus,
@@ -108,13 +121,13 @@ const Board = enum {
         return self != .zero;
     }
 
-    /// Whether its kernel is a 64-bit one. A 3 B+ is 64-bit here because the 32-bit kernel is
-    /// built for an ARMv6 core and a Cortex-A53 is not one: it hangs looking its own CPU up,
-    /// before it has a console to say so on. Raspberry Pi OS runs that board 64-bit as well.
-    fn is64(self: Board) bool {
+    /// Which kernel it boots: a Zero and a 1 B+ the ARMv6 one, a 3 B+ the 32-bit ARMv7 one on
+    /// four Cortex-A53s, and a Pi 4 the 64-bit one.
+    fn kernel(self: Board) Kernel {
         return switch (self) {
-            .zero, .b_plus => false,
-            .three_b_plus, .four_b => true,
+            .zero, .b_plus => .v6,
+            .three_b_plus => .v7,
+            .four_b => .arm64,
         };
     }
 
@@ -158,16 +171,23 @@ fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
     return std.fmt.allocPrint(arena, "console={s},115200{s} cma=64M{s} loglevel=3\n", .{ console, early, ip });
 }
 
-const config64_txt =
-    \\# FauxPi's 64-bit Linux benchmark: a 64-bit kernel, init in an initramfs. No vc4 overlay:
-    \\# a Pi 4 draws with a VideoCore VI, which FauxPi does not model, and the boards that do have
-    \\# a VideoCore IV run the benchmark's display tests on their 32-bit kernel.
-    \\kernel=kernel8.img
-    \\arm_64bit=1
-    \\enable_uart=1
-    \\initramfs initramfs.cpio followkernel
-    \\
-;
+/// The card's `config.txt` for a Linux boot: which kernel the firmware is to load and in which
+/// mode, and vc4's overlay for the boards whose drawing tests want it. A 64-bit boot gets none:
+/// only a Pi 4 runs one here, and it draws with a VideoCore VI, which FauxPi does not model.
+fn linuxConfigTxt(arena: std.mem.Allocator, kernel: Kernel) ![]const u8 {
+    return std.fmt.allocPrint(arena,
+        \\# FauxPi's Linux benchmark: a minimal Raspberry Pi kernel, init in an initramfs.
+        \\kernel={s}
+        \\arm_64bit={d}
+        \\enable_uart=1
+        \\initramfs initramfs.cpio followkernel
+        \\{s}
+    , .{
+        kernel.imageName(),
+        @intFromBool(kernel.is64()),
+        if (kernel.is64()) "" else "dtoverlay=vc4-kms-v3d\n",
+    });
+}
 
 /// The Raspberry Pi kernel the Linux tests build: rpi-6.18.y as of 2026-11-03.
 const linux_repo = "https://github.com/raspberrypi/linux.git";
@@ -206,15 +226,15 @@ fn runOk(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     }
 }
 
-/// What building the kernel for a board comes to: what to build it for, the fragment to configure
-/// it with, where the build goes and what comes out of it. A Pi 4's is a 64-bit kernel and has no
-/// vc4 overlay, FauxPi having no VideoCore VI for one to drive.
+/// What building one of the benchmark's kernels comes to: what to build it for, the fragment to
+/// configure it with, where the build goes and what comes out of it. The 64-bit one has no vc4
+/// overlay, FauxPi having no VideoCore VI for one to drive on the only board that boots it.
 const KernelBuild = struct {
     arch: []const u8,
     cross: []const u8,
     /// The configuration fragment `make tinyconfig` is merged with.
     config: []const u8,
-    /// Where in the cache the build goes, a board to a directory.
+    /// Where in the cache the build goes, a kernel to a directory.
     out_dir: []const u8,
     /// Where the kernel and the device trees are built, under it.
     boot_dir: []const u8,
@@ -228,27 +248,39 @@ const KernelBuild = struct {
 };
 
 fn kernelBuild(o: Options) KernelBuild {
-    return if (o.board.is64()) .{
-        .arch = "ARCH=arm64",
-        .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
-        .config = o.linux_config64,
-        .out_dir = "linux-build-pi4",
-        .boot_dir = "arch/arm64/boot",
-        .image_file = "Image",
-        .image_name = "kernel8.img",
-        .dtb = o.board.dtb(),
-        .overlay = null,
-    } else .{
+    const kernel = o.board.kernel();
+    const arm: KernelBuild = .{
         .arch = "ARCH=arm",
         .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
         .config = o.linux_config,
-        .out_dir = "linux-build",
+        .out_dir = "linux-build-v6",
         .boot_dir = "arch/arm/boot",
         .image_file = "zImage",
-        .image_name = "kernel.img",
+        .image_name = kernel.imageName(),
         .dtb = o.board.dtb(),
         // The drawing tests go through vc4 and KMS, which every 32-bit board here can do
         .overlay = "overlays/vc4-kms-v3d.dtbo",
+    };
+    return switch (kernel) {
+        .v6 => arm,
+        // The same compiler and the same targets, from a fragment that asks for ARMv7 and SMP
+        .v7 => blk: {
+            var kb = arm;
+            kb.config = o.linux_config_v7;
+            kb.out_dir = "linux-build-v7";
+            break :blk kb;
+        },
+        .arm64 => .{
+            .arch = "ARCH=arm64",
+            .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
+            .config = o.linux_config64,
+            .out_dir = "linux-build-arm64",
+            .boot_dir = "arch/arm64/boot",
+            .image_file = "Image",
+            .image_name = kernel.imageName(),
+            .dtb = o.board.dtb(),
+            .overlay = null,
+        },
     };
 }
 
@@ -330,6 +362,8 @@ const Options = struct {
     mkimage: []const u8 = "",
     init: []const u8 = "",
     linux_config: []const u8 = "",
+    /// The 32-bit ARMv7 kernel's fragment, for the boards whose cores are not an ARMv6.
+    linux_config_v7: []const u8 = "",
     linux: bool = false,
     linux_src: ?[]const u8 = null,
     /// Which board the Linux tests boot on, and so which kernel and init they need.
@@ -379,6 +413,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.init64 = a["--init64=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config=")) {
             o.linux_config = a["--linux-config=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-config-v7=")) {
+            o.linux_config_v7 = a["--linux-config-v7=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config64=")) {
             o.linux_config64 = a["--linux-config64=".len..];
         } else if (std.mem.startsWith(u8, a, "--board=")) {
@@ -403,7 +439,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("64-bit Linux (--board=3b+ or 4b):\n", .{});
+            std.debug.print("64-bit Linux (--board=4b):\n", .{});
             for (bench_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
@@ -458,11 +494,11 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("--image writes a card for a Pi Zero and its firmware, not for a {s}\n", .{o.board.model()});
         return 2;
     }
-    const list: []const bench_tests.Test = if (o.board.is64())
+    const list: []const bench_tests.Test = if (o.board.kernel().is64())
         &bench_tests.linux64
     else if (o.linux) &bench_tests.linux else &bench_tests.all;
     for (o.tests.items) |t| if (!isTestIn(list, t)) {
-        const which = if (o.board.is64()) "64-bit Linux" else if (o.linux) "Linux" else "bare-metal";
+        const which = if (o.board.kernel().is64()) "64-bit Linux" else if (o.linux) "Linux" else "bare-metal";
         std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, which });
         return 2;
     };
@@ -481,7 +517,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cwd = std.Io.Dir.cwd();
     // The guest: the bare-metal kernel.img, or Linux's init (and the kernel, built).
-    const guest = if (o.board.is64()) o.init64 else if (o.linux) o.init else o.kernel;
+    const guest = if (o.board.kernel().is64()) o.init64 else if (o.linux) o.init else o.kernel;
     const kernel = try cwd.readFileAlloc(io, guest, arena, .limited(16 << 20));
     const cache = try cacheDir(arena, init.environ_map);
     try cwd.createDirPath(io, cache);
@@ -589,7 +625,7 @@ fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8,
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
     const boot: []const NamedFile = if (o.linux) &.{
-        .{ .name = "config.txt", .data = if (o.board.is64()) config64_txt else linux_config_txt },
+        .{ .name = "config.txt", .data = try linuxConfigTxt(arena, o.board.kernel()) },
         .{ .name = "cmdline.txt", .data = try cmdlineTxt(arena, o.board) },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
     } else &.{
