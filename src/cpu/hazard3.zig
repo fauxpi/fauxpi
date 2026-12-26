@@ -256,10 +256,10 @@ pub fn Hazard3(comptime Bus: type) type {
             };
             // The bottom two bits say how long it is: 16 bits unless both are set
             if (lo & 3 != 3) {
-                self.pc = self.runCompressed(bus, lo, pc) catch pc_unchanged: {
-                    break :pc_unchanged self.pc;
-                };
-                self.instret += 1;
+                if (self.runCompressed(lo, pc, bus)) |next| {
+                    self.pc = next;
+                    self.instret += 1;
+                } else |_| {}
                 self.tick(1);
                 return;
             }
@@ -274,13 +274,6 @@ pub fn Hazard3(comptime Bus: type) type {
                 self.instret += 1;
             } else |_| {}
             self.tick(1);
-        }
-
-        /// The compressed instructions, which are their own stage of this work.
-        fn runCompressed(self: *Self, bus: *Bus, hw: u16, pc: u32) Trap!u32 {
-            _ = bus;
-            _ = hw;
-            return self.trap(Cause.illegal_insn, pc);
         }
 
         // ---- The instructions -----------------------------------------------------------------
@@ -387,6 +380,11 @@ pub fn Hazard3(comptime Bus: type) type {
                 // FENCE and FENCE.I: this core runs one instruction at a time and has no
                 // caches of its own, so there is nothing to order
                 0x0f => {},
+                // The A extension: the reservation pair, and the read-modify-writes
+                0x2f => {
+                    if (funct3(i) != 2) return self.trap(Cause.illegal_insn, i);
+                    try self.atomic(bus, i, a, b);
+                },
                 0x73 => return self.system(i, pc),
                 else => return self.trap(Cause.illegal_insn, i),
             }
@@ -502,6 +500,187 @@ pub fn Hazard3(comptime Bus: type) type {
             }
             self.set(rd(i), old);
             return next;
+        }
+
+        /// The A extension, word width: `lr.w` and `sc.w` on a reservation the chip breaks for
+        /// us when the other core writes the same place, and the read-modify-writes, which are
+        /// one step here and so are atomic by construction.
+        fn atomic(self: *Self, bus: *Bus, i: u32, addr: u32, v: u32) Trap!void {
+            const op5: u5 = @truncate(funct7(i) >> 2);
+            if (op5 == 0x02) { // lr.w
+                const old = try self.load(bus, u32, addr);
+                self.exclusive = addr;
+                self.set(rd(i), old);
+                return;
+            }
+            if (op5 == 0x03) { // sc.w: zero where it held, one where it did not
+                const held = self.exclusive != null and self.exclusive.? == addr;
+                if (addr % 4 != 0) return self.trap(Cause.store_misaligned, addr);
+                if (held) try self.store(bus, u32, addr, v);
+                self.exclusive = null;
+                self.set(rd(i), @intFromBool(!held));
+                return;
+            }
+            const old = try self.load(bus, u32, addr);
+            const so: i32 = @bitCast(old);
+            const sv: i32 = @bitCast(v);
+            const new: u32 = switch (op5) {
+                0x00 => old +% v, // amoadd.w
+                0x01 => v, // amoswap.w
+                0x04 => old ^ v, // amoxor.w
+                0x08 => old | v, // amoor.w
+                0x0c => old & v, // amoand.w
+                0x10 => if (so < sv) old else v, // amomin.w
+                0x14 => if (so > sv) old else v, // amomax.w
+                0x18 => @min(old, v), // amominu.w
+                0x1c => @max(old, v), // amomaxu.w
+                else => return self.trap(Cause.illegal_insn, i),
+            };
+            try self.store(bus, u32, addr, new);
+            self.set(rd(i), old);
+        }
+
+        // ---- The compressed instructions ------------------------------------------------------
+
+        /// The registers the three-bit fields pick: x8 to x15.
+        inline fn rdShort(hw: u16) u5 {
+            return @as(u5, @truncate(hw >> 2 & 7)) + 8;
+        }
+        inline fn rs1Short(hw: u16) u5 {
+            return @as(u5, @truncate(hw >> 7 & 7)) + 8;
+        }
+
+        /// Runs one 16-bit instruction. They are the common instructions in half the room, so
+        /// each is a shorthand for one of the instructions above.
+        fn runCompressed(self: *Self, hw: u16, pc: u32, bus: *Bus) Trap!u32 {
+            const i: u32 = hw;
+            const next = pc +% 2;
+            const f3: u3 = @truncate(i >> 13);
+            const rd_full: u5 = @truncate(i >> 7);
+            const rs2_full: u5 = @truncate(i >> 2);
+            switch (@as(u2, @truncate(i))) {
+                // Quadrant 0: the stack-pointer-relative address, and the short loads and stores
+                0 => switch (f3) {
+                    0 => { // c.addi4spn
+                        const imm = (i >> 11 & 3) << 4 | (i >> 7 & 0xf) << 6 | (i >> 6 & 1) << 2 | (i >> 5 & 1) << 3;
+                        if (imm == 0) return self.trap(Cause.illegal_insn, i);
+                        self.set(rdShort(hw), self.x[2] +% imm);
+                    },
+                    2 => { // c.lw
+                        const addr = self.x[rs1Short(hw)] +% lwOffset(i);
+                        self.set(rdShort(hw), try self.load(bus, u32, addr));
+                    },
+                    6 => { // c.sw
+                        const addr = self.x[rs1Short(hw)] +% lwOffset(i);
+                        try self.store(bus, u32, addr, self.x[rdShort(hw)]);
+                    },
+                    else => return self.trap(Cause.illegal_insn, i),
+                },
+                // Quadrant 1: the short arithmetic, jumps and branches
+                1 => switch (f3) {
+                    0 => self.set(rd_full, self.x[rd_full] +% ciImm(i)), // c.addi, c.nop
+                    1 => { // c.jal
+                        self.set(1, next);
+                        return pc +% cjOffset(i);
+                    },
+                    2 => self.set(rd_full, ciImm(i)), // c.li
+                    3 => { // c.lui, c.addi16sp
+                        if (rd_full == 2) {
+                            const imm = signExtend((i >> 12 & 1) << 9 | (i >> 6 & 1) << 4 |
+                                (i >> 5 & 1) << 6 | (i >> 3 & 3) << 7 | (i >> 2 & 1) << 5, 10);
+                            if (imm == 0) return self.trap(Cause.illegal_insn, i);
+                            self.x[2] = self.x[2] +% imm;
+                        } else {
+                            const imm = signExtend((i >> 12 & 1) << 17 | (i >> 2 & 0x1f) << 12, 18);
+                            if (imm == 0 or rd_full == 0) return self.trap(Cause.illegal_insn, i);
+                            self.set(rd_full, imm);
+                        }
+                    },
+                    4 => { // the short arithmetic
+                        const r = rs1Short(hw);
+                        const shamt: u5 = @truncate((i >> 12 & 1) << 5 | (i >> 2 & 0x1f));
+                        switch (@as(u2, @truncate(i >> 10))) {
+                            0 => self.x[r] = self.x[r] >> shamt, // c.srli
+                            1 => self.x[r] = @bitCast(@as(i32, @bitCast(self.x[r])) >> shamt), // c.srai
+                            2 => self.x[r] = self.x[r] & ciImm(i), // c.andi
+                            3 => {
+                                const b2 = self.x[rdShort(hw)];
+                                if (i >> 12 & 1 != 0) return self.trap(Cause.illegal_insn, i);
+                                self.x[r] = switch (@as(u2, @truncate(i >> 5))) {
+                                    0 => self.x[r] -% b2, // c.sub
+                                    1 => self.x[r] ^ b2, // c.xor
+                                    2 => self.x[r] | b2, // c.or
+                                    3 => self.x[r] & b2, // c.and
+                                };
+                            },
+                        }
+                    },
+                    5 => return pc +% cjOffset(i), // c.j
+                    6 => if (self.x[rs1Short(hw)] == 0) return pc +% cbOffset(i), // c.beqz
+                    7 => if (self.x[rs1Short(hw)] != 0) return pc +% cbOffset(i), // c.bnez
+                },
+                // Quadrant 2: the stack-pointer-relative loads and stores, and the register moves
+                2 => switch (f3) {
+                    0 => { // c.slli
+                        const shamt: u5 = @truncate((i >> 12 & 1) << 5 | (i >> 2 & 0x1f));
+                        self.set(rd_full, self.x[rd_full] << shamt);
+                    },
+                    2 => { // c.lwsp
+                        if (rd_full == 0) return self.trap(Cause.illegal_insn, i);
+                        const off = (i >> 12 & 1) << 5 | (i >> 4 & 7) << 2 | (i >> 2 & 3) << 6;
+                        self.set(rd_full, try self.load(bus, u32, self.x[2] +% off));
+                    },
+                    4 => {
+                        const link = i >> 12 & 1 != 0;
+                        if (rs2_full == 0) {
+                            if (rd_full == 0) {
+                                // c.ebreak: nothing is listening, so it stops the core
+                                if (!link) return self.trap(Cause.illegal_insn, i);
+                                self.halted = .breakpoint;
+                                return next;
+                            }
+                            // c.jr, c.jalr
+                            const to = self.x[rd_full] & ~@as(u32, 1);
+                            if (link) self.set(1, next);
+                            return to;
+                        }
+                        // c.mv, c.add
+                        self.set(rd_full, (if (link) self.x[rd_full] else 0) +% self.x[rs2_full]);
+                    },
+                    6 => { // c.swsp
+                        const off = (i >> 9 & 0xf) << 2 | (i >> 7 & 3) << 6;
+                        try self.store(bus, u32, self.x[2] +% off, self.x[rs2_full]);
+                    },
+                    else => return self.trap(Cause.illegal_insn, i),
+                },
+                3 => unreachable, // (not a compressed instruction)
+            }
+            return next;
+        }
+
+        /// The offset of `c.lw` and `c.sw`.
+        inline fn lwOffset(i: u32) u32 {
+            return (i >> 10 & 7) << 3 | (i >> 6 & 1) << 2 | (i >> 5 & 1) << 6;
+        }
+
+        /// The six-bit signed immediate of `c.addi`, `c.li` and `c.andi`.
+        inline fn ciImm(i: u32) u32 {
+            return signExtend((i >> 12 & 1) << 5 | (i >> 2 & 0x1f), 6);
+        }
+
+        /// The jump offset of `c.j` and `c.jal`.
+        inline fn cjOffset(i: u32) u32 {
+            const v = (i >> 12 & 1) << 11 | (i >> 11 & 1) << 4 | (i >> 9 & 3) << 8 |
+                (i >> 8 & 1) << 10 | (i >> 7 & 1) << 6 | (i >> 6 & 1) << 7 |
+                (i >> 3 & 7) << 1 | (i >> 2 & 1) << 5;
+            return signExtend(v, 12);
+        }
+
+        /// The branch offset of `c.beqz` and `c.bnez`.
+        inline fn cbOffset(i: u32) u32 {
+            const v = (i >> 12 & 1) << 8 | (i >> 10 & 3) << 3 | (i >> 5 & 3) << 6 |
+                (i >> 3 & 3) << 1 | (i >> 2 & 1) << 5;
+            return signExtend(v, 9);
         }
 
         // ---- CSRs ---------------------------------------------------------------------------
@@ -701,6 +880,10 @@ pub const asm32 = struct {
     }
     pub fn remu(d: u5, a: u5, b: u5) u32 {
         return rType(0x33, 7, 1, d, a, b);
+    }
+    /// The A extension's instructions, word width and without the ordering bits.
+    pub fn amo(op5: u5, d: u5, a: u5, b: u5) u32 {
+        return rType(0x2f, 2, @as(u7, op5) << 2, d, a, b);
     }
     pub fn csrrw(d: u5, csr: u12, a: u5) u32 {
         return iType(0x73, 1, d, a, @as(i32, csr));
@@ -917,4 +1100,161 @@ test "the RISC-V core sleeps in wfi until something is pending" {
     try std.testing.expect(core.cycles > slept);
     try std.testing.expectEqual(@as(u32, 7), core.x[21]);
     try std.testing.expect(core.halted == .breakpoint);
+}
+
+/// Puts compressed instructions together, as `asm32` does the long ones. The short register
+/// fields only reach x8 to x15, which is what `short` takes.
+pub const asm16 = struct {
+    fn short(r: u5) u16 {
+        return @as(u16, r - 8) & 7;
+    }
+    pub fn cLi(d: u5, imm: i32) u16 {
+        const v: u32 = @bitCast(imm);
+        return 0b010 << 13 | @as(u16, @intCast(v >> 5 & 1)) << 12 | @as(u16, d) << 7 |
+            @as(u16, @intCast(v & 0x1f)) << 2 | 1;
+    }
+    pub fn cAddi(d: u5, imm: i32) u16 {
+        const v: u32 = @bitCast(imm);
+        return @as(u16, @intCast(v >> 5 & 1)) << 12 | @as(u16, d) << 7 |
+            @as(u16, @intCast(v & 0x1f)) << 2 | 1;
+    }
+    pub fn cSlli(d: u5, sh: u5) u16 {
+        return @as(u16, d) << 7 | @as(u16, sh & 0x1f) << 2 | 2;
+    }
+    pub fn cMv(d: u5, b: u5) u16 {
+        return 0b100 << 13 | @as(u16, d) << 7 | @as(u16, b) << 2 | 2;
+    }
+    pub fn cAdd(d: u5, b: u5) u16 {
+        return 0b100 << 13 | 1 << 12 | @as(u16, d) << 7 | @as(u16, b) << 2 | 2;
+    }
+    pub fn cSwsp(b: u5, off: u32) u16 {
+        return 0b110 << 13 | @as(u16, @intCast(off >> 2 & 0xf)) << 9 |
+            @as(u16, @intCast(off >> 6 & 3)) << 7 | @as(u16, b) << 2 | 2;
+    }
+    pub fn cLwsp(d: u5, off: u32) u16 {
+        return 0b010 << 13 | @as(u16, @intCast(off >> 5 & 1)) << 12 | @as(u16, d) << 7 |
+            @as(u16, @intCast(off >> 2 & 7)) << 4 | @as(u16, @intCast(off >> 6 & 3)) << 2 | 2;
+    }
+    pub fn cAddi4spn(d: u5, imm: u32) u16 {
+        return @as(u16, @intCast(imm >> 4 & 3)) << 11 | @as(u16, @intCast(imm >> 6 & 0xf)) << 7 |
+            @as(u16, @intCast(imm >> 2 & 1)) << 6 | @as(u16, @intCast(imm >> 3 & 1)) << 5 |
+            short(d) << 2;
+    }
+    pub fn cLw(d: u5, a: u5, off: u32) u16 {
+        return 0b010 << 13 | @as(u16, @intCast(off >> 3 & 7)) << 10 | short(a) << 7 |
+            @as(u16, @intCast(off >> 2 & 1)) << 6 | @as(u16, @intCast(off >> 6 & 1)) << 5 | short(d) << 2;
+    }
+    pub fn cSw(b: u5, a: u5, off: u32) u16 {
+        return 0b110 << 13 | @as(u16, @intCast(off >> 3 & 7)) << 10 | short(a) << 7 |
+            @as(u16, @intCast(off >> 2 & 1)) << 6 | @as(u16, @intCast(off >> 6 & 1)) << 5 | short(b) << 2;
+    }
+    pub fn cSub(d: u5, b: u5) u16 {
+        return 0b100 << 13 | 0b11 << 10 | short(d) << 7 | short(b) << 2 | 1;
+    }
+    pub fn cBeqz(a: u5, off: i32) u16 {
+        const v: u32 = @bitCast(off);
+        return 0b110 << 13 | @as(u16, @intCast(v >> 8 & 1)) << 12 | @as(u16, @intCast(v >> 3 & 3)) << 10 |
+            short(a) << 7 | @as(u16, @intCast(v >> 6 & 3)) << 5 | @as(u16, @intCast(v >> 1 & 3)) << 3 |
+            @as(u16, @intCast(v >> 5 & 1)) << 2 | 1;
+    }
+    pub fn cJ(off: i32) u16 {
+        const v: u32 = @bitCast(off);
+        return 0b101 << 13 | @as(u16, @intCast(v >> 11 & 1)) << 12 | @as(u16, @intCast(v >> 4 & 1)) << 11 |
+            @as(u16, @intCast(v >> 8 & 3)) << 9 | @as(u16, @intCast(v >> 10 & 1)) << 8 |
+            @as(u16, @intCast(v >> 6 & 1)) << 7 | @as(u16, @intCast(v >> 7 & 1)) << 6 |
+            @as(u16, @intCast(v >> 1 & 7)) << 3 | @as(u16, @intCast(v >> 5 & 1)) << 2 | 1;
+    }
+    pub fn cEbreak() u16 {
+        return 0x9002;
+    }
+};
+
+/// A run of instructions of either length, as a firmware image has them.
+const Code = struct {
+    buf: [512]u8 = @splat(0),
+    len: usize = 0,
+
+    fn w32(self: *Code, v: u32) void {
+        std.mem.writeInt(u32, self.buf[self.len..][0..4], v, .little);
+        self.len += 4;
+    }
+    fn w16(self: *Code, v: u16) void {
+        std.mem.writeInt(u16, self.buf[self.len..][0..2], v, .little);
+        self.len += 2;
+    }
+};
+
+/// Runs a mixture of long and short instructions from 0x20000100, until it stops.
+fn runCode(bus: *TestBus, core: *Hazard3(TestBus), code: *const Code) !void {
+    @memcpy(bus.mem[0x100..][0..code.len], code.buf[0..code.len]);
+    core.reset(bus, start);
+    for (0..1000) |_| {
+        core.step(bus);
+        if (core.halted != null) return;
+    }
+    return error.TestDidNotStop;
+}
+
+test "the RISC-V core runs the compressed instructions beside the long ones" {
+    const c = asm16;
+    var code: Code = .{};
+    code.w32(asm32.lui(2, 0x2000_0000)); //    sp = the RAM
+    code.w16(c.cLi(8, 5));
+    code.w16(c.cAddi(8, 3)); //                x8 = 8
+    code.w16(c.cLi(9, 1));
+    code.w16(c.cSlli(9, 4)); //                x9 = 16
+    code.w16(c.cMv(10, 8));
+    code.w16(c.cAdd(10, 9)); //                x10 = 24
+    code.w16(c.cSwsp(10, 8)); //               [sp + 8] = 24
+    code.w16(c.cLwsp(11, 8)); //               x11 = 24
+    code.w16(c.cAddi4spn(12, 64)); //          x12 = sp + 64
+    code.w16(c.cSw(10, 12, 0));
+    code.w16(c.cLw(13, 12, 0)); //             x13 = 24
+    code.w16(c.cSub(13, 8)); //                x13 = 16
+    code.w16(c.cBeqz(14, 4)); //               x14 is zero, so the next one is skipped
+    code.w16(c.cLi(15, 1));
+    code.w16(c.cLi(15, 2));
+    code.w16(c.cJ(4)); //                      over the next one
+    code.w16(c.cLi(15, 3));
+    code.w16(c.cEbreak());
+
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    try runCode(&bus, &core, &code);
+    try std.testing.expectEqual(@as(u32, 8), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 16), core.x[9]);
+    try std.testing.expectEqual(@as(u32, 24), core.x[10]);
+    try std.testing.expectEqual(@as(u32, 24), core.x[11]);
+    try std.testing.expectEqual(@as(u32, 24), core.x[13] + 8);
+    try std.testing.expectEqual(@as(u32, 2), core.x[15]);
+    try std.testing.expectEqual(@as(u32, 24), std.mem.readInt(u32, bus.mem[0x40..][0..4], .little));
+}
+
+test "the RISC-V core reserves a word, swaps and adds to it" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    try runTest(&bus, &core, &.{
+        a.lui(1, 0x2000_0000),
+        a.addi(4, 1, 0x40), //         x4 = the word
+        a.addi(2, 0, 5),
+        a.sw(4, 2, 0), //              [x4] = 5
+        a.amo(0x02, 3, 4, 0), //       lr.w x3, (x4): x3 = 5
+        a.addi(5, 0, 9),
+        a.amo(0x03, 6, 4, 5), //       sc.w x6, x5, (x4): held, so x6 = 0 and [x4] = 9
+        a.amo(0x03, 7, 4, 5), //       again: the reservation is gone, so x7 = 1
+        a.amo(0x00, 8, 4, 5), //       amoadd.w: x8 = 9, [x4] = 18
+        a.amo(0x01, 9, 4, 0), //       amoswap.w: x9 = 18, [x4] = 0
+        a.lw(10, 4, 0),
+        a.ebreak(),
+    });
+    try std.testing.expectEqual(@as(u32, 5), core.x[3]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[6]);
+    try std.testing.expectEqual(@as(u32, 1), core.x[7]);
+    try std.testing.expectEqual(@as(u32, 9), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 18), core.x[9]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[10]);
+    // A word another core writes breaks the reservation, which is the chip's to do: here it
+    // is simply gone once the store exclusive has run
+    try std.testing.expectEqual(@as(?u32, null), core.exclusive);
 }
