@@ -168,6 +168,7 @@ const tests = [_]Test{
     .{ .name = "kms_planes", .run = features.planes },
     // What only a Pi 4 runs, after them
     .{ .name = "linux_boot64", .run = bootOnly },
+    .{ .name = "linux_v3d", .run = v3dCard },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.
@@ -179,9 +180,60 @@ fn boot(p: Params, r: *Result) void {
     r.add("card_us", now() - start);
 }
 
-/// A Pi 4's boot: the kernel reaching init, and no more. There is no vc4 card to open on one.
+/// A Pi 4's boot: the kernel reaching init, and no more. Its card is a test of its own, because
+/// only one of the boards that boot 64-bit here has a V3D 4.2 behind it.
 fn bootOnly(p: Params, r: *Result) void {
     r.add("kernel_to_init_us", p.boot_us);
+}
+
+/// What `v3d` makes of a Pi 4's VideoCore VI: the card the driver registers once it has probed,
+/// and the identity registers it hands back through `GET_PARAM`. Those come from the core's two
+/// register blocks, so reading them here walks the whole path -- FauxPi's model, the driver's
+/// probe, the ioctl -- and says whether the numbers that arrive are the ones a V3D 4.2 reports.
+/// A core that merely took the driver's writes and answered zero would get this far and fail here.
+fn v3dCard(p: Params, r: *Result) void {
+    _ = p;
+    const start = now();
+    const fd = openCard();
+    defer _ = linux.close(fd);
+    r.add("card_us", now() - start);
+
+    // The driver that claimed it, which on a Pi 4 is v3d and not vc4
+    var name: [16]u8 = @splat(0);
+    var version: DrmVersion = .{ .name_len = name.len, .name = @intFromPtr(&name) };
+    must(ioctl(fd, drmIowr(0x00, DrmVersion), &version), "DRM_IOCTL_VERSION");
+    if (!std.mem.eql(u8, name[0..version.name_len], "v3d")) {
+        fail("/dev/dri/card0 is {s}, not v3d", .{name[0..version.name_len]});
+    }
+
+    // The hub's identity: the technology version and revision the driver reads as one number, and
+    // which it checks against the device tree, so 42 here is the core answering for itself
+    const hub_ident1 = v3dParam(fd, 1);
+    const tver = hub_ident1 & 0xf;
+    const rev = (hub_ident1 >> 4) & 0xf;
+    if (tver * 10 + rev != 42) fail("the core says it is a V3D {d}.{d}", .{ tver, rev });
+    const cores = (hub_ident1 >> 8) & 0xf;
+    if (cores != 1) fail("the hub claims {d} cores", .{cores});
+    if (hub_ident1 & (1 << 17) == 0) fail("the hub has no TFU", .{});
+    if (v3dParam(fd, 2) & (1 << 8) == 0) fail("the hub has no MMU", .{});
+
+    // And the core's own, which is where userspace takes the major version from
+    const core_ident0 = v3dParam(fd, 4);
+    if (core_ident0 >> 24 != 4) fail("core 0 says it is a V3D {d}.x", .{core_ident0 >> 24});
+    const slices = (v3dParam(fd, 5) >> 4) & 0xf;
+    const qpus_a_slice = (v3dParam(fd, 5) >> 8) & 0xf;
+
+    r.add("v3d_version", tver * 10 + rev);
+    r.add("v3d_ip_revision", (v3dParam(fd, 3) >> 8) & 0xff);
+    r.add("v3d_slices", slices);
+    r.add("v3d_qpus", slices * qpus_a_slice);
+}
+
+/// One of the V3D driver's parameters, which for the identity ones is the register read back.
+fn v3dParam(fd: i32, param: u32) u64 {
+    var arg: V3dGetParam = .{ .param = param };
+    must(ioctl(fd, drmIowr(0x44, V3dGetParam), &arg), "V3D_GET_PARAM");
+    return arg.value;
 }
 
 /// Ethernet round trips: the board asks the virtual network's gateway for the time, over and over,
@@ -415,6 +467,23 @@ pub const WaitSeqno = extern struct { seqno: u64, timeout_ns: u64 };
 pub const CreateBo = extern struct { size: u32, flags: u32 = 0, handle: u32 = 0, pad: u32 = 0 };
 pub const MmapBo = extern struct { handle: u32, flags: u32 = 0, offset: u64 = 0 };
 pub const CreateShaderBo = extern struct { size: u32, flags: u32 = 0, data: u64, handle: u32 = 0, pad: u32 = 0 };
+
+/// `DRM_IOCTL_VERSION`, of which only the driver's name is wanted here.
+pub const DrmVersion = extern struct {
+    major: i32 = 0,
+    minor: i32 = 0,
+    patchlevel: i32 = 0,
+    name_len: usize = 0,
+    name: u64 = 0,
+    date_len: usize = 0,
+    date: u64 = 0,
+    desc_len: usize = 0,
+    desc: u64 = 0,
+};
+
+/// `DRM_IOCTL_V3D_GET_PARAM`: one number the V3D driver will answer for, which for the identity
+/// parameters is a register of the core read back.
+pub const V3dGetParam = extern struct { param: u32, pad: u32 = 0, value: u64 = 0 };
 
 pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
 const page_flip_event: u32 = 1;

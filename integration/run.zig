@@ -160,10 +160,22 @@ const Board = enum {
         return null;
     }
 
-    /// Whether FauxPi models the graphics it draws with: a Pi 4's are a VideoCore VI, which it
-    /// does not, so that board runs none of the drawing tests whichever kernel it boots.
+    /// Whether FauxPi models the graphics the drawing tests draw with. Those tests go through
+    /// vc4, the VideoCore IV's driver, so only a board that has a VideoCore IV runs them: a Pi 4's
+    /// graphics are a VideoCore VI, a different core behind a different driver, whichever kernel
+    /// that board boots.
     fn gpuModelled(self: Board) bool {
         return self != .four_b;
+    }
+
+    /// The display and 3D overlay its `config.txt` asks for, which is what turns those nodes on:
+    /// a board's own device tree ships them disabled. A Pi 4's is the `-pi4` one -- the same
+    /// nodes, at the addresses a BCM2711 keeps them at, and its 3D core among them.
+    fn overlay(self: Board) []const u8 {
+        return switch (self) {
+            .zero, .b_plus, .three_b_plus => "vc4-kms-v3d",
+            .four_b => "vc4-kms-v3d-pi4",
+        };
     }
 
     /// Where its mini UART is, for the early console. Only a board that consoles on it has one.
@@ -207,8 +219,9 @@ fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
 }
 
 /// The card's `config.txt` for a Linux boot: which kernel the firmware is to load and in which
-/// mode, and vc4's overlay for the boards whose drawing tests want it, whichever width they boot.
-/// A Pi 4 gets none: it draws with a VideoCore VI, which FauxPi does not model.
+/// mode, and the board's display and 3D overlay, whichever width it boots. The overlay goes on
+/// even where no driver in the kernel binds to what it turns on, which is what a real board does
+/// with such a kernel: the nodes appear and nothing claims them.
 fn linuxConfigTxt(arena: std.mem.Allocator, board: Board, kernel: Kernel) ![]const u8 {
     return std.fmt.allocPrint(arena,
         \\# FauxPi's Linux tests: a minimal Raspberry Pi kernel, init in an initramfs.
@@ -216,11 +229,12 @@ fn linuxConfigTxt(arena: std.mem.Allocator, board: Board, kernel: Kernel) ![]con
         \\arm_64bit={d}
         \\enable_uart=1
         \\initramfs initramfs.cpio followkernel
-        \\{s}
+        \\dtoverlay={s}
+        \\
     , .{
         kernel.imageName(),
         @intFromBool(kernel.is64()),
-        if (board.gpuModelled()) "dtoverlay=vc4-kms-v3d\n" else "",
+        board.overlay(),
     });
 }
 
@@ -316,17 +330,19 @@ fn kernelBuild(arena: std.mem.Allocator, o: Options, kernel: Kernel) !KernelBuil
         },
     };
     // vc4 is built into the kernel of a board whose graphics FauxPi models, whichever width that
-    // board boots, and the drawing tests go through it. A Pi 4 draws with a VideoCore VI, which
-    // FauxPi does not model, and vc4 there would wait for ever on an HDMI I2C bus that board's
-    // kernel has no driver for, so its kernels are built without. A kernel with vc4 and one without
-    // go to their own directories, so one board's is not rebuilt whenever the other's is wanted.
+    // board boots, and the drawing tests go through it. A Pi 4 draws with a VideoCore VI, whose
+    // driver is not vc4, so its kernels are built without; what that board's 3D core needs is in
+    // its own fragment instead. A kernel with vc4 and one without go to their own directories, so
+    // one board's is not rebuilt whenever the other's is wanted.
     if (o.board.gpuModelled()) {
         kb.config = try arena.dupe([]const u8, &.{ fragment, o.linux_config_vc4 });
         kb.out_dir = try std.fmt.allocPrint(arena, "{s}-vc4", .{kb.out_dir});
-        kb.overlay = "overlays/vc4-kms-v3d.dtbo";
     } else {
         kb.config = try arena.dupe([]const u8, &.{fragment});
     }
+    // Every board's overlay is built beside its kernel, because every board's `config.txt` asks
+    // for one: the nodes it turns on are where a driver finds the hardware at all.
+    kb.overlay = try std.fmt.allocPrint(arena, "overlays/{s}.dtbo", .{o.board.overlay()});
     return kb;
 }
 

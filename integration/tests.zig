@@ -102,11 +102,13 @@ pub const linux = [_]Test{
     .{ .name = "kms_planes", .about = "KMS/HVS features: overlay planes in every pixel format, linear, T-tiled and SAND128; scaled, reflected, rotated, alpha, blend modes; all overlays at once" },
 };
 
-/// What a Pi 4 runs of that suite. Its graphics are a VideoCore VI, which FauxPi does not model,
-/// so none of the drawing is here, and `linux_boot` opens vc4's card so it is not either: a Pi 4
-/// measures the boot itself instead.
+/// What a Pi 4 runs of that suite. A Pi 4's graphics are a VideoCore VI, whose V3D 4.2 FauxPi
+/// models as far as the kernel's own driver probing it and no further, so none of the drawing is
+/// here, and `linux_boot` opens the card a VideoCore IV's driver makes so it is not either: a
+/// 64-bit board measures the boot itself instead, and a Pi 4 what its 3D core says it is.
 pub const linux64 = [_]Test{
     .{ .name = "linux_boot64", .about = "Linux booting to init on a 64-bit board (cores behind the GIC)" },
+    .{ .name = "linux_v3d", .about = "the kernel's v3d driver probing a VideoCore VI, and the identity its two register blocks give back; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
     .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET, the Ethernet in a Pi 4's own chip" },
