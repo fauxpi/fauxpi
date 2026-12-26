@@ -127,6 +127,11 @@ pub const PowerManager = struct {
 /// Used by `drivers/pmdomain/bcm/bcm2835-power.c` when powering up/down V3D, ISP, H264.
 pub const AsbBridge = struct {
     pub const BASE_ADDR: u32 = 0x2000a000;
+    /// A BCM2711 has a second bridge of the same shape, beside the V3D at `0x7ec11000`, which its
+    /// device tree names `rpivid_asb`. V3D's own two bridge registers are taken from this one
+    /// rather than the first, and the power driver refuses to probe at all unless both answer
+    /// with the bridge identifier -- so a Pi 4 with only the first one gets no V3D.
+    pub const RPIVID_BASE_ADDR: u32 = 0x20c11000;
     pub const SIZE: u32 = 0x24;
 
     pub const ASB_AXI_BRDG_ID: u32 = 0x20;

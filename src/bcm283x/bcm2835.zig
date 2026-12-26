@@ -13,6 +13,7 @@ const sdhost_mod = @import("sdhost.zig");
 const i2c_mod = @import("i2c.zig");
 const dwc2_mod = @import("../usb/dwc2.zig");
 const v3d_mod = @import("../vc4/v3d.zig");
+const v3d42_mod = @import("../vc4/v3d42.zig");
 const hvs_mod = @import("../vc4/hvs.zig");
 const pv_mod = @import("../vc4/pixelvalve.zig");
 const hdmi_mod = @import("../vc4/hdmi.zig");
@@ -120,6 +121,8 @@ pub const Bcm2835 = struct {
     cprman: cprman_mod.Cprman = .{},
     pm: pm_mod.PowerManager = .{},
     asb: pm_mod.AsbBridge = .{},
+    /// The BCM2711's second bridge, beside the V3D; left alone on the earlier chips.
+    rpivid_asb: pm_mod.AsbBridge = .{},
     rng: pm_mod.Rng = .{},
     thermal: pm_mod.Thermal = .{},
     gpio: gpio_mod.Gpio = .{},
@@ -139,6 +142,8 @@ pub const Bcm2835 = struct {
     bsc2: i2c_mod.BscController = i2c_mod.BscController.init(true, 1280, 720),
     usb: dwc2_mod.Dwc2Controller = .{},
     v3d: v3d_mod.V3d = .{},
+    /// The BCM2711's 3D core, which answers in the same window as the earlier chips' V3D.
+    v3d42: v3d42_mod.V3d42 = .{},
     hvs: hvs_mod.Hvs = .{},
     pv0: pv_mod.PixelValve = .{},
     pv1: pv_mod.PixelValve = .{},
@@ -211,6 +216,7 @@ pub const Bcm2835 = struct {
         self.cprman = .{};
         self.pm = .{};
         self.asb = .{};
+        self.rpivid_asb = .{};
         self.rng = .{};
         self.thermal = .{};
         self.gpio = .{};
@@ -228,6 +234,7 @@ pub const Bcm2835 = struct {
         if (self.bmp280 != null) self.setBmp280(true);
         self.usb = .{};
         self.v3d.resetInPlace();
+        self.v3d42.init();
         self.hvs = .{};
         self.pv0 = .{};
         self.pv1 = .{};
@@ -899,6 +906,7 @@ pub const Bcm2835 = struct {
         txp,
         dma,
         asb,
+        rpivid_asb,
         page_00b,
         pm,
         cprman,
@@ -937,6 +945,7 @@ pub const Bcm2835 = struct {
             .{ .base = hdmi_mod.Txp.BASE_ADDR, .size = hdmi_mod.Txp.SIZE, .tag = .txp },
             .{ .base = dma_mod.DmaController.BASE_ADDR, .size = dma_mod.DmaController.SIZE, .tag = .dma },
             .{ .base = pm_mod.AsbBridge.BASE_ADDR, .size = pm_mod.AsbBridge.SIZE, .tag = .asb },
+            .{ .base = pm_mod.AsbBridge.RPIVID_BASE_ADDR, .size = pm_mod.AsbBridge.SIZE, .tag = .rpivid_asb },
             .{ .base = INTC_BASE, .size = INTC_SIZE, .tag = .page_00b },
             .{ .base = timer_mod.ArmTimer.BASE_ADDR, .size = timer_mod.ArmTimer.SIZE, .tag = .page_00b },
             .{ .base = audio_mod.Vchiq.BASE_ADDR, .size = audio_mod.Vchiq.SIZE, .tag = .page_00b },
@@ -968,6 +977,9 @@ pub const Bcm2835 = struct {
             .{ .base = hdmi_mod.Hdmi.HDMI_BASE, .size = hdmi_mod.Hdmi.HDMI_SIZE, .tag = .hdmi_core },
             .{ .base = dwc2_mod.Dwc2Controller.BASE_ADDR, .size = dwc2_mod.Dwc2Controller.SIZE, .tag = .usb },
             .{ .base = v3d_mod.V3d.BASE_ADDR, .size = v3d_mod.V3d.SIZE, .tag = .v3d },
+            // The same window, a VideoCore VI being two blocks of registers where a
+            // VideoCore IV is one page; which core answers there is the board's.
+            .{ .base = v3d42_mod.V3d42.BASE_ADDR, .size = v3d42_mod.V3d42.SIZE, .tag = .v3d },
         };
         for (entries) |e| {
             const first_page = (e.base - PERIPH_BASE) >> 12;
@@ -991,7 +1003,7 @@ pub const Bcm2835 = struct {
     pub inline fn updateIrqsBank1(self: *Bcm2835) void {
         self.intc.raw_level[1] = (self.timer.cs & 0xf) |
             (@as(u32, @intFromBool(self.usb.irqPending())) << 9) |
-            (@as(u32, @intFromBool(self.v3d.irqPending())) << 10) |
+            (@as(u32, @intFromBool(self.v3dIrqPending())) << 10) |
             (self.dma.irqLines() << 16) |
             (@as(u32, @intFromBool(self.aux_uart.irqPending())) << 29);
         if (self.soc.hasGic()) self.updateGicSpisBank(1);
@@ -1026,6 +1038,7 @@ pub const Bcm2835 = struct {
         .{ .bank = 1, .bit = 2, .id = 98 },
         .{ .bank = 1, .bit = 3, .id = 99 },
         .{ .bank = 1, .bit = 9, .id = 105 }, // USB: GIC_SPI 73
+        .{ .bank = 1, .bit = 10, .id = 106 }, // V3D: GIC_SPI 74
         .{ .bank = 1, .bit = 16, .id = 112 }, // DMA 0..6: GIC_SPI 80..86
         .{ .bank = 1, .bit = 17, .id = 113 },
         .{ .bank = 1, .bit = 18, .id = 114 },
@@ -1417,6 +1430,53 @@ pub const Bcm2835 = struct {
             (addr -% gic_mod.Gic400.CPU_BASE < gic_mod.Gic400.CPU_SIZE);
     }
 
+    /// The 3D core's window at `0x7ec00000`, which holds whichever core the board has: a
+    /// VideoCore IV's single page of registers, or a VideoCore VI's hub and core 0, which is four
+    /// times as much. So a board with the earlier core answers only in that first page, and the
+    /// rest of the window is as unemulated for it as any other address.
+    fn readV3d(self: *Bcm2835, addr: u32) u32 {
+        if (self.soc == .bcm2711) return self.v3d42.read32(addr - v3d42_mod.V3d42.BASE_ADDR);
+        if (addr -% v3d_mod.V3d.BASE_ADDR >= v3d_mod.V3d.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return 0;
+        }
+        return self.v3d.read32(addr - v3d_mod.V3d.BASE_ADDR);
+    }
+
+    fn writeV3d(self: *Bcm2835, addr: u32, val: u32) void {
+        if (self.soc == .bcm2711) {
+            self.v3d42.write32(addr - v3d42_mod.V3d42.BASE_ADDR, val);
+            return;
+        }
+        if (addr -% v3d_mod.V3d.BASE_ADDR >= v3d_mod.V3d.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return;
+        }
+        self.v3d.write32(addr - v3d_mod.V3d.BASE_ADDR, val, self.vc_ram);
+    }
+
+    /// Whichever 3D core the board has, asking for the line the `armctrl` bank calls V3D's.
+    inline fn v3dIrqPending(self: *const Bcm2835) bool {
+        return if (self.soc == .bcm2711) self.v3d42.irqPending() else self.v3d.irqPending();
+    }
+
+    /// The second AXI async bridge, which only a BCM2711 has.
+    fn readRpividAsb(self: *Bcm2835, addr: u32) u32 {
+        if (self.soc != .bcm2711 or addr -% pm_mod.AsbBridge.RPIVID_BASE_ADDR >= pm_mod.AsbBridge.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return 0;
+        }
+        return self.rpivid_asb.read32(addr - pm_mod.AsbBridge.RPIVID_BASE_ADDR);
+    }
+
+    fn writeRpividAsb(self: *Bcm2835, addr: u32, val: u32) void {
+        if (self.soc != .bcm2711 or addr -% pm_mod.AsbBridge.RPIVID_BASE_ADDR >= pm_mod.AsbBridge.SIZE) {
+            self.reportUnmappedMmio(addr);
+            return;
+        }
+        self.rpivid_asb.write32(addr - pm_mod.AsbBridge.RPIVID_BASE_ADDR, val);
+    }
+
     pub fn read8(self: *Bcm2835, raw_addr: u32) u8 {
         const addr = normalizeAddr(self.soc, raw_addr);
         if (!self.isMmioAddr(addr)) {
@@ -1521,6 +1581,7 @@ pub const Bcm2835 = struct {
                 .txp => if (addr -% hdmi_mod.Txp.BASE_ADDR < hdmi_mod.Txp.SIZE) self.txp.read32(addr - hdmi_mod.Txp.BASE_ADDR) else 0,
                 .dma => self.dma.read32(addr - dma_mod.DmaController.BASE_ADDR),
                 .asb => if (addr -% pm_mod.AsbBridge.BASE_ADDR < pm_mod.AsbBridge.SIZE) self.asb.read32(addr - pm_mod.AsbBridge.BASE_ADDR) else 0,
+                .rpivid_asb => self.readRpividAsb(addr),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.updateIrqs();
@@ -1590,7 +1651,7 @@ pub const Bcm2835 = struct {
                     self.updateIrqsBank1();
                     break :blk v;
                 },
-                .v3d => self.v3d.read32(addr - v3d_mod.V3d.BASE_ADDR),
+                .v3d => self.readV3d(addr),
             };
         }
         if (self.soc.hasGic() and isGicAddr(addr)) {
@@ -1636,6 +1697,7 @@ pub const Bcm2835 = struct {
                 .asb => if (addr -% pm_mod.AsbBridge.BASE_ADDR < pm_mod.AsbBridge.SIZE) {
                     self.asb.write32(addr - pm_mod.AsbBridge.BASE_ADDR, val);
                 },
+                .rpivid_asb => self.writeRpividAsb(addr, val),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.intc.write32(addr - INTC_BASE, val);
@@ -1793,7 +1855,7 @@ pub const Bcm2835 = struct {
                     self.updateIrqsBank1();
                 },
                 .v3d => {
-                    self.v3d.write32(addr - v3d_mod.V3d.BASE_ADDR, val, self.vc_ram);
+                    self.writeV3d(addr, val);
                     self.updateIrqsBank1();
                 },
             }
@@ -2880,6 +2942,96 @@ test "a chip with no EMMC2 says so rather than answering for one" {
     // And writing it changes nothing in the controller the chip does not have
     soc.write32(0x3f340000 + 0x04, 0xffff);
     try std.testing.expectEqual(@as(u32, 0), soc.emmc2.regs[1]);
+}
+
+test "a Pi 4's 3D core is the VideoCore VI, in the window the earlier boards' core has" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    // `v3d@7ec04000`, whose two blocks the ARM sees at 0xfec00000 and 0xfec04000. The hub says
+    // which core this is, and the core's own identity says it again for userspace
+    const hub = 0xfec00000;
+    const ident1 = soc.read32(hub + 0x0c);
+    try std.testing.expectEqual(@as(u32, 42), (ident1 & 0xf) * 10 + ((ident1 >> 4) & 0xf));
+    try std.testing.expectEqual(@as(u32, 0x0444_3356), soc.read32(hub + 0x4000));
+
+    // And at its VideoCore address too, as every peripheral does
+    try std.testing.expectEqual(ident1, soc.read32(0x7ec0000c));
+
+    // The earlier chips answer for a VideoCore IV in the same place: one page of registers, and
+    // nothing in the three blocks past it
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.soc = .bcm2837;
+    try std.testing.expectEqual(@as(u32, 0x0244_3356), older.read32(0x3fc00000));
+    try std.testing.expect(!older.unmapped_mmio_used);
+    try std.testing.expectEqual(@as(u32, 0), older.read32(0x3fc04000));
+    try std.testing.expect(older.unmapped_mmio_used);
+}
+
+test "a Pi 4 has the second AXI bridge its power driver insists on" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    // `rpivid_asb` at 0x7ec11000. Both bridges have to name themselves or the power driver
+    // refuses to probe, and with it goes the power domain the 3D core waits on
+    try std.testing.expectEqual(@as(u32, 0x6272_6467), soc.read32(0xfec11020));
+    try std.testing.expectEqual(@as(u32, 0x6272_6467), soc.read32(0xfe00a020));
+
+    // Asked to stop, V3D's own bridge acknowledges, which is what the driver polls for
+    soc.write32(0xfec11008, pm_mod.AsbBridge.ASB_REQ_STOP);
+    try std.testing.expect(soc.read32(0xfec11008) & pm_mod.AsbBridge.ASB_ACK != 0);
+    soc.write32(0xfec11008, 0);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfec11008) & pm_mod.AsbBridge.ASB_ACK);
+
+    // The earlier chips have the one bridge and nothing beside the 3D core
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.soc = .bcm2837;
+    try std.testing.expectEqual(@as(u32, 0), older.read32(0x3fc11020));
+    try std.testing.expect(older.unmapped_mmio_used);
+}
+
+test "the 3D core's interrupt reaches a Pi 4's core as GIC_SPI 74" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+    const id: u32 = 106; // V3D, `GIC_SPI 74`
+
+    soc.write32(gicd + 0x000, 1);
+    soc.write32(gicc + 0x000, 1);
+    soc.write32(gicc + 0x004, 0xf0);
+    soc.write32(gicd + 0x100 + (id / 32) * 4, @as(u32, 1) << @intCast(id % 32));
+    soc.write32(gicd + 0x800 + (id & ~@as(u32, 3)), @as(u32, 0x01) << @intCast((id % 4) * 8));
+
+    // The driver unmasks the core interrupts it handles, as `v3d_irq_enable` does
+    const core = 0xfec04000;
+    soc.write32(core + 0x060, ~@as(u32, v3d42_mod.V3d42.INT_FLDONE));
+    soc.write32(core + 0x064, v3d42_mod.V3d42.INT_FLDONE);
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // A bin finishing asks for the line, and acknowledging it lets go. The hub and the core
+    // share the one interrupt, which is why the driver's core handler checks the hub as well
+    soc.write32(core + 0x054, v3d42_mod.V3d42.INT_FLDONE);
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+    try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
+    soc.write32(core + 0x058, v3d42_mod.V3d42.INT_FLDONE);
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
 }
 
 test "a Pi 4 guest takes a GIC interrupt and acknowledges it on its own core" {
