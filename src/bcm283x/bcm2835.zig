@@ -14,6 +14,7 @@ const i2c_mod = @import("i2c.zig");
 const dwc2_mod = @import("../usb/dwc2.zig");
 const v3d_mod = @import("../vc4/v3d.zig");
 const v3d42_mod = @import("../vc4/v3d42.zig");
+const hdmi_pi4_mod = @import("../vc4/hdmi_pi4.zig");
 const hvs_mod = @import("../vc4/hvs.zig");
 const pv_mod = @import("../vc4/pixelvalve.zig");
 const hdmi_mod = @import("../vc4/hdmi.zig");
@@ -144,6 +145,14 @@ pub const Bcm2835 = struct {
     v3d: v3d_mod.V3d = .{},
     /// The BCM2711's 3D core, which answers in the same window as the earlier chips' V3D.
     v3d42: v3d42_mod.V3d42 = .{},
+    /// The BCM2711's display video path: the clock gates and resets of its two HDMI sockets.
+    dvp: hdmi_pi4_mod.Dvp = .{},
+    /// The BCM2711's always-on interrupt controller, which gathers both sockets' CEC and
+    /// hotplug interrupts.
+    aon_intc: hdmi_pi4_mod.AonIntc = .{},
+    /// The two sockets' DDC buses, which a monitor's EDID would be read over.
+    ddc0: hdmi_pi4_mod.HdmiI2c = .{},
+    ddc1: hdmi_pi4_mod.HdmiI2c = .{},
     hvs: hvs_mod.Hvs = .{},
     pv0: pv_mod.PixelValve = .{},
     pv1: pv_mod.PixelValve = .{},
@@ -235,6 +244,10 @@ pub const Bcm2835 = struct {
         self.usb = .{};
         self.v3d.resetInPlace();
         self.v3d42.init();
+        self.dvp = .{};
+        self.aon_intc = .{};
+        self.ddc0 = .{};
+        self.ddc1 = .{};
         self.hvs = .{};
         self.pv0 = .{};
         self.pv1 = .{};
@@ -935,6 +948,7 @@ pub const Bcm2835 = struct {
         hdmi_core,
         usb,
         v3d,
+        pi4_hdmi,
     };
 
     const MMIO_PAGE_TABLE: [4096]MmioPage = blk: {
@@ -980,6 +994,13 @@ pub const Bcm2835 = struct {
             // The same window, a VideoCore VI being two blocks of registers where a
             // VideoCore IV is one page; which core answers there is the board's.
             .{ .base = v3d42_mod.V3d42.BASE_ADDR, .size = v3d42_mod.V3d42.SIZE, .tag = .v3d },
+            // The four pages of a BCM2711's HDMI block that something answers in. Each holds
+            // more than one of its devices, and plenty that nothing here models, so one tag
+            // takes all four and the address decides inside.
+            .{ .base = hdmi_pi4_mod.Dvp.BASE_ADDR, .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = hdmi_pi4_mod.HdmiI2c.DDC0_BSC_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = hdmi_pi4_mod.HdmiI2c.DDC1_AUTO_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
+            .{ .base = hdmi_pi4_mod.HdmiI2c.DDC1_BSC_BASE & ~@as(u32, 0xfff), .size = 0x1000, .tag = .pi4_hdmi },
         };
         for (entries) |e| {
             const first_page = (e.base - PERIPH_BASE) >> 12;
@@ -1477,6 +1498,40 @@ pub const Bcm2835 = struct {
         self.rpivid_asb.write32(addr - pm_mod.AsbBridge.RPIVID_BASE_ADDR, val);
     }
 
+    const Dvp = hdmi_pi4_mod.Dvp;
+    const AonIntc = hdmi_pi4_mod.AonIntc;
+    const HdmiI2c = hdmi_pi4_mod.HdmiI2c;
+
+    /// The BCM2711's HDMI block, whose pages hold several devices apiece. Everything in them that
+    /// is not one of the four modelled here is a transmitter register, and saying so is the point:
+    /// a display driver poking at a phy that does not exist should hear about it.
+    fn readPi4Hdmi(self: *Bcm2835, addr: u32) u32 {
+        if (self.soc == .bcm2711) switch (addr) {
+            Dvp.BASE_ADDR...Dvp.BASE_ADDR + Dvp.SIZE - 1 => return self.dvp.read32(addr - Dvp.BASE_ADDR),
+            AonIntc.BASE_ADDR...AonIntc.BASE_ADDR + AonIntc.SIZE - 1 => return self.aon_intc.read32(addr - AonIntc.BASE_ADDR),
+            HdmiI2c.DDC0_BSC_BASE...HdmiI2c.DDC0_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc0.readBsc(addr - HdmiI2c.DDC0_BSC_BASE),
+            HdmiI2c.DDC1_BSC_BASE...HdmiI2c.DDC1_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc1.readBsc(addr - HdmiI2c.DDC1_BSC_BASE),
+            HdmiI2c.DDC0_AUTO_BASE...HdmiI2c.DDC0_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc0.readAuto(addr - HdmiI2c.DDC0_AUTO_BASE),
+            HdmiI2c.DDC1_AUTO_BASE...HdmiI2c.DDC1_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc1.readAuto(addr - HdmiI2c.DDC1_AUTO_BASE),
+            else => {},
+        };
+        self.reportUnmappedMmio(addr);
+        return 0;
+    }
+
+    fn writePi4Hdmi(self: *Bcm2835, addr: u32, val: u32) void {
+        if (self.soc == .bcm2711) switch (addr) {
+            Dvp.BASE_ADDR...Dvp.BASE_ADDR + Dvp.SIZE - 1 => return self.dvp.write32(addr - Dvp.BASE_ADDR, val),
+            AonIntc.BASE_ADDR...AonIntc.BASE_ADDR + AonIntc.SIZE - 1 => return self.aon_intc.write32(addr - AonIntc.BASE_ADDR, val),
+            HdmiI2c.DDC0_BSC_BASE...HdmiI2c.DDC0_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc0.writeBsc(addr - HdmiI2c.DDC0_BSC_BASE, val),
+            HdmiI2c.DDC1_BSC_BASE...HdmiI2c.DDC1_BSC_BASE + HdmiI2c.BSC_SIZE - 1 => return self.ddc1.writeBsc(addr - HdmiI2c.DDC1_BSC_BASE, val),
+            HdmiI2c.DDC0_AUTO_BASE...HdmiI2c.DDC0_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc0.writeAuto(addr - HdmiI2c.DDC0_AUTO_BASE, val),
+            HdmiI2c.DDC1_AUTO_BASE...HdmiI2c.DDC1_AUTO_BASE + HdmiI2c.AUTO_SIZE - 1 => return self.ddc1.writeAuto(addr - HdmiI2c.DDC1_AUTO_BASE, val),
+            else => {},
+        };
+        self.reportUnmappedMmio(addr);
+    }
+
     pub fn read8(self: *Bcm2835, raw_addr: u32) u8 {
         const addr = normalizeAddr(self.soc, raw_addr);
         if (!self.isMmioAddr(addr)) {
@@ -1582,6 +1637,7 @@ pub const Bcm2835 = struct {
                 .dma => self.dma.read32(addr - dma_mod.DmaController.BASE_ADDR),
                 .asb => if (addr -% pm_mod.AsbBridge.BASE_ADDR < pm_mod.AsbBridge.SIZE) self.asb.read32(addr - pm_mod.AsbBridge.BASE_ADDR) else 0,
                 .rpivid_asb => self.readRpividAsb(addr),
+                .pi4_hdmi => self.readPi4Hdmi(addr),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.updateIrqs();
@@ -1698,6 +1754,7 @@ pub const Bcm2835 = struct {
                     self.asb.write32(addr - pm_mod.AsbBridge.BASE_ADDR, val);
                 },
                 .rpivid_asb => self.writeRpividAsb(addr, val),
+                .pi4_hdmi => self.writePi4Hdmi(addr, val),
                 .page_00b => {
                     if (addr -% INTC_BASE < INTC_SIZE) {
                         self.intc.write32(addr - INTC_BASE, val);
@@ -3032,6 +3089,66 @@ test "the 3D core's interrupt reaches a Pi 4's core as GIC_SPI 74" {
     try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
     soc.write32(core + 0x058, v3d42_mod.V3d42.INT_FLDONE);
     try std.testing.expect(!soc.hasPendingIrqForCore(0));
+}
+
+test "a Pi 4's HDMI sockets answer for their clocks, interrupts and DDC buses" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    // `clock@7ef00000`, the display video path. Out of reset it holds both transmitters and
+    // stops both their clocks, and the kernel's reset controller reads its bits back
+    const dvp = 0xfef00000;
+    try std.testing.expectEqual(hdmi_pi4_mod.Dvp.SW_INIT_MASK, soc.read32(dvp + 0x04));
+    soc.write32(dvp + 0x04, 0);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(dvp + 0x04));
+    try std.testing.expect(!soc.dvp.socketClocked(0));
+    soc.write32(dvp + 0x08, 0);
+    try std.testing.expect(soc.dvp.socketClocked(0));
+
+    // `interrupt-controller@7ef00100`. The kernel masks all 32 inputs on probe and expects to
+    // read that back; nothing is asserted, so its chained handler is never asked for anything
+    const aon = 0xfef00100;
+    soc.write32(aon + 0x10, 0xffff_ffff);
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), soc.read32(aon + 0x0c));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(aon + 0x00));
+    try std.testing.expect(!soc.aon_intc.irqPending());
+
+    // Each socket's DDC bus: the firmware is told to let go of it, and then a transfer on the
+    // empty bus comes back with the controller stopped and nothing having acknowledged
+    for ([_]struct { auto: u32, bsc: u32 }{
+        .{ .auto = 0xfef00b00, .bsc = 0xfef04500 },
+        .{ .auto = 0xfef05b00, .bsc = 0xfef09500 },
+    }) |ddc| {
+        soc.write32(ddc.auto + hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0, hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0_RELEASE_BSC);
+        try std.testing.expectEqual(
+            hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0_RELEASE_BSC,
+            soc.read32(ddc.auto + hdmi_pi4_mod.HdmiI2c.AUTO_CTRL0),
+        );
+
+        soc.write32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.CHIP_ADDRESS, 0x50 << 1);
+        soc.write32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.IIC_ENABLE, hdmi_pi4_mod.HdmiI2c.IIC_EN_ENABLE);
+        const status = soc.read32(ddc.bsc + hdmi_pi4_mod.HdmiI2c.IIC_ENABLE);
+        try std.testing.expect((status & hdmi_pi4_mod.HdmiI2c.IIC_EN_INTRP) != 0);
+        try std.testing.expect((status & hdmi_pi4_mod.HdmiI2c.IIC_EN_NOACK) != 0);
+    }
+    try std.testing.expect(soc.ddc0.bscReleased() and soc.ddc1.bscReleased());
+    try std.testing.expect(!soc.unmapped_mmio_used);
+
+    // The transmitters themselves are not modelled, and reading one says so rather than
+    // handing a display driver a phy made of zeroes without a word
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(0xfef00f00));
+    try std.testing.expect(soc.unmapped_mmio_used);
+
+    // Nor has an earlier chip anything in that corner of its peripheral window
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.soc = .bcm2837;
+    try std.testing.expectEqual(@as(u32, 0), older.read32(0x3ff00004));
+    try std.testing.expect(older.unmapped_mmio_used);
 }
 
 test "a Pi 4 guest takes a GIC interrupt and acknowledges it on its own core" {
