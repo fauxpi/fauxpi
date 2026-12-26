@@ -94,3 +94,12 @@ pub const linux = [_]Test{
     .{ .name = "kms_v3d_stress", .about = "vc4 stress: a 260,000-triangle mesh 4 times a frame, 4000 draws each with its own record, a 2048x2048 multisampled frame" },
     .{ .name = "kms_planes", .about = "KMS/HVS features: overlay planes in every pixel format, linear, T-tiled and SAND128; scaled, reflected, rotated, alpha, blend modes; all overlays at once" },
 };
+
+/// What a Pi 4 runs of that suite. Its graphics are a VideoCore VI, which FauxPi does not model,
+/// so none of the drawing is here, and `linux_boot` opens vc4's card so it is not either: a Pi 4
+/// measures the boot itself instead.
+pub const linux_pi4 = [_]Test{
+    .{ .name = "pi4_boot", .about = "Linux booting to init on a Pi 4 (four cores behind the GIC)" },
+    .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
+    .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
+};

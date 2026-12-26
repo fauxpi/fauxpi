@@ -129,9 +129,18 @@ const Test = struct {
 };
 
 comptime {
-    if (tests.len != bench_tests.linux.len) @compileError("bench/tests.zig lists other tests");
-    for (tests, bench_tests.linux) |t, known| {
+    // The table leads with the Zero's tests, in the order bench/tests.zig lists them, and the ones
+    // only a Pi 4 runs follow: either list names nothing this cannot run.
+    if (tests.len < bench_tests.linux.len) @compileError("bench/tests.zig lists other tests");
+    for (tests[0..bench_tests.linux.len], bench_tests.linux) |t, known| {
         if (!std.mem.eql(u8, t.name, known.name)) @compileError("bench/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
+    }
+    for (bench_tests.linux_pi4) |known| {
+        var found = false;
+        for (tests) |t| {
+            if (std.mem.eql(u8, t.name, known.name)) found = true;
+        }
+        if (!found) @compileError("bench/tests.zig lists " ++ known.name ++ ", which init cannot run");
     }
 }
 
@@ -155,6 +164,8 @@ const tests = [_]Test{
     .{ .name = "kms_v3d_surfaces", .run = features.surfaces },
     .{ .name = "kms_v3d_stress", .run = features.stress },
     .{ .name = "kms_planes", .run = features.planes },
+    // What only a Pi 4 runs, after them
+    .{ .name = "pi4_boot", .run = bootOnly },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.
@@ -164,6 +175,11 @@ fn boot(p: Params, r: *Result) void {
     const fd = openCard();
     _ = linux.close(fd);
     r.add("card_us", now() - start);
+}
+
+/// A Pi 4's boot: the kernel reaching init, and no more. There is no vc4 card to open on one.
+fn bootOnly(p: Params, r: *Result) void {
+    r.add("kernel_to_init_us", p.boot_us);
 }
 
 fn syscalls(p: Params, r: *Result) void {
