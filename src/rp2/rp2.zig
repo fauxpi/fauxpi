@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const m33 = @import("../cpu/cortex_m.zig");
+const h3 = @import("../cpu/hazard3.zig");
 const uart_mod = @import("uart.zig");
 const uart_bus = @import("../devices/uart_bus.zig");
 const uf2 = @import("uf2.zig");
@@ -394,6 +395,8 @@ pub const layouts = struct {
 
 pub const Rp2350 = Chip(.rp2350);
 pub const Rp2040 = Chip(.rp2040);
+/// The RP2350 running its other pair of cores, the RISC-V ones.
+pub const Rp2350Riscv = ChipArch(.rp2350, .riscv);
 /// The Pico 2's clk_sys (cycles a microsecond).
 pub const cycles_per_us = layouts.rp2350.cycles_per_us;
 
@@ -417,12 +420,29 @@ pub const Function = enum(u5) {
 
 const Block = [1024]u32;
 
-/// An RP2040 or RP2350: its cores, its memories and its peripherals.
+/// Which of its two pairs of cores an RP2350 is running. Every chip before it had only the
+/// one, so `arm` is what `Chip` gives.
+pub const Arch = enum { arm, riscv };
+
+/// An RP2040 or RP2350, with the cores it came with.
 pub fn Chip(comptime model: Model) type {
+    return ChipArch(model, .arm);
+}
+
+/// An RP2040 or RP2350: its cores, its memories and its peripherals. Everything but the cores
+/// themselves is the same chip whichever pair is running, so only the handful of places that
+/// touch a core's own registers tell the two apart.
+pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
     return struct {
         const Self = @This();
         pub const cfg = @field(layouts, @tagName(model));
-        pub const Core = m33.CortexM(Self, cfg.arch);
+        /// Whether this is the RISC-V pair of cores (the RP2350's Hazard3s).
+        pub const riscv = arch == .riscv;
+        pub const Core = if (riscv) h3.Hazard3(Self) else m33.CortexM(Self, cfg.arch);
+
+        comptime {
+            if (riscv and model != .rp2350) @compileError("only the RP2350 has RISC-V cores");
+        }
         const pin_mask: u64 = (@as(u64, 1) << cfg.num_gpios) - 1;
 
         gpa: std.mem.Allocator,
@@ -435,6 +455,15 @@ pub fn Chip(comptime model: Model) type {
         /// The peripherals that are only registers, a 4K block each, made as they are first used.
         plain: std.AutoHashMapUnmanaged(u32, *Block) = .empty,
         reported: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+        /// SIO's RISC-V machine-mode timer: one count shared by both cores, and a compare
+        /// value each, which raises that core's timer interrupt once the count reaches it.
+        /// It runs off the same microsecond tick the timers do, unless it is set full speed.
+        mtime: u64 = 0,
+        mtime_ctrl: u32 = 1,
+        mtimecmp: [2]u64 = @splat(std.math.maxInt(u64)),
+        /// Where `mtime` was last brought up to (core 0's cycles).
+        mtime_at: u64 = 0,
 
         usb: usb_mod.Usb = .{},
         /// When the USB host is next polled (core 0's cycles).
@@ -739,9 +768,15 @@ pub fn Chip(comptime model: Model) type {
         fn resetCore1(self: *Self, announce: bool) void {
             const c1 = &self.cores[1];
             const cycles = self.cores[0].cycles;
-            c1.reset(self, 0);
+            // The RISC-V core simply starts where it waits; the Arm one is reset through a
+            // vector table, and then put there
+            if (riscv) {
+                c1.reset(self, core1_wait_addr);
+            } else {
+                c1.reset(self, 0);
+                c1.r[15] = core1_wait_addr;
+            }
             c1.cycles = cycles;
-            c1.r[15] = core1_wait_addr;
             self.core1_seq = 0;
             self.core1_announce = announce;
         }
@@ -769,10 +804,8 @@ pub fn Chip(comptime model: Model) type {
             pc: u32 = 0,
             addr: u32 = 0,
             value: u32 = 0,
-            regs: [15]u32 = @splat(0),
-            apsr: u32 = 0,
-            it: u8 = 0,
-            ipsr: u9 = 0,
+            /// What the core's registers and flags were then, as one number.
+            state: u64 = 0,
         };
 
         /// Core `n` read `value` from the peripheral register at `addr`.
@@ -780,14 +813,14 @@ pub fn Chip(comptime model: Model) type {
             if (self.dma_reading) return;
             const core = &self.cores[n];
             const w = &self.polls[n];
-            const same = w.armed and w.pc == core.r[15] and w.addr == addr and w.value == value and
-                w.apsr == core.apsr and w.it == core.it and w.ipsr == core.ipsr and std.mem.eql(u32, &w.regs, core.r[0..15]);
+            const state = core.stateHash();
+            const same = w.armed and w.pc == core.programCounter() and w.addr == addr and
+                w.value == value and w.state == state;
             if (same) {
                 w.polling = true;
                 return;
             }
-            w.* = .{ .armed = true, .pc = core.r[15], .addr = addr, .value = value, .apsr = core.apsr, .it = core.it, .ipsr = core.ipsr };
-            @memcpy(&w.regs, core.r[0..15]);
+            w.* = .{ .armed = true, .pc = core.programCounter(), .addr = addr, .value = value, .state = state };
         }
 
         /// Core `n` stored something: it is not just polling.
@@ -799,9 +832,14 @@ pub fn Chip(comptime model: Model) type {
         /// Whether a core is at a `B .` (outside an IT block), which goes nowhere until an
         /// interrupt is taken.
         fn spinsInPlace(self: *Self, core: *const Core) bool {
-            if (core.it != 0) return false;
-            const m = self.memory(core.r[15], 2) orelse return false;
-            return std.mem.readInt(u16, m[0..2], .little) == 0xe7fe;
+            if (!riscv and core.it != 0) return false;
+            const m = self.memory(core.programCounter(), 2) orelse return false;
+            const hw = std.mem.readInt(u16, m[0..2], .little);
+            // `b .` on the Arm side; `c.j .` on the RISC-V one, and the long `jal x0, .`
+            if (!riscv) return hw == 0xe7fe;
+            if (hw == 0xa001) return true;
+            const w = self.memory(core.programCounter(), 4) orelse return false;
+            return std.mem.readInt(u32, w[0..4], .little) == 0x0000_006f;
         }
 
         /// Whether both cores have stopped (core 1 may run on after core 0 stops, as on the chip).
@@ -1007,6 +1045,7 @@ pub fn Chip(comptime model: Model) type {
         /// Fires the alarms that are due, and sets the cores' interrupt lines.
         fn update(self: *Self) void {
             const now = self.nowUs();
+            if (riscv) self.riscvTimerIrq();
             // PIO catches up (its stalled state machines look again if the pins changed)
             self.wlanUpdate();
             if (self.pins_dirty) self.wlanPins();
@@ -1847,7 +1886,7 @@ pub fn Chip(comptime model: Model) type {
                     other.exclusive = null;
                     // (Its monitor goes back to open: an event, which wakes it from WFE)
                     other.event = true;
-                    if (other.sleep == .wfe) other.sleep = .awake;
+                    other.wakeOnEvent();
                 }
             }
         }
@@ -2219,6 +2258,44 @@ pub fn Chip(comptime model: Model) type {
             };
         }
 
+        /// What SIO's machine-mode timer counts to by now, and what that does to each core's
+        /// timer interrupt.
+        fn riscvTime(self: *Self) u64 {
+            const now = self.cores[0].cycles;
+            if (self.mtime_ctrl & 1 != 0 and now > self.mtime_at) {
+                const per = if (self.mtime_ctrl & 2 != 0) 1 else cfg.cycles_per_us;
+                const ticks = (now - self.mtime_at) / per;
+                self.mtime +%= ticks;
+                self.mtime_at += ticks * per;
+            } else if (now < self.mtime_at) {
+                self.mtime_at = now;
+            }
+            return self.mtime;
+        }
+
+        /// Raises or lowers each core's timer interrupt, which it takes where its handler is
+        /// ready for it.
+        fn riscvTimerIrq(self: *Self) void {
+            if (!riscv) return;
+            const now = self.riscvTime();
+            for (&self.cores, 0..) |*core, n| {
+                const bit = @as(u32, 1) << 7; // mip.MTIP
+                if (now >= self.mtimecmp[n]) core.mip |= bit else core.mip &= ~bit;
+            }
+        }
+
+        fn writeRiscvTimer(self: *Self, core: u1, off: u32, v: u32) void {
+            _ = self.riscvTime();
+            switch (off) {
+                0x1a0 => self.mtime_ctrl = v & 7,
+                0x1b0 => self.mtime = (self.mtime & ~@as(u64, 0xffff_ffff)) | v,
+                0x1b4 => self.mtime = (self.mtime & 0xffff_ffff) | @as(u64, v) << 32,
+                0x1b8 => self.mtimecmp[core] = (self.mtimecmp[core] & ~@as(u64, 0xffff_ffff)) | v,
+                else => self.mtimecmp[core] = (self.mtimecmp[core] & 0xffff_ffff) | @as(u64, v) << 32,
+            }
+            self.riscvTimerIrq();
+        }
+
         fn readSio(self: *Self, core: u1, sio_off: u32) u32 {
             if (sio_off >= 0x80 and sio_off < 0x100) return self.interps[core][(sio_off - 0x80) / 0x40].read(sio_off & 0x3f);
             if (model == .rp2040 and sio_off >= 0x60 and sio_off < 0x80) return self.dividers[core].read(sio_off);
@@ -2231,6 +2308,11 @@ pub fn Chip(comptime model: Model) type {
                 0x014 => @truncate(self.gpio_out >> 32),
                 0x030 => @truncate(self.gpio_oe),
                 0x034 => @truncate(self.gpio_oe >> 32),
+                0x1a0 => if (riscv) self.mtime_ctrl else 0,
+                0x1b0 => if (riscv) @truncate(self.riscvTime()) else 0,
+                0x1b4 => if (riscv) @truncate(self.riscvTime() >> 32) else 0,
+                0x1b8 => if (riscv) @truncate(self.mtimecmp[core]) else 0,
+                0x1bc => if (riscv) @truncate(self.mtimecmp[core] >> 32) else 0,
                 0x050 => self.fifo[core].status(&self.fifo[core ^ 1]),
                 0x058 => self.fifo[core].pop(),
                 0x05c => self.spinlocks,
@@ -2255,6 +2337,7 @@ pub fn Chip(comptime model: Model) type {
             const lo = @as(u64, v);
             const hi = @as(u64, v) << 32;
             switch (off) {
+                0x1a0, 0x1b0, 0x1b4, 0x1b8, 0x1bc => if (riscv) self.writeRiscvTimer(core, off, v),
                 0x010 => self.gpio_out = (self.gpio_out & ~@as(u64, 0xffff_ffff)) | lo,
                 0x014 => self.gpio_out = (self.gpio_out & 0xffff_ffff) | hi,
                 0x018 => self.gpio_out |= lo,
@@ -2356,7 +2439,7 @@ pub fn Chip(comptime model: Model) type {
         pub fn sendEvent(self: *Self, core: u1) void {
             const other = &self.cores[core ^ 1];
             other.event = true;
-            if (other.sleep == .wfe) other.sleep = .awake;
+            other.wakeOnEvent();
         }
 
         // ---- The boot ROM -------------------------------------------------------------------------
@@ -2380,24 +2463,40 @@ pub fn Chip(comptime model: Model) type {
                 rom[0x12] = 2; // RP2350
                 rom[0x13] = 2; // ROM version (A2)
             }
-            std.mem.writeInt(u16, rom[if (model == .rp2040) 0x18 else 0x16..][0..2], rom_lookup_addr | 1, .little);
-            // rom_table_lookup: UDF #0; BX LR
-            std.mem.writeInt(u16, rom[rom_lookup_addr..][0..2], 0xde00, .little);
-            std.mem.writeInt(u16, rom[rom_lookup_addr + 2 ..][0..2], 0x4770, .little);
-            // A stub a function: UDF #(1 + n); BX LR
-            for (0..self.rom_codes.len) |n| {
-                const at = rom_stubs_addr + n * 4;
-                std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, @intCast(n + 1)), .little);
+            std.mem.writeInt(u16, rom[if (model == .rp2040) 0x18 else 0x16..][0..2], @as(u16, rom_lookup_addr) | @intFromBool(!riscv), .little);
+            // rom_table_lookup, and a stub a function, each of them the made-up instruction
+            // the chip runs itself and a return
+            self.writeStub(rom_lookup_addr, 0);
+            for (0..self.rom_codes.len) |n| self.writeStub(stubAddr(@intCast(n)) & ~@as(u32, 1), @intCast(n + 1));
+            std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
+            // Core 1 waits here until it is launched. The answer is 0 until it is, and then
+            // where to start, so it asks again until it has one and jumps to it.
+            const wait = rom[core1_wait_addr..];
+            if (riscv) {
+                // (the ROM call; beqz a0, back; jr a0)
+                std.mem.writeInt(u32, wait[0..4], h3.asm32.hostCall(core1_wait_call), .little);
+                std.mem.writeInt(u32, wait[4..8], h3.asm32.beq(10, 0, -4), .little);
+                std.mem.writeInt(u32, wait[8..12], h3.asm32.jalr(0, 10, 0), .little);
+            } else {
+                // (UDF #core1_wait_call; CMP r0, #0; BEQ back; BX r0)
+                std.mem.writeInt(u16, wait[0..2], 0xde00 | @as(u16, core1_wait_call), .little);
+                std.mem.writeInt(u16, wait[2..4], 0x2800, .little);
+                std.mem.writeInt(u16, wait[4..6], 0xd0fc, .little);
+                std.mem.writeInt(u16, wait[6..8], 0x4700, .little);
+            }
+        }
+
+        /// Writes the stub that stands in for a ROM function: the made-up instruction that has
+        /// the chip run it, and a return to the caller.
+        fn writeStub(self: *Self, at: u32, imm: u8) void {
+            const rom = &self.rom;
+            if (riscv) {
+                std.mem.writeInt(u32, rom[at..][0..4], h3.asm32.hostCall(imm), .little);
+                std.mem.writeInt(u32, rom[at + 4 ..][0..4], h3.asm32.ret(), .little);
+            } else {
+                std.mem.writeInt(u16, rom[at..][0..2], 0xde00 | @as(u16, imm), .little);
                 std.mem.writeInt(u16, rom[at + 2 ..][0..2], 0x4770, .little);
             }
-            std.mem.writeInt(u32, rom[rom_devinfo_ptr_addr..][0..4], flash_devinfo_addr, .little);
-            // Core 1 waits here until it is launched: UDF #core1_wait_call (r0 is 0 until it is,
-            // then its entry); CMP r0, #0; BEQ back; BX r0
-            const wait = rom[core1_wait_addr..];
-            std.mem.writeInt(u16, wait[0..2], 0xde00 | @as(u16, core1_wait_call), .little);
-            std.mem.writeInt(u16, wait[2..4], 0x2800, .little);
-            std.mem.writeInt(u16, wait[4..6], 0xd0fc, .little);
-            std.mem.writeInt(u16, wait[6..8], 0x4700, .little);
         }
 
         const core1_wait_addr = 0x80;
@@ -2425,7 +2524,7 @@ pub fn Chip(comptime model: Model) type {
                 self.rom_codes[n] = code;
                 const at = rom_func_table_addr + n * 4;
                 std.mem.writeInt(u16, rom[at..][0..2], code, .little);
-                std.mem.writeInt(u16, rom[at + 2 ..][0..2], @intCast(rom_stubs_addr + n * 4 + 1), .little);
+                std.mem.writeInt(u16, rom[at + 2 ..][0..2], @intCast(stubAddr(@intCast(n))), .little);
             }
             self.rom_code_count = rp2040_functions.len;
             const data = [_]struct { u16, u16 }{ .{ 'S' | 'F' << 8, rom_sf_table_addr }, .{ 'S' | 'D' << 8, rom_sd_table_addr } };
@@ -2464,7 +2563,7 @@ pub fn Chip(comptime model: Model) type {
         /// leaves r0 with the entry point once it has them all (or sleeps until an event if it
         /// has nothing to do, with r0 0).
         fn core1Wait(self: *Self, core: *Core) void {
-            core.r[0] = 0;
+            setAnswer(core, 0);
             const in = &self.fifo[1];
             const out = &self.fifo[0];
             if (self.core1_announce) {
@@ -2494,21 +2593,46 @@ pub fn Chip(comptime model: Model) type {
             if (self.core1_seq < 6) return;
             // Launched: its vector table and stack, and back to waiting if its entry returns
             self.core1_seq = 0;
-            core.vtor = self.core1_launch[0] & 0xffff_ff80;
-            core.msp = self.core1_launch[1];
-            core.r[13] = core.msp;
-            core.r[14] = core1_wait_addr | 1;
-            core.r[0] = self.core1_launch[2] | 1;
+            if (riscv) {
+                // The first word is where its traps go, then its stack and where it starts
+                core.mtvec = self.core1_launch[0];
+                core.x[2] = self.core1_launch[1];
+                core.x[1] = core1_wait_addr;
+                core.x[10] = self.core1_launch[2];
+            } else {
+                core.vtor = self.core1_launch[0] & 0xffff_ff80;
+                core.msp = self.core1_launch[1];
+                core.r[13] = core.msp;
+                core.r[14] = core1_wait_addr | 1;
+                core.r[0] = self.core1_launch[2] | 1;
+            }
         }
 
-        /// WFE, for core 1's ROM.
+        /// Waiting for an event, for core 1's ROM.
         fn core1Sleep(_: *Self, core: *Core) void {
-            if (core.event) core.event = false else core.sleep = .wfe;
+            if (core.event) core.event = false else core.sleep = if (riscv) .block else .wfe;
         }
 
         /// Runs a stand-in ROM function, from its `UDF`.
+        /// A function's `n`th argument: r0 upwards on the Arm side, a0 upwards on the RISC-V
+        /// one. What it answers with goes in the first of them either way.
+        inline fn argOf(core: *const Core, n: u32) u32 {
+            return if (riscv) core.x[10 + n] else core.r[n];
+        }
+
+        inline fn setAnswer(core: *Core, v: u32) void {
+            if (riscv) core.x[10] = v else core.r[0] = v;
+        }
+
+        /// Where the stub for the `n`th ROM function sits. The Arm side's stubs are two
+        /// sixteen-bit instructions and are called with the Thumb bit set; the RISC-V side's
+        /// are two of thirty-two bits.
+        fn stubAddr(n: u32) u32 {
+            return rom_stubs_addr + n * (if (riscv) 8 else 4) + (if (riscv) 0 else 1);
+        }
+
         pub fn hostCall(self: *Self, core: *Core, imm: u8) bool {
-            if (core.r[15] >= cfg.rom_size) return false;
+            if (core.programCounter() >= cfg.rom_size) return false;
             if (imm == core1_wait_call) {
                 if (core.core_id != 1) return false;
                 self.core1Wait(core);
@@ -2523,38 +2647,39 @@ pub fn Chip(comptime model: Model) type {
             }
             if (imm > self.rom_codes.len) return false;
             if (model == .rp2040 and imm == 0) {
-                core.r[0] = self.rp2040Lookup(core.r[0], core.r[1]);
+                setAnswer(core, self.rp2040Lookup(argOf(core, 0), argOf(core, 1)));
                 return true;
             }
             if (imm == 0) {
                 // rom_table_lookup(code, mask): a stub for each function; no data
-                const code: u16 = @truncate(core.r[0]);
-                const mask = core.r[1];
+                const code: u16 = @truncate(argOf(core, 0));
+                const mask = argOf(core, 1);
                 if (mask & 0x40 != 0) {
                     if (code == 'F' | 'D' << 8) {
-                        core.r[0] = rom_devinfo_ptr_addr; // FLASH_DEVINFO16_PTR
+                        setAnswer(core, rom_devinfo_ptr_addr); // FLASH_DEVINFO16_PTR
                         return true;
                     }
                     self.print("rp2350: ROM data '{c}{c}' is not simulated\n", .{ @as(u8, @truncate(code)), @as(u8, @truncate(code >> 8)) });
-                    core.r[0] = 0;
+                    setAnswer(core, 0);
                     return true;
                 }
                 const n = for (self.rom_codes[0..self.rom_code_count], 0..) |c, i| {
                     if (c == code) break i;
                 } else blk: {
                     if (self.rom_code_count == self.rom_codes.len) {
-                        core.r[0] = 0;
+                        setAnswer(core, 0);
                         return true;
                     }
                     self.rom_codes[self.rom_code_count] = code;
                     self.rom_code_count += 1;
                     break :blk self.rom_code_count - 1;
                 };
-                core.r[0] = rom_stubs_addr + @as(u32, @intCast(n)) * 4 + 1;
+                setAnswer(core, stubAddr(@intCast(n)));
                 return true;
             }
             const code = self.rom_codes[imm - 1];
-            core.r[0] = self.romFunction(core, code);
+            const args = [4]u32{ argOf(core, 0), argOf(core, 1), argOf(core, 2), argOf(core, 3) };
+            setAnswer(core, self.romFunction(&args, code));
             return true;
         }
 
@@ -2565,28 +2690,30 @@ pub fn Chip(comptime model: Model) type {
             return self.flash[off..][0..count];
         }
 
-        fn romFunction(self: *Self, core: *Core, code: u16) u32 {
+        /// Runs a ROM function, given its first four arguments: r0 to r3 on the Arm side, a0 to
+        /// a3 on the RISC-V one, which is the only difference between the two in calling one.
+        fn romFunction(self: *Self, args: *const [4]u32, code: u16) u32 {
             const c1: u8 = @truncate(code);
             const c2: u8 = @truncate(code >> 8);
             switch (code) {
                 'S' | 'R' << 8 => return 0, // bootrom_state_reset
-                'P' | '3' << 8 => return @popCount(core.r[0]),
-                'R' | '3' << 8 => return @bitReverse(core.r[0]),
-                'L' | '3' << 8 => return @clz(core.r[0]),
-                'T' | '3' << 8 => return @ctz(core.r[0]),
+                'P' | '3' << 8 => return @popCount(args[0]),
+                'R' | '3' << 8 => return @bitReverse(args[0]),
+                'L' | '3' << 8 => return @clz(args[0]),
+                'T' | '3' << 8 => return @ctz(args[0]),
                 'M' | 'S' << 8, 'S' | '4' << 8 => {
                     // memset(ptr, c, n), memset4: returns ptr
-                    const ptr = core.r[0];
-                    if (self.writableMemory(ptr, core.r[2])) |m| {
-                        @memset(m, @truncate(core.r[1]));
-                    } else for (0..core.r[2]) |i| self.write8(0, ptr +% @as(u32, @intCast(i)), @truncate(core.r[1])) catch break;
+                    const ptr = args[0];
+                    if (self.writableMemory(ptr, args[2])) |m| {
+                        @memset(m, @truncate(args[1]));
+                    } else for (0..args[2]) |i| self.write8(0, ptr +% @as(u32, @intCast(i)), @truncate(args[1])) catch break;
                     return ptr;
                 },
                 'M' | 'C' << 8, 'C' | '4' << 8 => {
                     // memcpy(dest, src, n), memcpy44: returns dest
-                    const dest = core.r[0];
-                    const src = core.r[1];
-                    const n = core.r[2];
+                    const dest = args[0];
+                    const src = args[1];
+                    const n = args[2];
                     if (self.writableMemory(dest, n)) |d| if (self.memory(src, n)) |sm| {
                         @memmove(d, sm);
                         return dest;
@@ -2600,22 +2727,22 @@ pub fn Chip(comptime model: Model) type {
                 'F' | 'C' << 8, 'I' | 'F' << 8, 'E' | 'X' << 8, 'C' | 'X' << 8 => return 0, // flash XIP set up
                 'R' | 'E' << 8 => {
                     // flash_range_erase(offset, count, block size, command): erased flash is all 1s
-                    const range = self.flashRange(core.r[0], core.r[1]) orelse return 0;
+                    const range = self.flashRange(args[0], args[1]) orelse return 0;
                     @memset(range, 0xff);
                     self.flash_written = true;
                     return 0;
                 },
                 'R' | 'P' << 8 => {
                     // flash_range_program(offset, data, count): programming only clears bits
-                    const range = self.flashRange(core.r[0], core.r[2]) orelse return 0;
-                    for (range, 0..) |*b, i| b.* &= (self.read8(0, core.r[1] +% @as(u32, @intCast(i))) catch 0xff);
+                    const range = self.flashRange(args[0], args[2]) orelse return 0;
+                    for (range, 0..) |*b, i| b.* &= (self.read8(0, args[1] +% @as(u32, @intCast(i))) catch 0xff);
                     self.flash_written = true;
                     return 0;
                 },
                 'G' | 'S' << 8 => {
                     // get_sys_info(out, words, flags): the chip's information (SYS_INFO_CHIP_INFO)
-                    const out = core.r[0];
-                    if (core.r[2] & 1 == 0 or core.r[1] < 4) return 0;
+                    const out = args[0];
+                    if (args[2] & 1 == 0 or args[1] < 4) return 0;
                     const words = [4]u32{ 1, 1, @truncate(self.unique_id), @truncate(self.unique_id >> 32) }; // what it gives, the package, the chip's ID
                     for (words, 0..) |w, i| self.write32(0, out + @as(u32, @intCast(i)) * 4, w) catch return @bitCast(@as(i32, -4));
                     return 4;
@@ -3563,4 +3690,63 @@ test "a stepper on four SIO pins follows the sequence the firmware drives them i
     chip.pins_dirty = true;
     chip.update();
     try std.testing.expect(!motor.holding);
+}
+
+test "the RP2350's RISC-V cores boot, run a program and drive a pin" {
+    const a = h3.asm32;
+    const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+
+    // A program at the start of flash, which is where the boot ROM starts a RISC-V image:
+    // GP2 to SIO, then drive it high
+    const io = Rp2350Riscv.cfg.io_bank0;
+    const sio: u32 = 0xd000_0000;
+    for ([_]u32{
+        a.lui(1, io),
+        a.addi(1, 1, 2 * 8 + 4), //    GP2's function select
+        a.addi(2, 0, 5), //            SIO
+        a.sw(1, 2, 0),
+        a.lui(3, sio),
+        a.addi(4, 0, 4), //            the bit for GP2
+        a.sw(3, 4, 0x38), //           GPIO_OE_SET
+        a.sw(3, 4, 0x10), //           GPIO_OUT
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], insn, .little);
+
+    chip.boot();
+    for (0..200) |_| {
+        chip.step();
+        if (chip.cores[0].halted != null) break;
+    }
+    try std.testing.expect(chip.cores[0].halted == .breakpoint);
+    try std.testing.expect(chip.pinLevels() & (1 << 2) != 0);
+}
+
+test "the RISC-V cores' machine-mode timer counts and interrupts" {
+    const a = h3.asm32;
+    const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+
+    const sio: u32 = 0xd000_0000;
+    // Set a compare value a thousand microseconds out, turn the timer interrupt on, and spin
+    for ([_]u32{
+        a.lui(3, sio),
+        a.addi(4, 0, 1000),
+        a.sw(3, 4, 0x1b8), //          MTIMECMP
+        a.sw(3, 0, 0x1bc), //          its high half
+        a.addi(5, 0, 1 << 7),
+        a.csrrs(0, 0x304, 5), //       mie: the timer
+        a.jal(0, 0), //                and round for ever
+    }, 0..) |insn, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], insn, .little);
+
+    chip.boot();
+    for (0..400) |_| chip.step();
+    const core = &chip.cores[0];
+    try std.testing.expect(core.mip & (1 << 7) == 0); // not yet
+
+    // A thousand microseconds on, the timer is through
+    while (chip.nowUs() < 1100) chip.step();
+    try std.testing.expect(chip.mtime >= 1000);
+    try std.testing.expect(core.mip & (1 << 7) != 0);
+    try std.testing.expect(core.wakePending());
 }

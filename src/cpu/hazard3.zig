@@ -271,6 +271,26 @@ pub fn Hazard3(comptime Bus: type) type {
 
         // ---- Running ------------------------------------------------------------------------
 
+        /// Where the core is: the chip asks both of its kinds of core this.
+        pub fn programCounter(self: *const Self) u32 {
+            return self.pc;
+        }
+
+        /// Everything that decides what the core does next, in one number: where two reads of
+        /// a peripheral register with the same one are the same read, gone round again.
+        pub fn stateHash(self: *const Self) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&self.x));
+            h.update(std.mem.asBytes(&self.pc));
+            h.update(std.mem.asBytes(&self.mstatus));
+            return h.final();
+        }
+
+        /// An event arrived: a core blocked on one carries on.
+        pub fn wakeOnEvent(self: *Self) void {
+            if (self.sleep == .block) self.sleep = .awake;
+        }
+
         /// Counts `n` cycles.
         pub fn tick(self: *Self, n: u32) void {
             self.cycles += n;
@@ -436,6 +456,19 @@ pub fn Hazard3(comptime Bus: type) type {
                 // FENCE and FENCE.I: this core runs one instruction at a time and has no
                 // caches of its own, so there is nothing to order
                 0x0f => {},
+                // custom-0: Hazard3's multi-bit extracts, and the made-up instruction the
+                // chip runs the boot ROM's functions by, as `UDF #imm8` is on the Arm side
+                0x0b => switch (funct3(i)) {
+                    // h3.bextm, h3.bextmi: some bits out of the middle of a word, where the
+                    // width is in the instruction and the position in a register or with it
+                    0 => self.set(rd(i), a >> @truncate(b & 0x1f) & bextMask(funct7(i) >> 1)),
+                    4 => self.set(rd(i), a >> @truncate(immI(i) & 0x1f) & bextMask(@truncate(immI(i) >> 6))),
+                    7 => {
+                        if (!@hasDecl(Bus, "hostCall")) return self.trap(Cause.illegal_insn, i);
+                        if (!bus.hostCall(self, @truncate(i >> 20))) return self.trap(Cause.illegal_insn, i);
+                    },
+                    else => return self.trap(Cause.illegal_insn, i),
+                },
                 // The A extension: the reservation pair, and the read-modify-writes
                 0x2f => {
                     if (funct3(i) != 2) return self.trap(Cause.illegal_insn, i);
@@ -552,6 +585,11 @@ pub fn Hazard3(comptime Bus: type) type {
                 },
                 else => self.trap(Cause.illegal_insn, i),
             };
+        }
+
+        /// How many bits `h3.bextm` keeps: one to eight, the field being one less than that.
+        fn bextMask(nbits_less_one: u32) u32 {
+            return @as(u32, 0xff) >> @intCast(7 - (nbits_less_one & 7));
         }
 
         /// orc.b: each byte becomes all ones where any of its bits was set.
@@ -1260,6 +1298,14 @@ pub const asm32 = struct {
     }
     pub fn csrrci(d: u5, csr: u12, imm: u5) u32 {
         return iType(0x73, 7, d, imm, @as(i32, csr));
+    }
+    /// The made-up instruction the boot ROM's stubs are, which the chip runs itself.
+    pub fn hostCall(imm: u8) u32 {
+        return iType(0x0b, 7, 0, 0, @as(i32, imm));
+    }
+    /// `ret`, which is a jump to the return address.
+    pub fn ret() u32 {
+        return jalr(0, 1, 0);
     }
     pub fn ecall() u32 {
         return 0x73;

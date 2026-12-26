@@ -758,6 +758,27 @@ pub fn CortexM(comptime Bus: type, comptime arch: Arch) type {
             return dec.checkCond(cond, self.apsr);
         }
 
+        /// Where the core is: the chip asks both of its kinds of core this.
+        pub fn programCounter(self: *const Self) u32 {
+            return self.r[15];
+        }
+
+        /// Everything that decides what the core does next, in one number: where two reads of
+        /// a peripheral register with the same one are the same read, gone round again.
+        pub fn stateHash(self: *const Self) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&self.r));
+            h.update(std.mem.asBytes(&self.apsr));
+            h.update(std.mem.asBytes(&self.it));
+            h.update(std.mem.asBytes(&self.ipsr));
+            return h.final();
+        }
+
+        /// An event arrived: a core waiting on one carries on.
+        pub fn wakeOnEvent(self: *Self) void {
+            if (self.sleep == .wfe) self.sleep = .awake;
+        }
+
         /// Counts `n` cycles: the cycle counter, and SysTick.
         pub fn tick(self: *Self, n: u32) void {
             self.cycles += n;
