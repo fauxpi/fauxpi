@@ -391,19 +391,44 @@ pub fn Hazard3(comptime Bus: type) type {
             return next;
         }
 
-        /// OP-IMM: the immediate arithmetic and shifts.
+        /// OP-IMM: the immediate arithmetic and shifts, and the single-operand instructions
+        /// the bit manipulation extensions put in the room left by the shifts' funct7.
         fn opImm(self: *Self, i: u32, a: u32) Trap!u32 {
             const imm = immI(i);
             const shamt: u5 = @truncate(rs2(i));
             return switch (funct3(i)) {
                 0 => a +% imm,
-                1 => if (funct7(i) == 0) a << shamt else self.trap(Cause.illegal_insn, i),
+                1 => switch (funct7(i)) {
+                    0x00 => a << shamt,
+                    0x14 => a | @as(u32, 1) << shamt, // bseti
+                    0x24 => a & ~(@as(u32, 1) << shamt), // bclri
+                    0x34 => a ^ @as(u32, 1) << shamt, // binvi
+                    0x30 => switch (rs2(i)) {
+                        0 => @clz(a),
+                        1 => @ctz(a),
+                        2 => @popCount(a),
+                        4 => signExtend(a & 0xff, 8), // sext.b
+                        5 => signExtend(a & 0xffff, 16), // sext.h
+                        else => self.trap(Cause.illegal_insn, i),
+                    },
+                    0x04 => if (rs2(i) == 0x0f) zip(a) else self.trap(Cause.illegal_insn, i),
+                    else => self.trap(Cause.illegal_insn, i),
+                },
                 2 => @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(imm))),
                 3 => @intFromBool(a < imm),
                 4 => a ^ imm,
                 5 => switch (funct7(i)) {
-                    0 => a >> shamt,
+                    0x00 => a >> shamt,
                     0x20 => @bitCast(@as(i32, @bitCast(a)) >> shamt),
+                    0x24 => a >> shamt & 1, // bexti
+                    0x30 => std.math.rotr(u32, a, @as(u32, shamt)), // rori
+                    0x14 => if (rs2(i) == 7) orcb(a) else self.trap(Cause.illegal_insn, i),
+                    0x34 => switch (rs2(i)) {
+                        0x18 => @byteSwap(a), // rev8
+                        0x07 => brev8(a),
+                        else => self.trap(Cause.illegal_insn, i),
+                    },
+                    0x04 => if (rs2(i) == 0x0f) unzip(a) else self.trap(Cause.illegal_insn, i),
                     else => self.trap(Cause.illegal_insn, i),
                 },
                 6 => a | imm,
@@ -411,28 +436,108 @@ pub fn Hazard3(comptime Bus: type) type {
             };
         }
 
-        /// OP: the register arithmetic.
+        /// OP: the register arithmetic, and the two-operand bit manipulation.
         fn op(self: *Self, i: u32, a: u32, b: u32) Trap!u32 {
             const shamt: u5 = @truncate(b);
-            if (funct7(i) == 1) return self.mulDiv(i, a, b);
-            return switch (funct3(i)) {
-                0 => switch (funct7(i)) {
+            const sa: i32 = @bitCast(a);
+            const sb: i32 = @bitCast(b);
+            return switch (funct7(i)) {
+                1 => self.mulDiv(i, a, b),
+                0x00 => switch (funct3(i)) {
                     0 => a +% b,
-                    0x20 => a -% b,
+                    1 => a << shamt,
+                    2 => @intFromBool(sa < sb),
+                    3 => @intFromBool(a < b),
+                    4 => a ^ b,
+                    5 => a >> shamt,
+                    6 => a | b,
+                    7 => a & b,
+                },
+                0x20 => switch (funct3(i)) {
+                    0 => a -% b,
+                    4 => ~(a ^ b), // xnor
+                    5 => @bitCast(sa >> shamt),
+                    6 => a | ~b, // orn
+                    7 => a & ~b, // andn
                     else => self.trap(Cause.illegal_insn, i),
                 },
-                1 => if (funct7(i) == 0) a << shamt else self.trap(Cause.illegal_insn, i),
-                2 => @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(b))),
-                3 => @intFromBool(a < b),
-                4 => a ^ b,
-                5 => switch (funct7(i)) {
-                    0 => a >> shamt,
-                    0x20 => @bitCast(@as(i32, @bitCast(a)) >> shamt),
+                // Zba: the shifted adds, which an array index compiles to
+                0x10 => switch (funct3(i)) {
+                    2 => (a << 1) +% b,
+                    4 => (a << 2) +% b,
+                    6 => (a << 3) +% b,
                     else => self.trap(Cause.illegal_insn, i),
                 },
-                6 => a | b,
-                7 => a & b,
+                0x05 => switch (funct3(i)) {
+                    4 => @bitCast(@min(sa, sb)),
+                    5 => @min(a, b),
+                    6 => @bitCast(@max(sa, sb)),
+                    7 => @max(a, b),
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                0x30 => switch (funct3(i)) {
+                    1 => std.math.rotl(u32, a, @as(u32, shamt)),
+                    5 => std.math.rotr(u32, a, @as(u32, shamt)),
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                // Zbs: the single bit instructions
+                0x14 => if (funct3(i) == 1) a | @as(u32, 1) << shamt else self.trap(Cause.illegal_insn, i),
+                0x24 => switch (funct3(i)) {
+                    1 => a & ~(@as(u32, 1) << shamt), // bclr
+                    5 => a >> shamt & 1, // bext
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                0x34 => if (funct3(i) == 1) a ^ @as(u32, 1) << shamt else self.trap(Cause.illegal_insn, i),
+                // Zbkb: putting halves and bytes together (zext.h is pack with x0)
+                0x04 => switch (funct3(i)) {
+                    4 => (a & 0xffff) | b << 16,
+                    7 => (a & 0xff) | (b & 0xff) << 8,
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                else => self.trap(Cause.illegal_insn, i),
             };
+        }
+
+        /// orc.b: each byte becomes all ones where any of its bits was set.
+        fn orcb(a: u32) u32 {
+            var out: u32 = 0;
+            for (0..4) |n| {
+                const sh: u5 = @intCast(n * 8);
+                if (a >> sh & 0xff != 0) out |= @as(u32, 0xff) << sh;
+            }
+            return out;
+        }
+
+        /// brev8: the bits of each byte turned round, the bytes left where they are.
+        fn brev8(a: u32) u32 {
+            var out: u32 = 0;
+            for (0..4) |n| {
+                const sh: u5 = @intCast(n * 8);
+                out |= @as(u32, @bitReverse(@as(u8, @truncate(a >> sh)))) << sh;
+            }
+            return out;
+        }
+
+        /// zip: the two halves shuffled together, a bit of each in turn.
+        fn zip(a: u32) u32 {
+            var out: u32 = 0;
+            for (0..16) |n| {
+                const bit: u5 = @intCast(n);
+                out |= (a >> bit & 1) << (bit * 2);
+                out |= (a >> (bit + 16) & 1) << (bit * 2 + 1);
+            }
+            return out;
+        }
+
+        /// unzip: what `zip` did, undone.
+        fn unzip(a: u32) u32 {
+            var out: u32 = 0;
+            for (0..16) |n| {
+                const bit: u5 = @intCast(n);
+                out |= (a >> (bit * 2) & 1) << bit;
+                out |= (a >> (bit * 2 + 1) & 1) << (bit + 16);
+            }
+            return out;
         }
 
         /// The M extension: multiply and divide. Division by zero and the one overflowing
@@ -574,6 +679,21 @@ pub fn Hazard3(comptime Bus: type) type {
                         const addr = self.x[rs1Short(hw)] +% lwOffset(i);
                         try self.store(bus, u32, addr, self.x[rdShort(hw)]);
                     },
+                    // Zcb: the short byte and halfword loads and stores
+                    4 => {
+                        const base = self.x[rs1Short(hw)];
+                        const half = (i >> 5 & 1) << 1;
+                        const byte = half | (i >> 6 & 1);
+                        switch (@as(u2, @truncate(i >> 10))) {
+                            0 => self.set(rdShort(hw), try self.load(bus, u8, base +% byte)), // c.lbu
+                            1 => { // c.lh, c.lhu
+                                const v = try self.load(bus, u16, base +% half);
+                                self.set(rdShort(hw), if (i >> 6 & 1 != 0) signExtend(v, 16) else v);
+                            },
+                            2 => try self.store(bus, u8, base +% byte, @truncate(self.x[rdShort(hw)])), // c.sb
+                            3 => try self.store(bus, u16, base +% half, @truncate(self.x[rdShort(hw)])), // c.sh
+                        }
+                    },
                     else => return self.trap(Cause.illegal_insn, i),
                 },
                 // Quadrant 1: the short arithmetic, jumps and branches
@@ -605,13 +725,27 @@ pub fn Hazard3(comptime Bus: type) type {
                             2 => self.x[r] = self.x[r] & ciImm(i), // c.andi
                             3 => {
                                 const b2 = self.x[rdShort(hw)];
-                                if (i >> 12 & 1 != 0) return self.trap(Cause.illegal_insn, i);
-                                self.x[r] = switch (@as(u2, @truncate(i >> 5))) {
-                                    0 => self.x[r] -% b2, // c.sub
-                                    1 => self.x[r] ^ b2, // c.xor
-                                    2 => self.x[r] | b2, // c.or
-                                    3 => self.x[r] & b2, // c.and
-                                };
+                                if (i >> 12 & 1 == 0) {
+                                    self.x[r] = switch (@as(u2, @truncate(i >> 5))) {
+                                        0 => self.x[r] -% b2, // c.sub
+                                        1 => self.x[r] ^ b2, // c.xor
+                                        2 => self.x[r] | b2, // c.or
+                                        3 => self.x[r] & b2, // c.and
+                                    };
+                                } else switch (@as(u2, @truncate(i >> 5))) {
+                                    // Zcb: a short multiply, and the extensions of a byte or
+                                    // a halfword that a cast compiles to
+                                    2 => self.x[r] = self.x[r] *% b2, // c.mul
+                                    3 => self.x[r] = switch (@as(u3, @truncate(i >> 2))) {
+                                        0 => self.x[r] & 0xff, // c.zext.b
+                                        1 => signExtend(self.x[r] & 0xff, 8), // c.sext.b
+                                        2 => self.x[r] & 0xffff, // c.zext.h
+                                        3 => signExtend(self.x[r] & 0xffff, 16), // c.sext.h
+                                        5 => ~self.x[r], // c.not
+                                        else => return self.trap(Cause.illegal_insn, i),
+                                    },
+                                    else => return self.trap(Cause.illegal_insn, i),
+                                }
                             },
                         }
                     },
@@ -651,11 +785,85 @@ pub fn Hazard3(comptime Bus: type) type {
                         const off = (i >> 9 & 0xf) << 2 | (i >> 7 & 3) << 6;
                         try self.store(bus, u32, self.x[2] +% off, self.x[rs2_full]);
                     },
+                    5 => return self.zcmp(i, pc, bus),
                     else => return self.trap(Cause.illegal_insn, i),
                 },
                 3 => unreachable, // (not a compressed instruction)
             }
             return next;
+        }
+
+        /// The registers `cm.push` and `cm.pop` work through, in the order they are stacked:
+        /// the return address first, at the top, then the saved registers.
+        fn listReg(n: u32) u5 {
+            return switch (n) {
+                0 => 1, // ra
+                1 => 8, // s0
+                2 => 9, // s1
+                else => @intCast(18 + (n - 3)), // s2 to s11
+            };
+        }
+
+        /// The register a three-bit saved-register field picks: s0, s1, then s2 upwards.
+        fn sreg(n: u3) u5 {
+            return if (n < 2) @as(u5, 8) + n else @as(u5, 16) + n;
+        }
+
+        /// Zcmp: one instruction for a whole prologue or epilogue. `cm.push` makes room on the
+        /// stack and saves the registers at the top of it; `cm.pop` takes them back, and its
+        /// return forms carry straight on to the return address.
+        fn zcmp(self: *Self, i: u32, pc: u32, bus: *Bus) Trap!u32 {
+            const next = pc +% 2;
+            switch (@as(u3, @truncate(i >> 10))) {
+                // cm.mvsa01, cm.mva01s: the arguments into saved registers and back
+                3 => {
+                    const r1 = sreg(@truncate(i >> 7));
+                    const r2 = sreg(@truncate(i >> 2));
+                    switch (@as(u2, @truncate(i >> 5))) {
+                        1 => {
+                            self.set(r1, self.x[10]);
+                            self.set(r2, self.x[11]);
+                        },
+                        3 => {
+                            self.set(10, self.x[r1]);
+                            self.set(11, self.x[r2]);
+                        },
+                        else => return self.trap(Cause.illegal_insn, i),
+                    }
+                    return next;
+                },
+                6, 7 => {},
+                else => return self.trap(Cause.illegal_insn, i),
+            }
+            const rlist: u4 = @truncate(i >> 4);
+            if (rlist < 4) return self.trap(Cause.illegal_insn, i);
+            // Thirteen registers at the top of the list: s10 is not one of them
+            const count: u32 = if (rlist == 15) 13 else @as(u32, rlist) - 3;
+            // The stack stays sixteen-byte aligned, and the spimm field adds whole sixteens
+            const adj = (count * 4 + 15) / 16 * 16 + (i >> 2 & 3) * 16;
+            const pop = i >> 10 & 1 != 0 or i >> 8 & 3 == 2;
+            if (i >> 8 & 3 != 0 and i >> 8 & 3 != 2) return self.trap(Cause.illegal_insn, i);
+
+            if (!pop) { // cm.push
+                var addr = self.x[2];
+                for (0..count) |n| {
+                    addr -%= 4;
+                    try self.store(bus, u32, addr, self.x[listReg(@intCast(n))]);
+                }
+                self.x[2] = self.x[2] -% adj;
+                return next;
+            }
+            const top = self.x[2] +% adj;
+            var addr = top;
+            for (0..count) |n| {
+                addr -%= 4;
+                self.set(listReg(@intCast(n)), try self.load(bus, u32, addr));
+            }
+            self.x[2] = top;
+            // cm.popretz and cm.popret go on to the return address; cm.popretz answers zero
+            if (i >> 10 & 1 == 0) return next;
+            if (i >> 8 & 3 == 0) self.set(10, 0);
+            return self.x[1] & ~@as(u32, 1);
         }
 
         /// The offset of `c.lw` and `c.sw`.
@@ -884,6 +1092,13 @@ pub const asm32 = struct {
     /// The A extension's instructions, word width and without the ordering bits.
     pub fn amo(op5: u5, d: u5, a: u5, b: u5) u32 {
         return rType(0x2f, 2, @as(u7, op5) << 2, d, a, b);
+    }
+    /// The bit manipulation instructions, which are told apart by their funct7.
+    pub fn bitOp(f7: u7, f3: u3, d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, f3, f7, d, a, b);
+    }
+    pub fn bitImm(f7: u7, f3: u3, d: u5, a: u5, imm: u5) u32 {
+        return rType(0x13, f3, f7, d, a, imm);
     }
     pub fn csrrw(d: u5, csr: u12, a: u5) u32 {
         return iType(0x73, 1, d, a, @as(i32, csr));
@@ -1167,6 +1382,11 @@ pub const asm16 = struct {
     pub fn cEbreak() u16 {
         return 0x9002;
     }
+    /// Zcmp's stack instructions: `kind` is bits 12:8 of the encoding, which say which of
+    /// push, pop, popret and popretz it is.
+    pub fn cmStack(kind: u5, rlist: u4, spimm: u2) u16 {
+        return 0b101 << 13 | @as(u16, kind) << 8 | @as(u16, rlist) << 4 | @as(u16, spimm) << 2 | 2;
+    }
 };
 
 /// A run of instructions of either length, as a firmware image has them.
@@ -1257,4 +1477,84 @@ test "the RISC-V core reserves a word, swaps and adds to it" {
     // A word another core writes breaks the reservation, which is the chip's to do: here it
     // is simply gone once the store exclusive has run
     try std.testing.expectEqual(@as(?u32, null), core.exclusive);
+}
+
+test "the RISC-V core runs the bit manipulation instructions the SDK is built with" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    try runTest(&bus, &core, &.{
+        a.lui(1, 0x1234_5000),
+        a.addi(1, 1, 0x678), //        x1 = 0x12345678
+        a.addi(2, 0, 4), //            x2 = 4
+        a.bitOp(0x10, 4, 3, 2, 1), //  sh2add x3, x2, x1
+        a.bitOp(0x20, 7, 4, 1, 2), //  andn x4, x1, x2
+        a.bitImm(0x30, 1, 5, 2, 0), // clz x5, x2
+        a.bitImm(0x30, 1, 6, 2, 1), // ctz x6, x2
+        a.bitImm(0x30, 1, 7, 1, 2), // cpop x7, x1
+        a.bitImm(0x34, 5, 8, 1, 0x18), // rev8 x8, x1
+        a.bitImm(0x14, 5, 9, 2, 7), // orc.b x9, x2
+        a.bitOp(0x05, 4, 10, 1, 2), // min x10, x1, x2
+        a.bitImm(0x30, 5, 11, 2, 1), // rori x11, x2, 1
+        a.bitOp(0x14, 1, 12, 0, 2), // bset x12, x0, x2
+        a.bitOp(0x24, 5, 13, 1, 2), // bext x13, x1, x2
+        a.bitOp(0x04, 4, 14, 1, 2), // pack x14, x1, x2
+        a.bitOp(0x04, 7, 15, 1, 2), // packh x15, x1, x2
+        a.bitImm(0x30, 1, 16, 1, 4), // sext.b x16, x1
+        a.bitImm(0x34, 5, 17, 2, 7), // brev8 x17, x2
+        a.bitOp(0x30, 1, 18, 2, 2), // rol x18, x2, x2
+        a.ebreak(),
+    });
+    const v: u32 = 0x1234_5678;
+    try std.testing.expectEqual((4 << 2) +% v, core.x[3]);
+    try std.testing.expectEqual(v & ~@as(u32, 4), core.x[4]);
+    try std.testing.expectEqual(@as(u32, 29), core.x[5]);
+    try std.testing.expectEqual(@as(u32, 2), core.x[6]);
+    try std.testing.expectEqual(@as(u32, @popCount(v)), core.x[7]);
+    try std.testing.expectEqual(@as(u32, 0x7856_3412), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 0xff), core.x[9]);
+    try std.testing.expectEqual(@as(u32, 4), core.x[10]);
+    try std.testing.expectEqual(@as(u32, 2), core.x[11]);
+    try std.testing.expectEqual(@as(u32, 16), core.x[12]);
+    try std.testing.expectEqual(@as(u32, 1), core.x[13]);
+    try std.testing.expectEqual(@as(u32, 0x0004_5678), core.x[14]);
+    try std.testing.expectEqual(@as(u32, 0x0478), core.x[15]);
+    try std.testing.expectEqual(@as(u32, 0x78), core.x[16]);
+    try std.testing.expectEqual(@as(u32, 0x20), core.x[17]);
+    try std.testing.expectEqual(@as(u32, 64), core.x[18]);
+}
+
+test "the RISC-V core pushes and pops a function's registers in one instruction" {
+    const a = asm32;
+    const c = asm16;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    // Where cm.popretz will return to
+    std.mem.writeInt(u32, bus.mem[0x80..][0..4], a.ebreak(), .little);
+
+    var code: Code = .{};
+    code.w32(a.lui(2, 0x2000_0000));
+    code.w32(a.addi(2, 2, 0x200)); //          sp = 0x20000200
+    code.w32(a.lui(1, 0x2000_0000));
+    code.w32(a.addi(1, 1, 0x080)); //          ra = the ebreak
+    code.w32(a.addi(8, 0, 11)); //             s0
+    code.w32(a.addi(9, 0, 22)); //             s1
+    code.w16(c.cmStack(0b11000, 6, 0)); //     cm.push {ra, s0-s1}, -16
+    code.w32(a.addi(1, 0, 0)); //              and lose all three
+    code.w32(a.addi(8, 0, 0));
+    code.w32(a.addi(9, 0, 0));
+    code.w32(a.addi(10, 0, 5)); //             a0 = 5, which popretz zeroes
+    code.w16(c.cmStack(0b11100, 6, 0)); //     cm.popretz {ra, s0-s1}, 16
+
+    try runCode(&bus, &core, &code);
+    try std.testing.expectEqual(@as(u32, 0x2000_0080), core.x[1]);
+    try std.testing.expectEqual(@as(u32, 11), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 22), core.x[9]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[10]);
+    try std.testing.expectEqual(@as(u32, 0x2000_0200), core.x[2]);
+    try std.testing.expect(core.halted == .breakpoint);
+    // The three were stacked below the stack pointer, the return address at the top
+    try std.testing.expectEqual(@as(u32, 0x2000_0080), std.mem.readInt(u32, bus.mem[0x1fc..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, bus.mem[0x1f8..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 22), std.mem.readInt(u32, bus.mem[0x1f4..][0..4], .little));
 }
