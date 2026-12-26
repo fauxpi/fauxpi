@@ -355,6 +355,31 @@ pub const HdmiTx = struct {
     /// `hdmi`: bit 0 of it.
     pub const HOTPLUG_CONNECTED: u32 = 1 << 0;
 
+    /// `hdmi`: the transmitter's state machine. The driver puts it into HDMI mode and then
+    /// waits a whole second for the hardware to say it has come up.
+    pub const SCHEDULER_CONTROL: u32 = 0x0e0;
+    /// `hdmi`: what the driver asks for.
+    pub const SCHEDULER_MODE_HDMI: u32 = 1 << 0;
+    /// `hdmi`: what it waits to read back.
+    pub const SCHEDULER_HDMI_ACTIVE: u32 = 1 << 1;
+
+    /// `hdmi`: the pixel FIFO. Asking it to recentre is answered by a done bit a millisecond
+    /// later, and the driver warns once if that never arrives.
+    pub const FIFO_CTL: u32 = 0x074;
+    /// `hdmi`: what the driver asks for.
+    pub const FIFO_CTL_RECENTER: u32 = 1 << 6;
+    /// `hdmi`: what it waits to read back.
+    pub const FIFO_CTL_RECENTER_DONE: u32 = 1 << 14;
+
+    /// `hdmi`: which infoframes the transmitter has been told to send, a bit each.
+    pub const RAM_PACKET_CONFIG: u32 = 0x0bc;
+    /// `hdmi`: which it is sending. The driver waits a tenth of a second for this to follow
+    /// the config, both when it turns an infoframe off and when it turns one back on, for
+    /// every infoframe of every modeset -- which is where most of a timing-out modeset goes.
+    pub const RAM_PACKET_STATUS: u32 = 0x0c4;
+    /// `hdmi`: the packet ids, which are the low half; bit 16 enables the lot.
+    pub const RAM_PACKET_ID_MASK: u32 = 0xffff;
+
     const Window = struct { base: u32, size: u32, at: u32 };
 
     /// Each socket's windows and where each one's words live in `regs`.
@@ -407,14 +432,31 @@ pub const HdmiTx = struct {
     }
 
     pub fn read32(self: *const HdmiTx, word: u32) u32 {
-        if (word == WINDOWS[self.socket][0].at + HOTPLUG / 4) {
-            return if (self.connected) HOTPLUG_CONNECTED else 0;
-        }
-        return self.regs[word];
+        // The `hdmi` window is the first of them, so its registers are at their own offsets.
+        return switch (word) {
+            HOTPLUG / 4 => if (self.connected) HOTPLUG_CONNECTED else 0,
+            // An infoframe the transmitter has been told to send is one it is sending: with
+            // no real frame timing there is nothing for it to wait for.
+            RAM_PACKET_STATUS / 4 => self.regs[RAM_PACKET_CONFIG / 4] & RAM_PACKET_ID_MASK,
+            else => self.regs[word],
+        };
     }
 
     pub fn write32(self: *HdmiTx, word: u32, val: u32) void {
-        self.regs[word] = val;
+        self.regs[word] = switch (word) {
+            // The state machine comes up with the mode bit and goes down with it. Real
+            // hardware takes a frame or two over this, which is why the driver waits at all.
+            SCHEDULER_CONTROL / 4 => if (val & SCHEDULER_MODE_HDMI != 0)
+                val | SCHEDULER_HDMI_ACTIVE
+            else
+                val & ~SCHEDULER_HDMI_ACTIVE,
+            // Recentring a FIFO that holds nothing is finished by the time the write lands.
+            FIFO_CTL / 4 => if (val & FIFO_CTL_RECENTER != 0)
+                val | FIFO_CTL_RECENTER_DONE
+            else
+                val & ~FIFO_CTL_RECENTER_DONE,
+            else => val,
+        };
     }
 };
 
@@ -528,4 +570,35 @@ test "a monitor in the socket answers for its EDID over the DDC bus" {
     empty.writeBsc(HdmiI2c.IIC_ENABLE, HdmiI2c.IIC_EN_ENABLE);
     try std.testing.expect((empty.readBsc(HdmiI2c.IIC_ENABLE) & HdmiI2c.IIC_EN_NOACK) != 0);
     try std.testing.expectEqual(@as(u32, 0), empty.readBsc(HdmiI2c.DATA_OUT));
+}
+
+test "the transmitter answers the three waits a modeset makes" {
+    var tx: HdmiTx = .{ .socket = 0 };
+    const sched = tx.wordFor(HdmiTx.HDMI_BASE + HdmiTx.SCHEDULER_CONTROL).?;
+    const fifo = tx.wordFor(HdmiTx.HDMI_BASE + HdmiTx.FIFO_CTL).?;
+    const cfg = tx.wordFor(HdmiTx.HDMI_BASE + HdmiTx.RAM_PACKET_CONFIG).?;
+    const status = tx.wordFor(HdmiTx.HDMI_BASE + HdmiTx.RAM_PACKET_STATUS).?;
+
+    // In HDMI mode the state machine reports itself up, and out of it, down -- the driver
+    // waits a second on each, and warns if it reads the wrong one.
+    tx.write32(sched, HdmiTx.SCHEDULER_MODE_HDMI);
+    try std.testing.expect(tx.read32(sched) & HdmiTx.SCHEDULER_HDMI_ACTIVE != 0);
+    tx.write32(sched, 0);
+    try std.testing.expectEqual(@as(u32, 0), tx.read32(sched) & HdmiTx.SCHEDULER_HDMI_ACTIVE);
+
+    // The FIFO answers a recentre with its done bit, keeping the drift bits it was given.
+    tx.write32(fifo, 0x21 | HdmiTx.FIFO_CTL_RECENTER);
+    try std.testing.expect(tx.read32(fifo) & HdmiTx.FIFO_CTL_RECENTER_DONE != 0);
+    try std.testing.expectEqual(@as(u32, 0x21), tx.read32(fifo) & 0xff & ~HdmiTx.FIFO_CTL_RECENTER);
+    tx.write32(fifo, 0x21);
+    try std.testing.expectEqual(@as(u32, 0), tx.read32(fifo) & HdmiTx.FIFO_CTL_RECENTER_DONE);
+
+    // Infoframes: the status follows the config both ways, which is what the driver polls for
+    // a tenth of a second apiece. Bit 16 enables the lot and is not a packet id.
+    tx.write32(cfg, (1 << 2) | (1 << 5) | (1 << 16));
+    try std.testing.expectEqual(@as(u32, (1 << 2) | (1 << 5)), tx.read32(status));
+    tx.write32(cfg, (1 << 5) | (1 << 16));
+    try std.testing.expectEqual(@as(u32, 1 << 5), tx.read32(status));
+    tx.write32(cfg, 0);
+    try std.testing.expectEqual(@as(u32, 0), tx.read32(status));
 }
