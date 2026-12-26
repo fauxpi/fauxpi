@@ -12,6 +12,7 @@ pub const cp14 = @import("cpu/cp14.zig");
 pub const neon = @import("cpu/neon.zig");
 pub const decoder = @import("cpu/decoder.zig");
 pub const cortex_m = @import("cpu/cortex_m.zig");
+pub const hazard3 = @import("cpu/hazard3.zig");
 pub const rp2 = @import("rp2/rp2.zig");
 pub const rp2_uf2 = @import("rp2/uf2.zig");
 const headless = @import("app/headless.zig");

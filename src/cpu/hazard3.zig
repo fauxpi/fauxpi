@@ -1,0 +1,920 @@
+//! Hazard3, the RISC-V core the RP2350 has two of beside its Cortex-M33s: a small in-order
+//! machine-mode RV32 core. What the Pico SDK's `rp2350-riscv` builds need of it is RV32IMAC
+//! with Zicsr and Zifencei, the bit manipulation extensions (Zba, Zbb, Zbs, Zbkb), the
+//! compressed extras (Zcb, Zcmp), and Hazard3's own additions: its external interrupt
+//! controller in CSRs where an Arm core has the NVIC, and `h3.block`/`h3.unblock` where an Arm
+//! core has WFE and SEV.
+//!
+//! `Bus` is the chip around the core, the same contract `cortex_m.zig` asks for, since it is
+//! the same chip on the other side of it:
+//! - `read8`, `read16`, `read32(bus, core, addr) error{BusFault}!T` and the matching `write`s;
+//! - `sendEvent(bus, core)`, for `h3.unblock`.
+//!
+//! And optionally `hostCall(bus, core: *Hazard3(Bus), imm8) bool`: whether the chip ran a
+//! custom-0 instruction itself, which is how the made-up boot ROM's functions are run here
+//! (`rp2.zig`), as `UDF #imm8` is on the Arm side. The core is always in machine mode: the
+//! SDK's firmware never leaves it, so user mode and the PMP are not modelled.
+//!
+//! There is no vector table and no System Control Space: the core starts at an address and
+//! traps through `mtvec`, and everything else it talks to is on the bus.
+
+const std = @import("std");
+
+/// Why the core stopped.
+pub const Halt = enum { lockup, breakpoint };
+
+/// The exception codes `mcause` takes (with its top bit clear).
+pub const Cause = struct {
+    pub const insn_misaligned: u32 = 0;
+    pub const insn_fault: u32 = 1;
+    pub const illegal_insn: u32 = 2;
+    pub const breakpoint: u32 = 3;
+    pub const load_misaligned: u32 = 4;
+    pub const load_fault: u32 = 5;
+    pub const store_misaligned: u32 = 6;
+    pub const store_fault: u32 = 7;
+    pub const ecall_m: u32 = 11;
+};
+
+/// The interrupt codes `mcause` takes (with its top bit set), which are `mie` and `mip`'s bits.
+pub const Irq = struct {
+    pub const software: u5 = 3;
+    pub const timer: u5 = 7;
+    pub const external: u5 = 11;
+};
+
+/// The external interrupt lines the chip has, as the Arm side's NVIC has.
+pub const num_irqs = 52;
+
+/// `mstatus`'s bits, of the few that mean anything in a machine-mode-only core.
+const mstatus_mie: u32 = 1 << 3;
+const mstatus_mpie: u32 = 1 << 7;
+const mstatus_mpp: u32 = 3 << 11;
+
+pub fn Hazard3(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+
+        /// x0 to x31. x0 is always zero: `set` drops what is written to it.
+        x: [32]u32 = @splat(0),
+        pc: u32 = 0,
+
+        /// Which of the chip's cores this is.
+        core_id: u1 = 0,
+
+        mstatus: u32 = 0,
+        mie: u32 = 0,
+        /// The pending bits the core raises itself; the external line is worked out from the
+        /// interrupt controller's own state (`externalPending`).
+        mip: u32 = 0,
+        mtvec: u32 = 0,
+        mepc: u32 = 0,
+        mcause: u32 = 0,
+        mtval: u32 = 0,
+        mscratch: u32 = 0,
+        /// What `mcycle` and `minstret` are offset by, where firmware has written to them.
+        mcycle_offset: u64 = 0,
+        minstret_offset: u64 = 0,
+        /// Instructions retired, for `minstret`.
+        instret: u64 = 0,
+
+        /// The external interrupt lines as the chip drives them: a line held high stays pending.
+        irq_level: u64 = 0,
+        irq_enabled: u64 = 0,
+        irq_force: u64 = 0,
+
+        /// Cycles run (and slept), which `mcycle` counts.
+        cycles: u64 = 0,
+        /// The core clock in cycles a microsecond, which the chip's timers go by.
+        cycles_per_us: u32 = 150,
+
+        /// Asleep in `wfi` (until an interrupt pends) or `h3.block` (until an event).
+        sleep: enum { awake, wfi, block } = .awake,
+        /// The event register `h3.block` waits on, which `h3.unblock` sets.
+        event: bool = false,
+        /// Stopped: an `ebreak`, or a trap with nowhere to go.
+        halted: ?Halt = null,
+        /// The address a load reserved, if the reservation still stands.
+        exclusive: ?u32 = null,
+        /// A reset the firmware asked for, for the chip to act on.
+        reset_requested: bool = false,
+
+        /// A trap taken: the instruction it happened in is over, and the core is at `mtvec`.
+        const Trap = error{Trap};
+
+        // ---- Registers ----------------------------------------------------------------------
+
+        /// Writes a register, unless it is x0, which stays zero.
+        pub inline fn set(self: *Self, r: u5, v: u32) void {
+            if (r != 0) self.x[r] = v;
+        }
+
+        // ---- Reset --------------------------------------------------------------------------
+
+        /// Resets the core and starts it at `entry`. A RISC-V core has no vector table: where
+        /// it begins is simply an address, which on the RP2350 the boot ROM has worked out.
+        pub fn reset(self: *Self, bus: *Bus, entry: u32) void {
+            _ = bus;
+            const id = self.core_id;
+            const per_us = self.cycles_per_us;
+            const cycles = self.cycles;
+            self.* = .{ .core_id = id, .cycles_per_us = per_us, .cycles = cycles };
+            self.pc = entry;
+        }
+
+        // ---- Memory -------------------------------------------------------------------------
+
+        /// Loads from the bus. Hazard3 has no hardware for unaligned accesses: they trap.
+        fn load(self: *Self, bus: *Bus, comptime T: type, addr: u32) Trap!T {
+            const n = @bitSizeOf(T) / 8;
+            if (n > 1 and addr % n != 0) return self.trap(Cause.load_misaligned, addr);
+            const v = switch (T) {
+                u8 => bus.read8(self.core_id, addr),
+                u16 => bus.read16(self.core_id, addr),
+                u32 => bus.read32(self.core_id, addr),
+                else => @compileError("no such load"),
+            };
+            return v catch self.trap(Cause.load_fault, addr);
+        }
+
+        fn store(self: *Self, bus: *Bus, comptime T: type, addr: u32, v: T) Trap!void {
+            const n = @bitSizeOf(T) / 8;
+            if (n > 1 and addr % n != 0) return self.trap(Cause.store_misaligned, addr);
+            const done = switch (T) {
+                u8 => bus.write8(self.core_id, addr, v),
+                u16 => bus.write16(self.core_id, addr, v),
+                u32 => bus.write32(self.core_id, addr, v),
+                else => @compileError("no such store"),
+            };
+            return done catch {
+                _ = self.trap(Cause.store_fault, addr) catch {};
+                return error.Trap;
+            };
+        }
+
+        // ---- Traps --------------------------------------------------------------------------
+
+        /// Takes a trap: what the instruction was doing is given up, `mepc` is left at the
+        /// instruction itself (a trap is returned from by running it again, bar `ecall` and
+        /// `ebreak`), and the core goes to `mtvec`.
+        fn trap(self: *Self, cause: u32, tval: u32) Trap {
+            self.enter(cause, tval, self.pc);
+            return error.Trap;
+        }
+
+        fn enter(self: *Self, cause: u32, tval: u32, epc: u32) void {
+            // Nowhere to go: firmware that traps before it has set mtvec would spin at zero on
+            // the chip, which is of no use to anyone watching it here
+            if (self.mtvec & ~@as(u32, 3) == 0) {
+                self.halted = .lockup;
+                return;
+            }
+            self.mepc = epc;
+            self.mcause = cause;
+            self.mtval = tval;
+            self.mstatus = (self.mstatus & ~(mstatus_mpie | mstatus_mie)) |
+                (if (self.mstatus & mstatus_mie != 0) mstatus_mpie else 0) | mstatus_mpp;
+            const base = self.mtvec & ~@as(u32, 3);
+            // Vectored mode, which the SDK uses: an interrupt goes to its own entry, four
+            // bytes apart; everything else goes to the base
+            self.pc = if (self.mtvec & 3 == 1 and cause >> 31 != 0)
+                base +% (cause & 0x7fff_ffff) *% 4
+            else
+                base;
+        }
+
+        // ---- Interrupts ---------------------------------------------------------------------
+
+        /// Sets the external interrupt lines (a bit an IRQ).
+        pub fn setIrqLevels(self: *Self, levels: u64) void {
+            self.irq_level = levels;
+        }
+
+        /// Whether any external interrupt is through: enabled, and either driven or forced.
+        pub fn externalPending(self: *const Self) bool {
+            return (self.irq_level | self.irq_force) & self.irq_enabled != 0;
+        }
+
+        /// What `mip` reads: what the core has pending, with the external bit as the interrupt
+        /// controller has it.
+        fn mipRead(self: *const Self) u32 {
+            const ext = @as(u32, 1) << Irq.external;
+            return (self.mip & ~ext) | (if (self.externalPending()) ext else 0);
+        }
+
+        /// The interrupt to take, if one is through and interrupts are on. External first, then
+        /// software, then the timer, as the privileged spec orders them.
+        fn pendingIrq(self: *const Self) ?u5 {
+            if (self.mstatus & mstatus_mie == 0) return null;
+            const through = self.mipRead() & self.mie;
+            for ([_]u5{ Irq.external, Irq.software, Irq.timer }) |n| {
+                if (through >> n & 1 != 0) return n;
+            }
+            return null;
+        }
+
+        /// Whether anything is pending that would wake the core from `wfi`, which does not
+        /// care whether interrupts are enabled.
+        pub fn wakePending(self: *const Self) bool {
+            return self.mipRead() & self.mie != 0;
+        }
+
+        /// Takes a pending interrupt, if there is one. `mepc` is the instruction that has not
+        /// run yet.
+        fn takeInterrupt(self: *Self) bool {
+            const n = self.pendingIrq() orelse return false;
+            self.enter((1 << 31) | @as(u32, n), 0, self.pc);
+            self.sleep = .awake;
+            return true;
+        }
+
+        // ---- Running ------------------------------------------------------------------------
+
+        /// Counts `n` cycles.
+        pub fn tick(self: *Self, n: u32) void {
+            self.cycles += n;
+        }
+
+        /// Runs one instruction (or sleeps a cycle, or takes a trap).
+        pub fn step(self: *Self, bus: *Bus) void {
+            if (self.halted != null) return;
+            if (self.sleep == .wfi and self.wakePending()) self.sleep = .awake;
+            if (self.sleep == .block and self.event) {
+                self.event = false;
+                self.sleep = .awake;
+            }
+            if (self.takeInterrupt()) return;
+            if (self.sleep != .awake) {
+                self.tick(1);
+                return;
+            }
+            const pc = self.pc;
+            const lo = bus.read16(self.core_id, pc) catch {
+                _ = self.trap(Cause.insn_fault, pc) catch {};
+                self.tick(1);
+                return;
+            };
+            // The bottom two bits say how long it is: 16 bits unless both are set
+            if (lo & 3 != 3) {
+                self.pc = self.runCompressed(bus, lo, pc) catch pc_unchanged: {
+                    break :pc_unchanged self.pc;
+                };
+                self.instret += 1;
+                self.tick(1);
+                return;
+            }
+            const hi = bus.read16(self.core_id, pc +% 2) catch {
+                _ = self.trap(Cause.insn_fault, pc) catch {};
+                self.tick(1);
+                return;
+            };
+            const insn = @as(u32, lo) | @as(u32, hi) << 16;
+            if (self.run(bus, insn, pc)) |next| {
+                self.pc = next;
+                self.instret += 1;
+            } else |_| {}
+            self.tick(1);
+        }
+
+        /// The compressed instructions, which are their own stage of this work.
+        fn runCompressed(self: *Self, bus: *Bus, hw: u16, pc: u32) Trap!u32 {
+            _ = bus;
+            _ = hw;
+            return self.trap(Cause.illegal_insn, pc);
+        }
+
+        // ---- The instructions -----------------------------------------------------------------
+
+        inline fn rd(i: u32) u5 {
+            return @truncate(i >> 7);
+        }
+        inline fn rs1(i: u32) u5 {
+            return @truncate(i >> 15);
+        }
+        inline fn rs2(i: u32) u5 {
+            return @truncate(i >> 20);
+        }
+        inline fn funct3(i: u32) u3 {
+            return @truncate(i >> 12);
+        }
+        inline fn funct7(i: u32) u7 {
+            return @truncate(i >> 25);
+        }
+        /// The immediate of an I-type instruction, sign extended.
+        inline fn immI(i: u32) u32 {
+            return @bitCast(@as(i32, @bitCast(i)) >> 20);
+        }
+        inline fn immS(i: u32) u32 {
+            const v = (i >> 7 & 0x1f) | (i >> 25 << 5);
+            return signExtend(v, 12);
+        }
+        inline fn immB(i: u32) u32 {
+            const v = (i >> 8 & 0xf) << 1 | (i >> 25 & 0x3f) << 5 | (i >> 7 & 1) << 11 | (i >> 31) << 12;
+            return signExtend(v, 13);
+        }
+        inline fn immU(i: u32) u32 {
+            return i & 0xffff_f000;
+        }
+        inline fn immJ(i: u32) u32 {
+            const v = (i >> 21 & 0x3ff) << 1 | (i >> 20 & 1) << 11 | (i >> 12 & 0xff) << 12 | (i >> 31) << 20;
+            return signExtend(v, 21);
+        }
+
+        inline fn signExtend(v: u32, comptime bits: u5) u32 {
+            const shift: u5 = @intCast(32 - @as(u32, bits));
+            return @bitCast(@as(i32, @bitCast(v << shift)) >> shift);
+        }
+
+        /// Runs one 32-bit instruction at `pc`; what comes back is where to go next.
+        fn run(self: *Self, bus: *Bus, i: u32, pc: u32) Trap!u32 {
+            const a = self.x[rs1(i)];
+            const b = self.x[rs2(i)];
+            const next = pc +% 4;
+            switch (@as(u7, @truncate(i))) {
+                // LUI, AUIPC
+                0x37 => self.set(rd(i), immU(i)),
+                0x17 => self.set(rd(i), pc +% immU(i)),
+                // JAL, JALR
+                0x6f => {
+                    self.set(rd(i), next);
+                    return pc +% immJ(i);
+                },
+                0x67 => {
+                    if (funct3(i) != 0) return self.trap(Cause.illegal_insn, i);
+                    const to = (a +% immI(i)) & ~@as(u32, 1);
+                    self.set(rd(i), next);
+                    return to;
+                },
+                // Branches
+                0x63 => {
+                    const taken = switch (funct3(i)) {
+                        0 => a == b,
+                        1 => a != b,
+                        4 => @as(i32, @bitCast(a)) < @as(i32, @bitCast(b)),
+                        5 => @as(i32, @bitCast(a)) >= @as(i32, @bitCast(b)),
+                        6 => a < b,
+                        7 => a >= b,
+                        else => return self.trap(Cause.illegal_insn, i),
+                    };
+                    if (taken) return pc +% immB(i);
+                },
+                // Loads
+                0x03 => {
+                    const addr = a +% immI(i);
+                    const v: u32 = switch (funct3(i)) {
+                        0 => signExtend(try self.load(bus, u8, addr), 8),
+                        1 => signExtend(try self.load(bus, u16, addr), 16),
+                        2 => try self.load(bus, u32, addr),
+                        4 => try self.load(bus, u8, addr),
+                        5 => try self.load(bus, u16, addr),
+                        else => return self.trap(Cause.illegal_insn, i),
+                    };
+                    self.set(rd(i), v);
+                },
+                // Stores
+                0x23 => {
+                    const addr = a +% immS(i);
+                    switch (funct3(i)) {
+                        0 => try self.store(bus, u8, addr, @truncate(b)),
+                        1 => try self.store(bus, u16, addr, @truncate(b)),
+                        2 => try self.store(bus, u32, addr, b),
+                        else => return self.trap(Cause.illegal_insn, i),
+                    }
+                },
+                // Register and immediate arithmetic
+                0x13 => self.set(rd(i), try self.opImm(i, a)),
+                0x33 => self.set(rd(i), try self.op(i, a, b)),
+                // FENCE and FENCE.I: this core runs one instruction at a time and has no
+                // caches of its own, so there is nothing to order
+                0x0f => {},
+                0x73 => return self.system(i, pc),
+                else => return self.trap(Cause.illegal_insn, i),
+            }
+            return next;
+        }
+
+        /// OP-IMM: the immediate arithmetic and shifts.
+        fn opImm(self: *Self, i: u32, a: u32) Trap!u32 {
+            const imm = immI(i);
+            const shamt: u5 = @truncate(rs2(i));
+            return switch (funct3(i)) {
+                0 => a +% imm,
+                1 => if (funct7(i) == 0) a << shamt else self.trap(Cause.illegal_insn, i),
+                2 => @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(imm))),
+                3 => @intFromBool(a < imm),
+                4 => a ^ imm,
+                5 => switch (funct7(i)) {
+                    0 => a >> shamt,
+                    0x20 => @bitCast(@as(i32, @bitCast(a)) >> shamt),
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                6 => a | imm,
+                7 => a & imm,
+            };
+        }
+
+        /// OP: the register arithmetic.
+        fn op(self: *Self, i: u32, a: u32, b: u32) Trap!u32 {
+            const shamt: u5 = @truncate(b);
+            if (funct7(i) == 1) return self.mulDiv(i, a, b);
+            return switch (funct3(i)) {
+                0 => switch (funct7(i)) {
+                    0 => a +% b,
+                    0x20 => a -% b,
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                1 => if (funct7(i) == 0) a << shamt else self.trap(Cause.illegal_insn, i),
+                2 => @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(b))),
+                3 => @intFromBool(a < b),
+                4 => a ^ b,
+                5 => switch (funct7(i)) {
+                    0 => a >> shamt,
+                    0x20 => @bitCast(@as(i32, @bitCast(a)) >> shamt),
+                    else => self.trap(Cause.illegal_insn, i),
+                },
+                6 => a | b,
+                7 => a & b,
+            };
+        }
+
+        /// The M extension: multiply and divide. Division by zero and the one overflowing
+        /// division have answers of their own, rather than trapping.
+        fn mulDiv(self: *Self, i: u32, a: u32, b: u32) Trap!u32 {
+            _ = self;
+            const sa: i32 = @bitCast(a);
+            const sb: i32 = @bitCast(b);
+            return switch (funct3(i)) {
+                0 => a *% b,
+                1 => @truncate(@as(u64, @bitCast(@as(i64, sa) * @as(i64, sb))) >> 32),
+                2 => @truncate(@as(u64, @bitCast(@as(i64, sa) * @as(i64, @as(u32, b)))) >> 32),
+                3 => @truncate((@as(u64, a) * @as(u64, b)) >> 32),
+                4 => if (b == 0) 0xffff_ffff else if (sa == std.math.minInt(i32) and sb == -1) a else @bitCast(@divTrunc(sa, sb)),
+                5 => if (b == 0) 0xffff_ffff else a / b,
+                6 => if (b == 0) a else if (sa == std.math.minInt(i32) and sb == -1) 0 else @bitCast(@rem(sa, sb)),
+                7 => if (b == 0) a else a % b,
+            };
+        }
+
+        /// SYSTEM: the CSR instructions, and the handful that are not.
+        fn system(self: *Self, i: u32, pc: u32) Trap!u32 {
+            const next = pc +% 4;
+            if (funct3(i) == 0) {
+                return switch (i >> 20) {
+                    // ECALL, EBREAK
+                    0 => {
+                        self.enter(Cause.ecall_m, 0, pc);
+                        return error.Trap;
+                    },
+                    1 => {
+                        // No debugger is attached, so this stops the core, as BKPT does on the
+                        // Arm side: it is what firmware that has given up runs
+                        self.halted = .breakpoint;
+                        return next;
+                    },
+                    // MRET
+                    0x302 => {
+                        self.mstatus = (self.mstatus & ~mstatus_mie) |
+                            (if (self.mstatus & mstatus_mpie != 0) mstatus_mie else 0) | mstatus_mpie;
+                        return self.mepc;
+                    },
+                    // WFI
+                    0x105 => {
+                        if (!self.wakePending()) self.sleep = .wfi;
+                        return next;
+                    },
+                    else => self.trap(Cause.illegal_insn, i),
+                };
+            }
+            const num: u12 = @truncate(i >> 20);
+            const write_only = rd(i) == 0;
+            // The immediate forms (bit 2 of funct3) take the value from the rs1 field itself
+            const v = if (funct3(i) & 4 != 0) @as(u32, rs1(i)) else self.x[rs1(i)];
+            const read_only = funct3(i) & 3 != 1 and rs1(i) == 0;
+            const old = if (write_only and funct3(i) & 3 == 1) 0 else self.csrRead(num) orelse
+                return self.trap(Cause.illegal_insn, i);
+            if (!read_only) {
+                const new = switch (funct3(i) & 3) {
+                    1 => v,
+                    2 => old | v,
+                    else => old & ~v,
+                };
+                if (!self.csrWrite(num, new)) return self.trap(Cause.illegal_insn, i);
+            }
+            self.set(rd(i), old);
+            return next;
+        }
+
+        // ---- CSRs ---------------------------------------------------------------------------
+
+        /// What a CSR reads, or null where there is no such CSR.
+        fn csrRead(self: *Self, num: u12) ?u32 {
+            const cycle = self.cycles +% self.mcycle_offset;
+            const retired = self.instret +% self.minstret_offset;
+            return switch (num) {
+                0x300 => self.mstatus,
+                // misa: RV32 with I, M, A, C and the extensions in X
+                0x301 => (1 << 30) | (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 23),
+                0x304 => self.mie,
+                0x305 => self.mtvec,
+                0x340 => self.mscratch,
+                0x341 => self.mepc,
+                0x342 => self.mcause,
+                0x343 => self.mtval,
+                0x344 => self.mipRead(),
+                0xb00, 0xc00 => @truncate(cycle),
+                0xb02, 0xc02 => @truncate(retired),
+                0xb80, 0xc80 => @truncate(cycle >> 32),
+                0xb82, 0xc82 => @truncate(retired >> 32),
+                // mvendorid, marchid, mimpid, mconfigptr: nothing to say
+                0xf11, 0xf12, 0xf13, 0xf15 => 0,
+                0xf14 => self.core_id,
+                else => null,
+            };
+        }
+
+        /// Writes a CSR; false where there is no such CSR, or it cannot be written.
+        fn csrWrite(self: *Self, num: u12, v: u32) bool {
+            switch (num) {
+                0x300 => self.mstatus = v & (mstatus_mie | mstatus_mpie | mstatus_mpp),
+                0x301 => {}, // misa is fixed
+                0x304 => self.mie = v,
+                0x305 => self.mtvec = v,
+                0x340 => self.mscratch = v,
+                0x341 => self.mepc = v & ~@as(u32, 1),
+                0x342 => self.mcause = v,
+                0x343 => self.mtval = v,
+                0x344 => self.mip = v & ~(@as(u32, 1) << Irq.external),
+                0xb00 => self.mcycle_offset = v -% @as(u32, @truncate(self.cycles)),
+                0xb02 => self.minstret_offset = v -% @as(u32, @truncate(self.instret)),
+                0xb80, 0xb82 => {},
+                0xf11, 0xf12, 0xf13, 0xf14, 0xf15 => return false,
+                else => return false,
+            }
+            return true;
+        }
+    };
+}
+
+// ---- Tests ----------------------------------------------------------------------------------
+
+/// A bus of RAM, for the tests.
+const TestBus = struct {
+    mem: [0x1000]u8 = @splat(0),
+
+    fn at(self: *TestBus, addr: u32, n: u32) error{BusFault}![]u8 {
+        if (addr < 0x2000_0000 or addr - 0x2000_0000 + n > self.mem.len) return error.BusFault;
+        return self.mem[addr - 0x2000_0000 ..][0..n];
+    }
+    pub fn read8(self: *TestBus, _: u1, addr: u32) error{BusFault}!u8 {
+        return (try self.at(addr, 1))[0];
+    }
+    pub fn read16(self: *TestBus, _: u1, addr: u32) error{BusFault}!u16 {
+        return std.mem.readInt(u16, (try self.at(addr, 2))[0..2], .little);
+    }
+    pub fn read32(self: *TestBus, _: u1, addr: u32) error{BusFault}!u32 {
+        return std.mem.readInt(u32, (try self.at(addr, 4))[0..4], .little);
+    }
+    pub fn write8(self: *TestBus, _: u1, addr: u32, v: u8) error{BusFault}!void {
+        (try self.at(addr, 1))[0] = v;
+    }
+    pub fn write16(self: *TestBus, _: u1, addr: u32, v: u16) error{BusFault}!void {
+        std.mem.writeInt(u16, (try self.at(addr, 2))[0..2], v, .little);
+    }
+    pub fn write32(self: *TestBus, _: u1, addr: u32, v: u32) error{BusFault}!void {
+        std.mem.writeInt(u32, (try self.at(addr, 4))[0..4], v, .little);
+    }
+    pub fn sendEvent(_: *TestBus, _: u1) void {}
+};
+
+/// Puts RV32 instructions together, so the tests read as the assembler writes them.
+pub const asm32 = struct {
+    pub fn rType(opcode: u7, f3: u3, f7: u7, d: u5, a: u5, b: u5) u32 {
+        return @as(u32, opcode) | @as(u32, d) << 7 | @as(u32, f3) << 12 |
+            @as(u32, a) << 15 | @as(u32, b) << 20 | @as(u32, f7) << 25;
+    }
+    pub fn iType(opcode: u7, f3: u3, d: u5, a: u5, imm: i32) u32 {
+        return @as(u32, opcode) | @as(u32, d) << 7 | @as(u32, f3) << 12 |
+            @as(u32, a) << 15 | @as(u32, @as(u12, @truncate(@as(u32, @bitCast(imm))))) << 20;
+    }
+    pub fn sType(opcode: u7, f3: u3, a: u5, b: u5, imm: i32) u32 {
+        const v: u32 = @bitCast(imm);
+        return @as(u32, opcode) | (v & 0x1f) << 7 | @as(u32, f3) << 12 |
+            @as(u32, a) << 15 | @as(u32, b) << 20 | (v >> 5 & 0x7f) << 25;
+    }
+    pub fn bType(opcode: u7, f3: u3, a: u5, b: u5, imm: i32) u32 {
+        const v: u32 = @bitCast(imm);
+        return @as(u32, opcode) | (v >> 11 & 1) << 7 | (v >> 1 & 0xf) << 8 | @as(u32, f3) << 12 |
+            @as(u32, a) << 15 | @as(u32, b) << 20 | (v >> 5 & 0x3f) << 25 | (v >> 12 & 1) << 31;
+    }
+    pub fn uType(opcode: u7, d: u5, imm: u32) u32 {
+        return @as(u32, opcode) | @as(u32, d) << 7 | (imm & 0xffff_f000);
+    }
+    pub fn jType(opcode: u7, d: u5, imm: i32) u32 {
+        const v: u32 = @bitCast(imm);
+        return @as(u32, opcode) | @as(u32, d) << 7 | (v >> 12 & 0xff) << 12 |
+            (v >> 11 & 1) << 20 | (v >> 1 & 0x3ff) << 21 | (v >> 20 & 1) << 31;
+    }
+
+    pub fn lui(d: u5, imm: u32) u32 {
+        return uType(0x37, d, imm);
+    }
+    pub fn auipc(d: u5, imm: u32) u32 {
+        return uType(0x17, d, imm);
+    }
+    pub fn jal(d: u5, imm: i32) u32 {
+        return jType(0x6f, d, imm);
+    }
+    pub fn jalr(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x67, 0, d, a, imm);
+    }
+    pub fn beq(a: u5, b: u5, imm: i32) u32 {
+        return bType(0x63, 0, a, b, imm);
+    }
+    pub fn bne(a: u5, b: u5, imm: i32) u32 {
+        return bType(0x63, 1, a, b, imm);
+    }
+    pub fn blt(a: u5, b: u5, imm: i32) u32 {
+        return bType(0x63, 4, a, b, imm);
+    }
+    pub fn lw(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x03, 2, d, a, imm);
+    }
+    pub fn lbu(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x03, 4, d, a, imm);
+    }
+    pub fn lb(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x03, 0, d, a, imm);
+    }
+    pub fn sw(a: u5, b: u5, imm: i32) u32 {
+        return sType(0x23, 2, a, b, imm);
+    }
+    pub fn sb(a: u5, b: u5, imm: i32) u32 {
+        return sType(0x23, 0, a, b, imm);
+    }
+    pub fn addi(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x13, 0, d, a, imm);
+    }
+    pub fn slti(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x13, 2, d, a, imm);
+    }
+    pub fn xori(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x13, 4, d, a, imm);
+    }
+    pub fn ori(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x13, 6, d, a, imm);
+    }
+    pub fn andi(d: u5, a: u5, imm: i32) u32 {
+        return iType(0x13, 7, d, a, imm);
+    }
+    pub fn slli(d: u5, a: u5, sh: u5) u32 {
+        return rType(0x13, 1, 0, d, a, sh);
+    }
+    pub fn srli(d: u5, a: u5, sh: u5) u32 {
+        return rType(0x13, 5, 0, d, a, sh);
+    }
+    pub fn srai(d: u5, a: u5, sh: u5) u32 {
+        return rType(0x13, 5, 0x20, d, a, sh);
+    }
+    pub fn add(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 0, 0, d, a, b);
+    }
+    pub fn sub(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 0, 0x20, d, a, b);
+    }
+    pub fn sll(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 1, 0, d, a, b);
+    }
+    pub fn sltu(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 3, 0, d, a, b);
+    }
+    pub fn xorReg(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 4, 0, d, a, b);
+    }
+    pub fn mul(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 0, 1, d, a, b);
+    }
+    pub fn mulh(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 1, 1, d, a, b);
+    }
+    pub fn divu(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 5, 1, d, a, b);
+    }
+    pub fn remu(d: u5, a: u5, b: u5) u32 {
+        return rType(0x33, 7, 1, d, a, b);
+    }
+    pub fn csrrw(d: u5, csr: u12, a: u5) u32 {
+        return iType(0x73, 1, d, a, @as(i32, csr));
+    }
+    pub fn csrrs(d: u5, csr: u12, a: u5) u32 {
+        return iType(0x73, 2, d, a, @as(i32, csr));
+    }
+    pub fn csrrci(d: u5, csr: u12, imm: u5) u32 {
+        return iType(0x73, 7, d, imm, @as(i32, csr));
+    }
+    pub fn ecall() u32 {
+        return 0x73;
+    }
+    pub fn ebreak() u32 {
+        return 0x0010_0073;
+    }
+    pub fn mret() u32 {
+        return 0x3020_0073;
+    }
+    pub fn wfi() u32 {
+        return 0x1050_0073;
+    }
+};
+
+const start = 0x2000_0100;
+
+/// Runs `code` from 0x20000100 until it stops at an `ebreak`.
+fn runTest(bus: *TestBus, core: *Hazard3(TestBus), code: []const u32) !void {
+    for (code, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(bus, start);
+    for (0..1000) |_| {
+        core.step(bus);
+        if (core.halted != null) return;
+    }
+    return error.TestDidNotStop;
+}
+
+test "the RISC-V core runs the RV32I instructions, and multiply and divide" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    try runTest(&bus, &core, &.{
+        a.lui(1, 0x1234_5000), //      x1 = 0x12345000
+        a.addi(1, 1, 0x678), //        x1 += 0x678
+        a.addi(2, 0, -5), //           x2 = -5
+        a.add(3, 1, 2), //             x3 = x1 - 5
+        a.sub(4, 1, 2), //             x4 = x1 + 5
+        a.slli(5, 2, 4), //            x5 = -80
+        a.srai(6, 5, 4), //            x6 = -5
+        a.srli(7, 2, 28), //           x7 = 0xf
+        a.andi(8, 1, 0x7f), //         x8 = 0x78
+        a.ori(9, 0, 0x55), //          x9 = 0x55
+        a.xori(10, 9, -1), //          x10 = ~0x55
+        a.slti(11, 2, 0), //           x11 = 1 (-5 < 0)
+        a.sltu(12, 2, 1), //           x12 = 0 (-5 unsigned is large)
+        a.addi(13, 0, 7),
+        a.mul(14, 13, 13), //          x14 = 49
+        a.addi(15, 0, -3),
+        a.mulh(16, 15, 15), //         x16 = 0 (9 fits)
+        a.divu(17, 14, 13), //         x17 = 7
+        a.remu(18, 14, 13), //         x18 = 0
+        a.ebreak(),
+    });
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), core.x[1]);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678 - 5), core.x[3]);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678 + 5), core.x[4]);
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(i32, -80))), core.x[5]);
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(i32, -5))), core.x[6]);
+    try std.testing.expectEqual(@as(u32, 0xf), core.x[7]);
+    try std.testing.expectEqual(@as(u32, 0x78), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 0x55), core.x[9]);
+    try std.testing.expectEqual(~@as(u32, 0x55), core.x[10]);
+    try std.testing.expectEqual(@as(u32, 1), core.x[11]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[12]);
+    try std.testing.expectEqual(@as(u32, 49), core.x[14]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[16]);
+    try std.testing.expectEqual(@as(u32, 7), core.x[17]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[18]);
+    // x0 stays zero, whatever is written to it
+    try std.testing.expectEqual(@as(u32, 0), core.x[0]);
+}
+
+test "the RISC-V core branches, jumps and reaches memory" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    try runTest(&bus, &core, &.{
+        a.lui(1, 0x2000_0000), //      x1 = the RAM
+        a.addi(2, 0, 0x7b), //         x2 = 123
+        a.sw(1, 2, 0x20), //           [x1 + 0x20] = 123
+        a.sb(1, 2, 0x24), //           [x1 + 0x24] = 123 (a byte)
+        a.lw(3, 1, 0x20), //           x3 = 123
+        a.lbu(4, 1, 0x24), //          x4 = 123
+        a.addi(5, 0, -1),
+        a.sb(1, 5, 0x28),
+        a.lb(6, 1, 0x28), //           x6 = -1, sign extended
+        a.lbu(7, 1, 0x28), //          x7 = 255
+        // A loop of four, counting in x8
+        a.addi(8, 0, 0), //            x8 = 0
+        a.addi(9, 0, 4), //            x9 = 4
+        a.addi(8, 8, 1), //         <- the loop
+        a.blt(8, 9, -4), //            back while x8 < 4
+        a.jal(10, 8), //               x10 = the return address, skipping one
+        a.addi(11, 0, 1), //           (skipped)
+        a.addi(12, 0, 2), //           x12 = 2
+        a.ebreak(),
+    });
+    try std.testing.expectEqual(@as(u32, 123), core.x[3]);
+    try std.testing.expectEqual(@as(u32, 123), core.x[4]);
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), core.x[6]);
+    try std.testing.expectEqual(@as(u32, 255), core.x[7]);
+    try std.testing.expectEqual(@as(u32, 4), core.x[8]);
+    try std.testing.expectEqual(@as(u32, 0), core.x[11]);
+    try std.testing.expectEqual(@as(u32, 2), core.x[12]);
+}
+
+test "the RISC-V core takes a trap through mtvec and returns from it" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    // The handler sits at 0x20000200: it counts the trap, steps mepc past the ecall, and
+    // returns there
+    const handler: u32 = 0x2000_0200;
+    for ([_]u32{
+        a.csrrs(22, 0x342, 0), //      x22 = mcause
+        a.addi(20, 20, 1), //          one more trap
+        a.csrrs(23, 0x341, 0), //      x23 = mepc
+        a.addi(23, 23, 4), //          past the ecall
+        a.csrrw(0, 0x341, 23),
+        a.mret(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x200 + n * 4 ..][0..4], insn, .little);
+
+    try runTest(&bus, &core, &.{
+        a.lui(1, handler),
+        a.addi(1, 1, handler & 0xfff), // (lui takes only the top twenty bits)
+        a.csrrw(0, 0x305, 1), //       mtvec = the handler, in direct mode
+        a.addi(20, 0, 0),
+        a.ecall(), //                  into the handler
+        a.addi(21, 0, 9), //           and back here
+        a.ebreak(),
+    });
+    try std.testing.expectEqual(@as(u32, 1), core.x[20]);
+    try std.testing.expectEqual(@as(u32, 9), core.x[21]);
+    try std.testing.expectEqual(Cause.ecall_m, core.x[22]);
+    // Interrupts were turned off going in and put back by mret
+    try std.testing.expectEqual(@as(u32, 0), core.mstatus & mstatus_mie);
+}
+
+test "the RISC-V core takes an interrupt where the firmware has interrupts on" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    const handler: u32 = 0x2000_0200;
+    for ([_]u32{
+        a.csrrs(22, 0x342, 0), //      x22 = mcause
+        a.addi(20, 20, 1),
+        a.mret(), //                   back to the instruction it interrupted
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x200 + n * 4 ..][0..4], insn, .little);
+
+    for ([_]u32{
+        a.lui(1, handler),
+        a.addi(1, 1, handler & 0xfff),
+        a.csrrw(0, 0x305, 1), //       mtvec = the handler
+        a.addi(2, 0, 1 << 11),
+        a.csrrs(0, 0x304, 2), //       mie: the external interrupt
+        a.addi(3, 0, 8),
+        a.csrrs(0, 0x300, 3), //       mstatus.MIE
+        a.addi(21, 0, 1), //        <- a loop, waiting for it
+        a.jal(0, 0),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+
+    // Nothing is pending yet, so it goes round the loop
+    for (0..20) |_| core.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), core.x[20]);
+
+    // An interrupt line driven, and enabled in the controller, is taken
+    core.irq_enabled = 1 << 3;
+    core.setIrqLevels(1 << 3);
+    for (0..20) |_| core.step(&bus);
+    try std.testing.expect(core.x[20] >= 1);
+    try std.testing.expectEqual((1 << 31) | @as(u32, Irq.external), core.x[22]);
+
+    // Let go of, it stops being taken
+    core.setIrqLevels(0);
+    const taken = core.x[20];
+    for (0..20) |_| core.step(&bus);
+    try std.testing.expectEqual(taken, core.x[20]);
+}
+
+test "the RISC-V core sleeps in wfi until something is pending" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.addi(2, 0, 1 << 11),
+        a.csrrs(0, 0x304, 2), //       mie: the external interrupt, but mstatus.MIE off
+        a.wfi(),
+        a.addi(21, 0, 7),
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+
+    for (0..20) |_| core.step(&bus);
+    try std.testing.expect(core.sleep == .wfi);
+    try std.testing.expectEqual(@as(u32, 0), core.x[21]);
+    const slept = core.cycles;
+
+    // wfi wakes on anything pending, whether or not interrupts are enabled, and with them off
+    // the core simply carries on past it
+    core.irq_enabled = 1;
+    core.setIrqLevels(1);
+    for (0..20) |_| core.step(&bus);
+    try std.testing.expect(core.cycles > slept);
+    try std.testing.expectEqual(@as(u32, 7), core.x[21]);
+    try std.testing.expect(core.halted == .breakpoint);
+}
