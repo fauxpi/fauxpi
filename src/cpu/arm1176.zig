@@ -1814,6 +1814,12 @@ pub fn Arm1176(comptime Bus: type) type {
         /// CPSR's IT state (bits 26:25 and 15:10): the Thumb-2 IT block being run.
         const it_mask: u32 = (3 << 25) | (0x3f << 10);
 
+        /// CPSR's execution state: Thumb (T), Jazelle (J) and the IT state. `MSR` leaves these as
+        /// they are whatever it is given -- only an exception return writes them -- and a Thumb-2
+        /// kernel counts on that. Its `cpu_init` walks the processor modes with `msr CPSR_c,
+        /// #<mode>`, a byte whose T is clear, and goes on executing Thumb once it is done.
+        const exec_state_mask: u32 = PsrFlags.T | (1 << 24) | it_mask;
+
         inline fn itState(self: *const Self) u8 {
             return @truncate(((self.cpsr >> 25) & 3) | (((self.cpsr >> 10) & 0x3f) << 2));
         }
@@ -4106,8 +4112,9 @@ pub fn Arm1176(comptime Bus: type) type {
                         .msr_cpsr_c_al => {
                             if (priv != 0) {
                                 const val = self.r[d.rm];
+                                const c: u32 = 0xff & ~exec_state_mask;
                                 if ((val & 0x1f) == (self.cpsr & 0x1f) and (val & PsrFlags.T) == 0) {
-                                    self.cpsr = (self.cpsr & 0xffff_ff00) | (val & 0xff);
+                                    self.cpsr = (self.cpsr & ~c) | (val & c);
                                     if (self.checkInterrupts(bus)) {
                                         priv = @intFromBool(self.isPrivileged());
                                         code_vbase = 0xffff_ffff;
@@ -4115,7 +4122,7 @@ pub fn Arm1176(comptime Bus: type) type {
                                         data_w_vbase = .{ 0xffff_ffff, 0xffff_ffff };
                                     }
                                 } else {
-                                    self.setCpsr((self.cpsr & 0xffff_ff00) | (val & 0xff));
+                                    self.setCpsr((self.cpsr & ~c) | (val & c));
                                     _ = self.checkInterrupts(bus);
                                     priv = @intFromBool(self.isPrivileged());
                                     code_vbase = 0xffff_ffff;
@@ -5521,8 +5528,8 @@ pub fn Arm1176(comptime Bus: type) type {
                 const cur = self.getSpsr();
                 self.setSpsr((cur & ~byte_mask) | (val & byte_mask));
             } else {
-                const new_cpsr = (self.cpsr & ~byte_mask) | (val & byte_mask);
-                self.setCpsr(new_cpsr);
+                const m = byte_mask & ~exec_state_mask;
+                self.setCpsr((self.cpsr & ~m) | (val & m));
             }
         }
 
@@ -9813,4 +9820,104 @@ test "the Cortex-A53 runs Armv8's VSEL and VRINTA in ARM state; the ARM1176 does
         try std.testing.expectEqual(@as(f32, 2.5), cpu.vfp.getS(2)); // GE holds with the flags clear
         try std.testing.expectEqual(@as(f32, 3.0), cpu.vfp.getS(3)); // ties away from zero
     }
+}
+
+test "MSR leaves CPSR's execution state alone, which a Thumb-2 kernel counts on" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    const ram = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(ram);
+
+    // A Thumb-2 kernel's `cpu_init` walks the processor modes to give each one its stack:
+    //   movs r3, #0xd2 | movs r2, #0xd7 | movs r1, #0xdb | movs r0, #0xd1
+    //   msr CPSR_c, r3 | add.w lr, r4, #0  | mov sp, lr     -- IRQ
+    //   msr CPSR_c, r2 | add.w lr, r4, #16 | mov sp, lr     -- abort
+    //   msr CPSR_c, r1 | add.w lr, r4, #32 | mov sp, lr     -- undefined
+    //   msr CPSR_c, r0                                      -- FIQ
+    // Not one of those mode bytes has the T bit set, and the core has to go on executing Thumb all
+    // the same: `MSR` does not write CPSR's execution state, only an exception return does. Writing
+    // it leaves the halfwords after the first `msr` to be decoded as ARM, which traps as an
+    // undefined instruction -- and that early in a boot the vector for it is not mapped yet, so the
+    // kernel spins in the abort vector having said nothing at all.
+    const thumb_prog = [_]u16{
+        0x23d2, 0x22d7, 0x21db, 0x20d1,
+        0xf383, 0x8100, 0xf104, 0x0e00,
+        0x46f5, 0xf382, 0x8100, 0xf104,
+        0x0e10, 0x46f5, 0xf381, 0x8100,
+        0xf104, 0x0e20, 0x46f5, 0xf380,
+        0x8100, 0xe7fe,
+    };
+    @memset(ram, 0);
+    for (thumb_prog, 0..) |hw, i| std.mem.writeInt(u16, ram[0x1000 + i * 2 ..][0..2], hw, .little);
+    // The vectors branch to themselves, as a kernel's do once it has them: a core that falls into
+    // one stays there, which is what the failure looked like.
+    for (0..8) |i| std.mem.writeInt(u32, ram[i * 4 ..][0..4], 0xeafffffe, .little);
+    var bus: TestBus = .{ .ram = ram };
+    const cpu = try allocator.create(Cpu);
+    defer allocator.destroy(cpu);
+    cpu.* = .{};
+    cpu.initReset(0x1000, 0, 0, 0);
+    cpu.mmu.is_cortex_a53 = true;
+    cpu.cpsr |= PsrFlags.T;
+    cpu.r[4] = 0x2000;
+    for (0..14) |_| cpu.stepOne(&bus);
+    try std.testing.expect(cpu.isThumb());
+    try std.testing.expectEqual(Mode.fiq, cpu.mode());
+    try std.testing.expectEqual(@as(u32, 0x102a), cpu.r[15]);
+    // The stacks it gave the modes it passed through, by going back to each. FIQ's own is still
+    // zero: `cpu_init` leaves that one to the code that uses it.
+    try std.testing.expectEqual(@as(u32, 0), cpu.r[13]);
+    for ([_]struct { mode: u32, sp: u32 }{
+        .{ .mode = 0xd2, .sp = 0x2000 },
+        .{ .mode = 0xd7, .sp = 0x2010 },
+        .{ .mode = 0xdb, .sp = 0x2020 },
+    }) |want| {
+        cpu.switchMode(@truncate(want.mode & 0x1f));
+        try std.testing.expectEqual(want.sp, cpu.r[13]);
+    }
+
+    // And in ARM state it is the other way about: an `MSR CPSR_fsxc` of all ones sets every flag
+    // and mask and the mode, and still leaves T clear and the IT state empty.
+    @memset(ram, 0);
+    // mvn r0, #0 | msr CPSR_fsxc, r0 | b .
+    for ([_]u32{ 0xe3e00000, 0xe12ff000, 0xeafffffe }, 0..) |w, i| {
+        std.mem.writeInt(u32, ram[0x1000 + i * 4 ..][0..4], w, .little);
+    }
+    const arm_cpu = try allocator.create(Cpu);
+    defer allocator.destroy(arm_cpu);
+    arm_cpu.* = .{};
+    arm_cpu.initReset(0x1000, 0, 0, 0);
+    arm_cpu.mmu.is_cortex_a53 = true;
+    for (0..2) |_| arm_cpu.stepOne(&bus);
+    try std.testing.expect(!arm_cpu.isThumb());
+    try std.testing.expectEqual(@as(u32, 0), arm_cpu.cpsr & Cpu.it_mask);
+    try std.testing.expectEqual(PsrFlags.I, arm_cpu.cpsr & PsrFlags.I);
+    try std.testing.expectEqual(@as(u32, 0x1f), arm_cpu.cpsr & PsrFlags.MODE_MASK);
 }
