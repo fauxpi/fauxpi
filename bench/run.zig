@@ -20,9 +20,12 @@ const usage =
     \\  --linux           The Linux tests: a minimal Raspberry Pi kernel for the Pi Zero (built
     \\                    once, into ~/.cache/fauxpi-bench, with arm-linux-gnueabihf-gcc), and init
     \\                    drawing through vc4 and KMS; naming one of them does too
-    \\  --linux-pi4       The same on a Pi 4 Model B: a 64-bit kernel (built with
-    \\                    aarch64-linux-gnu-gcc) and a 64-bit init, booting on four cores behind
-    \\                    the GIC. Only the tests that do not draw: FauxPi has no VideoCore VI
+    \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. The
+    \\                    first three share one 32-bit kernel and differ by device tree; a 4b needs
+    \\                    a 64-bit one (aarch64-linux-gnu-gcc) and a 64-bit init, and runs only the
+    \\                    tests that do not draw, FauxPi having no VideoCore VI. Only a board with
+    \\                    an Ethernet socket (1b+, 3b+, 4b) can run the networking test
+    \\  --linux-pi4       Short for --board=4b
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
     \\                    the pinned commit, fetched once)
     \\  --v3d <mode>      Where V3D draws: gpu (default), gpu-fragments, cpu, or all (each in turn);
@@ -69,7 +72,74 @@ const linux_config_txt =
     \\
 ;
 
-const linux_cmdline_txt = "console=ttyAMA0,115200 cma=64M loglevel=3\n";
+/// The one test a board must have an Ethernet socket to run.
+const network_test = "linux_network";
+
+/// Which board the Linux suite boots on. A Zero and a 1 B+ are the same BCM2835 and a 3 B+ runs
+/// the very same 32-bit kernel on one of its four cores; only a Pi 4 needs a 64-bit one. What else
+/// differs is the device tree, which UART the console is on, and whether the board has an Ethernet
+/// socket at all: a Zero has none, a 1 B+ and a 3 B+ reach theirs through a USB chip (an SMSC9512
+/// and a LAN7515), and a Pi 4 has GENET in the chip itself.
+const Board = enum {
+    zero,
+    b_plus,
+    three_b_plus,
+    four_b,
+
+    /// The name on the command line, which is also what FauxPi's `--model` calls it.
+    fn parse(name: []const u8) ?Board {
+        for (std.enums.values(Board)) |b| {
+            if (std.mem.eql(u8, name, b.model())) return b;
+        }
+        return null;
+    }
+
+    fn model(self: Board) []const u8 {
+        return switch (self) {
+            .zero => "zero",
+            .b_plus => "1b+",
+            .three_b_plus => "3b+",
+            .four_b => "4b",
+        };
+    }
+
+    /// Whether it has an Ethernet socket, which the networking test needs.
+    fn hasEthernet(self: Board) bool {
+        return self != .zero;
+    }
+
+    /// Whether its kernel is a 64-bit one.
+    fn is64(self: Board) bool {
+        return self == .four_b;
+    }
+
+    /// Its device tree, under the kernel's `dts`.
+    fn dtb(self: Board) []const u8 {
+        return switch (self) {
+            .zero => "broadcom/bcm2708-rpi-zero.dtb",
+            .b_plus => "broadcom/bcm2708-rpi-b-plus.dtb",
+            .three_b_plus => "broadcom/bcm2710-rpi-3-b-plus.dtb",
+            .four_b => "broadcom/bcm2711-rpi-4-b.dtb",
+        };
+    }
+};
+
+/// A board's kernel command line. Which UART its device tree calls `serial0` decides the console: a
+/// Zero and a 1 B+ console on the PL011 as `ttyAMA0`, while a 3 B+ and a Pi 4 console on the mini
+/// UART as `ttyS0`, the PL011 on those boards belonging to the Bluetooth radio. A board with a
+/// socket is given its address before init starts, which proves the link on every boot and is what
+/// the networking test's socket is waiting for.
+fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
+    const console = switch (board) {
+        .zero, .b_plus => "ttyAMA0",
+        .three_b_plus, .four_b => "ttyS0",
+    };
+    // A Pi 4 is given an early console as well, so that a boot that never reaches the driver still
+    // says so rather than saying nothing at all.
+    const early = if (board == .four_b) " earlycon=uart8250,mmio32,0xfe215040" else "";
+    const ip = if (board.hasEthernet()) " ip=dhcp" else "";
+    return std.fmt.allocPrint(arena, "console={s},115200{s} cma=64M{s} loglevel=3\n", .{ console, early, ip });
+}
 
 const pi4_config_txt =
     \\# FauxPi's Pi 4 Linux benchmark: a 64-bit kernel, init in an initramfs. No vc4 overlay:
@@ -80,10 +150,6 @@ const pi4_config_txt =
     \\initramfs initramfs.cpio followkernel
     \\
 ;
-
-// A Pi 4's console is its mini UART at 0xfe215040 (its serial0), not the PL011 a Zero consoles on.
-// The early console is given as well, so that a boot that never reaches the driver still says so.
-const pi4_cmdline_txt = "console=ttyS0,115200 earlycon=uart8250,mmio32,0xfe215040 loglevel=3\n";
 
 /// The Raspberry Pi kernel the Linux tests build: rpi-6.18.y as of 2026-11-03.
 const linux_repo = "https://github.com/raspberrypi/linux.git";
@@ -144,15 +210,15 @@ const KernelBuild = struct {
 };
 
 fn kernelBuild(o: Options) KernelBuild {
-    return if (o.linux_pi4) .{
+    return if (o.board.is64()) .{
         .arch = "ARCH=arm64",
         .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
-        .config = o.linux_pi4_config,
+        .config = o.linux_config64,
         .out_dir = "linux-build-pi4",
         .boot_dir = "arch/arm64/boot",
         .image_file = "Image",
         .image_name = "kernel8.img",
-        .dtb = "broadcom/bcm2711-rpi-4-b.dtb",
+        .dtb = o.board.dtb(),
         .overlay = null,
     } else .{
         .arch = "ARCH=arm",
@@ -162,7 +228,8 @@ fn kernelBuild(o: Options) KernelBuild {
         .boot_dir = "arch/arm/boot",
         .image_file = "zImage",
         .image_name = "kernel.img",
-        .dtb = "broadcom/bcm2708-rpi-zero.dtb",
+        .dtb = o.board.dtb(),
+        // The drawing tests go through vc4 and KMS, which every 32-bit board here can do
         .overlay = "overlays/vc4-kms-v3d.dtbo",
     };
 }
@@ -199,7 +266,6 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u
         std.debug.print("building the kernel (tinyconfig and {s}), once: a minute or two\n", .{kb.config});
         try cwd.createDirPath(io, out);
         const o_arg = try std.fmt.allocPrint(arena, "O={s}", .{out});
-        const jobs = try std.fmt.allocPrint(arena, "-j{d}", .{std.Thread.getCpuCount() catch 4});
         const make: []const []const u8 = &.{ "make", "-s", "-C", src, o_arg, kb.arch, kb.cross };
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{"tinyconfig"} }));
         const dot_config = try std.fs.path.join(arena, &.{ out, ".config" });
@@ -215,12 +281,21 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u
                 return error.KernelConfig;
             }
         }
+    }
+    // Making the targets is left outside that: the configuring is once a configuration, but a board
+    // the bench has not booted before still wants its own device tree built, and make only builds
+    // what is missing, so a second board costs seconds rather than another kernel.
+    {
+        const o_arg = try std.fmt.allocPrint(arena, "O={s}", .{out});
+        const jobs = try std.fmt.allocPrint(arena, "-j{d}", .{std.Thread.getCpuCount() catch 4});
+        const make: []const []const u8 = &.{ "make", "-s", "-C", src, o_arg, kb.arch, kb.cross };
         var targets: std.ArrayList([]const u8) = .empty;
         try targets.appendSlice(arena, &.{ jobs, kb.image_file, kb.dtb });
         if (kb.overlay) |ov| try targets.append(arena, ov);
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, targets.items }));
-        try cwd.writeFile(io, .{ .sub_path = stamp, .data = stamp_text });
     }
+    // Only once it has all built does the stamp say so.
+    if (!built) try cwd.writeFile(io, .{ .sub_path = stamp, .data = stamp_text });
     var files: std.ArrayList(NamedFile) = .empty;
     try files.append(arena, .{ .name = kb.image_name, .data = try cwd.readFileAlloc(io, image, arena, .limited(64 << 20)) });
     try files.append(arena, .{ .name = std.fs.path.basename(kb.dtb), .data = try cwd.readFileAlloc(io, dtb, arena, .limited(1 << 20)) });
@@ -239,10 +314,11 @@ const Options = struct {
     linux_config: []const u8 = "",
     linux: bool = false,
     linux_src: ?[]const u8 = null,
-    /// The same tests on a Pi 4: a 64-bit kernel, and the 64-bit init to boot into.
-    linux_pi4: bool = false,
+    /// Which board the Linux tests boot on, and so which kernel and init they need.
+    board: Board = .zero,
+    /// The 64-bit init, for the one board whose kernel is 64-bit.
     init64: []const u8 = "",
-    linux_pi4_config: []const u8 = "",
+    linux_config64: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
     scale: u32 = 100,
@@ -285,11 +361,18 @@ pub fn main(init: std.process.Init) !u8 {
             o.init64 = a["--init64=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config=")) {
             o.linux_config = a["--linux-config=".len..];
-        } else if (std.mem.startsWith(u8, a, "--linux-pi4-config=")) {
-            o.linux_pi4_config = a["--linux-pi4-config=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-config64=")) {
+            o.linux_config64 = a["--linux-config64=".len..];
+        } else if (std.mem.startsWith(u8, a, "--board=")) {
+            const name = a["--board=".len..];
+            o.board = Board.parse(name) orelse {
+                std.debug.print("no board named {s}: zero, 1b+, 3b+ or 4b\n", .{name});
+                return 2;
+            };
+            o.linux = true;
         } else if (std.mem.eql(u8, a, "--linux-pi4")) {
             o.linux = true;
-            o.linux_pi4 = true;
+            o.board = .four_b;
         } else if (std.mem.eql(u8, a, "--linux")) {
             o.linux = true;
         } else if (std.mem.eql(u8, a, "--linux-src")) {
@@ -300,10 +383,11 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--list")) {
             std.debug.print("Bare-metal:\n", .{});
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Linux (--linux):\n", .{});
+            std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Pi 4 Linux (--linux-pi4):\n", .{});
+            std.debug.print("Pi 4 Linux (--board=4b):\n", .{});
             for (bench_tests.linux_pi4) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
         } else if (std.mem.eql(u8, a, "--v3d")) {
             const m = value(args, &i, a);
@@ -338,7 +422,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             if (isTestIn(&bench_tests.linux_pi4, a) and !isTestIn(&bench_tests.linux, a)) {
                 o.linux = true;
-                o.linux_pi4 = true;
+                o.board = .four_b;
             } else if (isTestIn(&bench_tests.linux, a)) {
                 o.linux = true;
             } else if (!isTestIn(&bench_tests.all, a)) {
@@ -352,24 +436,34 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("run this with zig build bench\n", .{});
         return 2;
     }
-    if (o.linux_pi4 and o.image != null) {
-        std.debug.print("--image writes a card for a Pi Zero and its firmware, not for a Pi 4\n", .{});
+    if (o.board != .zero and o.image != null) {
+        std.debug.print("--image writes a card for a Pi Zero and its firmware, not for a {s}\n", .{o.board.model()});
         return 2;
     }
-    const list: []const bench_tests.Test = if (o.linux_pi4)
+    const list: []const bench_tests.Test = if (o.board.is64())
         &bench_tests.linux_pi4
     else if (o.linux) &bench_tests.linux else &bench_tests.all;
     for (o.tests.items) |t| if (!isTestIn(list, t)) {
-        const which = if (o.linux_pi4) "Pi 4 Linux" else if (o.linux) "Linux" else "bare-metal";
+        const which = if (o.board.is64()) "Pi 4 Linux" else if (o.linux) "Linux" else "bare-metal";
         std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, which });
         return 2;
     };
-    if (o.tests.items.len == 0) for (list) |t| try o.tests.append(arena, t.name);
+    // Only a board with a socket can be asked to use one.
+    if (!o.board.hasEthernet()) for (o.tests.items) |t| if (std.mem.eql(u8, t, network_test)) {
+        std.debug.print("a {s} has no Ethernet socket: run {s} with --board=1b+, 3b+ or 4b\n", .{ o.board.model(), network_test });
+        return 2;
+    };
+    if (o.tests.items.len == 0) for (list) |t| {
+        // Running them all on a board with no socket leaves the networking one out rather than
+        // failing: it is the board that cannot, not the run that is wrong.
+        if (!o.board.hasEthernet() and std.mem.eql(u8, t.name, network_test)) continue;
+        try o.tests.append(arena, t.name);
+    };
     if (o.modes.items.len == 0) try o.modes.append(arena, "gpu");
 
     const cwd = std.Io.Dir.cwd();
     // The guest: the bare-metal kernel.img, or Linux's init (and the kernel, built).
-    const guest = if (o.linux_pi4) o.init64 else if (o.linux) o.init else o.kernel;
+    const guest = if (o.board.is64()) o.init64 else if (o.linux) o.init else o.kernel;
     const kernel = try cwd.readFileAlloc(io, guest, arena, .limited(16 << 20));
     const cache = try cacheDir(arena, init.environ_map);
     try cwd.createDirPath(io, cache);
@@ -476,13 +570,9 @@ fn patch(arena: std.mem.Allocator, kernel: []const u8, name: []const u8, o: Opti
 fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8, path: []const u8, kernel: []const u8, files: []const NamedFile) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
-    const boot: []const NamedFile = if (o.linux_pi4) &.{
-        .{ .name = "config.txt", .data = pi4_config_txt },
-        .{ .name = "cmdline.txt", .data = pi4_cmdline_txt },
-        .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
-    } else if (o.linux) &.{
-        .{ .name = "config.txt", .data = linux_config_txt },
-        .{ .name = "cmdline.txt", .data = linux_cmdline_txt },
+    const boot: []const NamedFile = if (o.linux) &.{
+        .{ .name = "config.txt", .data = if (o.board.is64()) pi4_config_txt else linux_config_txt },
+        .{ .name = "cmdline.txt", .data = try cmdlineTxt(arena, o.board) },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
     } else &.{
         .{ .name = "config.txt", .data = config_txt },
@@ -545,7 +635,7 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8, 
     defer stderr_file.close(io);
     const boot_start = now(io);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ o.fauxpi, "--headless", "--sd", image, "--model", if (o.linux_pi4) "4b" else "zero", "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode },
+        .argv = &.{ o.fauxpi, "--headless", "--sd", image, "--model", o.board.model(), "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .{ .file = stderr_file },

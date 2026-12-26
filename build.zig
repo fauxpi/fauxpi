@@ -201,7 +201,7 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     run.addPrefixedFileArg("--init=", init.getEmittedBin());
     run.addPrefixedFileArg("--init64=", init64.getEmittedBin());
     run.addPrefixedFileArg("--linux-config=", b.path("bench/linux/bench.config"));
-    run.addPrefixedFileArg("--linux-pi4-config=", b.path("bench/linux/pi4.config"));
+    run.addPrefixedFileArg("--linux-config64=", b.path("bench/linux/pi4.config"));
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
