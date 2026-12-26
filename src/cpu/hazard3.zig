@@ -82,6 +82,15 @@ pub fn Hazard3(comptime Bus: type) type {
         irq_level: u64 = 0,
         irq_enabled: u64 = 0,
         irq_force: u64 = 0,
+        /// What each interrupt's priority is, which decides which is taken first and which
+        /// may interrupt the handler of another.
+        irq_priority: [num_irqs]u4 = @splat(0),
+        /// `meicontext`: the interrupt the handler is in and the priorities around it. Its
+        /// `preempt` field is the lowest priority that may interrupt what is running.
+        meicontext: u32 = 0,
+        /// `msleep`: how deeply the core sleeps, which only the chip's power saving cares
+        /// about.
+        msleep: u32 = 0,
 
         /// Cycles run (and slept), which `mcycle` counts.
         cycles: u64 = 0,
@@ -190,9 +199,41 @@ pub fn Hazard3(comptime Bus: type) type {
             self.irq_level = levels;
         }
 
-        /// Whether any external interrupt is through: enabled, and either driven or forced.
+        /// The interrupts that are through to the controller: enabled, and either driven by
+        /// the chip or forced by the firmware.
+        fn irqsThrough(self: *const Self) u64 {
+            return (self.irq_level | self.irq_force) & self.irq_enabled;
+        }
+
+        /// The lowest priority that may interrupt what is running, from `meicontext`.
+        fn preemptLevel(self: *const Self) u8 {
+            return @truncate(self.meicontext >> 16 & 0x1f);
+        }
+
+        /// The interrupt to take next: the highest priority of those through, and the
+        /// lowest-numbered of those. Null where none is through at all.
+        pub fn nextIrq(self: *const Self) ?u32 {
+            var through = self.irqsThrough();
+            var best: ?u32 = null;
+            var best_prio: u8 = 0;
+            while (through != 0) {
+                const n = @ctz(through);
+                through &= through - 1;
+                if (n >= num_irqs) break;
+                const prio: u8 = self.irq_priority[n];
+                if (best == null or prio > best_prio) {
+                    best = n;
+                    best_prio = prio;
+                }
+            }
+            return best;
+        }
+
+        /// Whether an external interrupt is through, and high enough priority to interrupt
+        /// what is running.
         pub fn externalPending(self: *const Self) bool {
-            return (self.irq_level | self.irq_force) & self.irq_enabled != 0;
+            const n = self.nextIrq() orelse return false;
+            return @as(u8, self.irq_priority[n]) + 1 > self.preemptLevel();
         }
 
         /// What `mip` reads: what the core has pending, with the external bit as the interrupt
@@ -376,7 +417,22 @@ pub fn Hazard3(comptime Bus: type) type {
                 },
                 // Register and immediate arithmetic
                 0x13 => self.set(rd(i), try self.opImm(i, a)),
-                0x33 => self.set(rd(i), try self.op(i, a, b)),
+                0x33 => {
+                    // Hazard3 puts its two power instructions in `slt`s that write x0, which
+                    // do nothing at all on another RISC-V core: h3.block waits for an event
+                    // the way the Arm side's WFE does, and h3.unblock sends one. Were the
+                    // encoding not these, they would simply be the no-ops they look like.
+                    if (i == 0x0000_2033) { // h3.block
+                        if (self.event) self.event = false else self.sleep = .block;
+                        return next;
+                    }
+                    if (i == 0x0010_2033) { // h3.unblock
+                        self.event = true;
+                        bus.sendEvent(self.core_id);
+                        return next;
+                    }
+                    self.set(rd(i), try self.op(i, a, b));
+                },
                 // FENCE and FENCE.I: this core runs one instruction at a time and has no
                 // caches of its own, so there is nothing to order
                 0x0f => {},
@@ -446,7 +502,7 @@ pub fn Hazard3(comptime Bus: type) type {
                 0x00 => switch (funct3(i)) {
                     0 => a +% b,
                     1 => a << shamt,
-                    2 => @intFromBool(sa < sb),
+                    2 => @intFromBool(sa < sb), // (slt, which is also h3.block: see `run`)
                     3 => @intFromBool(a < b),
                     4 => a ^ b,
                     5 => a >> shamt,
@@ -589,6 +645,7 @@ pub fn Hazard3(comptime Bus: type) type {
                 };
             }
             const num: u12 = @truncate(i >> 20);
+            if (num >= 0xbe0 and num <= 0xbe4) return self.arrayCsr(i, pc);
             const write_only = rd(i) == 0;
             // The immediate forms (bit 2 of funct3) take the value from the rs1 field itself
             const v = if (funct3(i) & 4 != 0) @as(u32, rs1(i)) else self.x[rs1(i)];
@@ -891,6 +948,97 @@ pub fn Hazard3(comptime Bus: type) type {
             return signExtend(v, 9);
         }
 
+        /// Hazard3's interrupt controller is a handful of CSRs rather than a block of
+        /// registers like the NVIC. Four of them are windows onto an array -- the value
+        /// written picks the window in its low half and carries the bits to change in its
+        /// high half -- and `meinext` hands the handler the interrupt to run next.
+        fn arrayCsr(self: *Self, i: u32, pc: u32) Trap!u32 {
+            const num: u12 = @truncate(i >> 20);
+            const v = if (funct3(i) & 4 != 0) @as(u32, rs1(i)) else self.x[rs1(i)];
+            const how: u2 = @truncate(funct3(i));
+            const index = v & 0xffff;
+            const data: u16 = @truncate(v >> 16);
+
+            if (num == 0xbe4) { // meinext
+                const next_irq = self.nextIrq();
+                const old: u32 = if (next_irq) |n| n * 4 else 1 << 31;
+                // Writing with the update bit set moves meicontext on to this interrupt, so
+                // that only something higher priority may interrupt its handler
+                if (!(how != 1 and rs1(i) == 0) and v & 1 != 0) self.updateContext(next_irq);
+                self.set(rd(i), old);
+                return pc +% 4;
+            }
+
+            const old: u32 = (@as(u32, self.arrayWindow(num, index)) << 16) | index;
+            if (!(how != 1 and rs1(i) == 0)) {
+                const was = self.arrayWindow(num, index);
+                const now: u16 = switch (how) {
+                    1 => data,
+                    2 => was | data,
+                    else => was & ~data,
+                };
+                self.setArrayWindow(num, index, now);
+            }
+            self.set(rd(i), old);
+            return pc +% 4;
+        }
+
+        /// The sixteen bits (or four priorities) a window holds.
+        fn arrayWindow(self: *const Self, num: u12, index: u32) u16 {
+            if (num == 0xbe3) { // meipra: four priorities of four bits
+                var out: u16 = 0;
+                for (0..4) |n| {
+                    const irq = index * 4 + n;
+                    if (irq < num_irqs) out |= @as(u16, self.irq_priority[irq]) << @intCast(n * 4);
+                }
+                return out;
+            }
+            if (index >= 4) return 0;
+            const shift: u6 = @intCast(index * 16);
+            const bits = switch (num) {
+                0xbe0 => self.irq_enabled,
+                0xbe1 => self.irq_level | self.irq_force, // meipa, which is read only
+                else => self.irq_force, // meifa
+            };
+            return @truncate(bits >> shift);
+        }
+
+        fn setArrayWindow(self: *Self, num: u12, index: u32, v: u16) void {
+            if (num == 0xbe3) {
+                for (0..4) |n| {
+                    const irq = index * 4 + n;
+                    if (irq < num_irqs) self.irq_priority[irq] = @truncate(v >> @intCast(n * 4));
+                }
+                return;
+            }
+            if (index >= 4) return;
+            const shift: u6 = @intCast(index * 16);
+            const window = @as(u64, 0xffff) << shift;
+            const set_to = (@as(u64, v) << shift) & window;
+            switch (num) {
+                0xbe0 => self.irq_enabled = (self.irq_enabled & ~window) | set_to,
+                0xbe1 => {}, // meipa is what the chip drives, not something to write
+                else => self.irq_force = (self.irq_force & ~window) | set_to,
+            }
+        }
+
+        /// What `meinext` does to `meicontext` when the handler asks for the next interrupt:
+        /// the old preemption levels move up a place, and the new one is one above the
+        /// priority of the interrupt now being handled, so that only something higher
+        /// priority interrupts it.
+        fn updateContext(self: *Self, next_irq: ?u32) void {
+            const preempt = self.meicontext >> 16 & 0x1f;
+            const ppreempt = self.meicontext >> 24 & 0xf;
+            var ctx: u32 = (self.meicontext & 0xff) | (ppreempt << 28) | (preempt & 0xf) << 24;
+            if (next_irq) |n| {
+                ctx |= (@as(u32, self.irq_priority[n]) + 1) << 16;
+                ctx |= n << 8;
+            } else {
+                ctx |= 1 << 15; // noirq
+            }
+            self.meicontext = ctx;
+        }
+
         // ---- CSRs ---------------------------------------------------------------------------
 
         /// What a CSR reads, or null where there is no such CSR.
@@ -915,6 +1063,8 @@ pub fn Hazard3(comptime Bus: type) type {
                 // mvendorid, marchid, mimpid, mconfigptr: nothing to say
                 0xf11, 0xf12, 0xf13, 0xf15 => 0,
                 0xf14 => self.core_id,
+                0xbe5 => self.meicontext,
+                0xbf0 => self.msleep,
                 else => null,
             };
         }
@@ -934,6 +1084,8 @@ pub fn Hazard3(comptime Bus: type) type {
                 0xb00 => self.mcycle_offset = v -% @as(u32, @truncate(self.cycles)),
                 0xb02 => self.minstret_offset = v -% @as(u32, @truncate(self.instret)),
                 0xb80, 0xb82 => {},
+                0xbe5 => self.meicontext = v,
+                0xbf0 => self.msleep = v,
                 0xf11, 0xf12, 0xf13, 0xf14, 0xf15 => return false,
                 else => return false,
             }
@@ -1557,4 +1709,73 @@ test "the RISC-V core pushes and pops a function's registers in one instruction"
     try std.testing.expectEqual(@as(u32, 0x2000_0080), std.mem.readInt(u32, bus.mem[0x1fc..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, bus.mem[0x1f8..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 22), std.mem.readInt(u32, bus.mem[0x1f4..][0..4], .little));
+}
+
+test "the RISC-V core's interrupt controller enables, prioritises and hands out interrupts" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.lui(1, (1 << 5) << 16), //   the bit for IRQ 5, in a window's high half
+        a.csrrs(0, 0xbe0, 1), //       meiea: enable it, in window 0
+        a.lui(2, (3 << 4) << 16),
+        a.addi(2, 2, 1), //            window 1 (IRQs 4 to 7), IRQ 5 at priority 3
+        a.csrrw(0, 0xbe3, 2), //       meipra
+        a.csrrs(4, 0xbe1, 0), //       meipa, window 0: what is pending
+        a.csrrs(5, 0xbe4, 0), //       meinext: which to run, without taking it on
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    core.setIrqLevels(1 << 5);
+    for (0..40) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+    try std.testing.expectEqual(@as(u64, 1 << 5), core.irq_enabled);
+    try std.testing.expectEqual(@as(u4, 3), core.irq_priority[5]);
+    try std.testing.expectEqual(@as(u32, 1 << 5), core.x[4] >> 16);
+    try std.testing.expectEqual(@as(u32, 5 * 4), core.x[5]);
+    try std.testing.expect(core.externalPending());
+
+    // An interrupt only gets through where it is higher priority than what is running
+    core.meicontext = 5 << 16;
+    try std.testing.expect(!core.externalPending());
+    core.meicontext = 3 << 16;
+    try std.testing.expect(core.externalPending());
+
+    // A line nothing drives can still be set off by the firmware itself, through meifa
+    core.setIrqLevels(0);
+    try std.testing.expect(!core.externalPending());
+    core.irq_force = 1 << 5;
+    try std.testing.expect(core.externalPending());
+}
+
+test "the RISC-V core blocks until an event, as the Arm side waits on one" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        0x0000_2033, //                h3.block
+        a.addi(5, 0, 1),
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+
+    for (0..10) |_| core.step(&bus);
+    try std.testing.expect(core.sleep == .block);
+    try std.testing.expectEqual(@as(u32, 0), core.x[5]);
+
+    // The event it was waiting for, which on the chip comes from the other core
+    core.event = true;
+    for (0..10) |_| core.step(&bus);
+    try std.testing.expectEqual(@as(u32, 1), core.x[5]);
+    try std.testing.expect(core.halted == .breakpoint);
+
+    // An event that arrives first is kept, so blocking on it does not wait
+    core.halted = null;
+    core.event = true;
+    core.pc = start;
+    core.step(&bus);
+    try std.testing.expect(core.sleep == .awake);
+    try std.testing.expect(!core.event);
 }
