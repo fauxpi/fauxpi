@@ -23,8 +23,33 @@ const red: Color = .rgb(0xe53935);
 const orange: Color = .rgb(0xfb8c00);
 
 /// Board drawing line widths.
-const line_w: f32 = 1.25;
-const heavy_w: f32 = 1.75;
+const line_w: f32 = 1;
+const heavy_w: f32 = 2;
+
+/// Puts an edge where a line `w` across covers whole pixels. Such a line is centred on the edge
+/// it is given, so it wants to sit half of `w` off a whole pixel: at x.5 one pixel across, at x
+/// two across. Left where the millimetres fall, every edge is laid over two columns of pixels at
+/// half strength each, which is what made the boards look soft.
+fn alignEdge(v: f32, w: f32) f32 {
+    return @round(v - w / 2) + w / 2;
+}
+
+/// `r` with its edges there, keeping it at least a line thick.
+fn alignedRect(r: Rect, w: f32) Rect {
+    const x0 = alignEdge(r.x, w);
+    const y0 = alignEdge(r.y, w);
+    const x1 = alignEdge(r.x + r.w, w);
+    const y1 = alignEdge(r.y + r.h, w);
+    return .{ .x = x0, .y = y0, .w = @max(w, x1 - x0), .h = @max(w, y1 - y0) };
+}
+
+fn strokeRectPx(c: *Canvas, r: Rect, w: f32, color: Color) void {
+    c.strokeRect(alignedRect(r, w), w, color);
+}
+
+fn strokeRoundedRectPx(c: *Canvas, r: Rect, radii: Radii, w: f32, color: Color) void {
+    c.strokeRoundedRect(alignedRect(r, w), radii, w, color);
+}
 
 /// How many HDMI sockets a drawing has: two means they are HDMI0 and HDMI1 and not just HDMI.
 fn hdmiSockets(drawing: *const board.Board) u8 {
@@ -499,7 +524,7 @@ pub fn paintBoardAt(
 
     const outline = map(tr, .{ .x = 0, .y = 0, .w = b.width, .h = b.height });
     c.fillRoundedRect(outline, .all(b.corner * s), t.on_surface.withAlpha(0.04));
-    c.strokeRoundedRect(outline, .all(b.corner * s), heavy_w, ink);
+    strokeRoundedRectPx(c, outline, .all(b.corner * s), heavy_w, ink);
 
     for (b.holes) |h| {
         c.strokeCircle(.{ tr.x + h[0] * s, tr.y + h[1] * s }, b.hole_diameter * 0.5 * s, line_w, ink);
@@ -698,20 +723,20 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
     const radius: Radii = .all(0.6 * s);
     switch (part.kind) {
         .soc, .soc_with_ram, .ram, .usb_ethernet, .wireless, .pmic, .flash => {
-            c.strokeRoundedRect(r, radius, heavy_w, ink);
+            strokeRoundedRectPx(c, r, radius, heavy_w, ink);
             if (part.lidded) {
-                c.strokeRoundedRect(r.outset(-1.2 * s), radius, line_w, ink);
+                strokeRoundedRectPx(c, r.outset(-1.2 * s), radius, line_w, ink);
             } else if (r.w > 3 * s) {
                 c.fillCircle(.{ r.x + 1.4 * s, r.y + 1.4 * s }, @max(1.0, 0.4 * s), ink);
             }
         },
         .wireless_can => {
-            c.strokeRoundedRect(r, radius, line_w, ink);
-            c.strokeRoundedRect(r.outset(-1.0 * s), radius, line_w, ink.withAlpha(ink.a * 0.5));
+            strokeRoundedRectPx(c, r, radius, line_w, ink);
+            strokeRoundedRectPx(c, r.outset(-1.0 * s), radius, line_w, ink.withAlpha(ink.a * 0.5));
         },
-        .antenna => c.strokeRoundedRect(r, .all(0.3 * s), line_w, ink),
+        .antenna => strokeRoundedRectPx(c, r, .all(0.3 * s), line_w, ink),
         .gpio, .gpio_holes => {
-            if (part.kind == .gpio) c.strokeRect(r, line_w, ink);
+            if (part.kind == .gpio) strokeRectPx(c, r, line_w, ink);
             const pitch = 2.54 * s;
             for (0..part.pins[1]) |row| for (0..part.pins[0]) |col| {
                 const center: Point = .{
@@ -725,7 +750,7 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             };
         },
         .usb, .usb_double, .ethernet, .hdmi, .mini_hdmi, .micro_hdmi, .power, .usb_otg, .micro_sd => {
-            c.strokeRoundedRect(r, .all(0.4 * s), line_w, ink);
+            strokeRoundedRectPx(c, r, .all(0.4 * s), line_w, ink);
             const e = part.faces orelse return;
             const ports: usize = if (part.kind == .usb_double) 2 else 1;
             const depth = switch (part.kind) {
@@ -749,11 +774,11 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
                         .h = depth,
                     },
                 };
-                c.strokeRect(slot, line_w, ink);
+                strokeRectPx(c, slot, line_w, ink);
             }
         },
         .audio => {
-            c.strokeRoundedRect(r, .all(0.6 * s), line_w, ink);
+            strokeRoundedRectPx(c, r, .all(0.6 * s), line_w, ink);
             const e = part.faces orelse return;
             const center: Point = switch (e) {
                 .bottom => .{ r.x + r.w * 0.5, r.y + r.h - 2.0 * s },
@@ -764,7 +789,7 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             c.strokeCircle(center, 1.2 * s, line_w, ink);
         },
         .camera, .display => {
-            c.strokeRoundedRect(r, .all(0.3 * s), line_w, ink);
+            strokeRoundedRectPx(c, r, .all(0.3 * s), line_w, ink);
             const slot: Rect = if (r.w > r.h)
                 .{ .x = r.x + 1.2 * s, .y = r.y + r.h * 0.35, .w = r.w - 2.4 * s, .h = r.h * 0.3 }
             else
@@ -780,29 +805,29 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
                     r.y + (@as(f32, @floatFromInt(row)) + 0.5) * pitch,
                 };
                 const pad = 0.8 * s;
-                c.strokeRoundedRect(.{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.3 * s), line_w, ink);
+                strokeRoundedRectPx(c, .{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.3 * s), line_w, ink);
                 c.fillCircle(center, @max(0.75, 0.45 * s), ink);
             };
         },
         .button => {
             // A tactile switch: its body, with a tab at each corner, and its plunger
-            c.strokeRect(r, line_w, ink);
+            strokeRectPx(c, r, line_w, ink);
             const tab = @min(r.w, r.h) * 0.18;
             for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |k| {
                 c.fillRect(.{ .x = r.x + k[0] * (r.w - tab), .y = r.y + k[1] * (r.h - tab), .w = tab, .h = tab }, ink.withAlpha(0.6));
             }
             const inset = @min(r.w, r.h) * 0.22;
-            c.strokeRoundedRect(.{ .x = r.x + inset, .y = r.y + inset, .w = r.w - 2 * inset, .h = r.h - 2 * inset }, .all(0.5 * s), line_w, ink);
+            strokeRoundedRectPx(c, .{ .x = r.x + inset, .y = r.y + inset, .w = r.w - 2 * inset, .h = r.h - 2 * inset }, .all(0.5 * s), line_w, ink);
         },
         .debug => {
             // Its pads (holes, with no header fitted), along it in an outline
-            c.strokeRoundedRect(r, .all(0.3 * s), line_w, ink);
+            strokeRoundedRectPx(c, r, .all(0.3 * s), line_w, ink);
             const n: f32 = @floatFromInt(@max(1, part.pins[1]));
             const pitch = r.h / n;
             for (0..part.pins[1]) |i| {
                 const center: Point = .{ r.x + r.w / 2, r.y + (@as(f32, @floatFromInt(i)) + 0.5) * pitch };
                 const pad = @min(r.w, pitch) * 0.3;
-                c.strokeRoundedRect(.{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.2 * s), line_w, ink);
+                strokeRoundedRectPx(c, .{ .x = center[0] - pad, .y = center[1] - pad, .w = 2 * pad, .h = 2 * pad }, .all(0.2 * s), line_w, ink);
                 c.fillCircle(center, @max(0.75, pad * 0.55), ink);
             }
         },
@@ -847,14 +872,14 @@ fn ledLight(c: *Canvas, r: Rect, s: f32, colour: Color) void {
 }
 
 fn ledOutline(c: *Canvas, r: Rect, s: f32, ink: Color) void {
-    c.strokeRoundedRect(r, .all(0.25 * s), line_w, ink);
+    strokeRoundedRectPx(c, r, .all(0.25 * s), line_w, ink);
     const lens: Rect = .{
         .x = r.x + r.w * 0.25,
         .y = r.y + r.h * 0.2,
         .w = r.w * 0.5,
         .h = r.h * 0.6,
     };
-    c.strokeRoundedRect(lens, .all(0.15 * s), line_w, ink.withAlpha(0.75));
+    strokeRoundedRectPx(c, lens, .all(0.15 * s), line_w, ink.withAlpha(0.75));
 }
 
 /// The Touch Display's flat ribbon cable (in board millimetres): from the display connector
@@ -997,7 +1022,7 @@ fn drawRibbonLayer(
     };
     c.fillRect(end, surface_bg);
     c.fillRect(end, if (hovered) accent.withAlpha(0.3 * alpha) else ink.withAlpha(0.3 * alpha));
-    c.strokeRect(end, line_w, ink);
+    strokeRectPx(c, end, line_w, ink);
     if (!connected) {
         // Its contacts, 15 at a millimetre apart
         const contacts = 15;
@@ -1035,11 +1060,11 @@ fn drawSdCard(c: *Canvas, slot_r: Rect, s: f32, ink: Color, surface_bg: Color) v
     const radii: Radii = .{ .tl = 0.8 * s, .bl = 0.8 * s, .tr = 0, .br = 0 };
     c.fillRoundedRect(tab_rect, radii, surface_bg);
     c.fillRoundedRect(tab_rect, radii, ink.withAlpha(0.10));
-    c.strokeRoundedRect(tab_rect, radii, heavy_w, ink);
+    strokeRoundedRectPx(c, tab_rect, radii, heavy_w, ink);
     const lip_h = card_h * 0.62;
     c.fillRect(.{ .x = tab_rect.x + 1.2 * s, .y = cy - lip_h * 0.5, .w = line_w, .h = lip_h }, ink);
     const inner_rect: Rect = .{ .x = slot_r.x + 0.4 * s, .y = card_y + 0.6 * s, .w = slot_r.w - 2.0 * s, .h = card_h - 1.2 * s };
-    c.strokeRoundedRect(inner_rect, .{ .tl = 0, .bl = 0, .tr = 0.5 * s, .br = 0.5 * s }, line_w, ink);
+    strokeRoundedRectPx(c, inner_rect, .{ .tl = 0, .bl = 0, .tr = 0.5 * s, .br = 0.5 * s }, line_w, ink);
 }
 
 /// Draws a bottom-facing plug and straight vertical cable (used for Mini HDMI and Power).
@@ -1086,7 +1111,7 @@ pub fn drawBottomCable(
         if (hovered) {
             c.fillRoundedRect(tip_rect, .{ .tl = tip_r, .tr = tip_r, .br = 0, .bl = 0 }, accent.withAlpha(0.22));
         }
-        c.strokeRoundedRect(tip_rect, .{ .tl = tip_r, .tr = tip_r, .br = 0, .bl = 0 }, line_w, ink);
+        strokeRoundedRectPx(c, tip_rect, .{ .tl = tip_r, .tr = tip_r, .br = 0, .bl = 0 }, line_w, ink);
 
         if (is_audio) {
             // Horizontal TRRS insulating rings on the 3.5 mm audio plug pin
@@ -1114,7 +1139,7 @@ pub fn drawBottomCable(
     };
     c.fillRoundedRect(body_rect, body_radii, surface_bg);
     c.fillRoundedRect(body_rect, body_radii, if (hovered) accent.withAlpha(0.26) else ink.withAlpha(0.08));
-    c.strokeRoundedRect(body_rect, body_radii, heavy_w, ink);
+    strokeRoundedRectPx(c, body_rect, body_radii, heavy_w, ink);
 
     const icon_sz = 3.5 * s;
     c.drawIcon(
@@ -1137,7 +1162,7 @@ pub fn drawBottomCable(
         if (hovered) {
             c.fillRect(boot_rect, accent.withAlpha(0.20));
         }
-        c.strokeRect(boot_rect, line_w, ink);
+        strokeRectPx(c, boot_rect, line_w, ink);
     }
 
     const cable_y = boot_y + boot_h;
@@ -1194,7 +1219,7 @@ fn drawTopPlugAndCable(
         if (hovered) {
             c.fillRoundedRect(tip_rect, .{ .tl = 0, .tr = 0, .br = 0.3 * s, .bl = 0.3 * s }, accent.withAlpha(0.22));
         }
-        c.strokeRoundedRect(tip_rect, .{ .tl = 0, .tr = 0, .br = 0.3 * s, .bl = 0.3 * s }, line_w, ink);
+        strokeRoundedRectPx(c, tip_rect, .{ .tl = 0, .tr = 0, .br = 0.3 * s, .bl = 0.3 * s }, line_w, ink);
 
         const notch_h = @max(1.0, tip_h * 0.45);
         const notch_y = tip_rect.y + (tip_h - notch_h) * 0.5;
@@ -1217,7 +1242,7 @@ fn drawTopPlugAndCable(
     };
     c.fillRoundedRect(body_rect, body_radii, surface_bg);
     c.fillRoundedRect(body_rect, body_radii, if (hovered) accent.withAlpha(0.26) else ink.withAlpha(0.08));
-    c.strokeRoundedRect(body_rect, body_radii, heavy_w, ink);
+    strokeRoundedRectPx(c, body_rect, body_radii, heavy_w, ink);
 
     // Icon on the plug body (.keyboard, .mouse, .lan)
     const icon_sz = 3.5 * s;
@@ -1242,7 +1267,7 @@ fn drawTopPlugAndCable(
         if (hovered) {
             c.fillRect(boot_rect, accent.withAlpha(0.20));
         }
-        c.strokeRect(boot_rect, line_w, ink);
+        strokeRectPx(c, boot_rect, line_w, ink);
     }
 
     // Cable extending upward to min_y
@@ -1336,7 +1361,7 @@ pub fn drawRightPlugAndCable(
         if (hovered) {
             c.fillRoundedRect(tip_rect, .{ .tl = 0.3 * s, .bl = 0.3 * s, .tr = 0, .br = 0 }, accent.withAlpha(0.22));
         }
-        c.strokeRoundedRect(tip_rect, .{ .tl = 0.3 * s, .bl = 0.3 * s, .tr = 0, .br = 0 }, line_w, ink);
+        strokeRoundedRectPx(c, tip_rect, .{ .tl = 0.3 * s, .bl = 0.3 * s, .tr = 0, .br = 0 }, line_w, ink);
 
         const notch_w = @max(1.0, tip_w * 0.45);
         const notch_x = tip_rect.x + (tip_w - notch_w) * 0.5;
@@ -1359,7 +1384,7 @@ pub fn drawRightPlugAndCable(
     };
     c.fillRoundedRect(body_rect, body_radii, surface_bg);
     c.fillRoundedRect(body_rect, body_radii, if (hovered) accent.withAlpha(0.26) else ink.withAlpha(0.08));
-    c.strokeRoundedRect(body_rect, body_radii, heavy_w, ink);
+    strokeRoundedRectPx(c, body_rect, body_radii, heavy_w, ink);
 
     const icon_sz = 3.5 * s;
     c.drawIcon(
@@ -1382,7 +1407,7 @@ pub fn drawRightPlugAndCable(
         if (hovered) {
             c.fillRect(boot_rect, accent.withAlpha(0.20));
         }
-        c.strokeRect(boot_rect, line_w, ink);
+        strokeRectPx(c, boot_rect, line_w, ink);
     }
 
     const cable_x = boot_x + boot_w;
@@ -1453,7 +1478,7 @@ fn drawUsbHubAndPeripherals(
         if (hub_hovered) {
             c.fillRect(hub_left_boot, accent.withAlpha(0.20));
         }
-        c.strokeRect(hub_left_boot, line_w, hub_ink);
+        strokeRectPx(c, hub_left_boot, line_w, hub_ink);
     } else {
         // 1. USB OTG micro-USB plug below the Pi Zero's USB OTG socket
         const otg_cx = otg_r.x + otg_r.w * 0.5;
@@ -1480,7 +1505,7 @@ fn drawUsbHubAndPeripherals(
             if (hub_hovered) {
                 c.fillRoundedRect(tip_rect, .{ .tl = 0.3 * s, .tr = 0.3 * s, .br = 0, .bl = 0 }, accent.withAlpha(0.22));
             }
-            c.strokeRoundedRect(tip_rect, .{ .tl = 0.3 * s, .tr = 0.3 * s, .br = 0, .bl = 0 }, line_w, hub_ink);
+            strokeRoundedRectPx(c, tip_rect, .{ .tl = 0.3 * s, .tr = 0.3 * s, .br = 0, .bl = 0 }, line_w, hub_ink);
 
             const notch_h = @max(1.0, tip_h * 0.45);
             const notch_y = tip_rect.y + (tip_h - notch_h) * 0.5;
@@ -1502,7 +1527,7 @@ fn drawUsbHubAndPeripherals(
         };
         c.fillRoundedRect(body_rect, body_radii, surface_bg);
         c.fillRoundedRect(body_rect, body_radii, if (hub_hovered) accent.withAlpha(0.26) else ink.withAlpha(0.08));
-        c.strokeRoundedRect(body_rect, body_radii, heavy_w, hub_ink);
+        strokeRoundedRectPx(c, body_rect, body_radii, heavy_w, hub_ink);
 
         const otg_icon_sz = 3.5 * s;
         c.drawIcon(
@@ -1524,7 +1549,7 @@ fn drawUsbHubAndPeripherals(
         if (hub_hovered) {
             c.fillRect(boot_rect, accent.withAlpha(0.20));
         }
-        c.strokeRect(boot_rect, line_w, hub_ink);
+        strokeRectPx(c, boot_rect, line_w, hub_ink);
 
         // 2. Curved USB cable: down from boot, 90° curve right, horizontal run, 90° curve up into the USB Hub
         const r_turn = HubLayout.usb_cable_turn_r * s;
@@ -1595,13 +1620,13 @@ fn drawUsbHubAndPeripherals(
         if (hub_hovered) {
             c.fillRect(hub_boot_rect, accent.withAlpha(0.20));
         }
-        c.strokeRect(hub_boot_rect, line_w, hub_ink);
+        strokeRectPx(c, hub_boot_rect, line_w, hub_ink);
     }
 
     // 3. Three-Port USB Hub with Ethernet body (not highlighted when hovering USB hub cable/plug)
     c.fillRoundedRect(hub_r, .all(2.2 * s), surface_bg);
     c.fillRoundedRect(hub_r, .all(2.2 * s), ink.withAlpha(0.05));
-    c.strokeRoundedRect(hub_r, .all(2.2 * s), heavy_w, ink);
+    strokeRoundedRectPx(c, hub_r, .all(2.2 * s), heavy_w, ink);
 
     // Draw the 3 USB-A ports and 1 RJ45 Ethernet port along the top edge of the hub
     const ports = [_]struct { rect: board.Rect, target: ?InteractiveTarget, is_eth: bool }{
@@ -1622,7 +1647,7 @@ fn drawUsbHubAndPeripherals(
         if (p_hovered) {
             c.fillRoundedRect(pr, .all(0.4 * s), accent.withAlpha(0.22));
         }
-        c.strokeRoundedRect(pr, .all(0.4 * s), line_w, p_ink);
+        strokeRoundedRectPx(c, pr, .all(0.4 * s), line_w, p_ink);
         const depth = (if (p.is_eth) @as(f32, 2.2) else @as(f32, 1.4)) * s;
         const slot: Rect = .{
             .x = pr.x + pr.w * 0.2,
@@ -1630,7 +1655,7 @@ fn drawUsbHubAndPeripherals(
             .w = pr.w * 0.6,
             .h = depth,
         };
-        c.strokeRect(slot, line_w, p_ink);
+        strokeRectPx(c, slot, line_w, p_ink);
     }
 
     // 4. Downstream plugs & cables plugged into the top of the USB Hub (Keyboard, Mouse, Ethernet)
@@ -1754,4 +1779,25 @@ test "a Pico 2 is drawn to the same scale as a Pi Zero" {
     const zero = boardTransform(board.BoardModel.pi_zero.drawing(), box);
     const pico = boardTransform(board.BoardModel.pico_2.drawing(), box);
     try std.testing.expectEqual(zero.scale, pico.scale);
+}
+
+test "a line lands on whole pixels" {
+    // One pixel across, a line is centred on its edge, so the edge belongs half a pixel off a
+    // whole one; two across, on the whole one. Either way it covers pixels and not halves.
+    try std.testing.expectEqual(@as(f32, 10.5), alignEdge(10.3, 1));
+    try std.testing.expectEqual(@as(f32, 10.5), alignEdge(10.7, 1));
+    try std.testing.expectEqual(@as(f32, 11), alignEdge(10.7, 2));
+    try std.testing.expectEqual(@as(f32, 10), alignEdge(10.3, 2));
+
+    // A part's rectangle, off the grid as millimetres leave it, put back on it
+    const r = alignedRect(.{ .x = 12.4, .y = 7.8, .w = 20.3, .h = 9.1 }, 1);
+    try std.testing.expectEqual(@as(f32, 12.5), r.x);
+    try std.testing.expectEqual(@as(f32, 7.5), r.y);
+    try std.testing.expectEqual(@as(f32, 20), r.w);
+    try std.testing.expectEqual(@as(f32, 9), r.h);
+
+    // Narrower than the line it is drawn with, it stays as wide as the line
+    const thin = alignedRect(.{ .x = 3.1, .y = 3.1, .w = 0.2, .h = 0.2 }, 2);
+    try std.testing.expectEqual(@as(f32, 2), thin.w);
+    try std.testing.expectEqual(@as(f32, 2), thin.h);
 }
