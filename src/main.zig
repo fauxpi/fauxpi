@@ -528,10 +528,12 @@ fn loadGuestBoot(
     const net_io = soc.usb.hid.net.io;
     soc.usb.hid.net.deinit();
     soc.sdhci.wifi.deinit();
+    soc.genet.net.deinit();
     @memset(ram[0..@min(board_model.ramBytes(), ram.len)], 0);
     soc.initInPlace(ram, hdmi_size[0], hdmi_size[1]);
     soc.usb.hid.net.io = net_io;
     soc.sdhci.wifi.net.io = net_io;
+    soc.genet.net.io = net_io;
     soc.mailbox.fb_allocated = true;
     soc.gpio.ext_mask = (soc.gpio.ext_mask & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_mask;
     soc.gpio.ext_level = (soc.gpio.ext_level & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_level;
@@ -1115,8 +1117,10 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     soc.initInPlace(ram, opts.width, opts.height);
     soc.usb.hid.net.io = threaded.io();
     soc.sdhci.wifi.net.io = threaded.io();
+    soc.genet.net.io = threaded.io();
     defer soc.usb.hid.net.deinit();
     defer soc.sdhci.wifi.deinit();
+    defer soc.genet.net.deinit();
     const cpus = try gpa.create([4]Cpu);
     defer gpa.destroy(cpus);
     for (cpus) |*cpu| cpu.resetInPlace();
