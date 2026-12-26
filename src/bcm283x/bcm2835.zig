@@ -28,6 +28,7 @@ const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
 const pwm_mod = @import("pwm.zig");
 const gic_mod = @import("gic400.zig");
+const genet_mod = @import("genet.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
 const smi_mod = @import("smi.zig");
@@ -81,6 +82,13 @@ pub const Bcm2835 = struct {
         pub fn hasGic(self: SocKind) bool {
             return self == .bcm2711;
         }
+
+        /// Whether it has the GENET Ethernet controller, which only a Pi 4's chip does: the
+        /// earlier boards reach their socket through a USB chip instead, and the Zeros and the
+        /// Pi 3 A+ have no socket at all.
+        pub fn hasGenet(self: SocKind) bool {
+            return self == .bcm2711;
+        }
     };
 
     pub const TIMER_BASE: u32 = 0x20003000;
@@ -101,6 +109,7 @@ pub const Bcm2835 = struct {
     local_intc: local_intc_mod.LocalIntc = .{},
     /// The BCM2711's interrupt controller; left alone on the earlier chips.
     gic: gic_mod.Gic400 = .{},
+    genet: genet_mod.Genet = .{},
     /// Which core is making the MMIO access in hand, for the GIC's CPU interface, whose
     /// registers are the same addresses for every core and banked behind them. Only ever set
     /// and read with the device lock held, or on a board running its cores one at a time.
@@ -193,6 +202,7 @@ pub const Bcm2835 = struct {
         self.soc = .bcm2835;
         self.intc = .{};
         self.gic = .{};
+        self.genet.init();
         self.emmc2 = emmc2Reset();
         self.local_intc = .{};
         self.timer = .{};
@@ -1071,6 +1081,7 @@ pub const Bcm2835 = struct {
         self.updateIrqsBank0();
         self.updateIrqsBank1();
         self.updateIrqsBank2();
+        self.updateGenetIrq();
     }
 
     /// Triggers 60 Hz vertical blanking on PixelValves and HVS.
@@ -1389,7 +1400,15 @@ pub const Bcm2835 = struct {
     inline fn isMmioAddr(self: *const Bcm2835, addr: u32) bool {
         return (addr -% PERIPH_BASE < (PERIPH_END - PERIPH_BASE)) or
             (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) or
-            (self.soc.hasGic() and isGicAddr(addr));
+            (self.soc.hasGic() and isGicAddr(addr)) or
+            (self.soc.hasGenet() and isGenetAddr(addr));
+    }
+
+    /// Whether `addr` is GENET's window. It is on the SCB bus rather than with the peripherals,
+    /// at `0xfd580000` where `bcm2711.dtsi` maps the bus's `0x7d580000`, so `normalizeAddr` leaves
+    /// it where it is and the dispatch has to pick it out the way it does the GIC's.
+    inline fn isGenetAddr(addr: u32) bool {
+        return addr -% genet_mod.Genet.BASE_ADDR < genet_mod.Genet.SIZE;
     }
 
     /// Whether `addr` (normalized onto the ARM-local bus) is one of the GIC's two windows.
@@ -1579,6 +1598,9 @@ pub const Bcm2835 = struct {
             const dist = addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE;
             const base = if (dist) gic_mod.Gic400.DIST_BASE else gic_mod.Gic400.CPU_BASE;
             return self.gic.read32(self.mmio_core, dist, addr - base);
+        }
+        if (self.soc.hasGenet() and isGenetAddr(addr)) {
+            return self.genet.read32(addr - genet_mod.Genet.BASE_ADDR);
         }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.updateIrqs();
@@ -1783,9 +1805,29 @@ pub const Bcm2835 = struct {
             self.gic.write32(self.mmio_core, dist, addr - base, val);
             return;
         }
+        if (self.soc.hasGenet() and isGenetAddr(addr)) {
+            self.genet.write32(addr - genet_mod.Genet.BASE_ADDR, val, self.vc_ram);
+            // The write may have sent a frame, or cleared what the chip was reporting
+            self.updateGenetIrq();
+            return;
+        }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.local_intc.write32(addr - local_intc_mod.LocalIntc.BASE_ADDR, val);
         }
+    }
+
+    /// Hands GENET whatever the virtual network has for it, and tells the GIC whether it is
+    /// asking for its line. The chip is not on the `armctrl` banks the other peripherals report
+    /// through -- a Pi 4's device tree wires it straight to the GIC -- so its line is its own.
+    pub fn pollGenet(self: *Bcm2835) void {
+        if (!self.soc.hasGenet()) return;
+        self.genet.poll(self.vc_ram);
+        self.updateGenetIrq();
+    }
+
+    fn updateGenetIrq(self: *Bcm2835) void {
+        if (!self.soc.hasGenet()) return;
+        self.gic.setSpi(genet_mod.Genet.IRQ_ID, self.genet.irqPending());
     }
 };
 

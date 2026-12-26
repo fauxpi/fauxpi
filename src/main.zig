@@ -1496,6 +1496,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         if (all_wfi) {
             soc.usb.pollNetwork(soc.vc_ram);
             soc.sdhci.wifi.pollNetwork();
+            soc.pollGenet();
             soc.usb.wakeIfPending();
             soc.updateIrqs();
             for (0..num_cores) |i| {
@@ -1563,6 +1564,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     // Guest time catches up with the host clock on the next pass.
                     soc.usb.pollNetwork(soc.vc_ram);
                     soc.sdhci.wifi.pollNetwork();
+                    soc.pollGenet();
                     soc.usb.wakeIfPending();
                     soc.updateIrqs();
                     noteRealtimeIdle(&rt_idle_no_deadline_since_ns, timer_wait_us, cpus);
@@ -1584,6 +1586,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.advancePwm();
                     soc.usb.pollNetwork(soc.vc_ram);
                     soc.sdhci.wifi.pollNetwork();
+                    soc.pollGenet();
                     soc.usb.wakeIfPending();
                     for (0..num_cores) |i| {
                         if (!cpus[i].halted_spin) {
@@ -1617,6 +1620,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 host_posix.sleepUs(sleep_us);
                 soc.usb.pollNetwork(soc.vc_ram);
                 soc.sdhci.wifi.pollNetwork();
+                soc.pollGenet();
                 soc.usb.wakeIfPending();
                 soc.updateIrqs();
                 noteRealtimeIdle(&rt_idle_no_deadline_since_ns, timer_wait_us, cpus);
