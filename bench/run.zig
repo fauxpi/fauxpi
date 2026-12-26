@@ -108,9 +108,23 @@ const Board = enum {
         return self != .zero;
     }
 
-    /// Whether its kernel is a 64-bit one.
+    /// Whether its kernel is a 64-bit one. A 3 B+ is 64-bit here because the 32-bit kernel is
+    /// built for an ARMv6 core and a Cortex-A53 is not one: it hangs looking its own CPU up,
+    /// before it has a console to say so on. Raspberry Pi OS runs that board 64-bit as well.
     fn is64(self: Board) bool {
-        return self == .four_b;
+        return switch (self) {
+            .zero, .b_plus => false,
+            .three_b_plus, .four_b => true,
+        };
+    }
+
+    /// Where its mini UART is, for the early console. Only a board that consoles on it has one.
+    fn earlyconAddr(self: Board) ?u32 {
+        return switch (self) {
+            .zero, .b_plus => null,
+            .three_b_plus => 0x3f21_5040,
+            .four_b => 0xfe21_5040,
+        };
     }
 
     /// Its device tree, under the kernel's `dts`.
@@ -134,16 +148,20 @@ fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
         .zero, .b_plus => "ttyAMA0",
         .three_b_plus, .four_b => "ttyS0",
     };
-    // A Pi 4 is given an early console as well, so that a boot that never reaches the driver still
-    // says so rather than saying nothing at all.
-    const early = if (board == .four_b) " earlycon=uart8250,mmio32,0xfe215040" else "";
+    // A board that consoles on the mini UART is given an early console as well, so that a boot
+    // which never reaches the driver still says so rather than saying nothing at all.
+    const early = if (board.earlyconAddr()) |addr|
+        try std.fmt.allocPrint(arena, " earlycon=uart8250,mmio32,0x{x}", .{addr})
+    else
+        "";
     const ip = if (board.hasEthernet()) " ip=dhcp" else "";
     return std.fmt.allocPrint(arena, "console={s},115200{s} cma=64M{s} loglevel=3\n", .{ console, early, ip });
 }
 
-const pi4_config_txt =
-    \\# FauxPi's Pi 4 Linux benchmark: a 64-bit kernel, init in an initramfs. No vc4 overlay:
-    \\# a Pi 4 draws with a VideoCore VI, which FauxPi does not model.
+const config64_txt =
+    \\# FauxPi's 64-bit Linux benchmark: a 64-bit kernel, init in an initramfs. No vc4 overlay:
+    \\# a Pi 4 draws with a VideoCore VI, which FauxPi does not model, and the boards that do have
+    \\# a VideoCore IV run the benchmark's display tests on their 32-bit kernel.
     \\kernel=kernel8.img
     \\arm_64bit=1
     \\enable_uart=1
@@ -571,7 +589,7 @@ fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8,
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
     const boot: []const NamedFile = if (o.linux) &.{
-        .{ .name = "config.txt", .data = if (o.board.is64()) pi4_config_txt else linux_config_txt },
+        .{ .name = "config.txt", .data = if (o.board.is64()) config64_txt else linux_config_txt },
         .{ .name = "cmdline.txt", .data = try cmdlineTxt(arena, o.board) },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
     } else &.{

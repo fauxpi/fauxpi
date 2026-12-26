@@ -77,6 +77,7 @@ pub const linux = [_]Test{
     .{ .name = "linux_boot", .about = "Linux booting to init, and vc4 to /dev/dri/card0" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
+    .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway); needs a board with a socket" },
     .{ .name = "kms_flip", .about = "KMS page flips, each waited for (vblank-paced)" },
     .{ .name = "kms_triangles", .about = "vc4 (SUBMIT_CL): 20,000 small triangles a frame, shown by page flips" },
     .{ .name = "kms_fill", .about = "vc4: 32 full-screen depth-tested quads a frame" },
@@ -102,4 +103,5 @@ pub const linux_pi4 = [_]Test{
     .{ .name = "pi4_boot", .about = "Linux booting to init on a Pi 4 (four cores behind the GIC)" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
+    .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET" },
 };

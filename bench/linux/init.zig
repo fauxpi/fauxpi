@@ -148,6 +148,7 @@ const tests = [_]Test{
     .{ .name = "linux_boot", .run = boot },
     .{ .name = "linux_syscalls", .run = syscalls },
     .{ .name = "linux_pagefault", .run = pageFaults },
+    .{ .name = "linux_network", .run = network },
     .{ .name = "kms_flip", .run = flips },
     .{ .name = "kms_triangles", .run = trianglesScene },
     .{ .name = "kms_fill", .run = fillScene },
@@ -180,6 +181,56 @@ fn boot(p: Params, r: *Result) void {
 /// A Pi 4's boot: the kernel reaching init, and no more. There is no vc4 card to open on one.
 fn bootOnly(p: Params, r: *Result) void {
     r.add("kernel_to_init_us", p.boot_us);
+}
+
+/// Ethernet round trips: the board asks the virtual network's gateway for the time, over and over,
+/// waiting for each answer before it asks again. Nothing outside the simulated board takes part --
+/// the gateway answers SNTP itself -- so what this measures is FauxPi's Ethernet and the whole path
+/// through it: the descriptor rings, the interrupt that says a frame has arrived, and the frames
+/// themselves, each way. The kernel has already brought the interface up and taken an address from
+/// that same gateway (`ip=dhcp` on the command line), so a board that reaches this test at all has
+/// a link; what the test adds is traffic, and enough of it to come round the rings more than once.
+fn network(p: Params, r: *Result) void {
+    const n = p.amount(200);
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(rc) != .SUCCESS) fail("no UDP socket: {s}", .{@tagName(linux.errno(rc))});
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    // An answer that never comes must not hang the run: it is counted as lost instead, and a run
+    // of them gives up rather than waiting out every request, which would outlast the runner's own
+    // timeout and leave a silent board instead of a reason.
+    const timeout: linux.timeval = .{ .sec = 1, .usec = 0 };
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, @ptrCast(&timeout), @sizeOf(linux.timeval));
+
+    // 10.0.2.2 is the gateway of the virtual network every FauxPi board is on, and 123 the port its
+    // own SNTP server answers on.
+    const addr: linux.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, 123),
+        .addr = @bitCast([4]u8{ 10, 0, 2, 2 }),
+    };
+
+    // An SNTP client's request: leap 0, version 4, mode 3, and nothing else to say.
+    var request: [48]u8 = @splat(0);
+    request[0] = 0x23;
+    var reply: [48]u8 = undefined;
+    var answered: u64 = 0;
+    var lost: u64 = 0;
+    for (0..n) |_| {
+        const sent = linux.sendto(fd, &request, request.len, 0, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+        if (linux.errno(sent) != .SUCCESS) fail("sendto: {s}", .{@tagName(linux.errno(sent))});
+        const got = linux.recvfrom(fd, &reply, reply.len, 0, null, null);
+        if (linux.errno(got) != .SUCCESS) {
+            lost += 1;
+            if (lost == 5) break;
+            continue;
+        }
+        answered += 1;
+    }
+    if (answered == 0) fail("the gateway answered none of the first {d} requests", .{lost});
+    r.add("round_trips", answered);
+    r.add("lost", lost);
+    r.add("bytes", (answered + lost) * request.len + answered * reply.len);
 }
 
 fn syscalls(p: Params, r: *Result) void {
