@@ -534,6 +534,16 @@ pub const BoardState = struct {
         readFlash(self.picoFlashPath(b, &path_buf), flash);
     }
 
+    /// Which of the RP2350's two pairs of cores the firmware loaded for this board asks to
+    /// run on, which its image says in a block near its start. Arm where it does not say,
+    /// which is every RP2040 image.
+    pub fn firmwareArch(self: *const BoardState, b: rp2.Board) rp2.Arch {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var head: [4096]u8 = undefined;
+        readFlash(self.picoFlashPath(b, &path_buf), &head);
+        return rp2.flashArch(&head) orelse .arm;
+    }
+
     fn readFlash(path_or_null: ?[]const u8, flash: []u8) void {
         @memset(flash, 0xff);
         const path = path_or_null orelse return;
@@ -560,7 +570,10 @@ pub const BoardState = struct {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = self.firmwarePath(b.model(), name, &path_buf) orelse return error.NoDataDir;
         readFlash(if (self.findFirmware(b.model(), name) != null) path else null, flash);
-        if (try rp2.writeUf2(flash, file, b.model()) == 0) return error.NoFirmware;
+        // Which of the RP2350's two pairs of cores the image is for decides which of its
+        // blocks are kept; the image says so again in itself, which is how it is started
+        const arch = rp2.uf2Arch(file) orelse .arm;
+        if (try rp2.writeUf2(flash, file, b.model(), arch) == 0) return error.NoFirmware;
         try writeFlash(path, flash);
         try self.addFirmware(b.model(), name);
         self.setFirmwareName(b, name);

@@ -113,12 +113,14 @@ const pico_3v3_mv = 3300;
 
 /// Writes a UF2 file's blocks for an RP2350's Arm cores into `flash` (as the boot ROM does with
 /// a file copied to its USB drive). How many bytes it wrote.
-pub fn writeUf2(flash: []u8, file: []const u8, model: Model) uf2.Error!usize {
+pub fn writeUf2(flash: []u8, file: []const u8, model: Model, arch: Arch) uf2.Error!usize {
     var it: uf2.Iterator = .{ .file = file };
     var written: usize = 0;
     while (try it.next()) |b| {
         if (b.family) |f| switch (f) {
-            .rp2350_arm_s, .rp2350_arm_ns, .data => if (model != .rp2350) continue,
+            .rp2350_arm_s, .rp2350_arm_ns => if (model != .rp2350 or arch != .arm) continue,
+            .rp2350_riscv => if (model != .rp2350 or arch != .riscv) continue,
+            .data => if (model != .rp2350) continue,
             .rp2040 => if (model != .rp2040) continue,
             else => continue,
         };
@@ -127,6 +129,80 @@ pub fn writeUf2(flash: []u8, file: []const u8, model: Model) uf2.Error!usize {
         written += b.data.len;
     }
     return written;
+}
+
+/// Which pair of cores a UF2 file is for, from the families of the blocks it carries: a file
+/// built for the RISC-V cores says so on every one of them. Null where it does not say.
+pub fn uf2Arch(file: []const u8) ?Arch {
+    var it: uf2.Iterator = .{ .file = file };
+    var riscv = false;
+    while (it.next() catch return null) |b| {
+        const f = b.family orelse continue;
+        switch (f) {
+            .rp2350_arm_s, .rp2350_arm_ns => return .arm, // (an image for both is an Arm one)
+            .rp2350_riscv => riscv = true,
+            else => {},
+        }
+    }
+    return if (riscv) .riscv else null;
+}
+
+/// An RP2350 image tells the boot ROM about itself in a block near its start, which says
+/// among other things which of the chip's two pairs of cores it was built for and, where it
+/// is not simply the first thing in the image, where it starts.
+pub const ImageDef = struct {
+    arch: Arch = .arm,
+    /// The entry point, from the image's own block; null where it leaves it to the chip (an
+    /// Arm image, whose vector table says where it begins).
+    entry: ?u32 = null,
+};
+
+const picobin_marker_start: u32 = 0xffff_ded3;
+const picobin_item_image_type: u8 = 0x42;
+const picobin_item_entry_point: u8 = 0x44;
+const picobin_item_last: u8 = 0xff;
+
+/// Reads an image's block, which is somewhere in its first few kilobytes. Null where there is
+/// none to read, which is every RP2040 image and a hand-written RP2350 one.
+pub fn imageDef(flash: []const u8) ?ImageDef {
+    const look = @min(flash.len, 4 * 1024);
+    var at: usize = 0;
+    const start = while (at + 4 <= look) : (at += 4) {
+        if (std.mem.readInt(u32, flash[at..][0..4], .little) == picobin_marker_start) break at + 4;
+    } else return null;
+
+    var def: ImageDef = .{};
+    var found = false;
+    var item = start;
+    while (item + 4 <= flash.len) {
+        const kind = flash[item];
+        if (kind == picobin_item_last) break;
+        // A item's size is in words: one byte of it, or two where its type says so
+        const words: u32 = if (kind & 0x80 != 0)
+            std.mem.readInt(u16, flash[item + 1 ..][0..2], .little)
+        else
+            flash[item + 1];
+        if (words == 0) return if (found) def else null;
+        switch (kind) {
+            picobin_item_image_type => {
+                const flags = std.mem.readInt(u16, flash[item + 2 ..][0..2], .little);
+                def.arch = if (flags >> 8 & 7 == 1) .riscv else .arm;
+                found = true;
+            },
+            picobin_item_entry_point => if (item + 8 <= flash.len) {
+                def.entry = std.mem.readInt(u32, flash[item + 4 ..][0..4], .little);
+            },
+            else => {},
+        }
+        item += words * 4;
+    }
+    return if (found) def else null;
+}
+
+/// Which pair of cores the image in `flash` was built for, as far as it says.
+pub fn flashArch(flash: []const u8) ?Arch {
+    const def = imageDef(flash) orelse return null;
+    return def.arch;
 }
 
 pub const sram_base = 0x2000_0000;
@@ -751,7 +827,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
 
         /// Writes a UF2 file's blocks for the Arm cores into flash. How many bytes it wrote.
         pub fn loadUf2(self: *Self, file: []const u8) !usize {
-            return writeUf2(self.flash, file, model);
+            return writeUf2(self.flash, file, model, arch);
         }
 
         /// Starts core 0 in the image at the start of flash, as the boot ROM does once it has found
@@ -759,7 +835,13 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
         pub fn boot(self: *Self) void {
             // (The RP2040's has its second stage boot loader first, which sets up the flash; it
             // is not run)
-            self.cores[0].reset(self, if (model == .rp2040) flash_base + 0x100 else flash_base);
+            var entry: u32 = if (model == .rp2040) flash_base + 0x100 else flash_base;
+            // A RISC-V image has no vector table to start through, so where it begins is
+            // whatever its own block says, if it says
+            if (riscv) if (imageDef(self.flash)) |def| {
+                if (def.entry) |e| entry = e;
+            };
+            self.cores[0].reset(self, entry);
             self.resetCore1(false);
         }
 
@@ -3749,4 +3831,37 @@ test "the RISC-V cores' machine-mode timer counts and interrupts" {
     try std.testing.expect(chip.mtime >= 1000);
     try std.testing.expect(core.mip & (1 << 7) != 0);
     try std.testing.expect(core.wakePending());
+}
+
+test "an image says which of the RP2350's pairs of cores it is for, and is started there" {
+    const a = h3.asm32;
+    const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+
+    // The image's own block, as the SDK puts near the start of one: its marker, an image type
+    // item saying RISC-V, an entry point, and the end of the list
+    const block = [_]u32{
+        0xffff_ded3,
+        @as(u32, 0x42) | 1 << 8 | (0x1 | 1 << 8) << 16, // image type: an executable, RISC-V
+        @as(u32, 0x44) | 3 << 8, // entry point, three words
+        flash_base + 0x40,
+        0,
+        @as(u32, 0xff) | 1 << 8, // the last item
+    };
+    for (block, 0..) |w, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], w, .little);
+
+    const def = imageDef(chip.flash).?;
+    try std.testing.expectEqual(Arch.riscv, def.arch);
+    try std.testing.expectEqual(@as(?u32, flash_base + 0x40), def.entry);
+
+    // Started, it begins where the image said rather than at the front of flash
+    for ([_]u32{ a.addi(5, 0, 7), a.ebreak() }, 0..) |insn, n| {
+        std.mem.writeInt(u32, chip.flash[0x40 + n * 4 ..][0..4], insn, .little);
+    }
+    chip.boot();
+    for (0..50) |_| {
+        chip.step();
+        if (chip.cores[0].halted != null) break;
+    }
+    try std.testing.expectEqual(@as(u32, 7), chip.cores[0].x[5]);
 }

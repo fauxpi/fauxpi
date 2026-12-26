@@ -742,9 +742,11 @@ const PicoRun = struct {
 
     /// Powers the chip down; what its firmware wrote to its flash is kept (in `w`'s board), as
     /// a Pico's flash keeps it.
-    const PicoChip = union(rp2.Model) {
+    const PicoChip = union(enum) {
         rp2040: *rp2.Rp2040,
         rp2350: *rp2.Rp2350,
+        /// The same RP2350, running the RISC-V cores a RISC-V image asks for.
+        rp2350_riscv: *rp2.Rp2350Riscv,
     };
 
     fn stop(self: *PicoRun, w: ?*window.Window) void {
@@ -768,6 +770,35 @@ const PicoRun = struct {
         self.trace = null;
     }
 
+    /// Makes a chip, gives it what the window says it has around it, and boots it.
+    fn startChip(self: *PicoRun, comptime Chip: type, gpa: std.mem.Allocator, w: *window.Window, board: rp2.Board) !*Chip {
+        const chip = try Chip.init(gpa, board.flashSize());
+        chip.log_pins = false; // the LED shows it
+        chip.captureConsole(); // the window shows it
+        if (self.trace == null) {
+            self.trace = try gpa.create(SignalTrace);
+            self.trace_gpa = gpa;
+        }
+        chip.useTrace(self.trace.?); // and what its pins do
+        w.board.readPicoFlash(board, chip.flash);
+        chip.setUniqueId(w.status.serial_u64);
+        for (w.board.devices(.rp2).slice()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
+        if (board.hasWlan()) {
+            const g = try cyw43_gspi.create(gpa, self.io, w.status.wifi_mac_address);
+            self.wlan = g;
+            self.gpa = gpa;
+            var host_name_buf: [64]u8 = undefined;
+            const host_name = host_posix.hostName(&host_name_buf);
+            g.wifi.setAccessPointName(if (host_name.len != 0) host_name else "FauxPi");
+            const wifi = wifiSecurity(w, self.opts);
+            g.wifi.setAccessPointSecurity(wifi.security, wifi.password);
+            g.wifi.net.dhcp_enabled = w.status.dhcp_enabled;
+            chip.attachWlan(g);
+        }
+        chip.boot();
+        return chip;
+    }
+
     fn frame(self: *PicoRun, gpa: std.mem.Allocator, w: *window.Window) !void {
         const powered = w.status.power_connected;
         const board = ui_board_state.picoBoard(w.status.board_model).?;
@@ -775,33 +806,12 @@ const PicoRun = struct {
         if (powered and self.chip == null) {
             w.power_reconnected = false;
             if (w.board.firmwareName(board) != null) {
-                switch (board.model()) {
+                // A Pico 2 runs whichever pair of cores its firmware was built for
+                if (board.model() == .rp2350 and w.board.firmwareArch(board) == .riscv) {
+                    self.chip = .{ .rp2350_riscv = try self.startChip(rp2.Rp2350Riscv, gpa, w, board) };
+                } else switch (board.model()) {
                     inline else => |m| {
-                        const chip = try rp2.Chip(m).init(gpa, board.flashSize());
-                        chip.log_pins = false; // the LED shows it
-                        chip.captureConsole(); // the window shows it
-                        if (self.trace == null) {
-                            self.trace = try gpa.create(SignalTrace);
-                            self.trace_gpa = gpa;
-                        }
-                        chip.useTrace(self.trace.?); // and what its pins do
-                        w.board.readPicoFlash(board, chip.flash);
-                        chip.setUniqueId(w.status.serial_u64);
-                        for (w.board.devices(.rp2).slice()) |*d| d.attach(chip) catch |err| std.log.warn("cannot attach the {s}: {s}", .{ d.kind().name(), @errorName(err) });
-                        if (board.hasWlan()) {
-                            const g = try cyw43_gspi.create(gpa, self.io, w.status.wifi_mac_address);
-                            self.wlan = g;
-                            self.gpa = gpa;
-                            var host_name_buf: [64]u8 = undefined;
-                            const host_name = host_posix.hostName(&host_name_buf);
-                            g.wifi.setAccessPointName(if (host_name.len != 0) host_name else "FauxPi");
-                            const wifi = wifiSecurity(w, self.opts);
-                            g.wifi.setAccessPointSecurity(wifi.security, wifi.password);
-                            g.wifi.net.dhcp_enabled = w.status.dhcp_enabled;
-                            chip.attachWlan(g);
-                        }
-                        chip.boot();
-                        self.chip = @unionInit(PicoChip, @tagName(m), chip);
+                        self.chip = @unionInit(PicoChip, @tagName(m), try self.startChip(rp2.Chip(m), gpa, w, board));
                     },
                 }
                 for (&w.shell.serials) |*sc| sc.clear();
