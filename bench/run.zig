@@ -1,7 +1,8 @@
 //! Runs FauxPi's benchmark: boots the bare-metal tests (bench/baremetal), or with --linux the Linux
-//! ones (a minimal Raspberry Pi kernel and bench/linux/init.zig), in FauxPi, headless, a test a
-//! boot, and reports how long each took and where FauxPi spent the time (its `--profile` report),
-//! as JSON on stdout (or `--json <file>`) and a table on stderr.
+//! ones (a minimal Raspberry Pi kernel and bench/linux/init.zig) on a Pi Zero, or with --linux-pi4
+//! the same on a Pi 4 Model B, in FauxPi, headless, a test a boot, and reports how long each took
+//! and where FauxPi spent the time (its `--profile` report), as JSON on stdout (or `--json
+//! <file>`) and a table on stderr.
 //!
 //! `zig build bench` builds FauxPi, the tests and this, and passes this the paths of all three;
 //! what comes after `--` is for this (`zig build bench -- --help`).
