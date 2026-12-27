@@ -283,6 +283,8 @@ pub const Layout = struct {
         sio_fifo: u6,
         sio_fifo_per_core: bool,
         sio_bell: ?u6,
+        /// SIO's interrupt for the RISC-V platform timer, which the RP2040 has not got.
+        sio_mtimecmp: ?u6,
         spi: u6,
         uart: u6,
         adc: u6,
@@ -380,6 +382,7 @@ pub const layouts = struct {
             .sio_fifo = 25,
             .sio_fifo_per_core = false,
             .sio_bell = 26,
+            .sio_mtimecmp = 29,
             .spi = spi_mod.first_irq,
             .uart = 33,
             .adc = adc_mod.irq,
@@ -451,6 +454,7 @@ pub const layouts = struct {
             .sio_fifo = 15,
             .sio_fifo_per_core = true,
             .sio_bell = null,
+            .sio_mtimecmp = null,
             .spi = 18,
             .uart = 20,
             .adc = 22,
@@ -967,6 +971,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 until = @min(until orelse c, c);
             };
             if (self.trng.nextIrqCycle()) |c| until = @min(until orelse c, c);
+            if (self.riscvTimerWake()) |c| until = @min(until orelse c, c);
             // A core polling goes round its loop once more after this, to see what changed
             // (before it could skip ahead again)
             for (&self.polls) |*w| w.polling = false;
@@ -1184,9 +1189,16 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
             } else self.pollPinWatchers(self.nowNs(), false);
             // Each core has its own SIO interrupts (its FIFO's, and its doorbells), and its own
             // GPIO interrupt
+            // The platform timer's interrupt reaches a core two ways: as the standard timer
+            // interrupt, and as one of SIO's, which is the one the SDK would rather a program
+            // took, as it gives way to a higher priority handler
+            const mtime_now: u64 = if (riscv) self.riscvTime() else 0;
             for (&self.cores, 0..) |*core, n| {
                 var own = levels;
                 const f = &self.fifo[n];
+                if (riscv) if (cfg.irq.sio_mtimecmp) |m| {
+                    if (mtime_now >= self.mtimecmp[n]) own |= @as(u64, 1) << m;
+                };
                 if (f.count != 0 or f.underflow or self.fifo[n ^ 1].overflow) own |= @as(u64, 1) << (sio_irq_fifo + if (cfg.irq.sio_fifo_per_core) @as(u6, @intCast(n)) else 0);
                 if (cfg.irq.sio_bell) |b| {
                     if (self.doorbells[n] != 0) own |= @as(u64, 1) << b;
@@ -2355,6 +2367,20 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 self.mtime_at = now;
             }
             return self.mtime;
+        }
+
+        /// The cycle a core's platform timer is next due at, to sleep no further than.
+        fn riscvTimerWake(self: *Self) ?u64 {
+            if (!riscv or self.mtime_ctrl & 1 == 0) return null;
+            const now = self.riscvTime();
+            const per: u64 = if (self.mtime_ctrl & 2 != 0) 1 else cfg.cycles_per_us;
+            var at: ?u64 = null;
+            for (self.mtimecmp) |cmp| {
+                if (cmp == std.math.maxInt(u64)) continue; // nothing waiting on it
+                const c = if (cmp <= now) self.mtime_at else self.mtime_at +| (cmp - now) *| per;
+                at = @min(at orelse c, c);
+            }
+            return at;
         }
 
         /// Raises or lowers each core's timer interrupt, which it takes where its handler is
@@ -3836,15 +3862,42 @@ test "the RISC-V cores' machine-mode timer counts and interrupts" {
     }, 0..) |insn, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], insn, .little);
 
     chip.boot();
-    for (0..400) |_| chip.step();
     const core = &chip.cores[0];
-    try std.testing.expect(core.mip & (1 << 7) == 0); // not yet
-
-    // A thousand microseconds on, the timer is through
-    while (chip.nowUs() < 1100) chip.step();
-    try std.testing.expect(chip.mtime >= 1000);
+    // It comes through when it is due and not before (by the clock: the chip sleeps the
+    // core right up to the compare value rather than running round the loop to it)
+    while (core.mip & (1 << 7) == 0 and chip.nowUs() < 2000) chip.step();
     try std.testing.expect(core.mip & (1 << 7) != 0);
+    try std.testing.expect(chip.nowUs() >= 1000);
+    try std.testing.expect(chip.mtime >= 1000);
     try std.testing.expect(core.wakePending());
+    // SIO raises it as well, which is the one the SDK would rather a program took
+    try std.testing.expect(core.irq_level & (@as(u64, 1) << 29) != 0);
+}
+
+test "a RISC-V core waiting on the platform timer is slept right up to it" {
+    const a = h3.asm32;
+    const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+
+    const sio: u32 = 0xd000_0000;
+    for ([_]u32{
+        a.lui(3, sio),
+        a.addi(4, 0, 1000),
+        a.sw(3, 4, 0x1b8), //          MTIMECMP, a thousand microseconds out
+        a.sw(3, 0, 0x1bc),
+        a.addi(5, 0, 1 << 7),
+        a.csrrs(0, 0x304, 5), //       mie: the timer
+        a.jal(0, 0), //                and round for ever
+    }, 0..) |insn, n| std.mem.writeInt(u32, chip.flash[n * 4 ..][0..4], insn, .little);
+
+    chip.boot();
+    var steps: u32 = 0;
+    while (chip.nowUs() < 1000 and steps < 2000) : (steps += 1) chip.step();
+
+    // A thousand microseconds is a hundred and fifty thousand cycles: it got there by
+    // sleeping to the deadline, not by retiring every instruction on the way
+    try std.testing.expect(chip.nowUs() >= 1000);
+    try std.testing.expect(steps < 2000);
 }
 
 test "an image says which of the RP2350's pairs of cores it is for, and is started there" {
