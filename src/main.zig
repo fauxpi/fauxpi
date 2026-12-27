@@ -60,6 +60,7 @@ pub const vc4_v3d42 = @import("vc4/v3d42.zig");
 pub const vc4_qpu42 = @import("vc4/qpu42.zig");
 pub const vc4_qpu42_sim = @import("vc4/qpu42_sim.zig");
 pub const vc4_v3d42_cl = @import("vc4/v3d42_cl.zig");
+pub const vc4_v3d42_shader = @import("vc4/v3d42_shader.zig");
 pub const vc4_hdmi_pi4 = @import("vc4/hdmi_pi4.zig");
 pub const profile = @import("profile.zig");
 pub const vc4_hvs = @import("vc4/hvs.zig");
