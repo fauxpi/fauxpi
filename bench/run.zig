@@ -26,6 +26,11 @@ const usage =
     \\                    (aarch64-linux-gnu-gcc) with a 64-bit init, running only the tests that
     \\                    do not draw, FauxPi having no VideoCore VI. Only a board with an Ethernet
     \\                    socket (1b+, 3b+, 4b) can run the networking test
+    \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+ runs both,
+    \\                    and boots both by default, as Raspberry Pi OS ships it both ways. A
+    \\                    Zero's and a 1b+'s ARMv6 cores have no 64-bit mode, and a 4b here has no
+    \\                    32-bit kernel. The 64-bit kernel is built without vc4, so a width that
+    \\                    has no vc4 runs only the tests that do not draw
     \\  --linux-pi4       Short for --board=4b
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
     \\                    the pinned commit, fetched once)
@@ -66,6 +71,19 @@ const config_txt =
 /// The one test a board must have an Ethernet socket to run.
 const network_test = "linux_network";
 
+/// A kernel's word size, which `--bits` picks between on a board that can boot either.
+const Bits = enum {
+    @"32",
+    @"64",
+
+    fn name(self: Bits) []const u8 {
+        return switch (self) {
+            .@"32" => "32",
+            .@"64" => "64",
+        };
+    }
+};
+
 /// One of the benchmark's three kernels, named as Raspberry Pi OS names its own. An ARMv6 image
 /// and an ARMv7 one cannot be one image: a V6 kernel hangs looking a Cortex-A53 up in its processor
 /// table, before it has a console to say so on, which is why a board with those cores takes `v7`
@@ -77,6 +95,17 @@ const Kernel = enum {
 
     fn is64(self: Kernel) bool {
         return self == .arm64;
+    }
+
+    fn bits(self: Kernel) Bits {
+        return if (self.is64()) .@"64" else .@"32";
+    }
+
+    /// Whether its configuration builds vc4, which the drawing tests draw through. The 64-bit
+    /// one's leaves DRM out: the only board that had to boot it draws with a VideoCore VI, which
+    /// FauxPi does not model, so there was nothing there for vc4 to drive.
+    fn hasVc4(self: Kernel) bool {
+        return !self.is64();
     }
 
     /// What the firmware looks for on the card, and what the benchmark writes it there as.
@@ -121,14 +150,27 @@ const Board = enum {
         return self != .zero;
     }
 
-    /// Which kernel it boots: a Zero and a 1 B+ the ARMv6 one, a 3 B+ the 32-bit ARMv7 one on
-    /// four Cortex-A53s, and a Pi 4 the 64-bit one.
-    fn kernel(self: Board) Kernel {
+    /// The kernels it can boot, the one it boots by default first. An ARMv6 core has no 64-bit
+    /// mode at all, so a Zero and a 1 B+ have only the ARMv6 kernel; a 3 B+ runs either width, as
+    /// Raspberry Pi OS ships it both ways, and so the benchmark boots it both ways.
+    fn kernels(self: Board) []const Kernel {
         return switch (self) {
-            .zero, .b_plus => .v6,
-            .three_b_plus => .v7,
-            .four_b => .arm64,
+            .zero, .b_plus => &.{.v6},
+            .three_b_plus => &.{ .v7, .arm64 },
+            .four_b => &.{.arm64},
         };
+    }
+
+    /// The kernel it boots at a width, or none where it cannot run that width at all.
+    fn kernelFor(self: Board, want: Bits) ?Kernel {
+        for (self.kernels()) |k| if (k.bits() == want) return k;
+        return null;
+    }
+
+    /// Whether FauxPi models the graphics it draws with: a Pi 4's are a VideoCore VI, which it
+    /// does not, so that board runs none of the drawing tests whichever kernel it boots.
+    fn gpuModelled(self: Board) bool {
+        return self != .four_b;
     }
 
     /// Where its mini UART is, for the early console. Only a board that consoles on it has one.
@@ -185,7 +227,7 @@ fn linuxConfigTxt(arena: std.mem.Allocator, kernel: Kernel) ![]const u8 {
     , .{
         kernel.imageName(),
         @intFromBool(kernel.is64()),
-        if (kernel.is64()) "" else "dtoverlay=vc4-kms-v3d\n",
+        if (kernel.hasVc4()) "dtoverlay=vc4-kms-v3d\n" else "",
     });
 }
 
@@ -247,8 +289,7 @@ const KernelBuild = struct {
     overlay: ?[]const u8,
 };
 
-fn kernelBuild(o: Options) KernelBuild {
-    const kernel = o.board.kernel();
+fn kernelBuild(o: Options, kernel: Kernel) KernelBuild {
     const arm: KernelBuild = .{
         .arch = "ARCH=arm",
         .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
@@ -286,9 +327,9 @@ fn kernelBuild(o: Options) KernelBuild {
 
 /// The Linux kernel for the tests, its device tree and (on the Zero) vc4's overlay: built (once,
 /// for a configuration) from `--linux-src`, or the pinned commit fetched into the cache.
-fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8) ![]const NamedFile {
+fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, kernel: Kernel, cache: []const u8) ![]const NamedFile {
     const cwd = std.Io.Dir.cwd();
-    const kb = kernelBuild(o);
+    const kb = kernelBuild(o, kernel);
     const fragment = try cwd.readFileAlloc(io, kb.config, arena, .limited(1 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(fragment, &digest, .{});
@@ -373,6 +414,8 @@ const Options = struct {
     linux_config64: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
+    /// The widths to boot, empty for every width the board has a kernel for.
+    bits: std.ArrayList(Bits) = .empty,
     scale: u32 = 100,
     width: u32 = 1280,
     height: u32 = 720,
@@ -424,6 +467,18 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             };
             o.linux = true;
+        } else if (std.mem.startsWith(u8, a, "--bits=")) {
+            const b = a["--bits=".len..];
+            if (std.mem.eql(u8, b, "32")) {
+                try o.bits.append(arena, .@"32");
+            } else if (std.mem.eql(u8, b, "64")) {
+                try o.bits.append(arena, .@"64");
+            } else if (std.mem.eql(u8, b, "both")) {
+                try o.bits.appendSlice(arena, &.{ .@"32", .@"64" });
+            } else {
+                std.debug.print("--bits takes 32, 64 or both\n", .{});
+                return 2;
+            }
         } else if (std.mem.eql(u8, a, "--linux-pi4")) {
             o.linux = true;
             o.board = .four_b;
@@ -439,7 +494,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("64-bit Linux (--board=4b):\n", .{});
+            std.debug.print("Linux without vc4 (--board=4b, or --bits=64):\n", .{});
             for (bench_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
@@ -494,56 +549,93 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("--image writes a card for a Pi Zero and its firmware, not for a {s}\n", .{o.board.model()});
         return 2;
     }
-    const list: []const bench_tests.Test = if (o.board.kernel().is64())
-        &bench_tests.linux64
-    else if (o.linux) &bench_tests.linux else &bench_tests.all;
-    for (o.tests.items) |t| if (!isTestIn(list, t)) {
-        const which = if (o.board.kernel().is64()) "64-bit Linux" else if (o.linux) "Linux" else "bare-metal";
-        std.debug.print("{s} isn't a {s} test: run the bare-metal and Linux tests apart\n", .{ t, which });
-        return 2;
-    };
+    // Which kernels to boot: the board's for each width asked for, or every width it can run, so
+    // that a board which runs both is tested both ways rather than only its default way.
+    var kernels: std.ArrayList(Kernel) = .empty;
+    if (o.bits.items.len == 0) {
+        try kernels.appendSlice(arena, o.board.kernels());
+    } else for (o.bits.items) |b| {
+        const k = o.board.kernelFor(b) orelse {
+            std.debug.print("a {s} cannot boot a {s}-bit kernel\n", .{ o.board.model(), b.name() });
+            return 2;
+        };
+        var had = false;
+        for (kernels.items) |seen| {
+            if (seen == k) had = true;
+        }
+        if (!had) try kernels.append(arena, k);
+    }
+    // A named test has to be one some width of this board runs; one that only the other width
+    // runs is left to that width below rather than failing the run.
+    for (o.tests.items) |t| {
+        var anywhere = false;
+        for (kernels.items) |k| {
+            if (isTestIn(testList(o, k), t)) anywhere = true;
+        }
+        if (!anywhere) {
+            const which = if (o.linux or kernels.items[0].is64()) "Linux" else "bare-metal";
+            std.debug.print("{s} isn't a {s} test a {s} runs: run the bare-metal and Linux tests apart\n", .{ t, which, o.board.model() });
+            return 2;
+        }
+    }
     // Only a board with a socket can be asked to use one.
     if (!o.board.hasEthernet()) for (o.tests.items) |t| if (std.mem.eql(u8, t, network_test)) {
         std.debug.print("a {s} has no Ethernet socket: run {s} with --board=1b+, 3b+ or 4b\n", .{ o.board.model(), network_test });
         return 2;
     };
-    if (o.tests.items.len == 0) for (list) |t| {
-        // Running them all on a board with no socket leaves the networking one out rather than
-        // failing: it is the board that cannot, not the run that is wrong.
-        if (!o.board.hasEthernet() and std.mem.eql(u8, t.name, network_test)) continue;
-        try o.tests.append(arena, t.name);
-    };
     if (o.modes.items.len == 0) try o.modes.append(arena, "gpu");
 
     const cwd = std.Io.Dir.cwd();
-    // The guest: the bare-metal kernel.img, or Linux's init (and the kernel, built).
-    const guest = if (o.board.kernel().is64()) o.init64 else if (o.linux) o.init else o.kernel;
-    const kernel = try cwd.readFileAlloc(io, guest, arena, .limited(16 << 20));
     const cache = try cacheDir(arena, init.environ_map);
     try cwd.createDirPath(io, cache);
 
     if (o.image) |path| {
         // For a real Pi Zero: every test, and the firmware to boot it (and Linux, built).
+        const boots = kernels.items[0];
+        const guest = try cwd.readFileAlloc(io, if (o.linux) o.init else o.kernel, arena, .limited(16 << 20));
         const files = if (o.linux)
-            try std.mem.concat(arena, NamedFile, &.{ try fetchAll(arena, io, cache, &firmware), try buildLinux(arena, io, o, cache) })
+            try std.mem.concat(arena, NamedFile, &.{ try fetchAll(arena, io, cache, &firmware), try buildLinux(arena, io, o, boots, cache) })
         else
             try fetchAll(arena, io, cache, &(firmware ++ [_]Download{device_tree}));
-        const patched = try patch(arena, kernel, "all", o);
-        try makeImage(arena, io, o, cache, path, patched, files);
+        const patched = try patch(arena, guest, "all", o);
+        try makeImage(arena, io, o, boots, cache, path, patched, files);
         std.debug.print("wrote {s}: the benchmark for a Raspberry Pi Zero (results on the serial port, GPIO 14, 115200 baud)\n", .{path});
         return 0;
     }
-    const dtb: []const NamedFile = if (o.linux) try buildLinux(arena, io, o, cache) else try fetchAll(arena, io, cache, &.{device_tree});
 
     var runs: std.ArrayList(Run) = .empty;
     var failed = false;
-    for (o.modes.items) |mode| {
-        for (o.tests.items) |name| {
-            for (0..o.repeat) |rep| {
-                std.debug.print("{s} ({s}{s}{s})...\n", .{ name, mode, if (o.repeat > 1) ", run " else "", if (o.repeat > 1) try std.fmt.allocPrint(arena, "{d}", .{rep + 1}) else "" });
-                const r = try runTest(arena, io, o, cache, kernel, dtb, name, mode);
-                if (r.err != null) failed = true;
-                try runs.append(arena, r);
+    for (kernels.items) |k| {
+        const list = testList(o, k);
+        // The guest: the bare-metal kernel.img, or Linux's init, of the kernel's own width.
+        const guest = if (k.is64()) o.init64 else if (o.linux) o.init else o.kernel;
+        const kernel = try cwd.readFileAlloc(io, guest, arena, .limited(16 << 20));
+        const dtb: []const NamedFile = if (o.linux or k.is64())
+            try buildLinux(arena, io, o, k, cache)
+        else
+            try fetchAll(arena, io, cache, &.{device_tree});
+        // The width goes in the logs' names only when a run covers more than one, so that a board
+        // which boots the one way keeps the names it has always written.
+        const tag = if (kernels.items.len > 1) try std.fmt.allocPrint(arena, "-{s}", .{k.bits().name()}) else "";
+        var names: std.ArrayList([]const u8) = .empty;
+        if (o.tests.items.len == 0) {
+            for (list) |t| {
+                // Running them all on a board with no socket leaves the networking one out rather
+                // than failing: it is the board that cannot, not the run that is wrong.
+                if (!o.board.hasEthernet() and std.mem.eql(u8, t.name, network_test)) continue;
+                try names.append(arena, t.name);
+            }
+        } else for (o.tests.items) |t| {
+            if (isTestIn(list, t)) try names.append(arena, t);
+        }
+        for (o.modes.items) |mode| {
+            for (names.items) |name| {
+                for (0..o.repeat) |rep| {
+                    std.debug.print("{s} ({s}, {s}-bit{s}{s})...\n", .{ name, mode, k.bits().name(), if (o.repeat > 1) ", run " else "", if (o.repeat > 1) try std.fmt.allocPrint(arena, "{d}", .{rep + 1}) else "" });
+                    const r = try runTest(arena, io, o, k, cache, kernel, dtb, name, mode, tag);
+                    if (r.err != null) failed = true;
+                    try runs.append(arena, r);
+                }
             }
         }
     }
@@ -557,6 +649,14 @@ pub fn main(init: std.process.Init) !u8 {
     }
     printTable(runs.items);
     return if (failed) 1 else 0;
+}
+
+/// Which tests a board can run on a kernel: the bare-metal suite unless Linux was asked for (a
+/// 64-bit kernel here is only ever Linux), and of the Linux suite the drawing tests only where
+/// there is a vc4 to draw with — the board's own graphics modelled, and vc4 in the kernel.
+fn testList(o: Options, kernel: Kernel) []const bench_tests.Test {
+    if (!o.linux and !kernel.is64()) return &bench_tests.all;
+    return if (o.board.gpuModelled() and kernel.hasVc4()) &bench_tests.linux else &bench_tests.linux64;
 }
 
 fn isTestIn(list: []const bench_tests.Test, name: []const u8) bool {
@@ -621,11 +721,11 @@ fn patch(arena: std.mem.Allocator, kernel: []const u8, name: []const u8, o: Opti
 
 /// Writes an SD card image at `path`: config.txt, kernel.img, and `files`; or for Linux, `kernel`
 /// is init, in an initramfs, and `files` the kernel and its device tree and overlay.
-fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8, path: []const u8, kernel: []const u8, files: []const NamedFile) !void {
+fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, work: []const u8, path: []const u8, kernel: []const u8, files: []const NamedFile) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
     const boot: []const NamedFile = if (o.linux) &.{
-        .{ .name = "config.txt", .data = try linuxConfigTxt(arena, o.board.kernel()) },
+        .{ .name = "config.txt", .data = try linuxConfigTxt(arena, boots) },
         .{ .name = "cmdline.txt", .data = try cmdlineTxt(arena, o.board) },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
     } else &.{
@@ -651,6 +751,8 @@ fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, work: []const u8,
 const Run = struct {
     name: []const u8,
     mode: []const u8,
+    /// The width of the kernel it booted.
+    bits: Bits,
     /// The host's time from the test's start to its end (the boot not counted), the whole boot, and
     /// from FauxPi starting to the first test (the guest booting).
     wall_ms: f64 = 0,
@@ -669,21 +771,21 @@ fn now(io: std.Io) i96 {
     return std.Io.Clock.awake.now(io).nanoseconds;
 }
 
-fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8, kernel: []const u8, dtb: []const NamedFile, name: []const u8, mode: []const u8) !Run {
-    var run: Run = .{ .name = name, .mode = mode };
+fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cache: []const u8, kernel: []const u8, dtb: []const NamedFile, name: []const u8, mode: []const u8, tag: []const u8) !Run {
+    var run: Run = .{ .name = name, .mode = mode, .bits = boots.bits() };
     const work = try std.fs.path.join(arena, &.{ cache, "work" });
     try std.Io.Dir.cwd().createDirPath(io, work);
     const image = try std.fs.path.join(arena, &.{ work, "bench.img" });
     const profile_path = try std.fs.path.join(arena, &.{ work, "profile.json" });
     std.Io.Dir.cwd().deleteFile(io, profile_path) catch {};
-    try makeImage(arena, io, o, work, image, try patch(arena, kernel, name, o), dtb);
+    try makeImage(arena, io, o, boots, work, image, try patch(arena, kernel, name, o), dtb);
 
     const size = try std.fmt.allocPrint(arena, "{d}x{d}", .{ o.width, o.height });
     const v3d_mode = if (std.mem.eql(u8, mode, "gpu-fragments")) "gpu_fragments" else mode;
     // FauxPi's own messages go to a file (with --log), or nowhere.
     const stderr_path = if (o.log) |dir| blk: {
         try std.Io.Dir.cwd().createDirPath(io, dir);
-        break :blk try std.fmt.allocPrint(arena, "{s}/{s}-{s}.stderr", .{ dir, name, mode });
+        break :blk try std.fmt.allocPrint(arena, "{s}/{s}-{s}{s}.stderr", .{ dir, name, mode, tag });
     } else "/dev/null";
     const stderr_file = try std.Io.Dir.cwd().createFile(io, stderr_path, .{});
     defer stderr_file.close(io);
@@ -746,7 +848,7 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8, 
     if (!ended and run.err == null) run.err = if (term == .exited) "the test didn't finish" else "FauxPi stopped (timeout?)";
     run.profile = std.Io.Dir.cwd().readFileAlloc(io, profile_path, arena, .limited(1 << 20)) catch "";
     if (o.log) |dir| {
-        const p = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.serial", .{ dir, name, mode });
+        const p = try std.fmt.allocPrint(arena, "{s}/{s}-{s}{s}.serial", .{ dir, name, mode, tag });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = serial.written() });
     }
     if (run.err) |e| std.debug.print("  {s} ({s}): {s}\n", .{ name, mode, e });
@@ -756,7 +858,7 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, cache: []const u8, 
 fn writeJson(w: *std.Io.Writer, o: Options, runs: []const Run) !void {
     try w.print("{{\n  \"scale\": {d},\n  \"size\": \"{d}x{d}\",\n  \"runs\": [", .{ o.scale, o.width, o.height });
     for (runs, 0..) |r, i| {
-        try w.print("{s}\n    {{\n      \"test\": \"{s}\",\n      \"v3d\": \"{s}\",\n      \"wall_ms\": {d:.3},\n      \"guest_ms\": {d:.3},\n      \"boot_ms\": {d:.3},\n      \"to_test_ms\": {d:.3},\n      \"values\": {{ {s} }}", .{ if (i == 0) "" else ",", r.name, r.mode, r.wall_ms, r.guest_ms, r.boot_ms, r.to_test_ms, r.values });
+        try w.print("{s}\n    {{\n      \"test\": \"{s}\",\n      \"v3d\": \"{s}\",\n      \"bits\": {s},\n      \"wall_ms\": {d:.3},\n      \"guest_ms\": {d:.3},\n      \"boot_ms\": {d:.3},\n      \"to_test_ms\": {d:.3},\n      \"values\": {{ {s} }}", .{ if (i == 0) "" else ",", r.name, r.mode, r.bits.name(), r.wall_ms, r.guest_ms, r.boot_ms, r.to_test_ms, r.values });
         if (r.err) |e| try w.print(",\n      \"error\": \"{f}\"", .{std.zig.fmtString(e)});
         if (r.profile.len > 0) {
             try w.writeAll(",\n      \"fauxpi\": ");
@@ -775,9 +877,9 @@ fn writeJson(w: *std.Io.Writer, o: Options, runs: []const Run) !void {
 
 /// A table of the runs on stderr: each test's times, and FauxPi's biggest stages.
 fn printTable(runs: []const Run) void {
-    std.debug.print("\n{s:<14} {s:<13} {s:>10} {s:>10}  {s}\n", .{ "test", "v3d", "wall ms", "guest ms", "FauxPi's biggest stages (ms)" });
+    std.debug.print("\n{s:<14} {s:<13} {s:>4} {s:>10} {s:>10}  {s}\n", .{ "test", "v3d", "bits", "wall ms", "guest ms", "FauxPi's biggest stages (ms)" });
     for (runs) |r| {
-        std.debug.print("{s:<14} {s:<13} {d:>10.1} {d:>10.1}  ", .{ r.name, r.mode, r.wall_ms, r.guest_ms });
+        std.debug.print("{s:<14} {s:<13} {s:>4} {d:>10.1} {d:>10.1}  ", .{ r.name, r.mode, r.bits.name(), r.wall_ms, r.guest_ms });
         if (r.err) |e| {
             std.debug.print("error: {s}\n", .{e});
             continue;
