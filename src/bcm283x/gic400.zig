@@ -121,6 +121,14 @@ pub const Gic400 = struct {
         if (active and !was and self.isEdge(id)) self.pending[w] |= bit;
     }
 
+    /// Whether a peripheral's line is up. A level-sensitive interrupt stays pending in the
+    /// distributor for as long as this holds, which is what makes a line that is never lowered
+    /// show up as a storm rather than as one interrupt.
+    pub fn spiActive(self: *const Gic400, id: u32) bool {
+        std.debug.assert(id >= SPI_BASE and id < IDS);
+        return self.level[id / 32] & (@as(u32, 1) << @intCast(id % 32)) != 0;
+    }
+
     /// Puts core `core`'s private line `id` (16..31) at `active`.
     pub fn setPpi(self: *Gic400, core: u2, id: u32, active: bool) void {
         std.debug.assert(id >= PPI_BASE and id < 32);

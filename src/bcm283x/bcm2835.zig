@@ -1070,7 +1070,24 @@ pub const Bcm2835 = struct {
             (@as(u32, @intFromBool(self.sdhost.irqPending())) << 24) |
             (@as(u32, @intFromBool(self.uart0.irqPending())) << 25) |
             (@as(u32, @intFromBool(self.sdhci.irqPending() or (self.soc == .bcm2711 and self.emmc2.irqPending()))) << 30);
-        if (self.soc.hasGic()) self.updateGicSpisBank(2);
+        if (self.soc.hasGic()) {
+            self.updateGicSpisBank(2);
+            self.updatePi4PixelValveIrqs();
+        }
+    }
+
+    /// Hands the five pixelvalves' interrupt lines to a BCM2711's GIC. These are the one part of
+    /// bank 2 that does not reach the GIC through the bank itself: the chip gives each pixelvalve
+    /// its own shared interrupt, and two of the five have no bank bit at all because a VideoCore IV
+    /// had no such pixelvalves. Without this a display driver that has asked for end-of-frame on a
+    /// pixelvalve sits waiting for an interrupt the chip would have delivered.
+    inline fn updatePi4PixelValveIrqs(self: *Bcm2835) void {
+        const PV = pv_mod.PixelValve;
+        self.gic.setSpi(PV.PV0_IRQ_ID, self.pv0.irqPending());
+        self.gic.setSpi(PV.PV2_IRQ_ID, self.pv2.irqPending());
+        self.gic.setSpi(PV.PV3_IRQ_ID, self.pv3.irqPending());
+        // Pixelvalve 1 and pixelvalve 4 are wired to the same line, so either of them raises it.
+        self.gic.setSpi(PV.PV1_IRQ_ID, self.pv1.irqPending() or self.pv4.irqPending());
     }
 
     /// Which bank bit each of the BCM2711's shared peripheral interrupts comes from, as
@@ -1148,6 +1165,10 @@ pub const Bcm2835 = struct {
         self.pv0.triggerVblank();
         self.pv1.triggerVblank();
         self.pv2.triggerVblank();
+        // Only a BCM2711 has these two. Elsewhere nothing can enable them, as nothing maps them,
+        // and a pixelvalve that is not scanning out has no frame to end.
+        self.pv3.triggerVblank();
+        self.pv4.triggerVblank();
         self.smi.triggerVblank();
         self.hvs.notifyVblank();
         self.usb.hid.syncCursorFeedback(self.hvs.getCursorHotspot(self.vc_ram));
@@ -1547,6 +1568,7 @@ pub const Bcm2835 = struct {
             return;
         }
         pv.write32(addr - base, val);
+        self.updateIrqsBank2();
     }
 
     /// The BCM2711's HDMI block, whose pages hold several devices apiece. Everything in them that
@@ -3279,6 +3301,55 @@ test "a Pi 4's two HDMI transmitters and five pixelvalves answer where the drive
     older.soc = .bcm2837;
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3f20a010));
     try std.testing.expect(older.unmapped_mmio_used);
+}
+
+test "a Pi 4's scanning pixelvalve ends a frame on the GIC line the driver listens to" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.soc = .bcm2711;
+
+    const PV = pv_mod.PixelValve;
+    const pv2 = 0xfe20a000; // the one that drives HDMI socket 0
+    const pv4 = 0xfe216000; // the one that drives HDMI socket 1
+
+    // A display driver starts a pixelvalve scanning and then asks it for end-of-frame. The
+    // acknowledge comes first: a pixelvalve powers up with the bit already set, so that a driver
+    // waiting for a frame to end before it has started one is not left waiting for ever.
+    soc.write32(pv2 + 0x00, PV.PV_CONTROL_EN);
+    soc.write32(pv2 + 0x04, PV.PV_VCONTROL_VIDEN);
+    soc.write32(pv2 + 0x28, PV.PV_INT_VFP_START);
+    soc.write32(pv2 + 0x24, PV.PV_INT_VFP_START);
+    try std.testing.expect(!soc.gic.spiActive(PV.PV2_IRQ_ID));
+
+    // Then each frame raises the line, and the handler's acknowledge lowers it again. The line is
+    // level-sensitive, so one that stayed up would be a storm rather than a frame.
+    soc.triggerVblank();
+    try std.testing.expect(soc.gic.spiActive(PV.PV2_IRQ_ID));
+    soc.write32(pv2 + 0x28, PV.PV_INT_VFP_START);
+    try std.testing.expect(!soc.gic.spiActive(PV.PV2_IRQ_ID));
+
+    // The other sockets' pixelvalves are quiet all the while, each on its own line
+    try std.testing.expect(!soc.gic.spiActive(PV.PV0_IRQ_ID));
+    try std.testing.expect(!soc.gic.spiActive(PV.PV1_IRQ_ID));
+    try std.testing.expect(!soc.gic.spiActive(PV.PV3_IRQ_ID));
+
+    // A pixelvalve nothing has started scans nothing, so no frame of its ever ends
+    soc.write32(pv4 + 0x28, PV.PV_INT_VFP_START);
+    soc.write32(pv4 + 0x24, PV.PV_INT_VFP_START);
+    soc.triggerVblank();
+    try std.testing.expect(!soc.gic.spiActive(PV.PV1_IRQ_ID));
+
+    // Started, it reports on the line it shares with pixelvalve 1, which is itself still quiet
+    soc.write32(pv4 + 0x00, PV.PV_CONTROL_EN);
+    soc.write32(pv4 + 0x04, PV.PV_VCONTROL_VIDEN);
+    soc.write32(pv4 + 0x28, PV.PV_INT_VFP_START);
+    soc.triggerVblank();
+    try std.testing.expect(soc.gic.spiActive(PV.PV1_IRQ_ID));
+    try std.testing.expectEqual(@as(u32, 0), soc.pv1.inten);
 }
 
 test "a Pi 4 guest takes a GIC interrupt and acknowledges it on its own core" {

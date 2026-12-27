@@ -1546,6 +1546,8 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 const guest_vblank_irq_enabled = (soc.pv0.inten != 0) or
                     (soc.pv1.inten != 0) or
                     (soc.pv2.inten != 0) or
+                    (soc.pv3.inten != 0) or
+                    (soc.pv4.inten != 0) or
                     ((soc.hvs.dispctrl & 0x3f80) != 0);
                 const has_activity = soc.hvs.dlist_updated or
                     (soc.act_led_hold_frames > 0) or

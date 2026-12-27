@@ -18,6 +18,17 @@ pub const PixelValve = struct {
     pub const PV3_2711_BASE: u32 = 0x20c12000;
     pub const PV4_2711_BASE: u32 = 0x20216000;
 
+    /// The GIC lines a BCM2711 gives them, as `bcm2711.dtsi` assigns them. A VideoCore IV
+    /// reported all three of its pixelvalves through bank 2 of the legacy interrupt controller;
+    /// a BCM2711 wires each of its five straight to the GIC, and the numbers moved along with
+    /// the addresses -- pixelvalve 3 inherited the line the old pixelvalve 2 used, and
+    /// pixelvalve 4 shares one with pixelvalve 1, so that line is the two of them together.
+    pub const PV0_IRQ_ID: u32 = 32 + 109;
+    pub const PV1_IRQ_ID: u32 = 32 + 110;
+    pub const PV2_IRQ_ID: u32 = 32 + 101;
+    pub const PV3_IRQ_ID: u32 = 32 + 106;
+    pub const PV4_IRQ_ID: u32 = 32 + 110;
+
     pub const PV_CONTROL_EN: u32 = 1 << 0;
     pub const PV_VCONTROL_VIDEN: u32 = 1 << 0;
     pub const PV_INT_VFP_START: u32 = 1 << 7;
