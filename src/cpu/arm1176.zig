@@ -1946,9 +1946,12 @@ pub fn Arm1176(comptime Bus: type) type {
             self.setSpsr(saved_cpsr);
             self.r[14] = lr_val;
 
-            // Clear T (enter ARM state) and the IT state, set I (disable IRQ), set A on abort/irq,
-            // E from SCTLR.EE
+            // Clear the IT state, set I (disable IRQ), set A on abort/irq, and take the
+            // instruction set and the byte order from SCTLR: TE says which state the vectors are
+            // written in, EE which way round their words are. A Thumb-2 kernel sets TE, its
+            // vectors being Thumb like the rest of it, and reads as ARM if that is ignored.
             self.cpsr &= ~(PsrFlags.T | PsrFlags.E | it_mask);
+            if ((self.mmu.sctlr & (1 << 30)) != 0) self.cpsr |= PsrFlags.T;
             if ((self.mmu.sctlr & (1 << 25)) != 0) self.cpsr |= PsrFlags.E;
             self.cpsr |= PsrFlags.I;
             if (disable_fiq) self.cpsr |= PsrFlags.F;
@@ -9920,4 +9923,57 @@ test "MSR leaves CPSR's execution state alone, which a Thumb-2 kernel counts on"
     try std.testing.expectEqual(@as(u32, 0), arm_cpu.cpsr & Cpu.it_mask);
     try std.testing.expectEqual(PsrFlags.I, arm_cpu.cpsr & PsrFlags.I);
     try std.testing.expectEqual(@as(u32, 0x1f), arm_cpu.cpsr & PsrFlags.MODE_MASK);
+}
+
+test "an exception is entered in the state SCTLR.TE asks for" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    const ram = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(ram);
+    var bus: TestBus = .{ .ram = ram };
+
+    // A Thumb-2 kernel writes its vectors in Thumb and sets SCTLR.TE to say so, every exception
+    // then being entered in Thumb state. One entered in ARM reads that vector as an ARM word and
+    // branches into nothing. A kernel whose vectors are ARM leaves TE clear and gets ARM state.
+    for ([_]bool{ false, true }) |thumb_vectors| {
+        @memset(ram, 0);
+        std.mem.writeInt(u32, ram[0x1000..][0..4], 0xe7f000f0, .little); // a permanently undefined word
+        const cpu = try allocator.create(Cpu);
+        defer allocator.destroy(cpu);
+        cpu.* = .{};
+        cpu.initReset(0x1000, 0, 0, 0);
+        cpu.mmu.is_cortex_a53 = true;
+        if (thumb_vectors) cpu.mmu.sctlr |= (1 << 30);
+        cpu.stepOne(&bus);
+        try std.testing.expectEqual(Mode.und, cpu.mode());
+        try std.testing.expectEqual(@as(u32, 0x04), cpu.r[15]); // the undefined-instruction vector
+        try std.testing.expectEqual(thumb_vectors, cpu.isThumb());
+    }
 }
