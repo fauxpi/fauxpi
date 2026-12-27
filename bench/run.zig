@@ -101,13 +101,6 @@ const Kernel = enum {
         return if (self.is64()) .@"64" else .@"32";
     }
 
-    /// Whether its configuration builds vc4, which the drawing tests draw through. The 64-bit
-    /// one's leaves DRM out: the only board that had to boot it draws with a VideoCore VI, which
-    /// FauxPi does not model, so there was nothing there for vc4 to drive.
-    fn hasVc4(self: Kernel) bool {
-        return !self.is64();
-    }
-
     /// What the firmware looks for on the card, and what the benchmark writes it there as.
     fn imageName(self: Kernel) []const u8 {
         return switch (self) {
@@ -214,9 +207,9 @@ fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
 }
 
 /// The card's `config.txt` for a Linux boot: which kernel the firmware is to load and in which
-/// mode, and vc4's overlay for the boards whose drawing tests want it. A 64-bit boot gets none:
-/// only a Pi 4 runs one here, and it draws with a VideoCore VI, which FauxPi does not model.
-fn linuxConfigTxt(arena: std.mem.Allocator, kernel: Kernel) ![]const u8 {
+/// mode, and vc4's overlay for the boards whose drawing tests want it, whichever width they boot.
+/// A Pi 4 gets none: it draws with a VideoCore VI, which FauxPi does not model.
+fn linuxConfigTxt(arena: std.mem.Allocator, board: Board, kernel: Kernel) ![]const u8 {
     return std.fmt.allocPrint(arena,
         \\# FauxPi's Linux benchmark: a minimal Raspberry Pi kernel, init in an initramfs.
         \\kernel={s}
@@ -227,7 +220,7 @@ fn linuxConfigTxt(arena: std.mem.Allocator, kernel: Kernel) ![]const u8 {
     , .{
         kernel.imageName(),
         @intFromBool(kernel.is64()),
-        if (kernel.hasVc4()) "dtoverlay=vc4-kms-v3d\n" else "",
+        if (board.gpuModelled()) "dtoverlay=vc4-kms-v3d\n" else "",
     });
 }
 
@@ -274,8 +267,8 @@ fn runOk(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
 const KernelBuild = struct {
     arch: []const u8,
     cross: []const u8,
-    /// The configuration fragment `make tinyconfig` is merged with.
-    config: []const u8,
+    /// The configuration fragments `make tinyconfig` is merged with, in order.
+    config: []const []const u8,
     /// Where in the cache the build goes, a kernel to a directory.
     out_dir: []const u8,
     /// Where the kernel and the device trees are built, under it.
@@ -289,11 +282,11 @@ const KernelBuild = struct {
     overlay: ?[]const u8,
 };
 
-fn kernelBuild(o: Options, kernel: Kernel) KernelBuild {
+fn kernelBuild(arena: std.mem.Allocator, o: Options, kernel: Kernel) !KernelBuild {
     const arm: KernelBuild = .{
         .arch = "ARCH=arm",
         .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
-        .config = o.linux_config,
+        .config = try arena.dupe([]const u8, &.{ o.linux_config, o.linux_config_vc4 }),
         .out_dir = "linux-build-v6",
         .boot_dir = "arch/arm/boot",
         .image_file = "zImage",
@@ -307,20 +300,32 @@ fn kernelBuild(o: Options, kernel: Kernel) KernelBuild {
         // The same compiler and the same targets, from a fragment that asks for ARMv7 and SMP
         .v7 => blk: {
             var kb = arm;
-            kb.config = o.linux_config_v7;
+            kb.config = try arena.dupe([]const u8, &.{ o.linux_config_v7, o.linux_config_vc4 });
             kb.out_dir = "linux-build-v7";
             break :blk kb;
         },
-        .arm64 => .{
-            .arch = "ARCH=arm64",
-            .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
-            .config = o.linux_config64,
-            .out_dir = "linux-build-arm64",
-            .boot_dir = "arch/arm64/boot",
-            .image_file = "Image",
-            .image_name = kernel.imageName(),
-            .dtb = o.board.dtb(),
-            .overlay = null,
+        // A 64-bit kernel is built with vc4 only for a board whose graphics FauxPi models. A Pi 4
+        // draws with a VideoCore VI, which it does not, and vc4 there would wait for ever on an
+        // HDMI I2C bus that board's kernel has no driver for; the two go to their own directories,
+        // so one board's kernel is not rebuilt whenever the other's is wanted.
+        .arm64 => blk: {
+            var kb: KernelBuild = .{
+                .arch = "ARCH=arm64",
+                .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
+                .config = try arena.dupe([]const u8, &.{o.linux_config64}),
+                .out_dir = "linux-build-arm64",
+                .boot_dir = "arch/arm64/boot",
+                .image_file = "Image",
+                .image_name = kernel.imageName(),
+                .dtb = o.board.dtb(),
+                .overlay = null,
+            };
+            if (o.board.gpuModelled()) {
+                kb.config = try arena.dupe([]const u8, &.{ o.linux_config64, o.linux_config_vc4 });
+                kb.out_dir = "linux-build-arm64-vc4";
+                kb.overlay = "overlays/vc4-kms-v3d.dtbo";
+            }
+            break :blk kb;
         },
     };
 }
@@ -329,8 +334,13 @@ fn kernelBuild(o: Options, kernel: Kernel) KernelBuild {
 /// for a configuration) from `--linux-src`, or the pinned commit fetched into the cache.
 fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, kernel: Kernel, cache: []const u8) ![]const NamedFile {
     const cwd = std.Io.Dir.cwd();
-    const kb = kernelBuild(o, kernel);
-    const fragment = try cwd.readFileAlloc(io, kb.config, arena, .limited(1 << 20));
+    const kb = try kernelBuild(arena, o, kernel);
+    var fragments: std.ArrayList(u8) = .empty;
+    for (kb.config) |path| {
+        try fragments.appendSlice(arena, try cwd.readFileAlloc(io, path, arena, .limited(1 << 20)));
+        try fragments.append(arena, '\n');
+    }
+    const fragment = fragments.items;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(fragment, &digest, .{});
     const stamp_text = try std.fmt.allocPrint(arena, "{s} {s}\n", .{ o.linux_src orelse linux_commit, std.fmt.bytesToHex(digest, .lower) });
@@ -354,13 +364,14 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, kernel: Kernel, 
     const dtb = try std.fs.path.join(arena, &.{ dts, kb.dtb });
     const built = if (cwd.readFileAlloc(io, stamp, arena, .limited(4096))) |old| std.mem.eql(u8, old, stamp_text) else |_| false;
     if (!built) {
-        std.debug.print("building the kernel (tinyconfig and {s}), once: a minute or two\n", .{kb.config});
+        std.debug.print("building the kernel (tinyconfig and {s}), once: a minute or two\n", .{kb.config[0]});
         try cwd.createDirPath(io, out);
         const o_arg = try std.fmt.allocPrint(arena, "O={s}", .{out});
         const make: []const []const u8 = &.{ "make", "-s", "-C", src, o_arg, kb.arch, kb.cross };
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{"tinyconfig"} }));
         const dot_config = try std.fs.path.join(arena, &.{ out, ".config" });
-        try runOk(arena, io, &.{ try std.fs.path.join(arena, &.{ src, "scripts/kconfig/merge_config.sh" }), "-m", "-O", out, dot_config, kb.config });
+        const merge: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ src, "scripts/kconfig/merge_config.sh" }), "-m", "-O", out, dot_config };
+        try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ merge, kb.config }));
         try runOk(arena, io, try std.mem.concat(arena, []const u8, &.{ make, &.{"olddefconfig"} }));
         // Every option set took effect (one whose dependencies aren't met is dropped quietly).
         const config = try cwd.readFileAlloc(io, dot_config, arena, .limited(1 << 20));
@@ -412,6 +423,8 @@ const Options = struct {
     /// The 64-bit init, for the one board whose kernel is 64-bit.
     init64: []const u8 = "",
     linux_config64: []const u8 = "",
+    /// vc4's own fragment, merged into every kernel that has a vc4 to drive.
+    linux_config_vc4: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
     /// The widths to boot, empty for every width the board has a kernel for.
@@ -460,6 +473,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.linux_config_v7 = a["--linux-config-v7=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config64=")) {
             o.linux_config64 = a["--linux-config64=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-config-vc4=")) {
+            o.linux_config_vc4 = a["--linux-config-vc4=".len..];
         } else if (std.mem.startsWith(u8, a, "--board=")) {
             const name = a["--board=".len..];
             o.board = Board.parse(name) orelse {
@@ -652,11 +667,11 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// Which tests a board can run on a kernel: the bare-metal suite unless Linux was asked for (a
-/// 64-bit kernel here is only ever Linux), and of the Linux suite the drawing tests only where
-/// there is a vc4 to draw with — the board's own graphics modelled, and vc4 in the kernel.
+/// 64-bit kernel here is only ever Linux), and of the Linux suite the drawing tests only on a board
+/// whose graphics FauxPi models, whichever width it boots.
 fn testList(o: Options, kernel: Kernel) []const bench_tests.Test {
     if (!o.linux and !kernel.is64()) return &bench_tests.all;
-    return if (o.board.gpuModelled() and kernel.hasVc4()) &bench_tests.linux else &bench_tests.linux64;
+    return if (o.board.gpuModelled()) &bench_tests.linux else &bench_tests.linux64;
 }
 
 fn isTestIn(list: []const bench_tests.Test, name: []const u8) bool {
@@ -725,7 +740,7 @@ fn makeImage(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, wo
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ o.mkimage, path, "auto" });
     const boot: []const NamedFile = if (o.linux) &.{
-        .{ .name = "config.txt", .data = try linuxConfigTxt(arena, boots) },
+        .{ .name = "config.txt", .data = try linuxConfigTxt(arena, o.board, boots) },
         .{ .name = "cmdline.txt", .data = try cmdlineTxt(arena, o.board) },
         .{ .name = "initramfs.cpio", .data = try initramfs(arena, kernel) },
     } else &.{

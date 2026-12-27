@@ -203,6 +203,7 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     run.addPrefixedFileArg("--linux-config=", b.path("bench/linux/bench.config"));
     run.addPrefixedFileArg("--linux-config-v7=", b.path("bench/linux/armv7.config"));
     run.addPrefixedFileArg("--linux-config64=", b.path("bench/linux/linux64.config"));
+    run.addPrefixedFileArg("--linux-config-vc4=", b.path("bench/linux/vc4.config"));
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
