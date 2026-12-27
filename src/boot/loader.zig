@@ -399,9 +399,15 @@ pub fn loadFromSdImageWithDisplay(
     const full_cmdline = std.mem.trim(u8, raw_cmdline, " \t\r\n");
 
     const overlays = try overlaysWithDisplay(&cfg, alloc, dsi_display);
+    const map_path = try std.fmt.allocPrint(alloc, "{s}{s}overlay_map.dtb", .{ cfg.os_prefix, cfg.overlay_prefix });
+    const overlay_map = fs.readFileAlloc(alloc, map_path) catch null;
     for (overlays) |*o| {
         if (o.name.len == 0) continue;
-        const p = try std.fmt.allocPrint(alloc, "{s}{s}{s}.dtbo", .{ cfg.os_prefix, cfg.overlay_prefix, o.name });
+        const file = overlayFileName(alloc, overlay_map, o.name, board_model.soc()) catch o.name orelse {
+            std.debug.print("fauxpi: dtoverlay {s}: not for this board\n", .{o.name});
+            continue;
+        };
+        const p = try std.fmt.allocPrint(alloc, "{s}{s}{s}.dtbo", .{ cfg.os_prefix, cfg.overlay_prefix, file });
         o.dtbo = fs.readFileAlloc(alloc, p) catch |err| blk: {
             std.debug.print("fauxpi: dtoverlay {s}: failed to load {s}: {s}\n", .{ o.name, p, @errorName(err) });
             break :blk null;
@@ -418,6 +424,43 @@ pub fn loadFromSdImageWithDisplay(
         } else false,
         .framebuffer_size = framebuffer_size,
     });
+}
+
+/// Which `.dtbo` file a `dtoverlay=` name means on this chip, which `overlays/overlay_map.dtb`
+/// decides. One overlay often cannot serve every board -- the peripherals it points at moved, or
+/// the block it configures is a different one -- so Raspberry Pi ship a per-chip overlay beside
+/// the generic one and a map saying which to use. `vc4-kms-v3d` on a Pi 4 is `vc4-kms-v3d-pi4`,
+/// and applying the generic one instead fails on a symbol the BCM2711's tree does not have.
+///
+/// The map holds a node per overlay name, carrying one property per chip: absent means the
+/// overlay is not for that chip, empty means use it as it is, and a string names the one to use
+/// instead -- which may itself redirect, so the chain is followed. A card with no map, or an
+/// overlay the map does not mention, is left alone; cards predate overlays that came later.
+fn overlayFileName(
+    alloc: std.mem.Allocator,
+    map_dtb: ?[]const u8,
+    name: []const u8,
+    soc: @import("../bcm283x/bcm2835.zig").Bcm2835.SocKind,
+) !?[]const u8 {
+    const dtb = map_dtb orelse return name;
+    var tree = fdt.Tree.parse(alloc, dtb) catch return name;
+    // A BCM2836 and a BCM2837 answer to the BCM2835's key: the firmware groups the chips whose
+    // overlays are interchangeable, which is every board before the Pi 4.
+    const key = switch (soc) {
+        .bcm2835, .bcm2837 => "bcm2835",
+        .bcm2711 => "bcm2711",
+    };
+    var current = name;
+    // Long enough for any chain the map holds, and short enough that one pointing at itself ends.
+    for (0..4) |_| {
+        const node = tree.root.findChild(current) orelse return current;
+        const prop = node.getProp(key) orelse return null;
+        if (prop.len == 0) return current;
+        const next = std.mem.sliceTo(prop, 0);
+        if (next.len == 0 or std.mem.eql(u8, next, current)) return current;
+        current = next;
+    }
+    return current;
 }
 
 /// The VideoCore's share of SDRAM, at the top, when `config.txt` sets no `gpu_mem`.
@@ -1067,4 +1110,35 @@ test "each board's device tree is one the Raspberry Pi kernel builds" {
         }
         try std.testing.expectEqualStrings(want.dtb, dtbCandidatesForModel(board)[0]);
     }
+}
+
+test "an overlay map sends a Pi 4 to the overlay built for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // A map in the shape Raspberry Pi ship: a node per overlay, a property per chip. An empty
+    // property means the overlay serves that chip as it is, and a string names the one that does.
+    var map = try fdt.Tree.initEmpty(alloc);
+    const generic = try map.root.findOrCreateChild(alloc, "vc4-kms-v3d");
+    try generic.setProp(alloc, "bcm2835", "");
+    try generic.setStringProp(alloc, "bcm2711", "vc4-kms-v3d-pi4");
+    const pi4 = try map.root.findOrCreateChild(alloc, "vc4-kms-v3d-pi4");
+    try pi4.setProp(alloc, "bcm2711", "");
+    // One only an older chip has, as `audremap` is: a Pi 4 is not offered it at all.
+    const older = try map.root.findOrCreateChild(alloc, "old-only");
+    try older.setProp(alloc, "bcm2835", "");
+    const blob = try map.serialize(alloc);
+
+    try std.testing.expectEqualStrings("vc4-kms-v3d-pi4", (try overlayFileName(alloc, blob, "vc4-kms-v3d", .bcm2711)).?);
+    // A BCM2836 and a BCM2837 answer to the BCM2835's key, so a Pi 3 takes the generic one
+    try std.testing.expectEqualStrings("vc4-kms-v3d", (try overlayFileName(alloc, blob, "vc4-kms-v3d", .bcm2837)).?);
+    // Asking for the Pi 4's overlay by name is already right, and is not sent on again
+    try std.testing.expectEqualStrings("vc4-kms-v3d-pi4", (try overlayFileName(alloc, blob, "vc4-kms-v3d-pi4", .bcm2711)).?);
+    // Not for this chip at all
+    try std.testing.expectEqual(@as(?[]const u8, null), try overlayFileName(alloc, blob, "old-only", .bcm2711));
+    // An overlay the map does not mention, and a card with no map, are both left alone: cards
+    // predate the overlays that came after them
+    try std.testing.expectEqualStrings("i2c-rtc", (try overlayFileName(alloc, blob, "i2c-rtc", .bcm2711)).?);
+    try std.testing.expectEqualStrings("vc4-kms-v3d", (try overlayFileName(alloc, null, "vc4-kms-v3d", .bcm2711)).?);
 }
