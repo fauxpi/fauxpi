@@ -1,25 +1,26 @@
-//! FauxPi's Linux benchmark: init (PID 1) for a minimal Raspberry Pi kernel on the Pi Zero
-//! (bench/linux/bench.config), run from an initramfs. It times the boot, system calls and page
-//! faults, then draws the GPU tests' scenes (bench/scene.zig) through the vc4 DRM driver: the
+//! FauxPi's Linux tests: init (PID 1) for a minimal Raspberry Pi kernel on the Pi Zero
+//! (integration/linux/armv6.config), run from an initramfs. It times the boot, system calls and
+//! page faults, then draws the GPU tests' scenes (integration/scene.zig) through the vc4 DRM
+//! driver: the
 //! kernel validates each frame's binning control list and shaders (SUBMIT_CL) and writes the
 //! rendering list, and KMS shows the frames by page flips. It prints, on the console:
 //!
-//!     BENCH-BEGIN <test>
-//!     BENCH-END <test> guest_us=<µs> <name>=<value> ...
+//!     TEST-BEGIN <test>
+//!     TEST-END <test> guest_us=<µs> <name>=<value> ...
 //!
-//! then `BENCH-DONE`, and restarts the board (through the watchdog), which ends FauxPi's run.
+//! then `TEST-DONE`, and restarts the board (through the watchdog), which ends FauxPi's run.
 //! What runs is chosen by patching `config` in this binary (found by its magic), as in the
 //! bare-metal suite.
 
 const std = @import("std");
 const linux = std.os.linux;
 const scene = @import("scene");
-const bench_tests = @import("bench_tests");
+const integration_tests = @import("integration_tests");
 const features = @import("features.zig");
 
-/// What to run: patched in by the runner (as bench/baremetal/main.zig's).
+/// What to run: patched in by the runner (as integration/baremetal/main.zig's).
 const Config = extern struct {
-    magic: [16]u8 = "FAUXPI-BENCH-CFG".*,
+    magic: [integration_tests.config_magic.len]u8 = integration_tests.config_magic.*,
     test_name: [32]u8 = padded("all"),
     scale: u32 = 100,
     width: u32 = 1280,
@@ -52,13 +53,13 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
-    print("BENCH-ERROR " ++ fmt ++ "\n", args);
+    print("TEST-ERROR " ++ fmt ++ "\n", args);
     finish();
 }
 
 /// Ends the run: the board restarts (FauxPi stops).
 fn finish() noreturn {
-    print("BENCH-DONE\n", .{});
+    print("TEST-DONE\n", .{});
     _ = linux.reboot(.MAGIC1, .MAGIC2, .RESTART, null);
     while (true) _ = linux.pause();
 }
@@ -82,21 +83,21 @@ pub fn main() noreturn {
     const cfg = readConfig();
     const name = std.mem.sliceTo(&cfg.test_name, 0);
     const p: Params = .{ .scale = std.math.clamp(cfg.scale, 1, 10000), .width = cfg.width, .height = cfg.height, .boot_us = boot_us };
-    print("BENCH-START tests={s} scale={d} size={d}x{d}\n", .{ name, p.scale, p.width, p.height });
+    print("TEST-START tests={s} scale={d} size={d}x{d}\n", .{ name, p.scale, p.width, p.height });
     var ran: usize = 0;
     for (tests) |t| {
         if (!std.mem.eql(u8, name, "all") and !std.mem.eql(u8, name, t.name)) continue;
-        print("BENCH-BEGIN {s}\n", .{t.name});
+        print("TEST-BEGIN {s}\n", .{t.name});
         const start = now();
         var result: Result = .{};
         t.run(p, &result);
         const us = now() - start;
-        print("BENCH-END {s} guest_us={d}", .{ t.name, us });
+        print("TEST-END {s} guest_us={d}", .{ t.name, us });
         for (result.values[0..result.len]) |v| print(" {s}={d}", .{ v.name, v.value });
         print("\n", .{});
         ran += 1;
     }
-    if (ran == 0) print("BENCH-ERROR no test named {s}\n", .{name});
+    if (ran == 0) print("TEST-ERROR no test named {s}\n", .{name});
     finish();
 }
 
@@ -129,18 +130,18 @@ const Test = struct {
 };
 
 comptime {
-    // The table leads with the Zero's tests, in the order bench/tests.zig lists them, and the ones
-    // only a Pi 4 runs follow: either list names nothing this cannot run.
-    if (tests.len < bench_tests.linux.len) @compileError("bench/tests.zig lists other tests");
-    for (tests[0..bench_tests.linux.len], bench_tests.linux) |t, known| {
-        if (!std.mem.eql(u8, t.name, known.name)) @compileError("bench/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
+    // The table leads with the Zero's tests, in the order integration/tests.zig lists them, and
+    // the ones only a Pi 4 runs follow: either list names nothing this cannot run.
+    if (tests.len < integration_tests.linux.len) @compileError("integration/tests.zig lists other tests");
+    for (tests[0..integration_tests.linux.len], integration_tests.linux) |t, known| {
+        if (!std.mem.eql(u8, t.name, known.name)) @compileError("integration/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
     }
-    for (bench_tests.linux64) |known| {
+    for (integration_tests.linux64) |known| {
         var found = false;
         for (tests) |t| {
             if (std.mem.eql(u8, t.name, known.name)) found = true;
         }
-        if (!found) @compileError("bench/tests.zig lists " ++ known.name ++ ", which init cannot run");
+        if (!found) @compileError("integration/tests.zig lists " ++ known.name ++ ", which init cannot run");
     }
 }
 

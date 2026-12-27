@@ -1,12 +1,12 @@
-//! FauxPi's bare-metal benchmark: a `kernel.img` for the Raspberry Pi Zero (BCM2835) that runs
+//! FauxPi's bare-metal tests: a `kernel.img` for the Raspberry Pi Zero (BCM2835) that runs
 //! one test (or all of them) straight on the hardware, with no operating system, and resets the
 //! board when done. Each test prints, on the serial port (PL011, as the firmware leaves it):
 //!
-//!     BENCH-BEGIN <test>
-//!     BENCH-END <test> guest_us=<µs> <name>=<value> ...
+//!     TEST-BEGIN <test>
+//!     TEST-END <test> guest_us=<µs> <name>=<value> ...
 //!
-//! and the suite `BENCH-DONE`. `guest_us` is the board's own time (its 1 MHz system timer): on
-//! FauxPi, emulated time; the host's time between the lines is for `bench/run.zig` to take.
+//! and the suite `TEST-DONE`. `guest_us` is the board's own time (its 1 MHz system timer): on
+//! FauxPi, emulated time; the host's time between the lines is for `integration/run.zig` to take.
 //!
 //! What runs is chosen by patching `config` in `kernel.img` (found by its magic): see `Config`.
 
@@ -23,11 +23,11 @@ const qpu_tests = @import("v3d_qpu.zig");
 const user = @import("v3d_user.zig");
 const hvs_features = @import("hvs_features.zig");
 const stress = @import("v3d_stress.zig");
-const bench_tests = @import("bench_tests");
+const integration_tests = @import("integration_tests");
 
 /// What to run: patched into kernel.img by the runner (found by `magic`).
 pub const Config = extern struct {
-    magic: [16]u8 = "FAUXPI-BENCH-CFG".*,
+    magic: [integration_tests.config_magic.len]u8 = integration_tests.config_magic.*,
     /// The test's name, or "all", NUL-padded.
     test_name: [32]u8 = padded("all"),
     /// How much work: 100 is each test's usual amount; 1 to 10000.
@@ -90,23 +90,23 @@ export fn kmain() noreturn {
     const cfg = readConfig();
     const name = std.mem.sliceTo(&cfg.test_name, 0);
     const scale = std.math.clamp(cfg.scale, 1, 10000);
-    hw.print("BENCH-START tests={s} scale={d} size={d}x{d}\n", .{ name, scale, cfg.width, cfg.height });
+    hw.print("TEST-START tests={s} scale={d} size={d}x{d}\n", .{ name, scale, cfg.width, cfg.height });
     var ran: usize = 0;
     for (tests) |t| {
         if (!std.mem.eql(u8, name, "all") and !std.mem.eql(u8, name, t.name)) continue;
-        hw.print("BENCH-BEGIN {s}\n", .{t.name});
+        hw.print("TEST-BEGIN {s}\n", .{t.name});
         hw.heap.reset();
         const start = hw.timer.now();
         var result: Result = .{};
         t.run(.{ .scale = scale, .width = cfg.width, .height = cfg.height }, &result);
         const us = hw.timer.now() - start;
-        hw.print("BENCH-END {s} guest_us={d}", .{ t.name, us });
+        hw.print("TEST-END {s} guest_us={d}", .{ t.name, us });
         for (result.values[0..result.len]) |v| hw.print(" {s}={d}", .{ v.name, v.value });
         hw.print("\n", .{});
         ran += 1;
     }
-    if (ran == 0) hw.print("BENCH-ERROR no test named {s}\n", .{name});
-    hw.print("BENCH-DONE\n", .{});
+    if (ran == 0) hw.print("TEST-ERROR no test named {s}\n", .{name});
+    hw.print("TEST-DONE\n", .{});
     hw.reset();
 }
 
@@ -142,9 +142,9 @@ const Test = struct {
 
 comptime {
     // The same tests, in the same order, as the runner knows.
-    if (tests.len != bench_tests.all.len) @compileError("bench/tests.zig lists other tests");
-    for (tests, bench_tests.all) |t, known| {
-        if (!std.mem.eql(u8, t.name, known.name)) @compileError("bench/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
+    if (tests.len != integration_tests.all.len) @compileError("integration/tests.zig lists other tests");
+    for (tests, integration_tests.all) |t, known| {
+        if (!std.mem.eql(u8, t.name, known.name)) @compileError("integration/tests.zig lists " ++ known.name ++ ", not " ++ t.name);
     }
 }
 
@@ -303,15 +303,15 @@ fn exceptionEntry() callconv(.naked) noreturn {
 }
 
 export fn exceptionReport(cpsr: u32, lr: u32) noreturn {
-    hw.print("BENCH-ERROR panic: CPU exception (mode 0x{x}) at 0x{x}\n", .{ cpsr & 0x1f, lr });
-    hw.print("BENCH-DONE\n", .{});
+    hw.print("TEST-ERROR panic: CPU exception (mode 0x{x}) at 0x{x}\n", .{ cpsr & 0x1f, lr });
+    hw.print("TEST-DONE\n", .{});
     hw.reset();
 }
 
 pub const panic = std.debug.FullPanic(panicked);
 
 fn panicked(msg: []const u8, _: ?usize) noreturn {
-    hw.print("BENCH-ERROR panic: {s}\n", .{msg});
-    hw.print("BENCH-DONE\n", .{});
+    hw.print("TEST-ERROR panic: {s}\n", .{msg});
+    hw.print("TEST-DONE\n", .{});
     hw.reset();
 }

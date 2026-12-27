@@ -1,4 +1,4 @@
-//! The BCM2835's devices the benchmark uses, at their ARM physical addresses (no MMU): the serial
+//! The BCM2835's devices the tests use, at their ARM physical addresses (no MMU): the serial
 //! port, the system timer, the power manager's watchdog (to end the run), the DMA engine, and
 //! memory for the tests.
 
@@ -95,7 +95,7 @@ pub const heap = struct {
         const a = @max(alignment, 16);
         const addr = std.mem.alignForward(usize, next, a);
         const end = addr + n * @sizeOf(T);
-        if (end > limit) @panic("out of benchmark memory");
+        if (end > limit) @panic("out of test memory");
         next = end;
         return @as([*]T, @ptrFromInt(addr))[0..n];
     }

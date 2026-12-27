@@ -1,5 +1,5 @@
-//! The benchmark's tests, by name (shared by the suites and their runner), and what each
-//! measures: the bare-metal suite's (bench/baremetal) and the Linux one's (bench/linux).
+//! The integration tests, by name (shared by the suites and their runner), and what each measures:
+//! the bare-metal suite's (integration/baremetal) and the Linux one's (integration/linux).
 //!
 //! Besides timing workloads, the `v3d_*` feature tests and `kms_v3d_*`/`kms_planes` exercise
 //! the VideoCore IV's features as its reference guide (the VideoCore IV 3D Architecture
@@ -29,6 +29,12 @@
 //!
 //! What they can't show: the HVS's composed output (on a Pi it goes to the display, so the HVS
 //! tests measure composing, not pixels), and timing-dependent results (which QPU ran what).
+
+/// What marks the guests' `Config` in a built kernel, so that the runner can find it there and
+/// patch in which test to run. The two guests declare `magic` as exactly this many bytes, and the
+/// runner skips exactly this many to reach the rest, so all three take it from here: a name of some
+/// other length would otherwise leave the runner patching the fields one byte out.
+pub const config_magic = "FAUXPI-TESTS-CFG";
 
 pub const Test = struct {
     name: []const u8,

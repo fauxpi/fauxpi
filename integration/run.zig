@@ -1,25 +1,26 @@
-//! Runs FauxPi's benchmark: boots the bare-metal tests (bench/baremetal), or with --linux the Linux
-//! ones (a minimal Raspberry Pi kernel and bench/linux/init.zig) on a Pi Zero, or with --linux-pi4
-//! the same on a Pi 4 Model B, in FauxPi, headless, a test a boot, and reports how long each took
-//! and where FauxPi spent the time (its `--profile` report), as JSON on stdout (or `--json
+//! Runs FauxPi's integration tests: boots the bare-metal ones (integration/baremetal), or with
+//! --linux the Linux ones (a minimal Raspberry Pi kernel and integration/linux/init.zig) on a Pi
+//! Zero, or with --linux-pi4 the same on a Pi 4 Model B, in FauxPi, headless, a test a boot. A test
+//! that reports an error, or whose boot never finishes it, fails the run; what each test took and
+//! where FauxPi spent the time (its `--profile` report) comes out as JSON on stdout (or `--json
 //! <file>`) and a table on stderr.
 //!
-//! `zig build bench` builds FauxPi, the tests and this, and passes this the paths of all three;
-//! what comes after `--` is for this (`zig build bench -- --help`).
+//! `zig build integration` builds FauxPi, the tests and this, and passes this the paths of all
+//! three; what comes after `--` is for this (`zig build integration -- --help`).
 
 const std = @import("std");
-const bench_tests = @import("bench_tests");
+const integration_tests = @import("integration_tests");
 
 const usage =
-    \\usage: zig build bench -- [options] [test ...]
+    \\usage: zig build integration -- [options] [test ...]
     \\
-    \\Boots FauxPi's bare-metal benchmark (bench/baremetal), or the Linux one (--linux), a test a
-    \\boot, headless, and reports each test's time and where FauxPi spent it, as JSON (stdout, or
-    \\--json) and a table (stderr). With no tests named, runs them all.
+    \\Boots FauxPi's bare-metal tests (integration/baremetal), or the Linux ones (--linux), a test a
+    \\boot, headless, and reports whether each finished, what it took and where FauxPi spent it, as
+    \\JSON (stdout, or --json) and a table (stderr). With no tests named, runs them all.
     \\
     \\  --linux           The Linux tests: a minimal Raspberry Pi kernel for the Pi Zero (built
-    \\                    once, into ~/.cache/fauxpi-bench, with arm-linux-gnueabihf-gcc), and init
-    \\                    drawing through vc4 and KMS; naming one of them does too
+    \\                    once, into ~/.cache/fauxpi-integration, with arm-linux-gnueabihf-gcc),
+    \\                    and init drawing through vc4 and KMS; naming one of them does too
     \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. A
     \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ and a 4b take a 32-bit ARMv7
     \\                    one of their own, an ARMv6 image hanging on a Cortex-A53, and a 64-bit
@@ -59,7 +60,7 @@ const firmware = [_]Download{
 };
 
 const config_txt =
-    \\# FauxPi's bare-metal benchmark: a 32-bit kernel at 0x8000, printing on the PL011.
+    \\# FauxPi's bare-metal tests: a 32-bit kernel at 0x8000, printing on the PL011.
     \\kernel=kernel.img
     \\arm_64bit=0
     \\enable_uart=1
@@ -82,7 +83,7 @@ const Bits = enum {
     }
 };
 
-/// One of the benchmark's three kernels, named as Raspberry Pi OS names its own. An ARMv6 image
+/// One of the tests' three kernels, named as Raspberry Pi OS names its own. An ARMv6 image
 /// and an ARMv7 one cannot be one image: a V6 kernel hangs looking a Cortex-A53 up in its processor
 /// table, before it has a console to say so on, which is why a board with those cores takes `v7`
 /// and not the Zero's kernel.
@@ -99,7 +100,7 @@ const Kernel = enum {
         return if (self.is64()) .@"64" else .@"32";
     }
 
-    /// What the firmware looks for on the card, and what the benchmark writes it there as.
+    /// What the firmware looks for on the card, and what the runner writes it there as.
     fn imageName(self: Kernel) []const u8 {
         return switch (self) {
             .v6 => "kernel.img",
@@ -143,7 +144,7 @@ const Board = enum {
 
     /// The kernels it can boot, the one it boots by default first. An ARMv6 core has no 64-bit
     /// mode at all, so a Zero and a 1 B+ have only the ARMv6 kernel; a 3 B+ and a Pi 4 run either
-    /// width, as Raspberry Pi OS ships them both ways, and so the benchmark boots them both ways.
+    /// width, as Raspberry Pi OS ships them both ways, and so the tests are run both ways.
     /// Which width each leads with is the one its own OS is: a 3 B+'s 32-bit, a Pi 4's 64-bit.
     fn kernels(self: Board) []const Kernel {
         return switch (self) {
@@ -210,7 +211,7 @@ fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
 /// A Pi 4 gets none: it draws with a VideoCore VI, which FauxPi does not model.
 fn linuxConfigTxt(arena: std.mem.Allocator, board: Board, kernel: Kernel) ![]const u8 {
     return std.fmt.allocPrint(arena,
-        \\# FauxPi's Linux benchmark: a minimal Raspberry Pi kernel, init in an initramfs.
+        \\# FauxPi's Linux tests: a minimal Raspberry Pi kernel, init in an initramfs.
         \\kernel={s}
         \\arm_64bit={d}
         \\enable_uart=1
@@ -260,7 +261,7 @@ fn runOk(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     }
 }
 
-/// What building one of the benchmark's kernels comes to: what to build it for, the fragments to
+/// What building one of the tests' kernels comes to: what to build it for, the fragments to
 /// configure it with, where the build goes and what comes out of it. There is one of these per
 /// configuration, not per board, and the ones that differ only in vc4 build side by side.
 const KernelBuild = struct {
@@ -357,7 +358,7 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, kernel: Kernel, 
         break :blk dir;
     };
     const out = try std.fs.path.join(arena, &.{ cache, kb.out_dir });
-    const stamp = try std.fs.path.join(arena, &.{ out, "fauxpi-bench.stamp" });
+    const stamp = try std.fs.path.join(arena, &.{ out, "fauxpi-integration.stamp" });
     const dts = try std.fs.path.join(arena, &.{ out, kb.boot_dir, "dts" });
     const image = try std.fs.path.join(arena, &.{ out, kb.boot_dir, kb.image_file });
     const dtb = try std.fs.path.join(arena, &.{ dts, kb.dtb });
@@ -384,7 +385,7 @@ fn buildLinux(arena: std.mem.Allocator, io: std.Io, o: Options, kernel: Kernel, 
         }
     }
     // Making the targets is left outside that: the configuring is once a configuration, but a board
-    // the bench has not booted before still wants its own device tree built, and make only builds
+    // the runner has not booted before still wants its own device tree built, and make only builds
     // what is missing, so a second board costs seconds rather than another kernel.
     {
         const o_arg = try std.fmt.allocPrint(arena, "O={s}", .{out});
@@ -505,11 +506,11 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         } else if (std.mem.eql(u8, a, "--list")) {
             std.debug.print("Bare-metal:\n", .{});
-            for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            for (integration_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
-            for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            for (integration_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux without vc4 (--board=4b, either width):\n", .{});
-            for (bench_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
+            for (integration_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
         } else if (std.mem.eql(u8, a, "--v3d")) {
@@ -543,12 +544,12 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("unknown option {s}\n{s}", .{ a, usage });
             return 2;
         } else {
-            if (isTestIn(&bench_tests.linux64, a) and !isTestIn(&bench_tests.linux, a)) {
+            if (isTestIn(&integration_tests.linux64, a) and !isTestIn(&integration_tests.linux, a)) {
                 o.linux = true;
                 o.board = .four_b;
-            } else if (isTestIn(&bench_tests.linux, a)) {
+            } else if (isTestIn(&integration_tests.linux, a)) {
                 o.linux = true;
-            } else if (!isTestIn(&bench_tests.all, a)) {
+            } else if (!isTestIn(&integration_tests.all, a)) {
                 std.debug.print("no test named {s} (--list lists them)\n", .{a});
                 return 2;
             }
@@ -556,7 +557,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (o.fauxpi.len == 0 or o.kernel.len == 0 or o.mkimage.len == 0) {
-        std.debug.print("run this with zig build bench\n", .{});
+        std.debug.print("run this with zig build integration\n", .{});
         return 2;
     }
     if (o.board != .zero and o.image != null) {
@@ -613,7 +614,7 @@ pub fn main(init: std.process.Init) !u8 {
             try fetchAll(arena, io, cache, &(firmware ++ [_]Download{device_tree}));
         const patched = try patch(arena, guest, "all", o);
         try makeImage(arena, io, o, boots, cache, path, patched, files);
-        std.debug.print("wrote {s}: the benchmark for a Raspberry Pi Zero (results on the serial port, GPIO 14, 115200 baud)\n", .{path});
+        std.debug.print("wrote {s}: the tests for a Raspberry Pi Zero (results on the serial port, GPIO 14, 115200 baud)\n", .{path});
         return 0;
     }
 
@@ -668,21 +669,21 @@ pub fn main(init: std.process.Init) !u8 {
 /// Which tests a board can run on a kernel: the bare-metal suite unless Linux was asked for (a
 /// 64-bit kernel here is only ever Linux), and of the Linux suite the drawing tests only on a board
 /// whose graphics FauxPi models, whichever width it boots.
-fn testList(o: Options, kernel: Kernel) []const bench_tests.Test {
-    if (!o.linux and !kernel.is64()) return &bench_tests.all;
-    return if (o.board.gpuModelled()) &bench_tests.linux else &bench_tests.linux64;
+fn testList(o: Options, kernel: Kernel) []const integration_tests.Test {
+    if (!o.linux and !kernel.is64()) return &integration_tests.all;
+    return if (o.board.gpuModelled()) &integration_tests.linux else &integration_tests.linux64;
 }
 
-fn isTestIn(list: []const bench_tests.Test, name: []const u8) bool {
+fn isTestIn(list: []const integration_tests.Test, name: []const u8) bool {
     for (list) |t| if (std.mem.eql(u8, t.name, name)) return true;
     return std.mem.eql(u8, name, "all");
 }
 
-/// $XDG_CACHE_HOME/fauxpi-bench, or ~/.cache/fauxpi-bench.
+/// $XDG_CACHE_HOME/fauxpi-integration, or ~/.cache/fauxpi-integration.
 fn cacheDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const u8 {
-    if (env.get("XDG_CACHE_HOME")) |x| if (x.len > 0) return std.fs.path.join(arena, &.{ x, "fauxpi-bench" });
+    if (env.get("XDG_CACHE_HOME")) |x| if (x.len > 0) return std.fs.path.join(arena, &.{ x, "fauxpi-integration" });
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".cache", "fauxpi-bench" });
+    return std.fs.path.join(arena, &.{ home, ".cache", "fauxpi-integration" });
 }
 
 /// The files, downloaded (once, into the cache) and checked: name and contents.
@@ -720,7 +721,7 @@ const NamedFile = struct { name: []const u8, data: []const u8 };
 
 /// `kernel` with its config (found by its magic) set to run `name`, sized as `o` says.
 fn patch(arena: std.mem.Allocator, kernel: []const u8, name: []const u8, o: Options) ![]u8 {
-    const magic = "FAUXPI-BENCH-CFG";
+    const magic = integration_tests.config_magic;
     const at = std.mem.indexOf(u8, kernel, magic) orelse return error.NoConfigInKernel;
     const out = try arena.dupe(u8, kernel);
     const cfg = out[at + magic.len ..];
@@ -789,7 +790,7 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cach
     var run: Run = .{ .name = name, .mode = mode, .bits = boots.bits() };
     const work = try std.fs.path.join(arena, &.{ cache, "work" });
     try std.Io.Dir.cwd().createDirPath(io, work);
-    const image = try std.fs.path.join(arena, &.{ work, "bench.img" });
+    const image = try std.fs.path.join(arena, &.{ work, "integration.img" });
     const profile_path = try std.fs.path.join(arena, &.{ work, "profile.json" });
     std.Io.Dir.cwd().deleteFile(io, profile_path) catch {};
     try makeImage(arena, io, o, boots, work, image, try patch(arena, kernel, name, o), dtb);
@@ -832,14 +833,14 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cach
     while (reader.interface.takeDelimiter('\n') catch null) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         try serial.writer.print("{s}\n", .{line});
-        if (std.mem.startsWith(u8, line, "BENCH-BEGIN ")) {
+        if (std.mem.startsWith(u8, line, "TEST-BEGIN ")) {
             begin = now(io);
             if (run.to_test_ms == 0) run.to_test_ms = @as(f64, @floatFromInt(begin.? - boot_start)) / 1e6;
-        } else if (std.mem.startsWith(u8, line, "BENCH-END ")) {
+        } else if (std.mem.startsWith(u8, line, "TEST-END ")) {
             const end = now(io);
             ended = true;
             if (begin) |b| run.wall_ms = @as(f64, @floatFromInt(end - b)) / 1e6;
-            var fields = std.mem.tokenizeScalar(u8, line["BENCH-END ".len..], ' ');
+            var fields = std.mem.tokenizeScalar(u8, line["TEST-END ".len..], ' ');
             _ = fields.next();
             var values: std.ArrayList(u8) = .empty;
             while (fields.next()) |f| {
@@ -851,8 +852,8 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cach
                 }
             }
             run.values = values.items;
-        } else if (std.mem.startsWith(u8, line, "BENCH-ERROR ")) {
-            run.err = try arena.dupe(u8, line["BENCH-ERROR ".len..]);
+        } else if (std.mem.startsWith(u8, line, "TEST-ERROR ")) {
+            run.err = try arena.dupe(u8, line["TEST-ERROR ".len..]);
         }
     }
     const term = try child.wait(io);
@@ -932,7 +933,7 @@ fn printStages(profile: []const u8) void {
 }
 
 test "the config is patched where its magic is" {
-    const kernel = "abcFAUXPI-BENCH-CFG";
+    const kernel = "abcFAUXPI-TESTS-CFG";
     var padded: [19 + 48]u8 = @splat(0xaa);
     @memcpy(padded[0..kernel.len], kernel);
     const out = try patch(std.testing.allocator, &padded, "v3d_fill", .{ .scale = 50, .width = 640, .height = 480 });

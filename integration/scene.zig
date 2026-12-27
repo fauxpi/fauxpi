@@ -1,7 +1,7 @@
-//! What the benchmark's GPU tests draw, the same bare-metal (bench/baremetal) and through Linux's
-//! vc4 driver (bench/linux): the QPU shaders (made with FauxPi's encoder, src/vc4/qpu.zig) and the
-//! vertices and texture of each scene. Vertices are floats: x and y in clip space, z, then what the
-//! fragment shader is given.
+//! What the GPU tests draw, the same bare-metal (integration/baremetal) and through Linux's vc4
+//! driver (integration/linux): the QPU shaders (made with FauxPi's encoder, src/vc4/qpu.zig) and
+//! the vertices and texture of each scene. Vertices are floats: x and y in clip space, z, then what
+//! the fragment shader is given.
 
 const std = @import("std");
 const qpu = @import("qpu");

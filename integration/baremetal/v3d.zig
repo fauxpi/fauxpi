@@ -1,7 +1,7 @@
 //! The V3D tests: frames drawn straight through the V3D's registers, as the vc4 driver has it
 //! draw them. Each frame: a binning control list (BCL) of draws, binned into a tile per 64 by 64
 //! pixels, then a rendering control list (RCL) drawing each tile into the framebuffer (RGBA8888,
-//! linear). What they draw is bench/scene.zig's.
+//! linear). What they draw is integration/scene.zig's.
 
 const std = @import("std");
 const qpu = @import("qpu");

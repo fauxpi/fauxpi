@@ -60,13 +60,13 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addImport("kete", b.dependency("kete", .{ .target = target, .optimize = .Debug }).module("kete"));
     test_mod.addOptions("build_info", build_info);
-    // The benchmark's SD card image builder, for tests that boot a card.
-    test_mod.addImport("mkimage", b.createModule(.{ .root_source_file = b.path("bench/mkimage.zig"), .target = target, .optimize = .Debug }));
+    // The integration tests' SD card image builder, for tests that boot a card.
+    test_mod.addImport("mkimage", b.createModule(.{ .root_source_file = b.path("integration/mkimage.zig"), .target = target, .optimize = .Debug }));
     // The Pi 4 boot test's kernel, for the test that puts it on a card and boots a Pi 4 with it.
     const pi4_kernel = addPi4BootKernel(b);
     test_mod.addAnonymousImport("pi4_kernel", .{ .root_source_file = pi4_kernel.getOutput() });
-    b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/bench/kernel8.img)")
-        .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "bench/kernel8.img").step);
+    b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/integration/kernel8.img)")
+        .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "integration/kernel8.img").step);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -81,15 +81,16 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
 
-    // The benchmark's QPU programs: each encodes (a program that doesn't would panic on the board).
-    const programs_mod = b.createModule(.{ .root_source_file = b.path("bench/programs.zig"), .target = target, .optimize = .Debug });
+    // The integration tests' QPU programs: each encodes (one that doesn't would panic on the
+    // board).
+    const programs_mod = b.createModule(.{ .root_source_file = b.path("integration/programs.zig"), .target = target, .optimize = .Debug });
     programs_mod.addImport("qpu", b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = target, .optimize = .Debug }));
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = programs_mod })).step);
 
-    addBench(b, exe);
+    addIntegration(b, exe, test_step);
 }
 
-/// The Pi 4 boot test's guest (bench/baremetal64): a bare-metal `kernel8.img` for the Pi 4's
+/// The Pi 4 boot test's guest (integration/baremetal64): a bare-metal `kernel8.img` for the Pi 4's
 /// Cortex-A72, raw rather than an arm64 `Image`, so the firmware starts it at `0x80000`.
 fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
     const aarch64 = b.resolveTargetQuery(.{
@@ -98,21 +99,22 @@ fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a72 },
     });
     const mod = b.createModule(.{
-        .root_source_file = b.path("bench/baremetal64/boot.zig"),
+        .root_source_file = b.path("integration/baremetal64/boot.zig"),
         .target = aarch64,
         .optimize = .ReleaseSmall,
     });
     const guest = b.addExecutable(.{ .name = "fauxpi-pi4-boot", .root_module = mod });
-    guest.setLinkerScript(b.path("bench/baremetal64/link.ld"));
+    guest.setLinkerScript(b.path("integration/baremetal64/link.ld"));
     guest.entry = .{ .symbol_name = "_start" };
     return b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel8.img" });
 }
 
-/// The benchmark (bench/): a bare-metal kernel.img for the Pi Zero that runs tests of the CPU, the
-/// DMA engine, V3D and the HVS, and a runner that boots it in FauxPi (headless, a test a boot) and
-/// reports where the time went, as JSON. `zig build bench -- --help` says how to use it.
-fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
-    const tests_mod = b.createModule(.{ .root_source_file = b.path("bench/tests.zig") });
+/// The integration tests (integration/): a bare-metal kernel.img for the Pi Zero that tests the
+/// CPU, the DMA engine, V3D and the HVS, a Linux init that tests the same through a real kernel,
+/// and a runner that boots them in FauxPi (headless, a test a boot), checks each finished and
+/// reports where the time went, as JSON. `zig build integration -- --help` says how to use them.
+fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    const tests_mod = b.createModule(.{ .root_source_file = b.path("integration/tests.zig") });
 
     // The Pi Zero's ARM1176, with no operating system.
     const arm = b.resolveTargetQuery(.{
@@ -122,24 +124,24 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.arm1176jzf_s },
     });
     const guest_mod = b.createModule(.{
-        .root_source_file = b.path("bench/baremetal/main.zig"),
+        .root_source_file = b.path("integration/baremetal/main.zig"),
         .target = arm,
         .optimize = .ReleaseFast,
     });
-    guest_mod.addImport("bench_tests", tests_mod);
+    guest_mod.addImport("integration_tests", tests_mod);
     const qpu_mod = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm, .optimize = .ReleaseFast });
-    const scene_mod = b.createModule(.{ .root_source_file = b.path("bench/scene.zig"), .target = arm, .optimize = .ReleaseFast });
+    const scene_mod = b.createModule(.{ .root_source_file = b.path("integration/scene.zig"), .target = arm, .optimize = .ReleaseFast });
     scene_mod.addImport("qpu", qpu_mod);
     guest_mod.addImport("qpu", qpu_mod);
     guest_mod.addImport("scene", scene_mod);
-    const guest = b.addExecutable(.{ .name = "fauxpi-bench", .root_module = guest_mod });
-    guest.setLinkerScript(b.path("bench/baremetal/link.ld"));
+    const guest = b.addExecutable(.{ .name = "fauxpi-integration", .root_module = guest_mod });
+    guest.setLinkerScript(b.path("integration/baremetal/link.ld"));
     guest.entry = .{ .symbol_name = "_start" };
     const kernel_img = b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel.img" });
-    const install_kernel = b.addInstallFile(kernel_img.getOutput(), "bench/kernel.img");
-    b.step("bench-kernel", "Build the bare-metal benchmark (zig-out/bench/kernel.img)").dependOn(&install_kernel.step);
+    const install_kernel = b.addInstallFile(kernel_img.getOutput(), "integration/kernel.img");
+    b.step("integration-kernel", "Build the bare-metal tests (zig-out/integration/kernel.img)").dependOn(&install_kernel.step);
 
-    // The Linux benchmark's init, for the Pi Zero's Linux (static, no C library).
+    // The Linux tests' init, for the Pi Zero's Linux (static, no C library).
     const arm_linux = b.resolveTargetQuery(.{
         .cpu_arch = .arm,
         .os_tag = .linux,
@@ -147,18 +149,18 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.arm1176jzf_s },
     });
     const linux_qpu = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm_linux, .optimize = .ReleaseFast });
-    const linux_scene = b.createModule(.{ .root_source_file = b.path("bench/scene.zig"), .target = arm_linux, .optimize = .ReleaseFast });
+    const linux_scene = b.createModule(.{ .root_source_file = b.path("integration/scene.zig"), .target = arm_linux, .optimize = .ReleaseFast });
     linux_scene.addImport("qpu", linux_qpu);
     const init_mod = b.createModule(.{
-        .root_source_file = b.path("bench/linux/init.zig"),
+        .root_source_file = b.path("integration/linux/init.zig"),
         .target = arm_linux,
         .optimize = .ReleaseFast,
     });
     init_mod.addImport("scene", linux_scene);
-    init_mod.addImport("bench_tests", tests_mod);
+    init_mod.addImport("integration_tests", tests_mod);
     const init = b.addExecutable(.{ .name = "init", .root_module = init_mod });
-    const install_init = b.addInstallFile(init.getEmittedBin(), "bench/init");
-    b.step("bench-init", "Build the Linux benchmark's init (zig-out/bench/init)").dependOn(&install_init.step);
+    const install_init = b.addInstallFile(init.getEmittedBin(), "integration/init");
+    b.step("integration-init", "Build the Linux tests' init (zig-out/integration/init)").dependOn(&install_init.step);
 
     // The same init for a Pi 4: a 64-bit kernel, so a 64-bit userspace to boot into.
     const arm64_linux = b.resolveTargetQuery(.{
@@ -167,32 +169,32 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a72 },
     });
     const linux64_qpu = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
-    const linux64_scene = b.createModule(.{ .root_source_file = b.path("bench/scene.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
+    const linux64_scene = b.createModule(.{ .root_source_file = b.path("integration/scene.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
     linux64_scene.addImport("qpu", linux64_qpu);
     const init64_mod = b.createModule(.{
-        .root_source_file = b.path("bench/linux/init.zig"),
+        .root_source_file = b.path("integration/linux/init.zig"),
         .target = arm64_linux,
         .optimize = .ReleaseFast,
     });
     init64_mod.addImport("scene", linux64_scene);
-    init64_mod.addImport("bench_tests", tests_mod);
+    init64_mod.addImport("integration_tests", tests_mod);
     const init64 = b.addExecutable(.{ .name = "init64", .root_module = init64_mod });
-    b.step("bench-init64", "Build the 64-bit Linux benchmark's init (zig-out/bench/init64)")
-        .dependOn(&b.addInstallFile(init64.getEmittedBin(), "bench/init64").step);
+    b.step("integration-init64", "Build the 64-bit Linux tests' init (zig-out/integration/init64)")
+        .dependOn(&b.addInstallFile(init64.getEmittedBin(), "integration/init64").step);
 
     const host = b.graph.host;
     const mkimage = b.addExecutable(.{ .name = "fauxpi-mkimage", .root_module = b.createModule(.{
-        .root_source_file = b.path("bench/mkimage.zig"),
+        .root_source_file = b.path("integration/mkimage.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
     }) });
     const runner_mod = b.createModule(.{
-        .root_source_file = b.path("bench/run.zig"),
+        .root_source_file = b.path("integration/run.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
     });
-    runner_mod.addImport("bench_tests", tests_mod);
-    const runner = b.addExecutable(.{ .name = "fauxpi-bench", .root_module = runner_mod });
+    runner_mod.addImport("integration_tests", tests_mod);
+    const runner = b.addExecutable(.{ .name = "fauxpi-integration", .root_module = runner_mod });
 
     const run = b.addRunArtifact(runner);
     run.addPrefixedFileArg("--fauxpi=", fauxpi.getEmittedBin());
@@ -200,20 +202,20 @@ fn addBench(b: *std.Build, fauxpi: *std.Build.Step.Compile) void {
     run.addPrefixedFileArg("--mkimage=", mkimage.getEmittedBin());
     run.addPrefixedFileArg("--init=", init.getEmittedBin());
     run.addPrefixedFileArg("--init64=", init64.getEmittedBin());
-    run.addPrefixedFileArg("--linux-config=", b.path("bench/linux/bench.config"));
-    run.addPrefixedFileArg("--linux-config-v7=", b.path("bench/linux/armv7.config"));
-    run.addPrefixedFileArg("--linux-config64=", b.path("bench/linux/linux64.config"));
-    run.addPrefixedFileArg("--linux-config-vc4=", b.path("bench/linux/vc4.config"));
+    run.addPrefixedFileArg("--linux-config=", b.path("integration/linux/armv6.config"));
+    run.addPrefixedFileArg("--linux-config-v7=", b.path("integration/linux/armv7.config"));
+    run.addPrefixedFileArg("--linux-config64=", b.path("integration/linux/linux64.config"));
+    run.addPrefixedFileArg("--linux-config-vc4=", b.path("integration/linux/vc4.config"));
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
-    const step = b.step("bench", "Benchmark FauxPi: boot the bare-metal tests in it and report (-- --help)");
+    const step = b.step("integration", "Boot FauxPi's integration tests in it and report (-- --help)");
     step.dependOn(&run.step);
     step.dependOn(&install_kernel.step);
 
-    const unit = b.addTest(.{ .root_module = runner_mod });
-    const bench_tests_step = b.step("bench-test", "Test the benchmark's runner");
-    bench_tests_step.dependOn(&b.addRunArtifact(unit).step);
+    // The runner's own unit tests go with the rest, so that `zig build test` covers what decides
+    // which kernel a board boots and what goes on its card, without booting anything.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_mod })).step);
 }
 
 /// What `git <args>` prints in the source tree, trimmed; null without git or its history.

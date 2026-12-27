@@ -1,4 +1,4 @@
-/* The bare-metal benchmark, as the Pi's firmware loads a 32-bit kernel.img: at 0x8000, started
+/* The bare-metal tests, as the Pi's firmware loads a 32-bit kernel.img: at 0x8000, started
    there. */
 ENTRY(_start)
 
