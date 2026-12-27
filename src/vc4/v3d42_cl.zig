@@ -155,7 +155,8 @@ pub const RenderCommon = struct {
 /// buffer the packet does not name, which is how a frame throws a tile away.
 pub const TileBufferGeneral = struct {
     buffer_to_store: u4,
-    raw_mode: bool,
+    /// How the pixels are to be written: which of the chip's sixty-odd formats.
+    output_image_format: u6,
     memory_format: MemoryFormat,
     /// How many bytes a row of the destination takes, which for raster is the only way the chip
     /// knows where the next row begins.
@@ -258,110 +259,131 @@ fn f32At(b: []const u8, off: usize) f32 {
     return @bitCast(u32At(b, off));
 }
 
+fn u64At(b: []const u8) u64 {
+    var v: u64 = 0;
+    for (0..@min(8, b.len)) |i| v |= @as(u64, b[i]) << @intCast(i * 8);
+    return v;
+}
+
+/// Pulls a field out of a packet's payload by the bit offsets Mesa's XML gives, which is how the
+/// chip's own documentation describes them. A field is read from where it is rather than from a
+/// byte that happens to contain it: several of these straddle byte boundaries, and the ones that
+/// do not are still easier to check against the table this way.
+fn bits(body: []const u8, start: u8, width: u8) u64 {
+    const v = u64At(body[@min(start / 8, body.len)..]);
+    const shifted = v >> @intCast(start % 8);
+    if (width >= 64) return shifted;
+    return shifted & ((@as(u64, 1) << @intCast(width)) - 1);
+}
+
 fn decodePacket(code: u8, body: []const u8) Error!Decoded {
     const p: Packet = @fromBackingInt(@intCast(code));
     switch (p) {
         .tile_binning_mode_cfg => {
-            // The width and height are stored one less than they are, so that a frame may be the
-            // full 4096 pixels across in twelve bits.
+            // The width, the height and the render-target count are all stored one less than
+            // they are, so that a frame may be the full 4096 pixels across in twelve bits and a
+            // frame with no render targets cannot be asked for.
             return .{ .tile_binning_mode_cfg = .{
-                .width_in_pixels = @as(u32, u16At(body, 0)) + 1,
-                .height_in_pixels = @as(u32, u16At(body, 2)) + 1,
-                .number_of_render_targets = @as(u4, @truncate(body[4] & 0xf)) + 1,
-                .multisample = body[5] & 0x01 != 0,
-                .double_buffer = body[5] & 0x02 != 0,
-                .tile_allocation_block_size = @truncate((body[5] >> 4) & 3),
-                .tile_allocation_initial_block_size = @truncate((body[5] >> 6) & 3),
+                .tile_allocation_initial_block_size = @truncate(bits(body, 2, 2)),
+                .tile_allocation_block_size = @truncate(bits(body, 4, 2)),
+                .number_of_render_targets = @truncate(bits(body, 8, 4) + 1),
+                .multisample = bits(body, 14, 1) != 0,
+                .double_buffer = bits(body, 15, 1) != 0,
+                .width_in_pixels = @as(u32, @truncate(bits(body, 32, 16))) + 1,
+                .height_in_pixels = @as(u32, @truncate(bits(body, 48, 16))) + 1,
             } };
         },
         .tile_rendering_mode_cfg => {
-            // One opcode, six packets. The sub-id is the bottom three bits of the last payload
-            // byte, the fields above it meaning something different in each form.
-            const which: RenderModeCfg = @fromBackingInt(@intCast(@as(u3, @truncate(body[7] & 7))));
+            // One opcode, six packets. The sub-id is the bottom four bits of the payload -- not
+            // of its last byte: the forms that carry a clear colour fill everything above it, so
+            // a decoder looking at the top would read a piece of the colour as the form.
+            const which: RenderModeCfg = @fromBackingInt(@intCast(@as(u3, @truncate(bits(body, 0, 3)))));
             return switch (which) {
                 .common => .{ .render_common = .{
-                    .number_of_render_targets = @as(u4, @truncate((body[7] >> 4) & 0xf)) + 1,
-                    .width_in_pixels = @as(u32, u16At(body, 0)) + 1,
-                    .height_in_pixels = @as(u32, u16At(body, 2)) + 1,
-                    .multisample = body[4] & 0x01 != 0,
-                    .double_buffer = body[4] & 0x02 != 0,
-                    .early_z_disable = body[5] & 0x02 != 0,
+                    .number_of_render_targets = @truncate(bits(body, 4, 4)),
+                    .width_in_pixels = @truncate(bits(body, 8, 16)),
+                    .height_in_pixels = @truncate(bits(body, 24, 16)),
+                    .multisample = bits(body, 42, 1) != 0,
+                    .double_buffer = bits(body, 43, 1) != 0,
+                    .early_z_disable = bits(body, 46, 1) != 0,
                 } },
-                .color => .{ .render_color = .{ .format = u32At(body, 0) } },
+                .color => .{ .render_color = .{ .format = @truncate(bits(body, 4, 32)) } },
                 .zs_clear_values => .{ .render_zs_clear = .{
-                    .z = f32At(body, 2),
-                    .stencil = body[0],
+                    .stencil = @truncate(bits(body, 8, 8)),
+                    .z = @bitCast(@as(u32, @truncate(bits(body, 16, 32)))),
                 } },
+                // The clear colour arrives in three pieces because a 128-bit target has one that
+                // wide. The first piece holds the low thirty-two bits, which is the whole of it
+                // for an ordinary 32-bit target.
                 else => .{ .render_clear_colors = .{
                     .which = which,
-                    .value = std.mem.readInt(u64, body[0..8], .little) >> 3,
+                    .value = bits(body, 8, 32),
                 } },
             };
         },
         .store_tile_buffer_general, .load_tile_buffer_general => {
             const g: TileBufferGeneral = .{
-                .buffer_to_store = @truncate(body[0] & 0xf),
-                .raw_mode = body[0] & 0x80 != 0,
-                .memory_format = @fromBackingInt(@intCast(@as(u3, @truncate((body[1] >> 4) & 7)))),
-                .height_in_ub_or_stride = @truncate(u32At(body, 4) & 0xf_ffff),
-                .address = u32At(body, 8),
-                .clear_buffer_being_stored = body[1] & 0x80 != 0,
+                .buffer_to_store = @truncate(bits(body, 0, 4)),
+                .memory_format = @fromBackingInt(@intCast(@as(u3, @truncate(bits(body, 4, 3))))),
+                .output_image_format = @truncate(bits(body, 12, 6)),
+                .clear_buffer_being_stored = bits(body, 18, 1) != 0,
+                // Twenty bits that straddle three bytes, and the only thing that says where the
+                // next row of a raster buffer begins.
+                .height_in_ub_or_stride = @truncate(bits(body, 28, 20)),
+                .address = @truncate(bits(body, 64, 32)),
             };
             return if (p == .store_tile_buffer_general)
                 .{ .store_tile_buffer_general = g }
             else
                 .{ .load_tile_buffer_general = g };
         },
-        .gl_shader_state => {
-            const w = u32At(body, 0);
-            return .{ .gl_shader_state = .{
-                .address = w & ~@as(u32, 0x1f),
-                .number_of_attribute_arrays = @truncate(w & 0x1f),
-            } };
+        .gl_shader_state => return .{
+            .gl_shader_state = .{
+                // The record is 32-byte aligned, so the low five bits are free for the count.
+                .address = @truncate(bits(body, 5, 27) << 5),
+                .number_of_attribute_arrays = @truncate(bits(body, 0, 5)),
+            },
         },
         .vertex_array_prims => return .{ .vertex_array_prims = .{
-            .mode = body[0],
-            .length = u32At(body, 1),
-            .index_of_first_vertex = u32At(body, 5),
+            .mode = @truncate(bits(body, 0, 8)),
+            .length = @truncate(bits(body, 8, 32)),
+            .index_of_first_vertex = @truncate(bits(body, 40, 32)),
         } },
         .clip_window => return .{ .clip_window = .{
-            .x = u16At(body, 0),
-            .y = u16At(body, 2),
-            .width = u16At(body, 4),
-            .height = u16At(body, 6),
+            .x = @truncate(bits(body, 0, 16)),
+            .y = @truncate(bits(body, 16, 16)),
+            .width = @truncate(bits(body, 32, 16)),
+            .height = @truncate(bits(body, 48, 16)),
         } },
         .viewport_offset => return .{ .viewport_offset = .{
-            .x = @bitCast(u16At(body, 0)),
-            .y = @bitCast(u16At(body, 2)),
+            .x = @bitCast(@as(u16, @truncate(bits(body, 0, 16)))),
+            .y = @bitCast(@as(u16, @truncate(bits(body, 16, 16)))),
         } },
         .clipper_xy_scaling => return .{ .clipper_xy_scaling = .{
-            .x = f32At(body, 0),
-            .y = f32At(body, 4),
+            .x = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))),
+            .y = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
         } },
         .clipper_z_scale_and_offset => return .{ .clipper_z_scale_and_offset = .{
-            .scale = f32At(body, 0),
-            .offset = f32At(body, 4),
+            .scale = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))),
+            .offset = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
         } },
-        .tile_coordinates => {
-            const v = @as(u32, body[0]) | (@as(u32, body[1]) << 8) | (@as(u32, body[2]) << 16);
-            return .{ .tile_coordinates = .{
-                .column = @truncate(v & 0xfff),
-                .row = @truncate((v >> 12) & 0xfff),
-            } };
-        },
+        .tile_coordinates => return .{ .tile_coordinates = .{
+            .column = @truncate(bits(body, 0, 12)),
+            .row = @truncate(bits(body, 12, 12)),
+        } },
         .supertile_coordinates => return .{ .supertile_coordinates = .{
-            .column = body[0],
-            .row = body[1],
+            .column = @truncate(bits(body, 0, 8)),
+            .row = @truncate(bits(body, 8, 8)),
         } },
         .branch_to_sub_list, .branch, .branch_to_auto_chained_sub_list => return .{
-            .branch_to_sub_list = .{ .address = u32At(body, 0) },
+            .branch_to_sub_list = .{ .address = @truncate(bits(body, 0, 32)) },
         },
         .start_address_of_generic_tile_list => return .{ .start_address_of_generic_tile_list = .{
-            .start = u32At(body, 0),
-            .end = u32At(body, 4),
+            .start = @truncate(bits(body, 0, 32)),
+            .end = @truncate(bits(body, 32, 32)),
         } },
         .multicore_rendering_tile_list_set_base => return .{
-            .multicore_tile_list_set_base = .{ .address = u32At(body, 0) },
+            .multicore_tile_list_set_base = .{ .address = @truncate(bits(body, 0, 32)) },
         },
         else => return .{ .other = p },
     }
@@ -372,34 +394,27 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
 const testing = std.testing;
 
 /// Writes a packet into a buffer, for the tests to read back. A control list in a test wants to
-/// be built the way a driver builds one, not written out as hex: hex would only repeat whatever
-/// the decoder already believes about the lengths.
+/// be built the way the chip's own table describes one -- a field at a bit offset -- rather than
+/// as a column of hex, which would only repeat whatever the decoder already believes.
 const Builder = struct {
-    buf: [512]u8 = undefined,
+    buf: [1024]u8 = @splat(0),
     len: usize = 0,
+    start: usize = 0,
 
+    /// Begins a packet: writes its opcode and reserves its payload.
     fn op(self: *Builder, p: Packet) void {
         self.buf[self.len] = @backingInt(p);
-        self.len += 1;
+        self.start = self.len + 1;
+        self.len += packetLength(@backingInt(p)).?;
     }
 
-    fn u8_(self: *Builder, v: u8) void {
-        self.buf[self.len] = v;
-        self.len += 1;
-    }
-
-    fn u16_(self: *Builder, v: u16) void {
-        std.mem.writeInt(u16, self.buf[self.len..][0..2], v, .little);
-        self.len += 2;
-    }
-
-    fn u32_(self: *Builder, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.len..][0..4], v, .little);
-        self.len += 4;
-    }
-
-    fn f32_(self: *Builder, v: f32) void {
-        self.u32_(@bitCast(v));
+    /// Sets a field of the packet being built, at the bit offset and width the chip gives it.
+    fn field(self: *Builder, bit: usize, width: u8, value: u64) void {
+        for (0..width) |i| {
+            if ((value >> @intCast(i)) & 1 == 0) continue;
+            const at = bit + i;
+            self.buf[self.start + at / 8] |= @as(u8, 1) << @intCast(at % 8);
+        }
     }
 
     fn list(self: *const Builder) []const u8 {
@@ -418,10 +433,7 @@ test "a packet's length is what moves the cursor to the next one" {
     var n: usize = 0;
     for (codes) |c| {
         if (c == 0) continue; // a halt would end the walk
-        const len = packetLength(c).?;
-        b.buf[b.len] = c;
-        @memset(b.buf[b.len + 1 ..][0 .. len - 1], 0);
-        b.len += len;
+        b.op(@fromBackingInt(@intCast(c)));
         expected[n] = c;
         n += 1;
     }
@@ -436,31 +448,28 @@ test "a packet's length is what moves the cursor to the next one" {
     try testing.expectEqual(b.len, w.pos);
 }
 
-test "one opcode is six packets, told apart by three bits" {
-    // Tile Rendering Mode Cfg carries a sub-id, which a VideoCore IV had no need of. A decoder
-    // grown from that one takes all six forms for whichever it implemented -- and the frame's
-    // size and its clear colour are two of them.
+test "one opcode is six packets, told apart by four bits at the bottom" {
+    // Tile Rendering Mode Cfg carries a sub-id, which a VideoCore IV had no need of -- and it is
+    // at the bottom of the payload, below a clear colour that fills everything above it. Read
+    // from the top, a clear colour's own bits decide which form the packet is.
     var b: Builder = .{};
     b.op(.tile_rendering_mode_cfg);
-    b.u16_(1919); // 1920 pixels across
-    b.u16_(1079);
-    b.u8_(0);
-    b.u8_(0);
-    b.u8_(0);
-    b.u8_(@backingInt(RenderModeCfg.common)); // sub-id, and one render target above it
+    b.field(0, 4, @backingInt(RenderModeCfg.common));
+    b.field(4, 4, 1); // one render target
+    b.field(8, 16, 1920);
+    b.field(24, 16, 1080);
 
     b.op(.tile_rendering_mode_cfg);
-    b.u32_(0x1234_5678);
-    b.u16_(0);
-    b.u8_(0);
-    b.u8_(@backingInt(RenderModeCfg.color));
+    b.field(0, 4, @backingInt(RenderModeCfg.clear_colors_part1));
+    b.field(8, 32, 0xff00_3366); // the clear colour's low thirty-two bits
 
     var w = Walker.init(b.list());
     const common = (try w.next()).?.render_common;
     try testing.expectEqual(@as(u32, 1920), common.width_in_pixels);
     try testing.expectEqual(@as(u32, 1080), common.height_in_pixels);
-    const color = (try w.next()).?.render_color;
-    try testing.expectEqual(@as(u32, 0x1234_5678), color.format);
+    const clear = (try w.next()).?.render_clear_colors;
+    try testing.expectEqual(RenderModeCfg.clear_colors_part1, clear.which);
+    try testing.expectEqual(@as(u64, 0xff00_3366), clear.value);
     try testing.expectEqual(@as(?Decoded, null), try w.next());
 }
 
@@ -469,11 +478,10 @@ test "a store is not a load, though a VideoCore IV used that opcode for one" {
     // table, a frame stores where it meant to load and nothing says so.
     var b: Builder = .{};
     b.op(.store_tile_buffer_general);
-    b.u8_(0); // buffer 0, not raw
-    b.u8_(0x00); // raster
-    b.u16_(0);
-    b.u32_(1920 * 4); // the stride
-    b.u32_(0x3e00_0000);
+    b.field(0, 4, 0); // colour buffer zero
+    b.field(4, 3, @backingInt(MemoryFormat.raster));
+    b.field(28, 20, 1920 * 4); // the stride, twenty bits across three bytes
+    b.field(64, 32, 0x3e00_0000);
 
     var w = Walker.init(b.list());
     const d = (try w.next()).?;
@@ -504,8 +512,10 @@ test "a list ends at its halt, not at its last byte" {
     var b: Builder = .{};
     b.op(.nop);
     b.op(.halt);
-    b.op(.clip_window); // and seven bytes of nothing after it
-    for (0..8) |_| b.u8_(0xff);
+    // And a clip window full of ones after it, which a walk that read past the halt would take
+    // for a packet of its own
+    b.op(.clip_window);
+    b.field(0, 64, 0xffff_ffff_ffff_ffff);
 
     var w = Walker.init(b.list());
     try testing.expect((try w.next()).? == .other);
@@ -516,37 +526,32 @@ test "a list ends at its halt, not at its last byte" {
 
 test "the packets a frame is made of read back as what was written" {
     // The shape of a frame: tell the binner the size, set the viewport, point at the shader
-    // record, draw, and in the render list walk the tiles and store each one.
+    // record, draw, and in the render list walk the tiles.
     var b: Builder = .{};
     b.op(.tile_binning_mode_cfg);
-    b.u16_(639);
-    b.u16_(479);
-    b.u8_(0); // one render target
-    b.u8_(0);
-    b.u16_(0);
+    b.field(8, 4, 0); // one render target, stored as zero
+    b.field(32, 16, 639);
+    b.field(48, 16, 479);
 
     b.op(.clip_window);
-    b.u16_(0);
-    b.u16_(0);
-    b.u16_(640);
-    b.u16_(480);
+    b.field(32, 16, 640);
+    b.field(48, 16, 480);
 
     b.op(.clipper_xy_scaling);
-    b.f32_(640.0 * 8.0);
-    b.f32_(-480.0 * 8.0);
+    b.field(0, 32, @as(u32, @bitCast(@as(f32, 640.0 * 8.0))));
+    b.field(32, 32, @as(u32, @bitCast(@as(f32, -480.0 * 8.0))));
 
     b.op(.gl_shader_state);
-    b.u32_(0x1000_0000 | 1); // a record at 0x10000000, with one attribute array
+    b.field(0, 5, 1); // one attribute array
+    b.field(5, 27, 0x1000_0000 >> 5); // a record at 0x10000000
 
     b.op(.vertex_array_prims);
-    b.u8_(4); // triangles
-    b.u32_(3);
-    b.u32_(0);
+    b.field(0, 8, 4); // triangles
+    b.field(8, 32, 3);
 
     b.op(.tile_coordinates);
-    b.u8_(2);
-    b.u8_(0x30); // column 2, row 3
-    b.u8_(0);
+    b.field(0, 12, 2);
+    b.field(12, 12, 3);
 
     var w = Walker.init(b.list());
     const bin = (try w.next()).?.tile_binning_mode_cfg;

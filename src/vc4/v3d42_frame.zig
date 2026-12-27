@@ -1,0 +1,565 @@
+//! Drawing a V3D 4.2 frame: walking the bin list to find out what is to be drawn, then walking
+//! the render list to draw it a tile at a time and write each tile to memory.
+//!
+//! The two lists are what a V3D frame is. A driver builds a bin list that says how big the frame
+//! is and what primitives it holds, and a render list that walks the tiles and says where each
+//! one goes; the chip runs the first to sort primitives into per-tile lists and the second to
+//! draw from them. FauxPi runs both, which is how a guest's own control lists come out as pixels
+//! rather than as a job that merely says it finished.
+//!
+//! **Where this parts company with the hardware.** The binner writes a list of primitives per
+//! tile into memory it was given, and the render list branches into those lists. This keeps the
+//! draws it found in the bin list and, for each tile the render list visits, rasterises the ones
+//! whose bounding box reaches that tile. The pixels come out the same, because a per-tile list
+//! holds exactly the primitives whose box reached the tile -- but a guest that read back the
+//! tile lists, or that ran out of the memory it gave the binner, would not see what the hardware
+//! would do. That is the one piece of a frame modelled by its effect rather than its mechanism,
+//! and it is why `tile_allocation` is read and then ignored.
+
+const std = @import("std");
+const qpu = @import("qpu42.zig");
+const sim = @import("qpu42_sim.zig");
+const cl = @import("v3d42_cl.zig");
+const record = @import("v3d42_shader.zig");
+const draw_mod = @import("v3d42_draw.zig");
+
+pub const Tile = draw_mod.Tile;
+pub const tile_size = draw_mod.tile_size;
+
+/// How many draws one frame may hold here. A frame with more is not refused: the rest are drawn
+/// as far as this reaches and `draws_dropped` says how many were not, which is a thing a caller
+/// can report rather than a silently short frame.
+pub const max_draws = 64;
+
+/// The most instructions a shader may have, and the most words of VPM a stage may read or write.
+const max_program = 512;
+const max_vpm = 64;
+
+/// One draw as the bin list described it: a primitive mode, a run of vertices, and the shader
+/// record those vertices are to be shaded by.
+pub const Draw = struct {
+    mode: u8,
+    length: u32,
+    first_vertex: u32,
+    shader_record: u32,
+    attribute_count: u5,
+};
+
+/// What the bin list said about the frame.
+pub const BinResult = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    draws: [max_draws]Draw = undefined,
+    draw_count: usize = 0,
+    draws_dropped: usize = 0,
+
+    pub fn list(self: *const BinResult) []const Draw {
+        return self.draws[0..self.draw_count];
+    }
+};
+
+pub const Error = cl.Error || draw_mod.Error || error{
+    /// The render list asked for a tile outside the frame it declared, which means the two lists
+    /// disagree -- and a renderer that went ahead would write outside the buffer.
+    TileOutsideFrame,
+};
+
+/// Walks a bin list and collects what it says.
+///
+/// The bin list carries no pixels: its job is to say how big the frame is, point at the shader
+/// records, and name the draws. A `gl_shader_state` packet sets the record that the draws after
+/// it use, so the order matters -- a draw takes the record most recently named, not the first.
+pub fn runBin(ram: []const u8, start: u32, end: u32) Error!BinResult {
+    var out: BinResult = .{};
+    if (start >= ram.len or end > ram.len or end < start) return out;
+    var w = cl.Walker.init(ram[start..end]);
+    var current_record: u32 = 0;
+    var current_attributes: u5 = 0;
+
+    while (try w.next()) |packet| switch (packet) {
+        .tile_binning_mode_cfg => |cfg| {
+            out.width = cfg.width_in_pixels;
+            out.height = cfg.height_in_pixels;
+        },
+        .gl_shader_state => |s| {
+            current_record = s.address;
+            current_attributes = s.number_of_attribute_arrays;
+        },
+        .vertex_array_prims => |d| {
+            if (out.draw_count == max_draws) {
+                out.draws_dropped += 1;
+                continue;
+            }
+            out.draws[out.draw_count] = .{
+                .mode = d.mode,
+                .length = d.length,
+                .first_vertex = d.index_of_first_vertex,
+                .shader_record = current_record,
+                .attribute_count = current_attributes,
+            };
+            out.draw_count += 1;
+        },
+        else => {},
+    };
+    return out;
+}
+
+/// What a frame is writing to, and what it is clearing to: the render list's own state, which
+/// its packets set as it is walked.
+const RenderState = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    clear_color: u32 = 0,
+    clear_z: f32 = 1.0,
+    store_address: u32 = 0,
+    store_stride: u32 = 0,
+    store_format: cl.MemoryFormat = .raster,
+};
+
+/// Walks a render list, drawing each tile it visits and writing it where the list says.
+///
+/// Returns how many tiles were drawn, which is what tells a caller the render list did something:
+/// a list that visits no tiles leaves a frame untouched, and a frame that comes out black is
+/// otherwise indistinguishable from one that was cleared to black on purpose.
+pub fn runRender(ram: []u8, start: u32, end: u32, bin: *const BinResult) Error!usize {
+    if (start >= ram.len or end > ram.len or end < start) return 0;
+    var w = cl.Walker.init(ram[start..end]);
+    var state: RenderState = .{ .width = bin.width, .height = bin.height };
+    var tile: Tile = .{};
+    var tiles_drawn: usize = 0;
+    var tile_valid = false;
+
+    while (try w.next()) |packet| switch (packet) {
+        .render_common => |c| {
+            state.width = c.width_in_pixels;
+            state.height = c.height_in_pixels;
+        },
+        // The clear colour arrives in pieces, the first of which holds the colour a
+        // single-sampled 32-bit target is cleared to.
+        .render_clear_colors => |c| {
+            if (c.which == .clear_colors_part1) state.clear_color = @truncate(c.value);
+        },
+        .render_zs_clear => |c| state.clear_z = c.z,
+        .store_tile_buffer_general => |s| {
+            state.store_address = s.address;
+            state.store_stride = s.height_in_ub_or_stride;
+            state.store_format = s.memory_format;
+            // A store with no address is how a frame throws a tile away, which a depth buffer
+            // nobody reads back is stored as.
+            if (tile_valid and s.address != 0) storeTile(ram, &tile, &state);
+        },
+        .tile_coordinates => |t| {
+            try beginTile(ram, &tile, &state, bin, t.column, t.row);
+            tile_valid = true;
+            tiles_drawn += 1;
+        },
+        // A supertile is a block of tiles the chip walks together. Each of its tiles is drawn in
+        // turn, which is what the implicit tile list inside it would have done.
+        .supertile_coordinates => |s| {
+            const across = tilesAcross(state.width);
+            const down = tilesDown(state.height);
+            for (0..supertile_tiles) |dy| {
+                for (0..supertile_tiles) |dx| {
+                    const col = @as(u32, s.column) * supertile_tiles + @as(u32, @intCast(dx));
+                    const row = @as(u32, s.row) * supertile_tiles + @as(u32, @intCast(dy));
+                    if (col >= across or row >= down) continue;
+                    try beginTile(ram, &tile, &state, bin, @intCast(col), @intCast(row));
+                    tile_valid = true;
+                    tiles_drawn += 1;
+                    if (state.store_address != 0) storeTile(ram, &tile, &state);
+                }
+            }
+        },
+        .other => |p| switch (p) {
+            // Clearing is also what beginning a tile does, a tile being drawn from nothing every
+            // time; this is for a list that clears before it names a tile.
+            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z),
+            .end_of_rendering => break,
+            else => {},
+        },
+        else => {},
+    };
+    return tiles_drawn;
+}
+
+/// How many tiles a supertile is across and down. The chip lets a frame choose, but one of this
+/// size is what a driver picks for a single-sampled frame on a BCM2711.
+const supertile_tiles = 4;
+
+pub fn tilesAcross(width: u32) u32 {
+    return (width + tile_size - 1) / tile_size;
+}
+
+pub fn tilesDown(height: u32) u32 {
+    return (height + tile_size - 1) / tile_size;
+}
+
+/// Clears a tile and draws into it every primitive whose box reaches it.
+fn beginTile(
+    ram: []const u8,
+    tile: *Tile,
+    state: *const RenderState,
+    bin: *const BinResult,
+    column: u12,
+    row: u12,
+) Error!void {
+    if (column >= tilesAcross(state.width) or row >= tilesDown(state.height)) {
+        return error.TileOutsideFrame;
+    }
+    tile.* = .{
+        .origin_x = @as(u32, column) * tile_size,
+        .origin_y = @as(u32, row) * tile_size,
+    };
+    tile.clear(state.clear_color, state.clear_z);
+    try drawInto(ram, tile, bin, state);
+}
+
+fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
+    var program_buf: [max_program]qpu.Inst = undefined;
+    var fs_buf: [max_program]qpu.Inst = undefined;
+    var vpm_buf: [max_vpm]sim.Vec = undefined;
+    var shaded: [draw_mod.lanes]draw_mod.ShadedVertex = undefined;
+
+    const across = tilesAcross(state.width);
+    const down = tilesDown(state.height);
+    const col = tile.origin_x / tile_size;
+    const row = tile.origin_y / tile_size;
+
+    for (bin.list()) |d| {
+        const rec = record.readRecord(ram, d.shader_record);
+        const fs = record.readProgram(ram, rec.fragment.code, &fs_buf) orelse continue;
+        const fs_uniforms = uniformsAt(ram, rec.fragment.uniforms);
+
+        // Three vertices at a time. A batch of sixteen shades five whole triangles and part of a
+        // sixth, so the batches are cut to triangles here rather than carried across: the pixels
+        // come out the same and a triangle's three vertices stay together, which is what the
+        // binner needs to know where it goes.
+        var base: u32 = 0;
+        while (base + 3 <= d.length) : (base += 3) {
+            draw_mod.shadeBatch(
+                ram,
+                rec,
+                d.attribute_count,
+                d.shader_record,
+                .vertex,
+                d.first_vertex + base,
+                3,
+                &program_buf,
+                &vpm_buf,
+                &shaded,
+            ) catch continue;
+
+            const span = draw_mod.tileSpan(shaded[0], shaded[1], shaded[2], tile_size, tile_size, across, down);
+            if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
+            try draw_mod.rasterizeTriangle(fs, fs_uniforms, tile, shaded[0], shaded[1], shaded[2], .{});
+        }
+    }
+}
+
+fn uniformsAt(ram: []const u8, phys: u32) []align(1) const u32 {
+    if (phys >= ram.len) return &.{};
+    return std.mem.bytesAsSlice(u32, ram[phys..][0 .. (ram.len - phys) / 4 * 4]);
+}
+
+/// Writes a finished tile where the store packet said. Only raster is written: the chip's own
+/// UIF tilings are what it prefers, but a Pi 4's display scans out raster, so that is what a
+/// driver asks for when the frame is to be shown.
+fn storeTile(ram: []u8, tile: *const Tile, state: *const RenderState) void {
+    if (state.store_format != .raster or state.store_stride == 0) return;
+    for (0..tile.height) |y| {
+        const fy = tile.origin_y + y;
+        if (fy >= state.height) break;
+        for (0..tile.width) |x| {
+            const fx = tile.origin_x + x;
+            if (fx >= state.width) break;
+            const dst = state.store_address + fy * state.store_stride + fx * 4;
+            if (dst + 4 > ram.len) continue;
+            std.mem.writeInt(u32, ram[dst..][0..4], tile.color[y * tile.width + x], .little);
+        }
+    }
+}
+
+// --- Tests -----------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Builds the memory a frame needs: a shader record, its shaders, an attribute array, a bin list
+/// and a render list. Built the way a driver builds them, so that the test exercises the walk
+/// rather than restating what the decoder believes.
+const Scene = struct {
+    ram: []u8,
+
+    const rec: u32 = 0x1000;
+    const vs: u32 = 0x1400;
+    const fs: u32 = 0x1600;
+    const cs: u32 = 0x1800;
+    const attrs: u32 = 0x2000;
+    const fs_unif: u32 = 0x2400;
+    const vs_unif: u32 = 0x2500;
+    const bcl: u32 = 0x3000;
+    const rcl: u32 = 0x3400;
+    const target: u32 = 0x8000;
+
+    fn put32(self: Scene, phys: u32, v: u32) void {
+        std.mem.writeInt(u32, self.ram[phys..][0..4], v, .little);
+    }
+
+    fn put64(self: Scene, phys: u32, v: u64) void {
+        std.mem.writeInt(u64, self.ram[phys..][0..8], v, .little);
+    }
+
+    /// Writes a packet's opcode at `phys` and returns where the next one goes. The payload is
+    /// left zero, for `field` to set.
+    fn op(self: Scene, phys: u32, p: cl.Packet) u32 {
+        self.ram[phys] = @backingInt(p);
+        return phys + cl.packetLength(@backingInt(p)).?;
+    }
+
+    /// Sets a field of the packet whose opcode is at `phys`, at the bit offset and width the
+    /// chip's own table gives it -- not at a byte this file decided on. A test that built a
+    /// packet out of bytes would only repeat whatever the decoder already believes.
+    fn field(self: Scene, phys: u32, bit: usize, width: u8, value: u64) void {
+        for (0..width) |i| {
+            if ((value >> @intCast(i)) & 1 == 0) continue;
+            const at = bit + i;
+            self.ram[phys + 1 + at / 8] |= @as(u8, 1) << @intCast(at % 8);
+        }
+    }
+
+    fn program(self: Scene, phys: u32, code: []const qpu.Inst) void {
+        for (code, 0..) |inst, i| self.put64(phys + @as(u32, @intCast(i)) * 8, inst);
+        self.put64(phys + @as(u32, @intCast(code.len)) * 8, qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?);
+        self.put64(phys + @as(u32, @intCast(code.len + 1)) * 8, qpu.nop());
+        self.put64(phys + @as(u32, @intCast(code.len + 2)) * 8, qpu.nop());
+    }
+};
+
+/// A vertex shader that passes three VPM words through: the packed screen position, the depth
+/// and one over W, which is the least a vertex shader can write.
+fn passThroughVertexShader(buf: []qpu.Inst) []const qpu.Inst {
+    for (0..3) |i| {
+        buf[i] = qpu.encode(.{
+            .op_add = .ldvpmd,
+            .add_waddr = qpu.W.vpm,
+            .add_magic = true,
+            .op_mul = .nop,
+        }).?;
+    }
+    return buf[0..3];
+}
+
+fn flatFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .a },
+        .raddr_a = 10,
+        .mul_waddr = qpu.W.tlb,
+        .mul_magic = true,
+    }).?;
+    return buf[0..2];
+}
+
+fn pack16(x: i32, y: i32) u32 {
+    const xf: u16 = @bitCast(@as(i16, @intCast(x * 16)));
+    const yf: u16 = @bitCast(@as(i16, @intCast(y * 16)));
+    return @as(u32, xf) | (@as(u32, yf) << 16);
+}
+
+/// A whole frame in memory: a 128-by-128 target, one triangle, a flat fragment shader.
+fn buildScene(ram: []u8, colour: u32, verts: [3][2]i32) Scene {
+    const s: Scene = .{ .ram = ram };
+    var buf: [16]qpu.Inst = undefined;
+
+    s.put32(Scene.rec + 20, Scene.vs);
+    s.put32(Scene.rec + 24, Scene.vs_unif);
+    s.put32(Scene.rec + 28, Scene.cs);
+    s.put32(Scene.rec + 32, Scene.vs_unif);
+    s.put32(Scene.rec + 12, Scene.fs);
+    s.put32(Scene.rec + 16, Scene.fs_unif);
+    // One attribute of three floats a vertex, all three read by the vertex shader
+    s.put32(Scene.rec + record.record_size + 0, Scene.attrs);
+    s.put32(Scene.rec + record.record_size + 4, 2 |
+        (@as(u32, @backingInt(record.AttributeType.float)) << 2) | (3 << 8) | (3 << 12));
+    s.put32(Scene.rec + record.record_size + 8, 12);
+
+    for (verts, 0..) |v, i| {
+        const base = Scene.attrs + @as(u32, @intCast(i)) * 12;
+        s.put32(base + 0, pack16(v[0], v[1]));
+        s.put32(base + 4, @bitCast(@as(f32, 0.5)));
+        s.put32(base + 8, @bitCast(@as(f32, 1.0)));
+    }
+
+    s.program(Scene.vs, passThroughVertexShader(&buf));
+    s.program(Scene.cs, passThroughVertexShader(&buf));
+    s.program(Scene.fs, flatFragmentShader(&buf));
+    s.put32(Scene.fs_unif, colour);
+
+    // The bin list: the frame's size, the shader record, and one draw of three vertices
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127); // 128 pixels across, stored one less
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1); // one attribute array
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 8, 4); // triangles
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    return s;
+}
+
+/// Writes a render list that walks `across` by `down` tiles, clearing and storing each.
+fn buildRenderList(s: Scene, across: u32, down: u32, clear: u32) u32 {
+    var p = Scene.rcl;
+
+    // The frame's size, as the common form of Tile Rendering Mode Cfg. Its sub-id is at the
+    // bottom of the payload, below the size.
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, across * tile_size);
+    s.field(p, 24, 16, down * tile_size);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    // The clear colour's low thirty-two bits, which for a 32-bit target is the whole of it
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, clear);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    for (0..down) |row| {
+        for (0..across) |col| {
+            s.field(p, 0, 12, @intCast(col));
+            s.field(p, 12, 12, @intCast(row));
+            p = s.op(p, .tile_coordinates);
+
+            s.field(p, 0, 4, 0); // colour buffer zero
+            s.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+            s.field(p, 28, 20, across * tile_size * 4); // the stride
+            s.field(p, 64, 32, Scene.target);
+            p = s.op(p, .store_tile_buffer_general);
+        }
+    }
+    return s.op(p, .end_of_rendering);
+}
+
+test "a bin list says how big a frame is and what it holds" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    _ = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(u32, 128), bin.width);
+    try testing.expectEqual(@as(u32, 128), bin.height);
+    try testing.expectEqual(@as(usize, 1), bin.draw_count);
+    try testing.expectEqual(@as(u32, 3), bin.draws[0].length);
+    // The draw takes the record the packet before it named, with its attribute count
+    try testing.expectEqual(Scene.rec, bin.draws[0].shader_record);
+    try testing.expectEqual(@as(u5, 1), bin.draws[0].attribute_count);
+}
+
+test "a frame comes out of memory as pixels" {
+    // The whole thing, end to end: a guest's own control lists, its own shaders, its own vertex
+    // data, and a triangle in the target buffer afterwards. This is the claim the rest of the
+    // V3D 4.2 work is for.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xff00_ff00, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    const rcl_end = buildRenderList(s, 2, 2, 0xff00_0000);
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    const tiles = try runRender(ram, Scene.rcl, rcl_end, &bin);
+    try testing.expectEqual(@as(usize, 4), tiles);
+
+    const stride: u32 = 2 * tile_size * 4;
+    const pixel = struct {
+        fn at(r: []const u8, x: u32, y: u32) u32 {
+            return std.mem.readInt(u32, r[Scene.target + y * (2 * tile_size * 4) + x * 4 ..][0..4], .little);
+        }
+    };
+    _ = stride;
+
+    // Inside the triangle
+    try testing.expectEqual(@as(u32, 0xff00_ff00), pixel.at(ram, 15, 15));
+    try testing.expectEqual(@as(u32, 0xff00_ff00), pixel.at(ram, 12, 55));
+    // Past its hypotenuse, so cleared rather than drawn
+    try testing.expectEqual(@as(u32, 0xff00_0000), pixel.at(ram, 50, 50));
+    // And in a tile the triangle never reaches, which was still cleared and still stored
+    try testing.expectEqual(@as(u32, 0xff00_0000), pixel.at(ram, 100, 100));
+}
+
+test "a triangle spanning two tiles is drawn in both" {
+    // A primitive goes in the list of every tile its box reaches, and each tile draws its own
+    // share. A frame that only drew the first tile's share would come out as a triangle with a
+    // straight edge down the tile boundary -- which is what a binner that forgot a tile looks
+    // like, and why the pixels either side of the line are what this checks.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 30 }, .{ 110, 30 }, .{ 10, 50 } });
+    const rcl_end = buildRenderList(s, 2, 2, 0);
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(ram, Scene.rcl, rcl_end, &bin);
+
+    const at = struct {
+        fn f(r: []const u8, x: u32, y: u32) u32 {
+            return std.mem.readInt(u32, r[Scene.target + y * (2 * tile_size * 4) + x * 4 ..][0..4], .little);
+        }
+    }.f;
+
+    // Either side of the boundary between the first and second tile across
+    try testing.expectEqual(@as(u32, 0xffff_ffff), at(ram, 62, 32));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), at(ram, 66, 32));
+}
+
+test "a render list that asks for a tile outside its frame is stopped" {
+    // The two lists have to agree about the frame's size. If they do not, a renderer that went
+    // ahead would write past the end of the buffer the store packet named.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 8, 16, 128);
+    s.field(p, 24, 16, 128);
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 12, 3); // column three, on a frame two tiles across
+    p = s.op(p, .tile_coordinates);
+    const end = s.op(p, .end_of_rendering);
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectError(error.TileOutsideFrame, runRender(ram, Scene.rcl, end, &bin));
+}
+
+test "a store with no address throws the tile away rather than writing to zero" {
+    // A depth buffer nobody reads back is stored like this, and a model that took the address
+    // literally would write a tile's worth of pixels over whatever is at the bottom of memory.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 8, 16, 128);
+    s.field(p, 24, 16, 128);
+    p = s.op(p, .tile_rendering_mode_cfg);
+    p = s.op(p, .tile_coordinates);
+    s.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+    s.field(p, 28, 20, 512); // a stride, but no address
+    p = s.op(p, .store_tile_buffer_general);
+    const end = s.op(p, .end_of_rendering);
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(ram, Scene.rcl, end, &bin);
+
+    // The bottom of memory is untouched, the control lists excepted
+    for (ram[0..0x1000]) |b| try testing.expectEqual(@as(u8, 0), b);
+}
