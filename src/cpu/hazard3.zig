@@ -55,6 +55,10 @@ const meicontext_mtiesave: u32 = 1 << 3;
 const meicontext_ts: u32 = meicontext_clearts | meicontext_msiesave | meicontext_mtiesave;
 const meicontext_irq_lsb = 4;
 
+/// `mcountinhibit`'s bits: the cycle counter, and the one for instructions retired.
+const countinhibit_cy: u32 = 1 << 0;
+const countinhibit_ir: u32 = 1 << 2;
+
 /// `mstatus`'s bits, of the few that mean anything in a machine-mode-only core.
 const mstatus_mie: u32 = 1 << 3;
 const mstatus_mpie: u32 = 1 << 7;
@@ -84,6 +88,10 @@ pub fn Hazard3(comptime Bus: type) type {
         /// What `mcycle` and `minstret` are offset by, where firmware has written to them.
         mcycle_offset: u64 = 0,
         minstret_offset: u64 = 0,
+        /// `mcountinhibit`: which counters are stopped, and what each read while it was
+        mcountinhibit: u32 = 0,
+        mcycle_stopped: u64 = 0,
+        minstret_stopped: u64 = 0,
         /// Instructions retired, for `minstret`.
         instret: u64 = 0,
 
@@ -1139,8 +1147,8 @@ pub fn Hazard3(comptime Bus: type) type {
 
         /// What a CSR reads, or null where there is no such CSR.
         fn csrRead(self: *Self, num: u12) ?u32 {
-            const cycle = self.cycles +% self.mcycle_offset;
-            const retired = self.instret +% self.minstret_offset;
+            const cycle = self.mcycleRead();
+            const retired = self.minstretRead();
             return switch (num) {
                 0x300 => self.mstatus,
                 // misa: RV32 with I, M, A, C and the extensions in X
@@ -1161,8 +1169,48 @@ pub fn Hazard3(comptime Bus: type) type {
                 0xf14 => self.core_id,
                 0xbe5 => self.meicontext,
                 0xbf0 => self.msleep,
+                0x320 => self.mcountinhibit,
+                // The core has these, with nothing in them to report: no interrupts are
+                // delegated, the counters a program may add are not there, and neither is
+                // a trigger for a debugger to set
+                0x303, 0x306, 0x30a, 0x310, 0x31a => 0,
+                0x7a0, 0x7a1, 0x7a2 => 0,
+                0x323...0x33f => 0, // mhpmevent3-31
+                0xb03...0xb1f, 0xb83...0xb9f => 0, // mhpmcounter3-31
+                0xc03...0xc1f, 0xc83...0xc9f => 0, // and as a program reads them
                 else => null,
             };
+        }
+
+        /// `mcycle`, which stops where `mcountinhibit` says to and picks up from there.
+        fn mcycleRead(self: *const Self) u64 {
+            if (self.mcountinhibit & countinhibit_cy != 0) return self.mcycle_stopped;
+            return self.cycles +% self.mcycle_offset;
+        }
+
+        /// `minstret`, the same way.
+        fn minstretRead(self: *const Self) u64 {
+            if (self.mcountinhibit & countinhibit_ir != 0) return self.minstret_stopped;
+            return self.instret +% self.minstret_offset;
+        }
+
+        /// Stops and starts the counters `mcountinhibit` names, each going on from what it
+        /// last read rather than from where it would have got to.
+        fn writeCountInhibit(self: *Self, v: u32) void {
+            const next = v & (countinhibit_cy | countinhibit_ir);
+            if (next & countinhibit_cy != self.mcountinhibit & countinhibit_cy) {
+                if (next & countinhibit_cy != 0)
+                    self.mcycle_stopped = self.mcycleRead()
+                else
+                    self.mcycle_offset = self.mcycle_stopped -% self.cycles;
+            }
+            if (next & countinhibit_ir != self.mcountinhibit & countinhibit_ir) {
+                if (next & countinhibit_ir != 0)
+                    self.minstret_stopped = self.minstretRead()
+                else
+                    self.minstret_offset = self.minstret_stopped -% self.instret;
+            }
+            self.mcountinhibit = next;
         }
 
         /// Writes a CSR; false where there is no such CSR, or it cannot be written.
@@ -1177,9 +1225,21 @@ pub fn Hazard3(comptime Bus: type) type {
                 0x342 => self.mcause = v,
                 0x343 => self.mtval = v,
                 0x344 => self.mip = v & ~(@as(u32, 1) << Irq.external),
-                0xb00 => self.mcycle_offset = v -% @as(u32, @truncate(self.cycles)),
-                0xb02 => self.minstret_offset = v -% @as(u32, @truncate(self.instret)),
+                0xb00 => {
+                    self.mcycle_offset = v -% @as(u32, @truncate(self.cycles));
+                    self.mcycle_stopped = (self.mcycle_stopped & ~@as(u64, 0xffff_ffff)) | v;
+                },
+                0xb02 => {
+                    self.minstret_offset = v -% @as(u32, @truncate(self.instret));
+                    self.minstret_stopped = (self.minstret_stopped & ~@as(u64, 0xffff_ffff)) | v;
+                },
                 0xb80, 0xb82 => {},
+                0x320 => self.writeCountInhibit(v),
+                // Nothing to put in the ones the core keeps empty
+                0x303, 0x306, 0x30a, 0x310, 0x31a => {},
+                0x7a0, 0x7a1, 0x7a2 => {},
+                0x323...0x33f => {},
+                0xb03...0xb1f, 0xb83...0xb9f => {},
                 0xbe5 => self.meicontext = v,
                 0xbf0 => self.msleep = v,
                 0xf11, 0xf12, 0xf13, 0xf14, 0xf15 => return false,
@@ -1983,4 +2043,52 @@ test "reading an interrupt out of meinext takes it off the RISC-V force array" {
     // The hardware clears it, so the handler is not handed the same one for ever
     try std.testing.expectEqual(@as(u64, 0), core.irq_force);
     try std.testing.expectEqual(@as(u32, 1) << 31, core.x[3]);
+}
+
+test "the counters a RISC-V program cannot have read as zero rather than trapping" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.csrrs(1, 0xb03, 0), //       mhpmcounter3
+        a.csrrs(2, 0x323, 0), //       mhpmevent3
+        a.csrrs(3, 0x310, 0), //       mstatush
+        a.csrrs(4, 0x7a1, 0), //       tdata1: no trigger for a debugger to set
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    for (0..10) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+
+    try std.testing.expect(core.halted == .breakpoint);
+    // Not a trap: the core has them, with nothing in them to report
+    try std.testing.expectEqual(@as(u32, 0), core.mcause);
+    for (core.x[1..5]) |v| try std.testing.expectEqual(@as(u32, 0), v);
+}
+
+test "mcountinhibit stops a RISC-V counter where it stood" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.addi(1, 0, countinhibit_cy),
+        a.csrrw(0, 0x320, 1), //       stop counting cycles
+        a.csrrs(2, 0xb00, 0), //       mcycle, twice over
+        a.csrrs(3, 0xb00, 0),
+        a.csrrw(0, 0x320, 0), //       and start again
+        a.csrrs(4, 0xb00, 0),
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    for (0..20) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+
+    // It stood still while it was stopped, then picked up from there
+    try std.testing.expectEqual(core.x[2], core.x[3]);
+    try std.testing.expect(core.x[4] >= core.x[3]);
+    try std.testing.expect(core.x[4] - core.x[3] < 8);
 }
