@@ -221,7 +221,7 @@ pub const Bcm2835 = struct {
         self.ram = ram;
         self.vc_ram = ram;
         self.ram_backing = ram;
-        self.soc = .bcm2835;
+        self.setSoc(.bcm2835);
         self.intc = .{};
         self.gic = .{};
         self.genet.init();
@@ -1001,7 +1001,7 @@ pub const Bcm2835 = struct {
             .{ .base = uart_mod.AuxMiniUart.BASE_ADDR, .size = uart_mod.AuxMiniUart.SIZE, .tag = .aux_uart },
             .{ .base = sdhost_mod.ArasanSdhci.BASE_ADDR, .size = sdhost_mod.ArasanSdhci.SIZE, .tag = .sdhci },
             .{ .base = EMMC2_BASE, .size = sdhost_mod.ArasanSdhci.SIZE, .tag = .emmc2 },
-            .{ .base = hvs_mod.Hvs.BASE_ADDR, .size = hvs_mod.Hvs.SIZE, .tag = .hvs },
+            .{ .base = hvs_mod.Hvs.BASE_ADDR, .size = hvs_mod.Hvs.SIZE_2711, .tag = .hvs },
             .{ .base = i2c_mod.BscController.BSC1_BASE, .size = i2c_mod.BscController.SIZE, .tag = .bsc1 },
             .{ .base = i2c_mod.BscController.BSC2_BASE, .size = i2c_mod.BscController.SIZE, .tag = .bsc2 },
             .{ .base = pv_mod.PixelValve.PV2_BASE, .size = pv_mod.PixelValve.SIZE, .tag = .pv2 },
@@ -1150,6 +1150,14 @@ pub const Bcm2835 = struct {
         inline for (comptime gicSpisOf(bank)) |m| {
             self.gic.setSpi(m.id, (level >> m.bit) & 1 != 0);
         }
+    }
+
+    /// Says which chip this is. Nearly every block asks `soc` when it is used, but the scaler
+    /// has to know its generation before a display list arrives -- the list's own memory is at a
+    /// different offset -- so this is the one place the two are kept in step.
+    pub fn setSoc(self: *Bcm2835, kind: SocKind) void {
+        self.soc = kind;
+        self.hvs.gen5 = kind == .bcm2711;
     }
 
     /// Updates all interrupt lines on `IntController` from peripheral states.
@@ -1776,7 +1784,12 @@ pub const Bcm2835 = struct {
                     }
                     break :blk if (addr -% EMMC2_BASE < sdhost_mod.ArasanSdhci.SIZE) self.emmc2.read32WithSd(addr - EMMC2_BASE, &self.sdhost) else 0;
                 },
-                .hvs => self.hvs.read32(addr - hvs_mod.Hvs.BASE_ADDR),
+                .hvs => if (addr -% hvs_mod.Hvs.BASE_ADDR < self.hvs.windowSize())
+                    self.hvs.read32(addr - hvs_mod.Hvs.BASE_ADDR)
+                else blk: {
+                    self.reportUnmappedMmio(addr);
+                    break :blk 0;
+                },
                 .bsc1 => if (addr -% i2c_mod.BscController.BSC1_BASE < i2c_mod.BscController.SIZE) self.bsc1.read32(addr - i2c_mod.BscController.BSC1_BASE) else 0,
                 .bsc2 => if (addr -% i2c_mod.BscController.BSC2_BASE < i2c_mod.BscController.SIZE) self.bsc2.read32(addr - i2c_mod.BscController.BSC2_BASE) else 0,
                 .pv2 => if (addr -% pv_mod.PixelValve.PV2_BASE < pv_mod.PixelValve.SIZE) self.pv2.read32(addr - pv_mod.PixelValve.PV2_BASE) else 0,
@@ -1967,10 +1980,10 @@ pub const Bcm2835 = struct {
                         self.updateIrqsBank2();
                     }
                 },
-                .hvs => {
+                .hvs => if (addr -% hvs_mod.Hvs.BASE_ADDR < self.hvs.windowSize()) {
                     self.hvs.write32(addr - hvs_mod.Hvs.BASE_ADDR, val);
                     self.updateIrqsBank2();
-                },
+                } else self.reportUnmappedMmio(addr),
                 .bsc1 => if (addr -% i2c_mod.BscController.BSC1_BASE < i2c_mod.BscController.SIZE) {
                     self.bsc1.on_header = self.gpio.getPinFunction(2) == .alt0 and self.gpio.getPinFunction(3) == .alt0;
                     self.bsc1.write32(addr - i2c_mod.BscController.BSC1_BASE, val);
@@ -2089,7 +2102,7 @@ test "Bcm2835 memory map follows the board's RAM" {
     try std.testing.expectEqual(@as(u32, 0x8765_4321), soc.read32(0xe000_0010));
 
     // 1 GiB BCM2837: the peripherals at 0x3f000000 hide the top 16 MiB from the ARM
-    soc.soc = .bcm2837;
+    soc.setSoc(.bcm2837);
     soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 0x3f00_0000), soc.ram.len);
     try std.testing.expectEqual(@as(u32, 0x3c00_0000), soc.mailbox.vc_mem_base);
@@ -2097,7 +2110,7 @@ test "Bcm2835 memory map follows the board's RAM" {
     try std.testing.expectEqual(@as(u32, 0x7c10_0000), soc.mailbox.fb_bus_addr);
 
     // 1 GiB BCM2711: its peripherals are at 0xfe000000, so none of the board is hidden
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
     soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 0x4000_0000), soc.ram.len);
     try std.testing.expectEqual(soc.vc_ram.len, soc.ram.len);
@@ -2887,7 +2900,7 @@ test "a BCM2711 answers for its peripherals where a Pi 4 has them" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // The GPIOs answer at 0xfe200000, where `bcm2711.dtsi` maps the VideoCore's 0x7e200000,
     // and at the VideoCore address itself
@@ -2914,7 +2927,7 @@ test "a peripheral's interrupt reaches a Pi 4's core through the GIC" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // System timer 0 is `GIC_SPI 64`, so interrupt ID 96
     const id: u32 = 96;
@@ -2962,7 +2975,7 @@ test "a Pi 4's generic timer reaches its own core and no other" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
     const gicd = 0xff841000;
     const gicc = 0xff842000;
 
@@ -3003,7 +3016,7 @@ test "an earlier chip has no GIC in its map and routes as it always did" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2837;
+    soc.setSoc(.bcm2837);
 
     // Writing where a Pi 4's GIC would be does not bring one up on a Pi 3
     soc.write32(0xff841000, 1);
@@ -3034,7 +3047,7 @@ test "a Pi 4 reads its card through EMMC2, where its device tree puts the contro
     std.mem.writeInt(u32, disk[1020..1024], 0xc0ffee02, .little);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
     soc.sdhost.attachMutableSlice(&disk);
 
     // The card is on EMMC2 and no radio is, which is how `bcm2711-rpi-4-b.dts` wires it
@@ -3071,7 +3084,7 @@ test "a chip with no EMMC2 says so rather than answering for one" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2837;
+    soc.setSoc(.bcm2837);
 
     // A Pi 3 has nothing at 0x7e340000: reading it is an unemulated peripheral, as it was
     // before the BCM2711's controller was mapped there
@@ -3091,7 +3104,7 @@ test "a Pi 4's 3D core is the VideoCore VI, in the window the earlier boards' co
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // `v3d@7ec04000`, whose two blocks the ARM sees at 0xfec00000 and 0xfec04000. The hub says
     // which core this is, and the core's own identity says it again for userspace
@@ -3106,7 +3119,7 @@ test "a Pi 4's 3D core is the VideoCore VI, in the window the earlier boards' co
     // The earlier chips answer for a VideoCore IV in the same place: one page of registers, and
     // nothing in the three blocks past it
     var older = Bcm2835.init(ram, 1280, 720);
-    older.soc = .bcm2837;
+    older.setSoc(.bcm2837);
     try std.testing.expectEqual(@as(u32, 0x0244_3356), older.read32(0x3fc00000));
     try std.testing.expect(!older.unmapped_mmio_used);
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3fc04000));
@@ -3120,7 +3133,7 @@ test "a Pi 4 has the second AXI bridge its power driver insists on" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // `rpivid_asb` at 0x7ec11000. Both bridges have to name themselves or the power driver
     // refuses to probe, and with it goes the power domain the 3D core waits on
@@ -3135,7 +3148,7 @@ test "a Pi 4 has the second AXI bridge its power driver insists on" {
 
     // The earlier chips have the one bridge and nothing beside the 3D core
     var older = Bcm2835.init(ram, 1280, 720);
-    older.soc = .bcm2837;
+    older.setSoc(.bcm2837);
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3fc11020));
     try std.testing.expect(older.unmapped_mmio_used);
 }
@@ -3147,7 +3160,7 @@ test "the 3D core's interrupt reaches a Pi 4's core as GIC_SPI 74" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
     const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
@@ -3181,7 +3194,7 @@ test "a Pi 4's HDMI sockets answer for their clocks, interrupts and DDC buses" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // `clock@7ef00000`, the display video path. Out of reset it holds both transmitters and
     // stops both their clocks, and the kernel's reset controller reads its bits back
@@ -3231,7 +3244,7 @@ test "a Pi 4's HDMI sockets answer for their clocks, interrupts and DDC buses" {
 
     // Nor has an earlier chip anything in that corner of its peripheral window
     var older = Bcm2835.init(ram, 1280, 720);
-    older.soc = .bcm2837;
+    older.setSoc(.bcm2837);
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3ff00004));
     try std.testing.expect(older.unmapped_mmio_used);
 }
@@ -3243,7 +3256,7 @@ test "a Pi 4's two HDMI transmitters and five pixelvalves answer where the drive
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     // Each socket's hotplug bit lives in its own `hdmi` window. The board's monitor is in
     // socket 0; socket 1 is empty, as a Pi 4 with one screen plugged in
@@ -3298,8 +3311,31 @@ test "a Pi 4's two HDMI transmitters and five pixelvalves answer where the drive
 
     // The earlier chips have three pixelvalves, and none of them in those places
     var older = Bcm2835.init(ram, 1280, 720);
-    older.soc = .bcm2837;
+    older.setSoc(.bcm2837);
     try std.testing.expectEqual(@as(u32, 0), older.read32(0x3f20a010));
+    try std.testing.expect(older.unmapped_mmio_used);
+}
+
+test "a Pi 4's scaler answers for the whole window its display list needs" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setSoc(.bcm2711);
+
+    // This chip keeps its display list at `0x4000` in the block and gives it the same 16K, so
+    // the last word of the list is at the far end of a window twice the older one's.
+    soc.write32(0xfe407ffc, 0xa5a5a5a5);
+    try std.testing.expectEqual(@as(u32, 0xa5a5a5a5), soc.read32(0xfe407ffc));
+    try std.testing.expectEqual(@as(u32, 0xa5a5a5a5), soc.hvs.dlist[hvs_mod.Hvs.DLIST_WORDS - 1]);
+    try std.testing.expect(!soc.unmapped_mmio_used);
+
+    // An earlier chip's block stops at `0x6000`, that being where its own list ends
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.setSoc(.bcm2837);
+    try std.testing.expectEqual(@as(u32, 0), older.read32(0x3f407ffc));
     try std.testing.expect(older.unmapped_mmio_used);
 }
 
@@ -3310,7 +3346,7 @@ test "a Pi 4's scanning pixelvalve ends a frame on the GIC line the driver liste
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const PV = pv_mod.PixelValve;
     const pv2 = 0xfe20a000; // the one that drives HDMI socket 0
@@ -3360,7 +3396,7 @@ test "a Pi 4 guest takes a GIC interrupt and acknowledges it on its own core" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
     const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
@@ -3431,7 +3467,7 @@ test "a guest acknowledges on the core it is running on, not on core 0" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
     const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
@@ -3478,7 +3514,7 @@ test "a Pi 4 core rings another core through the GIC and that core takes it" {
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
     const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
@@ -3546,7 +3582,7 @@ test "a peripheral's interrupt reaches the GIC off its own register write, with 
 
     var disk: [2048]u8 = @splat(0);
     var soc = Bcm2835.init(ram, 1920, 1080);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
     soc.sdhost.attachMutableSlice(&disk);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
@@ -3589,7 +3625,7 @@ test "a byte written to an interrupt's target leaves the three beside it alone" 
     @memset(ram, 0);
 
     var soc = Bcm2835.init(ram, 1280, 720);
-    soc.soc = .bcm2711;
+    soc.setSoc(.bcm2711);
 
     const dist = gic_mod.Gic400.DIST_BASE;
     const cpu = gic_mod.Gic400.CPU_BASE;

@@ -13,6 +13,13 @@ pub const Hvs = struct {
     pub const DLIST_WORDS: usize = 4096;
     pub const DLIST_MASK: u32 = DLIST_WORDS - 1;
 
+    /// A BCM2711's scaler keeps the same 16K of display-list memory, but at twice the offset:
+    /// its registers take the room below. That is the whole of why its device tree gives the
+    /// block `0x8000` where a VideoCore IV's gives `0x6000`, and a display list written to the
+    /// older offset on one of these would land in registers rather than in list memory.
+    pub const SIZE_2711: u32 = 0x8000;
+    pub const DLIST_OFFSET_2711: u32 = 0x4000;
+
     pub const SCALER_DISPSTATX_EMPTY: u32 = 1 << 28;
     pub const SCALER_DISPSTATX_MODE_RUN: u32 = 2 << 30;
     pub const SCALER_DISPCTRLX_ENABLE: u32 = 1 << 31;
@@ -38,6 +45,20 @@ pub const Hvs = struct {
     dlist: [DLIST_WORDS]u32 = initDlist(),
     dlist_updated: bool = false,
     frame_count: u6 = 0,
+
+    /// Whether this is a BCM2711's scaler, which keeps its display-list memory elsewhere.
+    /// `Bcm2835.setSoc` keeps this in step with the chip; nothing else should set it.
+    gen5: bool = false,
+
+    /// Where display-list memory starts in the block, which the generation decides.
+    pub fn dlistOffset(self: *const Hvs) u32 {
+        return if (self.gen5) DLIST_OFFSET_2711 else DLIST_OFFSET;
+    }
+
+    /// How much of the peripheral window the block answers for.
+    pub fn windowSize(self: *const Hvs) u32 {
+        return if (self.gen5) SIZE_2711 else SIZE;
+    }
 
     fn initDlist() [DLIST_WORDS]u32 {
         var d: [DLIST_WORDS]u32 = @splat(0);
@@ -103,8 +124,9 @@ pub const Hvs = struct {
     }
 
     pub fn read32(self: *const Hvs, offset: u32) u32 {
-        if (offset >= DLIST_OFFSET and offset < DLIST_OFFSET + DLIST_WORDS * 4) {
-            return self.dlist[(offset - DLIST_OFFSET) / 4];
+        const dlist_at = self.dlistOffset();
+        if (offset >= dlist_at and offset < dlist_at + DLIST_WORDS * 4) {
+            return self.dlist[(offset - dlist_at) / 4];
         }
         return switch (offset) {
             0x0000 => self.dispctrl,
@@ -138,8 +160,9 @@ pub const Hvs = struct {
     }
 
     pub fn write32(self: *Hvs, offset: u32, val: u32) void {
-        if (offset >= DLIST_OFFSET and offset < DLIST_OFFSET + DLIST_WORDS * 4) {
-            const slot = (offset - DLIST_OFFSET) / 4;
+        const dlist_at = self.dlistOffset();
+        if (offset >= dlist_at and offset < dlist_at + DLIST_WORDS * 4) {
+            const slot = (offset - dlist_at) / 4;
             if (self.dlist[slot] != val) {
                 self.dlist[slot] = val;
                 self.dlist_updated = true;

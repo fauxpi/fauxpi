@@ -540,7 +540,7 @@ fn loadGuestBoot(
     soc.mailbox.fb_allocated = true;
     soc.gpio.ext_mask = (soc.gpio.ext_mask & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_mask;
     soc.gpio.ext_level = (soc.gpio.ext_level & ~gpio.Gpio.HEADER_PIN_MASK) | saved_hdr_ext_level;
-    soc.soc = board_model.soc();
+    soc.setSoc(board_model.soc());
     soc.setBoardRam(board_model.ramBytes(), loader.default_gpu_mem_bytes);
     soc.setHdmiConnected(true);
     soc.placeFirmwareFramebuffer();
