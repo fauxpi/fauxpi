@@ -1524,7 +1524,7 @@ pub const Bcm2835 = struct {
 
     fn writeV3d(self: *Bcm2835, addr: u32, val: u32) void {
         if (self.soc == .bcm2711) {
-            self.v3d42.write32(addr - v3d42_mod.V3d42.BASE_ADDR, val);
+            self.v3d42.write32(addr - v3d42_mod.V3d42.BASE_ADDR, val, self.vc_ram);
             return;
         }
         if (addr -% v3d_mod.V3d.BASE_ADDR >= v3d_mod.V3d.SIZE) {

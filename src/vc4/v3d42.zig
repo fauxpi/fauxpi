@@ -21,6 +21,7 @@
 //! failure rather than a quiet wrong picture.
 
 const std = @import("std");
+const frame = @import("v3d42_frame.zig");
 
 pub const V3d42 = struct {
     /// The hub, where `bcm2711.dtsi` puts it. The two blocks are one window to FauxPi because
@@ -222,6 +223,11 @@ pub const V3d42 = struct {
     /// reads back what was written to it rather than zero.
     words: [SIZE / 4]u32 = @splat(0),
 
+    /// What the bin list said: the frame's size and the draws it holds. The render thread reads
+    /// this, which is why a frame's two lists have to be submitted in that order -- as a driver
+    /// submits them, the bin job being the render job's dependency.
+    bin: frame.BinResult = .{},
+
     pub fn init(self: *V3d42) void {
         self.* = .{};
         self.words[HUB_AXICFG / 4] = 0xf;
@@ -248,16 +254,27 @@ pub const V3d42 = struct {
     /// which walks the geometry and sorts it into tiles, and thread 1 the renderer, which draws
     /// the tiles the binner left it.
     ///
-    /// **Nothing is drawn.** A V3D 4.2 control list is a different language from the VideoCore
-    /// IV's that FauxPi's own executor reads, and the shaders named in it are a different
-    /// instruction set again, so the list is taken to be over rather than carried out. What this
-    /// buys is the round trip: a submit from userspace reaches the driver, the driver starts the
-    /// thread, the thread finishes and interrupts, and the fence the submit waits on is
-    /// signalled -- so a Mesa on a Pi 4 gets on with the next frame rather than waiting out the
-    /// scheduler's timeout on every one. What it draws is a separate job and a much larger one.
-    fn runControlList(self: *V3d42, thread: u1, end: u32) void {
+    /// Both threads draw. The bin thread walks the bin list to find the frame's size and its
+    /// draws, and keeps them; the render thread walks the render list, draws each tile it visits
+    /// and writes it where the store packet says. A guest's own control lists, its own shaders
+    /// and its own vertex data come out as pixels in its own buffer.
+    ///
+    /// A list that cannot be read stops at the packet that could not be read, and the thread
+    /// still finishes: the hardware would not hang either, and a job that never completed would
+    /// cost the guest the scheduler's half-second timeout and a core reset on every frame, which
+    /// is a far worse way to say that one packet was not understood.
+    fn runControlList(self: *V3d42, thread: u1, end: u32, ram: []u8) void {
         const ea: u32 = if (thread == 0) CLE_CT0EA else CLE_CT1EA;
         const ca: u32 = if (thread == 0) CLE_CT0CA else CLE_CT1CA;
+        const qba: u32 = if (thread == 0) CLE_CT0QBA else CLE_CT1QBA;
+        const start = self.word(CORE0 + qba).*;
+        if (thread == 0) {
+            // The bin list says how big the frame is and what it holds. Keeping that is the
+            // binner's whole output as far as the render thread is concerned.
+            self.bin = frame.runBin(ram, start, end) catch .{};
+        } else {
+            _ = frame.runRender(ram, start, end, &self.bin) catch {};
+        }
         self.word(CORE0 + ea).* = end;
         // How far the thread read, which the driver's timeout handler watches to tell a job that
         // is making slow progress from one that has hung. A list run to its end stopped there.
@@ -278,9 +295,9 @@ pub const V3d42 = struct {
         return if (off < CORE0) self.readHub(off) else self.readCore(off - CORE0);
     }
 
-    pub fn write32(self: *V3d42, offset: u32, val: u32) void {
+    pub fn write32(self: *V3d42, offset: u32, val: u32, ram: []u8) void {
         const off = offset & (SIZE - 1);
-        if (off < CORE0) self.writeHub(off, val) else self.writeCore(off - CORE0, val);
+        if (off < CORE0) self.writeHub(off, val) else self.writeCore(off - CORE0, val, ram);
     }
 
     fn readHub(self: *V3d42, offset: u32) u32 {
@@ -353,7 +370,7 @@ pub const V3d42 = struct {
         };
     }
 
-    fn writeCore(self: *V3d42, offset: u32, val: u32) void {
+    fn writeCore(self: *V3d42, offset: u32, val: u32, ram: []u8) void {
         switch (offset) {
             CTL_IDENT0, CTL_IDENT1, CTL_IDENT2 => {},
             CTL_INT_STS, CTL_INT_MSK_STS => {},
@@ -366,11 +383,11 @@ pub const V3d42 = struct {
             // for that reason.
             CLE_CT0QEA => {
                 self.word(CORE0 + offset).* = val;
-                self.runControlList(0, val);
+                self.runControlList(0, val, ram);
             },
             CLE_CT1QEA => {
                 self.word(CORE0 + offset).* = val;
-                self.runControlList(1, val);
+                self.runControlList(1, val, ram);
             },
             CSD_QUEUED_CFG0 => {
                 self.word(CORE0 + offset).* = val;
@@ -380,6 +397,11 @@ pub const V3d42 = struct {
         }
     }
 };
+
+/// Memory for the register tests. They write a list's start and end addresses to see the
+/// thread start and finish, not to draw: a list at an address this does not reach is an empty
+/// one, and a thread given an empty list still finishes, which is the thing being checked.
+var test_ram: [0x100]u8 = @splat(0);
 
 test "the core says it is the V3D 4.2 its device tree promised" {
     var v: V3d42 = undefined;
@@ -402,8 +424,8 @@ test "the core says it is the V3D 4.2 its device tree promised" {
     try std.testing.expectEqual(@as(u32, 2), v.read32(V3d42.CORE0 + V3d42.CTL_IDENT1) & 0xf);
 
     // A write cannot talk it into being something else
-    v.write32(V3d42.HUB_IDENT1, 0);
-    v.write32(V3d42.CORE0 + V3d42.CTL_IDENT0, 0);
+    v.write32(V3d42.HUB_IDENT1, 0, &test_ram);
+    v.write32(V3d42.CORE0 + V3d42.CTL_IDENT0, 0, &test_ram);
     try std.testing.expectEqual(ident1, v.read32(V3d42.HUB_IDENT1));
     try std.testing.expectEqual(V3d42.IDENT0_VALUE, v.read32(V3d42.CORE0 + V3d42.CTL_IDENT0));
 }
@@ -424,25 +446,25 @@ test "the flushes the driver waits on are over by the time it looks" {
     v.init();
 
     // The MMU cache: asked to flush, it is enabled and no longer flushing
-    v.write32(V3d42.MMUC_CONTROL, V3d42.MMUC_CONTROL_FLUSH | V3d42.MMUC_CONTROL_ENABLE);
+    v.write32(V3d42.MMUC_CONTROL, V3d42.MMUC_CONTROL_FLUSH | V3d42.MMUC_CONTROL_ENABLE, &test_ram);
     try std.testing.expectEqual(@as(u32, V3d42.MMUC_CONTROL_ENABLE), v.read32(V3d42.MMUC_CONTROL));
 
     // The translation buffer: asked to clear, it is enabled and no longer clearing
-    v.write32(V3d42.MMU_CTL, V3d42.MMU_CTL_ENABLE);
-    v.write32(V3d42.MMU_CTL, v.read32(V3d42.MMU_CTL) | V3d42.MMU_CTL_TLB_CLEAR);
+    v.write32(V3d42.MMU_CTL, V3d42.MMU_CTL_ENABLE, &test_ram);
+    v.write32(V3d42.MMU_CTL, v.read32(V3d42.MMU_CTL) | V3d42.MMU_CTL_TLB_CLEAR, &test_ram);
     try std.testing.expectEqual(@as(u32, V3d42.MMU_CTL_ENABLE), v.read32(V3d42.MMU_CTL));
 
     // The texture caches, which the driver flushes on every runtime suspend: the write combiner
     // first, then the level 2, each polled until it reads back clear
     const l2tcactl = V3d42.CORE0 + V3d42.CTL_L2TCACTL;
-    v.write32(l2tcactl, V3d42.L2TCACTL_TMUWCF);
+    v.write32(l2tcactl, V3d42.L2TCACTL_TMUWCF, &test_ram);
     try std.testing.expectEqual(@as(u32, 0), v.read32(l2tcactl) & V3d42.L2TCACTL_TMUWCF);
-    v.write32(l2tcactl, V3d42.L2TCACTL_L2TFLS | (2 << 1));
+    v.write32(l2tcactl, V3d42.L2TCACTL_L2TFLS | (2 << 1), &test_ram);
     try std.testing.expectEqual(@as(u32, 0), v.read32(l2tcactl) & V3d42.L2TCACTL_L2TFLS);
 
     // And the bus is idle, which is what the driver waits for before it cuts the power: no
     // outstanding reads, no outstanding writes, no configuration in flight
-    v.write32(V3d42.CORE0 + V3d42.GMP_CFG, V3d42.GMP_CFG_STOP_REQ);
+    v.write32(V3d42.CORE0 + V3d42.GMP_CFG, V3d42.GMP_CFG_STOP_REQ, &test_ram);
     try std.testing.expectEqual(@as(u32, 0), v.read32(V3d42.CORE0 + V3d42.GMP_STATUS));
 }
 
@@ -454,24 +476,24 @@ test "each block asks for the line only through its own mask" {
     try std.testing.expect(!v.irqPending());
 
     // The driver unmasks what it handles: a bin done on the core, a TFU conversion on the hub
-    v.write32(V3d42.CORE0 + V3d42.CTL_INT_MSK_CLR, V3d42.INT_FLDONE);
-    v.write32(V3d42.HUB_INT_MSK_CLR, V3d42.HUB_INT_TFUC);
+    v.write32(V3d42.CORE0 + V3d42.CTL_INT_MSK_CLR, V3d42.INT_FLDONE, &test_ram);
+    v.write32(V3d42.HUB_INT_MSK_CLR, V3d42.HUB_INT_TFUC, &test_ram);
     try std.testing.expect(!v.irqPending());
 
     // The core raising one asks for the line, and clearing it lets go
-    v.write32(V3d42.CORE0 + V3d42.CTL_INT_SET, V3d42.INT_FLDONE);
+    v.write32(V3d42.CORE0 + V3d42.CTL_INT_SET, V3d42.INT_FLDONE, &test_ram);
     try std.testing.expect(v.irqPending());
     try std.testing.expectEqual(V3d42.INT_FLDONE, v.read32(V3d42.CORE0 + V3d42.CTL_INT_STS));
-    v.write32(V3d42.CORE0 + V3d42.CTL_INT_CLR, V3d42.INT_FLDONE);
+    v.write32(V3d42.CORE0 + V3d42.CTL_INT_CLR, V3d42.INT_FLDONE, &test_ram);
     try std.testing.expect(!v.irqPending());
 
     // So does the hub, on the same line: one interrupt serves both, which is why the driver's
     // core handler falls through to its hub handler
-    v.write32(V3d42.HUB_INT_SET, V3d42.HUB_INT_TFUC);
+    v.write32(V3d42.HUB_INT_SET, V3d42.HUB_INT_TFUC, &test_ram);
     try std.testing.expect(v.irqPending());
 
     // Masked off again, it is not asking, though the status still says what happened
-    v.write32(V3d42.HUB_INT_MSK_SET, 0xffff_ffff);
+    v.write32(V3d42.HUB_INT_MSK_SET, 0xffff_ffff, &test_ram);
     try std.testing.expect(!v.irqPending());
     try std.testing.expectEqual(V3d42.HUB_INT_TFUC, v.read32(V3d42.HUB_INT_STS));
 }
@@ -482,17 +504,17 @@ test "a control list runs to its end and says so, on whichever thread was given 
     const core = V3d42.CORE0;
 
     // The driver unmasks the interrupts it handles, as `v3d_irq_enable` does
-    v.write32(core + V3d42.CTL_INT_MSK_CLR, V3d42.INT_FLDONE | V3d42.INT_FRDONE | V3d42.INT_CSDDONE);
-    v.write32(V3d42.HUB_INT_MSK_CLR, V3d42.HUB_INT_TFUC);
+    v.write32(core + V3d42.CTL_INT_MSK_CLR, V3d42.INT_FLDONE | V3d42.INT_FRDONE | V3d42.INT_CSDDONE, &test_ram);
+    v.write32(V3d42.HUB_INT_MSK_CLR, V3d42.HUB_INT_TFUC, &test_ram);
 
     // A binning job, as `v3d_bin_job_run` starts one: the tile memory, the queued start, and then
     // the queued end, which is the write that sets the thread going. Nothing before that does.
-    v.write32(core + V3d42.CLE_CT0QMA, 0x4000);
-    v.write32(core + V3d42.CLE_CT0QMS, 0x1000);
-    v.write32(core + V3d42.CLE_CT0QBA, 0x1000);
+    v.write32(core + V3d42.CLE_CT0QMA, 0x4000, &test_ram);
+    v.write32(core + V3d42.CLE_CT0QMS, 0x1000, &test_ram);
+    v.write32(core + V3d42.CLE_CT0QBA, 0x1000, &test_ram);
     try std.testing.expect(!v.irqPending());
 
-    v.write32(core + V3d42.CLE_CT0QEA, 0x1040);
+    v.write32(core + V3d42.CLE_CT0QEA, 0x1040, &test_ram);
     try std.testing.expect(v.irqPending());
     try std.testing.expectEqual(V3d42.INT_FLDONE, v.read32(core + V3d42.CTL_INT_STS));
     // How far the thread read, and that it is not still reading
@@ -501,34 +523,34 @@ test "a control list runs to its end and says so, on whichever thread was given 
     try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CLE_CT0CS));
 
     // The handler acknowledges it, and the core lets the line go
-    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FLDONE);
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FLDONE, &test_ram);
     try std.testing.expect(!v.irqPending());
 
     // The renderer is the other thread, with an interrupt and a pair of addresses of its own: a
     // job on it says nothing about where the binner got to
-    v.write32(core + V3d42.CLE_CT1QBA, 0x2000);
-    v.write32(core + V3d42.CLE_CT1QEA, 0x2080);
+    v.write32(core + V3d42.CLE_CT1QBA, 0x2000, &test_ram);
+    v.write32(core + V3d42.CLE_CT1QEA, 0x2080, &test_ram);
     try std.testing.expectEqual(V3d42.INT_FRDONE, v.read32(core + V3d42.CTL_INT_STS));
     try std.testing.expectEqual(@as(u32, 0x2080), v.read32(core + V3d42.CLE_CT1CA));
     try std.testing.expectEqual(@as(u32, 0x1040), v.read32(core + V3d42.CLE_CT0CA));
-    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FRDONE);
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FRDONE, &test_ram);
 
     // The compute dispatcher is started by the first of its configuration registers, which is why
     // the driver writes that one last; the five before it leave it alone
-    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 4, 1);
-    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 8, 1);
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 4, 1, &test_ram);
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 8, 1, &test_ram);
     try std.testing.expect(!v.irqPending());
-    v.write32(core + V3d42.CSD_QUEUED_CFG0, 1 << 16);
+    v.write32(core + V3d42.CSD_QUEUED_CFG0, 1 << 16, &test_ram);
     try std.testing.expectEqual(V3d42.INT_CSDDONE, v.read32(core + V3d42.CTL_INT_STS));
     try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CSD_STATUS));
-    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_CSDDONE);
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_CSDDONE, &test_ram);
     try std.testing.expect(!v.irqPending());
 
     // And the texture formatting unit is the hub's, not the core's, so its finishing is reported
     // on the hub's own status register
-    v.write32(V3d42.TFU_ICFG - 4, 0x3000); // the image it reads
+    v.write32(V3d42.TFU_ICFG - 4, 0x3000, &test_ram); // the image it reads
     try std.testing.expect(!v.irqPending());
-    v.write32(V3d42.TFU_ICFG, 1);
+    v.write32(V3d42.TFU_ICFG, 1, &test_ram);
     try std.testing.expectEqual(V3d42.HUB_INT_TFUC, v.read32(V3d42.HUB_INT_STS));
     try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CTL_INT_STS));
     try std.testing.expect(v.read32(V3d42.TFU_CS) & V3d42.TFU_CS_BUSY == 0);
@@ -540,13 +562,13 @@ test "the MMU's faults are acknowledged by writing the register back" {
 
     // The driver sets up the MMU, then acknowledges a fault by writing what it read -- which must
     // not leave the fault bits set, or the next read says the fault is still there
-    v.write32(V3d42.MMU_CTL, V3d42.MMU_CTL_ENABLE | V3d42.MMU_CTL_PT_INVALID);
+    v.write32(V3d42.MMU_CTL, V3d42.MMU_CTL_ENABLE | V3d42.MMU_CTL_PT_INVALID, &test_ram);
     try std.testing.expectEqual(@as(u32, 0), v.read32(V3d42.MMU_CTL) & V3d42.MMU_CTL_PT_INVALID);
     try std.testing.expectEqual(@as(u32, V3d42.MMU_CTL_ENABLE), v.read32(V3d42.MMU_CTL));
 
     // The page table base and the page illegal entries fault to are kept as written
-    v.write32(V3d42.MMU_PT_PA_BASE, 0x1234);
-    v.write32(V3d42.MMU_ILLEGAL_ADDR, 0x8000_5678);
+    v.write32(V3d42.MMU_PT_PA_BASE, 0x1234, &test_ram);
+    v.write32(V3d42.MMU_ILLEGAL_ADDR, 0x8000_5678, &test_ram);
     try std.testing.expectEqual(@as(u32, 0x1234), v.read32(V3d42.MMU_PT_PA_BASE));
     try std.testing.expectEqual(@as(u32, 0x8000_5678), v.read32(V3d42.MMU_ILLEGAL_ADDR));
 }
@@ -557,13 +579,93 @@ test "the two blocks are separate windows" {
 
     // The hub and the core have registers at the same offsets within their own blocks, and a
     // write to one must not be the other's: the interrupt registers sit at 0x50 in both
-    v.write32(V3d42.HUB_INT_SET, V3d42.HUB_INT_MMU_PTI);
+    v.write32(V3d42.HUB_INT_SET, V3d42.HUB_INT_MMU_PTI, &test_ram);
     try std.testing.expectEqual(@as(u32, 0), v.read32(V3d42.CORE0 + V3d42.CTL_INT_STS));
 
     // And a register this does not model keeps what was written to it, in whichever block
-    v.write32(V3d42.CORE0 + V3d42.PTB_BPOS, 0x4_0000);
-    v.write32(V3d42.CORE0 + V3d42.CTL_L2TFLEND, 0xffff_ffff);
+    v.write32(V3d42.CORE0 + V3d42.PTB_BPOS, 0x4_0000, &test_ram);
+    v.write32(V3d42.CORE0 + V3d42.CTL_L2TFLEND, 0xffff_ffff, &test_ram);
     try std.testing.expectEqual(@as(u32, 0x4_0000), v.read32(V3d42.CORE0 + V3d42.PTB_BPOS));
     try std.testing.expectEqual(@as(u32, 0xffff_ffff), v.read32(V3d42.CORE0 + V3d42.CTL_L2TFLEND));
     try std.testing.expectEqual(@as(u32, 0), v.read32(V3d42.PTB_BPOS));
+}
+
+/// Memory for the test below: big enough for two control lists and a 64-by-64 target.
+var frame_ram: [0x8000]u8 = @splat(0);
+
+/// Writes a packet's opcode at `phys` and returns where the next one goes.
+fn testOp(ram: []u8, phys: u32, p: @import("v3d42_cl.zig").Packet) u32 {
+    ram[phys] = @backingInt(p);
+    return phys + @import("v3d42_cl.zig").packetLength(@backingInt(p)).?;
+}
+
+/// Sets a field of the packet whose opcode is at `phys`, at the bit offset and width the chip's
+/// own table gives it.
+fn testField(ram: []u8, phys: u32, bit: usize, width: u8, value: u64) void {
+    for (0..width) |i| {
+        if ((value >> @intCast(i)) & 1 == 0) continue;
+        const at = bit + i;
+        ram[phys + 1 + at / 8] |= @as(u8, 1) << @intCast(at % 8);
+    }
+}
+
+test "submitting a frame's two lists puts pixels in the guest's own memory" {
+    // The whole round trip through the registers a driver writes: the bin list's addresses, the
+    // render list's addresses, and afterwards a cleared tile in the buffer the store packet
+    // named. Before this the two threads said they had finished and drew nothing, which let a
+    // guest get on with the next frame and showed it nothing -- a job that merely completes is
+    // indistinguishable from one that works until something is meant to appear.
+    const cl = @import("v3d42_cl.zig");
+    const ram = &frame_ram;
+    @memset(ram, 0);
+
+    const bcl: u32 = 0x100;
+    const rcl: u32 = 0x200;
+    const target: u32 = 0x2000;
+    const clear: u32 = 0xff11_2233;
+
+    // A bin list for a frame one tile square, which is all a clear needs
+    var p = bcl;
+    testField(ram, p, 32, 16, 63);
+    testField(ram, p, 48, 16, 63);
+    p = testOp(ram, p, .tile_binning_mode_cfg);
+    const bcl_end = testOp(ram, p, .halt);
+
+    // A render list that clears that tile and stores it
+    p = rcl;
+    testField(ram, p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    testField(ram, p, 8, 16, 64);
+    testField(ram, p, 24, 16, 64);
+    p = testOp(ram, p, .tile_rendering_mode_cfg);
+    testField(ram, p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    testField(ram, p, 8, 32, clear);
+    p = testOp(ram, p, .tile_rendering_mode_cfg);
+    p = testOp(ram, p, .tile_coordinates);
+    testField(ram, p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+    testField(ram, p, 28, 20, 64 * 4);
+    testField(ram, p, 64, 32, target);
+    p = testOp(ram, p, .store_tile_buffer_general);
+    const rcl_end = testOp(ram, p, .end_of_rendering);
+
+    var v: V3d42 = undefined;
+    v.init();
+
+    // The bin job first, as a driver submits it: the render job depends on it
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QBA, bcl, ram);
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QEA, bcl_end, ram);
+    try std.testing.expect(v.read32(V3d42.CORE0 + V3d42.CTL_INT_STS) & V3d42.INT_FLDONE != 0);
+    try std.testing.expectEqual(@as(u32, 64), v.bin.width);
+
+    // Nothing is drawn yet: binning sorts primitives, it does not touch the target
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[target..][0..4], .little));
+
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT1QBA, rcl, ram);
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT1QEA, rcl_end, ram);
+    try std.testing.expect(v.read32(V3d42.CORE0 + V3d42.CTL_INT_STS) & V3d42.INT_FRDONE != 0);
+
+    // And now the tile is in the guest's buffer, at its own stride
+    try std.testing.expectEqual(clear, std.mem.readInt(u32, ram[target..][0..4], .little));
+    try std.testing.expectEqual(clear, std.mem.readInt(u32, ram[target + 63 * 256 + 63 * 4 ..][0..4], .little));
+    // Past the tile's last row, untouched
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[target + 64 * 256 ..][0..4], .little));
 }
