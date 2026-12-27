@@ -552,8 +552,13 @@ pub const Display = struct {
         if (wait) d.drainEvents(true);
     }
 
-    /// Reads the flips' events: those there are, or (`block`) until the pending one comes.
+    /// Reads the flips' events: those there are, or (`block`) until the pending one comes. A flip
+    /// is a frame away, 17 ms, so one whose event has not come in ten seconds is not coming: that
+    /// is said here rather than waited on, since a wait with no end leaves the boot to the runner's
+    /// watchdog, which can only report that the test never finished. The other waits a test makes
+    /// (the card appearing, a frame's seqno) are bounded the same way.
     pub fn drainEvents(d: *Display, block: bool) void {
+        const deadline = now() + 10_000_000;
         while (true) {
             var buf: [256]u8 = undefined;
             const rc = linux.read(d.fd, &buf, buf.len);
@@ -564,6 +569,7 @@ pub const Display = struct {
                 return;
             }
             if (!block or !d.flip_pending) return;
+            if (now() > deadline) fail("the page flip's event never came (flip {d})", .{d.flips});
             var pfd = [1]linux.pollfd{.{ .fd = d.fd, .events = linux.POLL.IN, .revents = 0 }};
             _ = linux.poll(&pfd, 1, 1000);
         }
