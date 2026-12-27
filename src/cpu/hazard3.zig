@@ -1019,6 +1019,13 @@ pub fn Hazard3(comptime Bus: type) type {
             if (num == 0xbe4) { // meinext
                 const next_irq = self.nextIrq();
                 const old: u32 = if (next_irq) |n| n * 4 else 1 << 31;
+                // Handing an interrupt out takes it off the force array, whether or not the
+                // handler asks for the context to move on: firmware that sets an interrupt off
+                // itself (as the SDK's low priority workers do) leaves the clearing to this,
+                // and would otherwise be handed the same one for ever
+                if (next_irq) |n| if (!(how == 1 and rd(i) == 0)) {
+                    self.irq_force &= ~(@as(u64, 1) << @intCast(n));
+                };
                 // Writing with the update bit set moves meicontext on to this interrupt, so
                 // that only something higher priority may interrupt its handler
                 if (!(how != 1 and rs1(i) == 0) and v & 1 != 0) self.updateContext(next_irq);
@@ -1951,4 +1958,29 @@ test "meicontext tells a RISC-V handler which interrupt it is in, and sets the t
     std.mem.writeInt(u32, bus.mem[0x100..][0..4], a.csrrw(0, 0xbe5, 3), .little);
     core.step(&bus);
     try std.testing.expectEqual(core.mie, @as(u32, 1) << Irq.timer | @as(u32, 1) << Irq.software);
+}
+
+test "reading an interrupt out of meinext takes it off the RISC-V force array" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.addi(1, 0, 1), //            the update bit
+        a.csrrw(2, 0xbe4, 1), //       meinext: the interrupt to run
+        a.csrrw(3, 0xbe4, 1), //       and again, with nothing left to hand out
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    // An interrupt the firmware set off itself, as a low priority worker's is
+    core.irq_enabled = 1 << 51;
+    core.irq_force = 1 << 51;
+    for (0..10) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 51 * 4), core.x[2]);
+    // The hardware clears it, so the handler is not handed the same one for ever
+    try std.testing.expectEqual(@as(u64, 0), core.irq_force);
+    try std.testing.expectEqual(@as(u32, 1) << 31, core.x[3]);
 }
