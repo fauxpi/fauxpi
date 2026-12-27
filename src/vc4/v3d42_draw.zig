@@ -217,9 +217,9 @@ pub fn tileSpan(
     };
 }
 
-fn clampTile(coord: f32, tile_size: u32, tiles: u32) u32 {
+fn clampTile(coord: f32, size: u32, tiles: u32) u32 {
     if (coord < 0) return 0;
-    const t = @as(u32, @intFromFloat(coord)) / tile_size;
+    const t = @as(u32, @intFromFloat(coord)) / size;
     return @min(t, tiles -| 1);
 }
 
@@ -496,4 +496,414 @@ fn sameSide(v0: ShadedVertex, v1: ShadedVertex, v2: ShadedVertex, px: f32, py: f
     const e1 = edge(v1.x(), v1.y(), v2.x(), v2.y(), px, py);
     const e2 = edge(v2.x(), v2.y(), v0.x(), v0.y(), px, py);
     return (e0 >= 0 and e1 >= 0 and e2 >= 0) or (e0 <= 0 and e1 <= 0 and e2 <= 0);
+}
+
+// --- Rasterising -----------------------------------------------------------------------------
+
+/// A tile's buffers. The chip draws a frame a tile at a time into memory of its own and writes
+/// the result out when the tile is done, which is the whole reason a frame is binned first: a
+/// 64-by-64 tile of colour and depth fits in the chip, and a 1920-by-1080 frame does not.
+pub const Tile = struct {
+    /// Where the tile sits in the frame, in pixels.
+    origin_x: u32 = 0,
+    origin_y: u32 = 0,
+    width: u32 = tile_size,
+    height: u32 = tile_size,
+    color: [tile_size * tile_size]u32 = @splat(0),
+    depth: [tile_size * tile_size]f32 = @splat(1.0),
+
+    pub fn clear(self: *Tile, color: u32, depth: f32) void {
+        @memset(&self.color, color);
+        @memset(&self.depth, depth);
+    }
+
+    pub fn at(self: *const Tile, x: u32, y: u32) u32 {
+        return self.color[y * self.width + x];
+    }
+};
+
+/// How wide and tall a tile is. The chip supports smaller ones for multisampled frames, but a
+/// single-sampled frame on a BCM2711 uses this.
+pub const tile_size = 64;
+
+/// What a triangle needs besides its vertices to be drawn.
+pub const RasterOptions = struct {
+    /// Whether a fragment behind what is already there is thrown away. A frame that draws back
+    /// to front turns this off and relies on the order instead.
+    depth_test: bool = true,
+    /// Which winding counts as the front, and whether the other is thrown away.
+    cull_backfaces: bool = false,
+    front_is_clockwise: bool = true,
+};
+
+/// Draws one triangle into a tile, running the fragment shader over the pixels it covers.
+///
+/// The fragment shader runs sixteen pixels at a time, a lane apiece, as the hardware does -- not
+/// a pixel at a time. Each lane gets its own interpolated varyings and its own W, and the shader
+/// writes a colour per lane to the tile buffer, which is read back here and put where the lanes
+/// came from. A model that ran the shader a pixel at a time would agree on every pixel of a
+/// simple shader and disagree on anything that looks across lanes.
+pub fn rasterizeTriangle(
+    fs_program: []const qpu.Inst,
+    fs_uniforms: []align(1) const u32,
+    tile: *Tile,
+    v0: ShadedVertex,
+    v1: ShadedVertex,
+    v2: ShadedVertex,
+    opts: RasterOptions,
+) sim.Error!void {
+    const cw = isClockwise(v0, v1, v2);
+    if (opts.cull_backfaces and cw != opts.front_is_clockwise) return;
+
+    // Which way the edge functions point follows the winding, so the test is against the
+    // triangle's own sign rather than against a fixed one.
+    const sign: f32 = if (cw) -1.0 else 1.0;
+    const area = edge(v0.x(), v0.y(), v1.x(), v1.y(), v2.x(), v2.y()) * sign;
+    if (area == 0) return; // a degenerate triangle covers nothing, however it is wound
+
+    const x0: u32 = clampToTile(@min(v0.x(), @min(v1.x(), v2.x())) - @as(f32, @floatFromInt(tile.origin_x)), tile.width);
+    const x1: u32 = clampToTile(@max(v0.x(), @max(v1.x(), v2.x())) - @as(f32, @floatFromInt(tile.origin_x)), tile.width);
+    const y0: u32 = clampToTile(@min(v0.y(), @min(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
+    const y1: u32 = clampToTile(@max(v0.y(), @max(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
+
+    var batch: Batch = .{ .tile = tile, .v = .{ v0, v1, v2 }, .sign = sign, .area = area, .opts = opts };
+    var y = y0;
+    while (y <= y1) : (y += 1) {
+        var x = x0;
+        while (x <= x1) : (x += 1) {
+            if (batch.cover(x, y)) {
+                if (batch.count == lanes) try batch.flush(fs_program, fs_uniforms);
+            }
+        }
+    }
+    try batch.flush(fs_program, fs_uniforms);
+}
+
+fn clampToTile(coord: f32, size: u32) u32 {
+    if (coord <= 0) return 0;
+    const c: u32 = @intFromFloat(coord);
+    return @min(c, size - 1);
+}
+
+/// Sixteen pixels on their way to the fragment shader, with what each of them interpolated.
+const Batch = struct {
+    tile: *Tile,
+    v: [3]ShadedVertex,
+    sign: f32,
+    area: f32,
+    opts: RasterOptions,
+
+    count: usize = 0,
+    px: [lanes]u32 = @splat(0),
+    py: [lanes]u32 = @splat(0),
+    z: [lanes]f32 = @splat(0),
+    w: [lanes]f32 = @splat(1),
+    vary: [max_varyings]sim.Vec = @splat(@as(sim.Vec, @splat(0))),
+    vary_const: [max_varyings]sim.Vec = @splat(@as(sim.Vec, @splat(0))),
+    frag_w: sim.Vec = @splat(0),
+    frag_z: sim.Vec = @splat(0),
+
+    /// Adds a pixel to the batch if the triangle covers it and it passes the depth test.
+    /// Returns whether it was added.
+    fn cover(self: *Batch, x: u32, y: u32) bool {
+        const cx = @as(f32, @floatFromInt(self.tile.origin_x + x)) + 0.5;
+        const cy = @as(f32, @floatFromInt(self.tile.origin_y + y)) + 0.5;
+        const e0 = edge(self.v[1].x(), self.v[1].y(), self.v[2].x(), self.v[2].y(), cx, cy) * self.sign;
+        const e1 = edge(self.v[2].x(), self.v[2].y(), self.v[0].x(), self.v[0].y(), cx, cy) * self.sign;
+        const e2 = edge(self.v[0].x(), self.v[0].y(), self.v[1].x(), self.v[1].y(), cx, cy) * self.sign;
+        if (e0 < 0 or e1 < 0 or e2 < 0) return false;
+
+        // The three edge functions, divided by the triangle's area, are the barycentric weights:
+        // the chip computes them this way too, which is why an edge function is what it has.
+        const b0 = e0 / self.area;
+        const b1 = e1 / self.area;
+        const b2 = e2 / self.area;
+
+        const z = b0 * self.v[0].z + b1 * self.v[1].z + b2 * self.v[2].z;
+        const i = y * self.tile.width + x;
+        if (self.opts.depth_test and z >= self.tile.depth[i]) return false;
+
+        // Perspective-correct interpolation: the weights interpolate 1/W linearly, and the W a
+        // shader is given is one over that. Interpolating W itself would be wrong by exactly
+        // the amount that makes a texture on a sloping surface look like a cheap one.
+        const recip_w = b0 * self.v[0].recip_w + b1 * self.v[1].recip_w + b2 * self.v[2].recip_w;
+        const w: f32 = if (recip_w == 0) 0 else 1.0 / recip_w;
+
+        const lane = self.count;
+        self.px[lane] = x;
+        self.py[lane] = y;
+        self.z[lane] = z;
+        self.w[lane] = w;
+        self.frag_w[lane] = @bitCast(w);
+        self.frag_z[lane] = @bitCast(z);
+
+        // What `ldvary` hands a shader is the part of a varying that still has to be multiplied
+        // by W, with the constant term left in r5 -- so the shader's own multiply and add give
+        // the interpolated value back. The constant term is the varying at the first vertex,
+        // which is what makes the arithmetic come out.
+        const n = @min(self.v[0].varying_count, max_varyings);
+        for (0..n) |k| {
+            const a0 = self.v[0].varyings[k];
+            const a1 = if (k < self.v[1].varying_count) self.v[1].varyings[k] else 0;
+            const a2 = if (k < self.v[2].varying_count) self.v[2].varyings[k] else 0;
+            const value = (b0 * a0 * self.v[0].recip_w + b1 * a1 * self.v[1].recip_w +
+                b2 * a2 * self.v[2].recip_w) * w;
+            self.vary_const[k][lane] = @bitCast(a0);
+            self.vary[k][lane] = @bitCast(if (w == 0) @as(f32, 0) else (value - a0) / w);
+        }
+
+        self.count += 1;
+        return true;
+    }
+
+    /// Runs the fragment shader over the pixels gathered so far and writes what it drew.
+    fn flush(self: *Batch, program: []const qpu.Inst, uniforms: []align(1) const u32) sim.Error!void {
+        if (self.count == 0) return;
+        const n = @min(self.v[0].varying_count, max_varyings);
+        var env: sim.Env = .{
+            .uniforms = uniforms,
+            .varyings = self.vary[0..n],
+            .varying_consts = self.vary_const[0..n],
+            .fragment = true,
+            .frag_w = self.frag_w,
+            .frag_centroid_w = self.frag_w,
+            .frag_z = self.frag_z,
+            // Only the lanes that were filled cover anything, which is what `msf` reports and
+            // what keeps a shader from drawing with the leftovers of the batch before.
+            .ms_mask = laneMask(self.count),
+        };
+        const result = try sim.run(program, &env);
+        if (result.tlb_color) |color| {
+            for (0..self.count) |lane| {
+                const i = self.py[lane] * self.tile.width + self.px[lane];
+                self.tile.color[i] = color[lane];
+                self.tile.depth[i] = self.z[lane];
+            }
+        }
+        self.count = 0;
+    }
+};
+
+fn laneMask(count: usize) sim.Vec {
+    var m: sim.Vec = @splat(0);
+    for (0..@min(count, lanes)) |i| m[i] = 0xf;
+    return m;
+}
+
+/// A fragment shader that paints every pixel the colour in its first uniform, which is the
+/// smallest shader that draws anything.
+fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .a },
+        .raddr_a = 10,
+        .mul_waddr = qpu.W.tlb,
+        .mul_magic = true,
+    }).?;
+    return buf[0..2];
+}
+
+/// A fragment shader that interpolates one varying and writes it as the pixel: read the varying,
+/// multiply it by the W the hardware left in register 0, add the constant term `ldvary` left in
+/// r5. That multiply and add is what makes interpolation perspective correct, and it is the
+/// shader's own arithmetic, not the rasteriser's.
+fn varyingShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .ldvary = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{
+        .op_add = .nop,
+        .op_mul = .fmul,
+        .mul_a = .{ .mux = .r0 },
+        .mul_b = .{ .mux = .a },
+        .raddr_a = 0, // the W the hardware put there
+        .mul_waddr = qpu.W.r1,
+        .mul_magic = true,
+    }).?;
+    buf[2] = qpu.encode(.{
+        .op_add = .fadd,
+        .add_a = .{ .mux = .r1 },
+        .add_b = .{ .mux = .r5 },
+        .add_waddr = qpu.W.tlb,
+        .add_magic = true,
+        .op_mul = .nop,
+    }).?;
+    return buf[0..3];
+}
+
+test "a triangle fills the pixels it covers and no others" {
+    // The whole point of the thing: a fragment shader runs over the pixels inside a triangle and
+    // the tile buffer holds what it wrote. A pixel outside keeps what the clear put there.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = [_]u32{0xff00_ff00};
+
+    var tile: Tile = .{};
+    tile.clear(0xff00_0000, 1.0);
+
+    // A right triangle over the tile's top left corner
+    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
+
+    // Inside, well clear of the hypotenuse
+    try testing.expectEqual(@as(u32, 0xff00_ff00), tile.at(2, 2));
+    try testing.expectEqual(@as(u32, 0xff00_ff00), tile.at(1, 15));
+    // Outside it, past the hypotenuse
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(15, 15));
+    // And well outside the triangle's box altogether
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(40, 40));
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(2, 30));
+}
+
+test "a triangle larger than one batch is drawn whole" {
+    // The shader runs sixteen pixels at a time, so a triangle covering more than sixteen takes
+    // several runs. Dropping the last part-filled batch leaves a bite out of every triangle --
+    // and a bite of at most fifteen pixels, which on a 64-pixel tile is easy to miss.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = [_]u32{0xffff_ffff};
+    var tile: Tile = .{};
+    tile.clear(0, 1.0);
+
+    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(63, 0) }, .{ .xy = pack(0, 63) }, .{});
+
+    var drawn: usize = 0;
+    for (0..tile.height) |y| {
+        for (0..tile.width) |x| {
+            if (tile.at(@intCast(x), @intCast(y)) != 0) drawn += 1;
+        }
+    }
+    // Half a 64-pixel square, give or take the pixels the edge passes through
+    try testing.expect(drawn > 1900);
+    try testing.expect(drawn < 2100);
+    // And a triangle smaller than one batch is drawn at all. Its pixels never fill a batch, so
+    // the only thing that ever runs the shader over them is the flush at the end -- which is the
+    // one a rasteriser forgets, because every other batch flushed itself by being full.
+    var small: Tile = .{};
+    small.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, &small, .{ .xy = pack(10, 10) }, .{ .xy = pack(14, 10) }, .{ .xy = pack(10, 14) }, .{});
+    try testing.expect(small.at(11, 11) != 0);
+}
+
+test "a varying is interpolated against W, not across the screen" {
+    // With the three vertices at different depths, interpolating a varying linearly in screen
+    // space and interpolating it perspective-correctly give different answers -- and the second
+    // is the one the hardware gives, because the shader multiplies by W.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = varyingShader(&buf);
+
+    var v0: ShadedVertex = .{ .xy = pack(0, 0), .recip_w = 1.0, .varying_count = 1 };
+    var v1: ShadedVertex = .{ .xy = pack(32, 0), .recip_w = 1.0, .varying_count = 1 };
+    var v2: ShadedVertex = .{ .xy = pack(0, 32), .recip_w = 1.0, .varying_count = 1 };
+    // Not zero at the first vertex: the constant term `ldvary` leaves in r5 is the varying's
+    // value there, and a value of zero would hide its loss entirely.
+    v0.varyings[0] = 0.25;
+    v1.varyings[0] = 1.0;
+    v2.varyings[0] = 1.0;
+
+    // All at the same depth: the varying is a plain average of the weights
+    var flat_tile: Tile = .{};
+    flat_tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &.{}, &flat_tile, v0, v1, v2, .{});
+    const flat: f32 = @bitCast(flat_tile.at(8, 8));
+
+    // Now put the far corners four times as far away. Perspective-correct interpolation leans
+    // the value towards the near vertex, where linear interpolation would not move at all.
+    v1.recip_w = 0.25;
+    v2.recip_w = 0.25;
+    var deep_tile: Tile = .{};
+    deep_tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &.{}, &deep_tile, v0, v1, v2, .{});
+    const deep: f32 = @bitCast(deep_tile.at(8, 8));
+
+    try testing.expect(flat > 0.25 and flat < 1.0);
+    try testing.expect(deep > 0.25 and deep < 1.0);
+    // The depth changed the answer, which is the whole claim
+    try testing.expect(@abs(flat - deep) > 0.05);
+    // And towards 0.25, the near vertex's value
+    try testing.expect(deep < flat);
+
+    // At the first vertex itself the varying is exactly its value there, whatever the depths:
+    // that is the constant term the shader adds, so it cannot drift
+    try testing.expectApproxEqAbs(@as(f32, 0.25), @as(f32, @bitCast(deep_tile.at(0, 0))), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), @as(f32, @bitCast(flat_tile.at(0, 0))), 0.05);
+}
+
+test "a fragment behind what is already drawn is thrown away" {
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    var tile: Tile = .{};
+    tile.clear(0, 1.0);
+
+    const near = [_]u32{0xff00_0000};
+    const far = [_]u32{0xff00_00ff};
+    const a: ShadedVertex = .{ .xy = pack(0, 0), .z = 0.2 };
+    const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
+    const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
+
+    try rasterizeTriangle(fs, &near, &tile, a, b, c, .{});
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
+
+    // The same triangle, farther away: thrown away
+    var d = a;
+    var e = b;
+    var f_ = c;
+    d.z = 0.8;
+    e.z = 0.8;
+    f_.z = 0.8;
+    try rasterizeTriangle(fs, &far, &tile, d, e, f_, .{});
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
+
+    // And with the test turned off it draws anyway, which is what a frame sorted back to front
+    // relies on
+    try rasterizeTriangle(fs, &far, &tile, d, e, f_, .{ .depth_test = false });
+    try testing.expectEqual(@as(u32, 0xff00_00ff), tile.at(4, 4));
+}
+
+test "a triangle facing away is culled only when the frame asks" {
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = [_]u32{0xffff_ffff};
+
+    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
+    const v1: ShadedVertex = .{ .xy = pack(30, 0) };
+    const v2: ShadedVertex = .{ .xy = pack(0, 30) };
+
+    // Wound the other way, so it faces away
+    var tile: Tile = .{};
+    tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, &tile, v0, v2, v1, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
+
+    // The same triangle wound the other way round is drawn
+    try rasterizeTriangle(fs, &unifs, &tile, v0, v1, v2, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(4, 4));
+
+    // And with culling off, either winding draws -- the sign of the edge functions following the
+    // winding rather than being fixed
+    var both: Tile = .{};
+    both.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, &both, v0, v2, v1, .{});
+    try testing.expectEqual(@as(u32, 0xffff_ffff), both.at(4, 4));
+}
+
+test "a triangle is drawn where it is, not where the tile is" {
+    // A tile knows where it sits in the frame, and a triangle's coordinates are the frame's. A
+    // rasteriser that ignored the origin would draw every tile's share of a triangle at the
+    // tile's top left, which on a frame of tiles looks like a grid of copies.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = [_]u32{0xffff_ffff};
+
+    var tile: Tile = .{ .origin_x = 64, .origin_y = 64 };
+    tile.clear(0, 1.0);
+    // A triangle entirely inside the second tile across and down
+    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(70, 70) }, .{ .xy = pack(100, 70) }, .{ .xy = pack(70, 100) }, .{});
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(10, 10));
+    try testing.expectEqual(@as(u32, 0), tile.at(1, 1));
+
+    // And a triangle in the first tile touches this one not at all
+    var elsewhere: Tile = .{ .origin_x = 64, .origin_y = 64 };
+    elsewhere.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, &elsewhere, .{ .xy = pack(0, 0) }, .{ .xy = pack(30, 0) }, .{ .xy = pack(0, 30) }, .{});
+    for (elsewhere.color) |c| try testing.expectEqual(@as(u32, 0), c);
 }

@@ -70,8 +70,18 @@ pub const Env = struct {
     varyings: []const Vec = &.{},
     /// The constant term of each varying, which `ldvary` leaves in r5 for the shader to add.
     varying_consts: []const Vec = &.{},
-    /// The fragment's 1/W, which perspective-correct interpolation multiplies by.
+    /// Whether this is a fragment shader, whose thread starts with three values already in the
+    /// register file rather than reading them: a VideoCore IV handed those over in accumulators,
+    /// a VideoCore VI in registers 0, 1 and 2, and a shader that found them anywhere else would
+    /// interpolate every varying against whatever happened to be there.
+    fragment: bool = false,
+    /// The fragment's W at the pixel's centre, which a shader multiplies a varying by. Register 0.
     frag_w: Vec = splatF(1.0),
+    /// The same at the covered samples' centroid, which a multisampled frame interpolates
+    /// against instead. Register 1.
+    frag_centroid_w: Vec = splatF(1.0),
+    /// The fragment's depth as the rasteriser interpolated it. Register 2.
+    frag_z: Vec = splatF(0.0),
     /// The vertex data a coordinate or vertex shader reads, a word an entry.
     vpm_in: []const Vec = &.{},
     /// What the tile buffer already holds, which a blending shader reads.
@@ -465,6 +475,12 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
 pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
     var out: Result = .{};
     var s: State = .{ .env = env, .out = &out };
+    if (env.fragment) {
+        // What the hardware has already put there when the thread starts.
+        s.rf[0] = env.frag_w;
+        s.rf[1] = env.frag_centroid_w;
+        s.rf[2] = env.frag_z;
+    }
     var pc: usize = 0;
     var uniform_idx: usize = 0;
     var varying_idx: usize = 0;
