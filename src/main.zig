@@ -1374,7 +1374,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     cpus[i].halted_spin = false;
                     cpus[i].mmu.halted_wfi = false;
                     cpus[i].pc64 = wakeup_addr;
-                    cpus[i].r[15] = wakeup_addr;
+                    cpus[i].releaseFromSpin(wakeup_addr);
                 } else {
                     const spin_off: usize = 0xd8 + i * 8;
                     if (cpus[i].is_aarch64) {
@@ -1390,7 +1390,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                         if (spin_addr != 0) {
                             cpus[i].halted_spin = false;
                             cpus[i].mmu.halted_wfi = false;
-                            cpus[i].r[15] = spin_addr;
+                            cpus[i].releaseFromSpin(spin_addr);
                         }
                     }
                 }

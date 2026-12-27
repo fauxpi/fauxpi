@@ -4897,6 +4897,18 @@ pub fn Arm1176(comptime Bus: type) type {
             }
         }
 
+        /// Brings this core out of the spin it resets into, at the address the boot core handed it
+        /// through the mailbox or the spin table. The firmware's own stub branches there with `BX`,
+        /// so the address's low bit chooses the instruction set the core starts in: a Thumb-2
+        /// kernel's `secondary_startup` is Thumb like the rest of it, and says so with an odd one.
+        pub fn releaseFromSpin(self: *Self, addr: u32) void {
+            if (self.is_aarch64) {
+                self.r[15] = addr;
+            } else {
+                self.setPcWithInterworking(addr);
+            }
+        }
+
         noinline fn exceptionReturn(self: *Self, new_pc: u32) void {
             const spsr = self.getSpsr();
             self.setCpsr(spsr);
@@ -9986,4 +9998,47 @@ test "an exception is entered in the state SCTLR.TE asks for" {
         try std.testing.expectEqual(@as(u32, 0x04), cpu.r[15]); // the undefined-instruction vector
         try std.testing.expectEqual(thumb_vectors, cpu.isThumb());
     }
+}
+
+test "a secondary core starts in the instruction set its release address names" {
+    const NoBus = struct {
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(_: *@This(), _: u32) u32 {
+            return 0;
+        }
+        pub fn write32(_: *@This(), _: u32, _: u32) void {}
+        pub fn read16(_: *@This(), _: u32) u16 {
+            return 0;
+        }
+        pub fn write16(_: *@This(), _: u32, _: u16) void {}
+        pub fn read8(_: *@This(), _: u32) u8 {
+            return 0;
+        }
+        pub fn write8(_: *@This(), _: u32, _: u8) void {}
+    };
+    const Cpu = Arm1176(NoBus);
+    const allocator = std.testing.allocator;
+    const cpu = try allocator.create(Cpu);
+    defer allocator.destroy(cpu);
+
+    // The boot core hands a secondary the address of `secondary_startup`, which in a Thumb-2
+    // kernel is a Thumb symbol and so comes with its low bit set. A core released into ARM there
+    // reads the first halfwords of Thumb as one ARM word and takes an undefined instruction.
+    cpu.* = .{};
+    cpu.initSecondaryCore(1);
+    cpu.releaseFromSpin(0x0010_5009);
+    try std.testing.expect(cpu.isThumb());
+    try std.testing.expectEqual(@as(u32, 0x0010_5008), cpu.r[15]);
+
+    // An ARM kernel's is even, and that core starts in ARM
+    cpu.* = .{};
+    cpu.initSecondaryCore(1);
+    cpu.releaseFromSpin(0x0010_5008);
+    try std.testing.expect(!cpu.isThumb());
+    try std.testing.expectEqual(@as(u32, 0x0010_5008), cpu.r[15]);
 }
