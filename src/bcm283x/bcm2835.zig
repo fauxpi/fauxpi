@@ -1096,6 +1096,7 @@ pub const Bcm2835 = struct {
     const GicSpi = struct { bank: u2, bit: u5, id: u32 };
     const gic_spis = [_]GicSpi{
         .{ .bank = 0, .bit = 1, .id = 65 }, // mailbox: GIC_SPI 33
+        .{ .bank = 0, .bit = 2, .id = 66 }, // the VideoCore doorbell, which VCHIQ rings: GIC_SPI 34
         .{ .bank = 1, .bit = 0, .id = 96 }, // system timer 0..3: GIC_SPI 64..67
         .{ .bank = 1, .bit = 1, .id = 97 },
         .{ .bank = 1, .bit = 2, .id = 98 },
@@ -3652,4 +3653,38 @@ test "a byte written to an interrupt's target leaves the three beside it alone" 
     // And with a core to deliver it to, the line reaches one
     soc.gic.setSpi(65, true);
     try std.testing.expect(soc.gic.pendingForCore(0));
+}
+
+test "a Pi 4's VideoCore doorbell reaches the GIC, so VCHIQ hears an answer" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setSoc(.bcm2711);
+
+    const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
+    const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
+    const id: u32 = 66; // the doorbell, `GIC_SPI 34`
+
+    soc.write32(gicd + 0x000, 1);
+    soc.write32(gicc + 0x000, 1);
+    soc.write32(gicc + 0x004, 0xf0);
+    soc.write32(gicd + 0x100 + (id / 32) * 4, @as(u32, 1) << @intCast(id % 32));
+    soc.write32(gicd + 0x800 + (id & ~@as(u32, 3)), @as(u32, 0x01) << @intCast((id % 4) * 8));
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
+
+    // The VideoCore rings the doorbell to say it has put a message in a slot. On a VideoCore IV
+    // this is bit 2 of the legacy controller's basic bank; a BCM2711 gives it a line of the GIC
+    // as well, and a driver that waits for the answer to its first message waits for this.
+    soc.vchiq.bell0_active = true;
+    soc.updateIrqsBank0();
+    try std.testing.expect(soc.hasPendingIrqForCore(0));
+    try std.testing.expectEqual(id, soc.read32Core(gicc + 0x00c, 0));
+
+    // Reading BELL0 is what takes the message, and the line drops with it
+    try std.testing.expectEqual(audio_mod.Vchiq.ARM_DS_ACTIVE, soc.read32(0xfe00b840));
+    soc.updateIrqsBank0();
+    try std.testing.expect(!soc.hasPendingIrqForCore(0));
 }
