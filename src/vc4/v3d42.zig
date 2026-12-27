@@ -54,6 +54,7 @@ pub const V3d42 = struct {
     /// The texture formatting unit: its control and status, then the addresses and sizes of the
     /// image it is to lay out. Writing its configuration is what starts a conversion.
     pub const TFU_CS = 0x0400;
+    pub const TFU_ICFG = 0x0408;
     pub const MMUC_CONTROL = 0x1000;
     pub const MMU_CTL = 0x1200;
     pub const MMU_PT_PA_BASE = 0x1204;
@@ -86,14 +87,19 @@ pub const V3d42 = struct {
     /// where it is to stop. `CT0` bins and `CT1` renders.
     pub const CLE_CT0CS = 0x0100;
     pub const CLE_CT1CS = 0x0104;
+    pub const CLE_CT0EA = 0x0108;
+    pub const CLE_CT1EA = 0x010c;
     pub const CLE_CT0CA = 0x0110;
     pub const CLE_CT1CA = 0x0114;
     pub const CLE_CT0RA = 0x0118;
     pub const CLE_CT1RA = 0x011c;
+    pub const CLE_CT0QTS = 0x015c;
     pub const CLE_CT0QBA = 0x0160;
     pub const CLE_CT1QBA = 0x0164;
     pub const CLE_CT0QEA = 0x0168;
     pub const CLE_CT1QEA = 0x016c;
+    pub const CLE_CT0QMA = 0x0170;
+    pub const CLE_CT0QMS = 0x0174;
     /// The primitive tile binner's memory pool: where it is writing, how much is left, and the
     /// overflow block the driver hands it when it runs out.
     pub const PTB_BPCA = 0x0300;
@@ -105,6 +111,7 @@ pub const V3d42 = struct {
     pub const GMP_CFG = 0x0804;
     /// The compute shader dispatcher.
     pub const CSD_STATUS = 0x0900;
+    pub const CSD_QUEUED_CFG0 = 0x0904;
     pub const ERR_FDBGO = 0x0f04;
     pub const ERR_FDBGB = 0x0f08;
     pub const ERR_FDBGR = 0x0f0c;
@@ -235,6 +242,29 @@ pub const V3d42 = struct {
         return &self.words[(offset & (SIZE - 1)) / 4];
     }
 
+    /// Runs one of the two control-list threads over the list its queue registers describe, which
+    /// is what writing the queued end address does on real hardware: the thread reads from the
+    /// queued start address to that end and raises its done interrupt. Thread 0 is the binner,
+    /// which walks the geometry and sorts it into tiles, and thread 1 the renderer, which draws
+    /// the tiles the binner left it.
+    ///
+    /// **Nothing is drawn.** A V3D 4.2 control list is a different language from the VideoCore
+    /// IV's that FauxPi's own executor reads, and the shaders named in it are a different
+    /// instruction set again, so the list is taken to be over rather than carried out. What this
+    /// buys is the round trip: a submit from userspace reaches the driver, the driver starts the
+    /// thread, the thread finishes and interrupts, and the fence the submit waits on is
+    /// signalled -- so a Mesa on a Pi 4 gets on with the next frame rather than waiting out the
+    /// scheduler's timeout on every one. What it draws is a separate job and a much larger one.
+    fn runControlList(self: *V3d42, thread: u1, end: u32) void {
+        const ea: u32 = if (thread == 0) CLE_CT0EA else CLE_CT1EA;
+        const ca: u32 = if (thread == 0) CLE_CT0CA else CLE_CT1CA;
+        self.word(CORE0 + ea).* = end;
+        // How far the thread read, which the driver's timeout handler watches to tell a job that
+        // is making slow progress from one that has hung. A list run to its end stopped there.
+        self.word(CORE0 + ca).* = end;
+        self.word(CORE0 + CTL_INT_STS).* |= if (thread == 0) INT_FLDONE else INT_FRDONE;
+    }
+
     /// Whether either block is asking for the line: a status bit its mask does not cover. The
     /// mask registers hold a 1 for an interrupt that is masked off.
     pub fn irqPending(self: *const V3d42) bool {
@@ -286,6 +316,12 @@ pub const V3d42 = struct {
             // The MMU's three fault bits are cleared by writing the register's own value back,
             // which is how the driver acknowledges a fault; nothing here ever sets them.
             MMU_CTL => self.word(offset).* = val & ~MMU_CTL_FAULTS,
+            // The texture formatting unit is started by its configuration register, the driver
+            // having written the addresses it is to read and write first.
+            TFU_ICFG => {
+                self.word(offset).* = val;
+                self.word(HUB_INT_STS).* |= HUB_INT_TFUC;
+            },
             else => self.word(offset).* = val,
         }
     }
@@ -300,15 +336,16 @@ pub const V3d42 = struct {
             // Both cache flushes are over as soon as they are asked for. The driver polls each of
             // these bits until it reads it clear, and gives up loudly after 100 ms if it does not.
             CTL_L2TCACTL => self.word(CORE0 + offset).* & ~(L2TCACTL_L2TFLS | L2TCACTL_TMUWCF),
-            // No control list is ever running, so neither thread reports itself busy and neither
-            // has read any of one. The driver's timeout handler watches these to tell a job that
-            // is making slow progress from one that has hung.
-            CLE_CT0CS, CLE_CT1CS, CLE_CT0CA, CLE_CT1CA, CLE_CT0RA, CLE_CT1RA => 0,
+            // A list is over before the write that started it returns, so neither thread is ever
+            // found running, and neither returns from a sublist it was never in. Where a thread
+            // read to is kept, and falls through to the plain register read below.
+            CLE_CT0CS, CLE_CT1CS, CLE_CT0RA, CLE_CT1RA => 0,
             // Nothing is outstanding on the bus, which is what the driver waits for before it
             // powers the core down -- it asks the memory protection unit to stop and then polls
             // this for an idle read count, write count and configuration state.
             GMP_STATUS => 0,
-            // Nothing is dispatched, so no work group is current or queued.
+            // A dispatch is over before the write that started it returns, so no work group is
+            // ever found current or queued.
             CSD_STATUS => 0,
             // No error, which is what the driver prints when a job hangs.
             ERR_FDBGO, ERR_FDBGB, ERR_FDBGR, ERR_FDBGS, ERR_STAT => 0,
@@ -324,6 +361,21 @@ pub const V3d42 = struct {
             CTL_INT_CLR => self.word(CORE0 + CTL_INT_STS).* &= ~val,
             CTL_INT_MSK_SET => self.word(CORE0 + CTL_INT_MSK_STS).* |= val,
             CTL_INT_MSK_CLR => self.word(CORE0 + CTL_INT_MSK_STS).* &= ~val,
+            // Writing a thread's queued end address is what starts it; the compute dispatcher is
+            // started by the first of its configuration registers, which the driver writes last
+            // for that reason.
+            CLE_CT0QEA => {
+                self.word(CORE0 + offset).* = val;
+                self.runControlList(0, val);
+            },
+            CLE_CT1QEA => {
+                self.word(CORE0 + offset).* = val;
+                self.runControlList(1, val);
+            },
+            CSD_QUEUED_CFG0 => {
+                self.word(CORE0 + offset).* = val;
+                self.word(CORE0 + CTL_INT_STS).* |= INT_CSDDONE;
+            },
             else => self.word(CORE0 + offset).* = val,
         }
     }
@@ -422,6 +474,64 @@ test "each block asks for the line only through its own mask" {
     v.write32(V3d42.HUB_INT_MSK_SET, 0xffff_ffff);
     try std.testing.expect(!v.irqPending());
     try std.testing.expectEqual(V3d42.HUB_INT_TFUC, v.read32(V3d42.HUB_INT_STS));
+}
+
+test "a control list runs to its end and says so, on whichever thread was given it" {
+    var v: V3d42 = undefined;
+    v.init();
+    const core = V3d42.CORE0;
+
+    // The driver unmasks the interrupts it handles, as `v3d_irq_enable` does
+    v.write32(core + V3d42.CTL_INT_MSK_CLR, V3d42.INT_FLDONE | V3d42.INT_FRDONE | V3d42.INT_CSDDONE);
+    v.write32(V3d42.HUB_INT_MSK_CLR, V3d42.HUB_INT_TFUC);
+
+    // A binning job, as `v3d_bin_job_run` starts one: the tile memory, the queued start, and then
+    // the queued end, which is the write that sets the thread going. Nothing before that does.
+    v.write32(core + V3d42.CLE_CT0QMA, 0x4000);
+    v.write32(core + V3d42.CLE_CT0QMS, 0x1000);
+    v.write32(core + V3d42.CLE_CT0QBA, 0x1000);
+    try std.testing.expect(!v.irqPending());
+
+    v.write32(core + V3d42.CLE_CT0QEA, 0x1040);
+    try std.testing.expect(v.irqPending());
+    try std.testing.expectEqual(V3d42.INT_FLDONE, v.read32(core + V3d42.CTL_INT_STS));
+    // How far the thread read, and that it is not still reading
+    try std.testing.expectEqual(@as(u32, 0x1040), v.read32(core + V3d42.CLE_CT0CA));
+    try std.testing.expectEqual(@as(u32, 0x1040), v.read32(core + V3d42.CLE_CT0EA));
+    try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CLE_CT0CS));
+
+    // The handler acknowledges it, and the core lets the line go
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FLDONE);
+    try std.testing.expect(!v.irqPending());
+
+    // The renderer is the other thread, with an interrupt and a pair of addresses of its own: a
+    // job on it says nothing about where the binner got to
+    v.write32(core + V3d42.CLE_CT1QBA, 0x2000);
+    v.write32(core + V3d42.CLE_CT1QEA, 0x2080);
+    try std.testing.expectEqual(V3d42.INT_FRDONE, v.read32(core + V3d42.CTL_INT_STS));
+    try std.testing.expectEqual(@as(u32, 0x2080), v.read32(core + V3d42.CLE_CT1CA));
+    try std.testing.expectEqual(@as(u32, 0x1040), v.read32(core + V3d42.CLE_CT0CA));
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_FRDONE);
+
+    // The compute dispatcher is started by the first of its configuration registers, which is why
+    // the driver writes that one last; the five before it leave it alone
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 4, 1);
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 8, 1);
+    try std.testing.expect(!v.irqPending());
+    v.write32(core + V3d42.CSD_QUEUED_CFG0, 1 << 16);
+    try std.testing.expectEqual(V3d42.INT_CSDDONE, v.read32(core + V3d42.CTL_INT_STS));
+    try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CSD_STATUS));
+    v.write32(core + V3d42.CTL_INT_CLR, V3d42.INT_CSDDONE);
+    try std.testing.expect(!v.irqPending());
+
+    // And the texture formatting unit is the hub's, not the core's, so its finishing is reported
+    // on the hub's own status register
+    v.write32(V3d42.TFU_ICFG - 4, 0x3000); // the image it reads
+    try std.testing.expect(!v.irqPending());
+    v.write32(V3d42.TFU_ICFG, 1);
+    try std.testing.expectEqual(V3d42.HUB_INT_TFUC, v.read32(V3d42.HUB_INT_STS));
+    try std.testing.expectEqual(@as(u32, 0), v.read32(core + V3d42.CTL_INT_STS));
+    try std.testing.expect(v.read32(V3d42.TFU_CS) & V3d42.TFU_CS_BUSY == 0);
 }
 
 test "the MMU's faults are acknowledged by writing the register back" {
