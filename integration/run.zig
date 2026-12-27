@@ -866,7 +866,23 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cach
         const p = try std.fmt.allocPrint(arena, "{s}/{s}-{s}{s}.serial", .{ dir, name, mode, tag });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = serial.written() });
     }
-    if (run.err) |e| std.debug.print("  {s} ({s}): {s}\n", .{ name, mode, e });
+    if (run.err) |e| {
+        std.debug.print("  {s} ({s}): {s}\n", .{ name, mode, e });
+        // What the boot last said, so that a failure explains itself where it is read: a run
+        // without --log keeps no serial output otherwise, and a test that never finished is the
+        // one failure whose cause is only in those lines.
+        var lines = std.mem.splitScalar(u8, serial.written(), '\n');
+        var tail: [12][]const u8 = undefined;
+        var n: usize = 0;
+        while (lines.next()) |l| {
+            if (std.mem.trim(u8, l, " \t\r").len == 0) continue; // a boot killed early says nothing
+            tail[n % tail.len] = l;
+            n += 1;
+        }
+        const kept = @min(n, tail.len);
+        if (kept > 0) std.debug.print("  its last {d} line(s) on the serial port:\n", .{kept});
+        for (0..kept) |i| std.debug.print("    {s}\n", .{tail[(n - kept + i) % tail.len]});
+    }
     return run;
 }
 
