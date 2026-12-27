@@ -261,9 +261,9 @@ fn runOk(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     }
 }
 
-/// What building one of the benchmark's kernels comes to: what to build it for, the fragment to
-/// configure it with, where the build goes and what comes out of it. The 64-bit one has no vc4
-/// overlay, FauxPi having no VideoCore VI for one to drive on the only board that boots it.
+/// What building one of the benchmark's kernels comes to: what to build it for, the fragments to
+/// configure it with, where the build goes and what comes out of it. There is one of these per
+/// configuration, not per board, and the ones that differ only in vc4 build side by side.
 const KernelBuild = struct {
     arch: []const u8,
     cross: []const u8,
@@ -283,51 +283,51 @@ const KernelBuild = struct {
 };
 
 fn kernelBuild(arena: std.mem.Allocator, o: Options, kernel: Kernel) !KernelBuild {
-    const arm: KernelBuild = .{
-        .arch = "ARCH=arm",
-        .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
-        .config = try arena.dupe([]const u8, &.{ o.linux_config, o.linux_config_vc4 }),
-        .out_dir = "linux-build-v6",
-        .boot_dir = "arch/arm/boot",
-        .image_file = "zImage",
-        .image_name = kernel.imageName(),
-        .dtb = o.board.dtb(),
-        // The drawing tests go through vc4 and KMS, which every 32-bit board here can do
-        .overlay = "overlays/vc4-kms-v3d.dtbo",
+    // The fragment that makes it the kernel it is, before vc4's joins that below.
+    const fragment = switch (kernel) {
+        .v6 => o.linux_config,
+        .v7 => o.linux_config_v7,
+        .arm64 => o.linux_config64,
     };
-    return switch (kernel) {
-        .v6 => arm,
-        // The same compiler and the same targets, from a fragment that asks for ARMv7 and SMP
-        .v7 => blk: {
-            var kb = arm;
-            kb.config = try arena.dupe([]const u8, &.{ o.linux_config_v7, o.linux_config_vc4 });
-            kb.out_dir = "linux-build-v7";
-            break :blk kb;
+    var kb: KernelBuild = switch (kernel) {
+        // The two 32-bit kernels are the same compiler and the same targets, differing only in
+        // their fragment: one asks for an ARMv6, the other for ARMv7 and SMP.
+        .v6, .v7 => .{
+            .arch = "ARCH=arm",
+            .cross = "CROSS_COMPILE=arm-linux-gnueabihf-",
+            .config = &.{},
+            .out_dir = if (kernel == .v6) "linux-build-v6" else "linux-build-v7",
+            .boot_dir = "arch/arm/boot",
+            .image_file = "zImage",
+            .image_name = kernel.imageName(),
+            .dtb = o.board.dtb(),
+            .overlay = null,
         },
-        // A 64-bit kernel is built with vc4 only for a board whose graphics FauxPi models. A Pi 4
-        // draws with a VideoCore VI, which it does not, and vc4 there would wait for ever on an
-        // HDMI I2C bus that board's kernel has no driver for; the two go to their own directories,
-        // so one board's kernel is not rebuilt whenever the other's is wanted.
-        .arm64 => blk: {
-            var kb: KernelBuild = .{
-                .arch = "ARCH=arm64",
-                .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
-                .config = try arena.dupe([]const u8, &.{o.linux_config64}),
-                .out_dir = "linux-build-arm64",
-                .boot_dir = "arch/arm64/boot",
-                .image_file = "Image",
-                .image_name = kernel.imageName(),
-                .dtb = o.board.dtb(),
-                .overlay = null,
-            };
-            if (o.board.gpuModelled()) {
-                kb.config = try arena.dupe([]const u8, &.{ o.linux_config64, o.linux_config_vc4 });
-                kb.out_dir = "linux-build-arm64-vc4";
-                kb.overlay = "overlays/vc4-kms-v3d.dtbo";
-            }
-            break :blk kb;
+        .arm64 => .{
+            .arch = "ARCH=arm64",
+            .cross = "CROSS_COMPILE=aarch64-linux-gnu-",
+            .config = &.{},
+            .out_dir = "linux-build-arm64",
+            .boot_dir = "arch/arm64/boot",
+            .image_file = "Image",
+            .image_name = kernel.imageName(),
+            .dtb = o.board.dtb(),
+            .overlay = null,
         },
     };
+    // vc4 is built into the kernel of a board whose graphics FauxPi models, whichever width that
+    // board boots, and the drawing tests go through it. A Pi 4 draws with a VideoCore VI, which
+    // FauxPi does not model, and vc4 there would wait for ever on an HDMI I2C bus that board's
+    // kernel has no driver for, so its kernels are built without. A kernel with vc4 and one without
+    // go to their own directories, so one board's is not rebuilt whenever the other's is wanted.
+    if (o.board.gpuModelled()) {
+        kb.config = try arena.dupe([]const u8, &.{ fragment, o.linux_config_vc4 });
+        kb.out_dir = try std.fmt.allocPrint(arena, "{s}-vc4", .{kb.out_dir});
+        kb.overlay = "overlays/vc4-kms-v3d.dtbo";
+    } else {
+        kb.config = try arena.dupe([]const u8, &.{fragment});
+    }
+    return kb;
 }
 
 /// The Linux kernel for the tests, its device tree and (on the Zero) vc4's overlay: built (once,
