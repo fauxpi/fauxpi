@@ -21,16 +21,14 @@ const usage =
     \\                    once, into ~/.cache/fauxpi-bench, with arm-linux-gnueabihf-gcc), and init
     \\                    drawing through vc4 and KMS; naming one of them does too
     \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. A
-    \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ takes a 32-bit ARMv7 one of
-    \\                    its own, an ARMv6 image hanging on a Cortex-A53; and a 4b a 64-bit one
-    \\                    (aarch64-linux-gnu-gcc) with a 64-bit init, running only the tests that
-    \\                    do not draw, FauxPi having no VideoCore VI. Only a board with an Ethernet
-    \\                    socket (1b+, 3b+, 4b) can run the networking test
-    \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+ runs both,
-    \\                    and boots both by default, as Raspberry Pi OS ships it both ways. A
-    \\                    Zero's and a 1b+'s ARMv6 cores have no 64-bit mode, and a 4b here has no
-    \\                    32-bit kernel. The 64-bit kernel is built without vc4, so a width that
-    \\                    has no vc4 runs only the tests that do not draw
+    \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ and a 4b take a 32-bit ARMv7
+    \\                    one of their own, an ARMv6 image hanging on a Cortex-A53, and a 64-bit
+    \\                    one (aarch64-linux-gnu-gcc) with a 64-bit init. A 4b runs only the tests
+    \\                    that do not draw, FauxPi having no VideoCore VI. Only a board with an
+    \\                    Ethernet socket (1b+, 3b+, 4b) can run the networking test
+    \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+ and a 4b run
+    \\                    both, and boot both by default, as Raspberry Pi OS ships them both ways.
+    \\                    A Zero's and a 1b+'s ARMv6 cores have no 64-bit mode at all
     \\  --linux-pi4       Short for --board=4b
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
     \\                    the pinned commit, fetched once)
@@ -144,13 +142,14 @@ const Board = enum {
     }
 
     /// The kernels it can boot, the one it boots by default first. An ARMv6 core has no 64-bit
-    /// mode at all, so a Zero and a 1 B+ have only the ARMv6 kernel; a 3 B+ runs either width, as
-    /// Raspberry Pi OS ships it both ways, and so the benchmark boots it both ways.
+    /// mode at all, so a Zero and a 1 B+ have only the ARMv6 kernel; a 3 B+ and a Pi 4 run either
+    /// width, as Raspberry Pi OS ships them both ways, and so the benchmark boots them both ways.
+    /// Which width each leads with is the one its own OS is: a 3 B+'s 32-bit, a Pi 4's 64-bit.
     fn kernels(self: Board) []const Kernel {
         return switch (self) {
             .zero, .b_plus => &.{.v6},
             .three_b_plus => &.{ .v7, .arm64 },
-            .four_b => &.{.arm64},
+            .four_b => &.{ .arm64, .v7 },
         };
     }
 
@@ -509,7 +508,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (bench_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (bench_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Linux without vc4 (--board=4b, or --bits=64):\n", .{});
+            std.debug.print("Linux without vc4 (--board=4b, either width):\n", .{});
             for (bench_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
