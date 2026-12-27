@@ -170,6 +170,7 @@ const tests = [_]Test{
     .{ .name = "linux_boot64", .run = bootOnly },
     .{ .name = "linux_v3d", .run = v3dCard },
     .{ .name = "linux_vc4", .run = vc4Card },
+    .{ .name = "linux_v3d_submit", .run = v3dSubmit },
     .{ .name = "linux_kms64", .run = modeset64 },
 };
 
@@ -221,6 +222,61 @@ fn v3dCard(p: Params, r: *Result) void {
     r.add("v3d_ip_revision", (v3dParam(fd, 3) >> 8) & 0xff);
     r.add("v3d_slices", slices);
     r.add("v3d_qpus", slices * qpus_a_slice);
+}
+
+/// A job on the 3D core: two control lists submitted through the `v3d` driver, and a wait for the
+/// core to say it has finished them. The wait is what this is for. A submit returns as soon as the
+/// job is queued, so the only thing that tells userspace the core ever ran it is the fence the
+/// driver signals from the core's own done interrupt -- which is to say that a core that takes
+/// jobs and never finishes them fails here, after the second it takes the wait to give up, rather
+/// than quietly.
+///
+/// The lists themselves are not drawn. What is measured is the round trip: userspace to the
+/// driver, the driver to the core's binner and renderer, their interrupts back, and the fence.
+fn v3dSubmit(p: Params, r: *Result) void {
+    _ = p;
+    const fd = openDriverCard("v3d");
+    defer _ = linux.close(fd);
+
+    // One buffer holds both control lists, the tile allocation the binner fills in and the tile
+    // state beside it. The offset the driver gives back is the address the core sees it at.
+    var bo: V3dCreateBo = .{ .size = 64 * 1024 };
+    must(ioctl(fd, drmIowr(0x42, V3dCreateBo), &bo), "V3D_CREATE_BO");
+    if (bo.offset == 0) fail("the core was given a buffer at address zero", .{});
+
+    var map: V3dMmapBo = .{ .handle = bo.handle };
+    must(ioctl(fd, drmIowr(0x43, V3dMmapBo), &map), "V3D_MMAP_BO");
+    const addr = linux.mmap(null, bo.size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, @intCast(map.offset));
+    if (linux.errno(addr) != .SUCCESS) fail("mmap of a V3D buffer: {s}", .{@tagName(linux.errno(addr))});
+    @memset(@as([*]u8, @ptrFromInt(addr))[0..bo.size], 0);
+
+    var handle = bo.handle;
+    var submit: V3dSubmitCl = .{
+        .bcl_start = bo.offset,
+        .bcl_end = bo.offset + 0x40,
+        .rcl_start = bo.offset + 0x100,
+        .rcl_end = bo.offset + 0x140,
+        .qma = bo.offset + 0x1000,
+        .qms = 0x1000,
+        .qts = bo.offset + 0x2000,
+        .bo_handles = @intFromPtr(&handle),
+        .bo_handle_count = 1,
+    };
+    const start = now();
+    must(ioctl(fd, drmIowr(0x40, V3dSubmitCl), &submit), "V3D_SUBMIT_CL");
+    r.add("submit_us", now() - start);
+
+    // A tenth of a second: a hundred times what a job of this size takes, and a fifth of the
+    // scheduler's own half-second timeout. The upper bound is the point. Wait longer than the
+    // scheduler does and a core that never finishes still looks like a success, because the
+    // scheduler gives up, resets the core and completes the job with an error -- which a wait
+    // cannot tell from a job that was done.
+    var wait: V3dWaitBo = .{ .handle = bo.handle, .timeout_ns = 100_000_000 };
+    const waited = now();
+    const e = ioctl(fd, drmIowr(0x41, V3dWaitBo), &wait);
+    if (e == .TIME) fail("the core never finished the job it was given", .{});
+    must(e, "V3D_WAIT_BO");
+    r.add("job_us", now() - waited);
 }
 
 /// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the
@@ -735,6 +791,49 @@ pub const DrmVersion = extern struct {
 /// `DRM_IOCTL_V3D_GET_PARAM`: one number the V3D driver will answer for, which for the identity
 /// parameters is a register of the core read back.
 pub const V3dGetParam = extern struct { param: u32, pad: u32 = 0, value: u64 = 0 };
+
+/// A buffer for the 3D core, which hands back both a GEM handle and the address the core itself
+/// sees the buffer at: the `v3d` driver gives every open file its own address space, and the
+/// addresses in a control list are that space's.
+pub const V3dCreateBo = extern struct {
+    size: u32,
+    flags: u32 = 0,
+    handle: u32 = 0,
+    offset: u32 = 0,
+};
+
+pub const V3dMmapBo = extern struct {
+    handle: u32,
+    flags: u32 = 0,
+    offset: u64 = 0,
+};
+
+/// A job for the binner and the renderer: where each one's control list starts and ends, the tile
+/// memory between them, and the buffers the job reads or writes, which is what a wait waits on.
+pub const V3dSubmitCl = extern struct {
+    bcl_start: u32,
+    bcl_end: u32,
+    rcl_start: u32,
+    rcl_end: u32,
+    in_sync_bcl: u32 = 0,
+    in_sync_rcl: u32 = 0,
+    out_sync: u32 = 0,
+    qma: u32 = 0,
+    qms: u32 = 0,
+    qts: u32 = 0,
+    bo_handles: u64 = 0,
+    bo_handle_count: u32 = 0,
+    flags: u32 = 0,
+    perfmon_id: u32 = 0,
+    pad: u32 = 0,
+    extensions: u64 = 0,
+};
+
+pub const V3dWaitBo = extern struct {
+    handle: u32,
+    pad: u32 = 0,
+    timeout_ns: u64 = 0,
+};
 
 pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
 /// Ask for word of the flip once it has happened, rather than only that it was queued.
