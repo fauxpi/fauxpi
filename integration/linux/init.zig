@@ -170,6 +170,7 @@ const tests = [_]Test{
     .{ .name = "linux_boot64", .run = bootOnly },
     .{ .name = "linux_v3d", .run = v3dCard },
     .{ .name = "linux_vc4", .run = vc4Card },
+    .{ .name = "linux_kms64", .run = modeset64 },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.
@@ -283,6 +284,111 @@ fn vc4Card(p: Params, r: *Result) void {
     r.add("vc4_edid_bytes", edid_bytes);
     r.add("vc4_width", width);
     r.add("vc4_height", height);
+}
+
+/// A modeset on a 64-bit board: the display driver given a mode, a framebuffer and a CRTC, which
+/// is what puts a picture up. Everything the earlier boards do here goes through a VideoCore IV's
+/// own buffer calls, which a VideoCore VI does not have, so this asks KMS for a dumb buffer.
+fn modeset64(p: Params, r: *Result) void {
+    _ = p;
+    const fd = openDriverCard("vc4");
+    defer _ = linux.close(fd);
+
+    var res: CardRes = .{};
+    must(ioctl(fd, drmIowr(0xA0, CardRes), &res), "MODE_GETRESOURCES");
+    var crtc_ids: [8]u32 = undefined;
+    var connector_ids: [8]u32 = undefined;
+    res.count_encoders = 0;
+    res.count_fbs = 0;
+    res.count_crtcs = @min(res.count_crtcs, crtc_ids.len);
+    res.count_connectors = @min(res.count_connectors, connector_ids.len);
+    res.crtc_id_ptr = @intFromPtr(&crtc_ids);
+    res.connector_id_ptr = @intFromPtr(&connector_ids);
+    must(ioctl(fd, drmIowr(0xA0, CardRes), &res), "MODE_GETRESOURCES");
+
+    for (connector_ids[0..res.count_connectors]) |id| {
+        var conn: GetConnector = .{ .connector_id = id };
+        must(ioctl(fd, drmIowr(0xA7, GetConnector), &conn), "MODE_GETCONNECTOR");
+        if (conn.connection != 1 or conn.count_modes == 0) continue;
+        var modes: [32]ModeInfo = undefined;
+        var enc_ids: [8]u32 = undefined;
+        conn.count_modes = @min(conn.count_modes, modes.len);
+        conn.count_encoders = @min(conn.count_encoders, enc_ids.len);
+        conn.count_props = 0;
+        conn.modes_ptr = @intFromPtr(&modes);
+        conn.encoders_ptr = @intFromPtr(&enc_ids);
+        must(ioctl(fd, drmIowr(0xA7, GetConnector), &conn), "MODE_GETCONNECTOR");
+        const mode = modes[0];
+
+        // The CRTC its encoder drives: each HDMI socket has a pixelvalve of its own.
+        var crtc: u32 = 0;
+        for (enc_ids[0..conn.count_encoders]) |enc_id| {
+            var enc: GetEncoder = .{ .encoder_id = enc_id };
+            if (ioctl(fd, drmIowr(0xA6, GetEncoder), &enc) != .SUCCESS) continue;
+            if (enc.possible_crtcs == 0) continue;
+            for (crtc_ids[0..res.count_crtcs], 0..) |crtc_id, bit| {
+                if (enc.possible_crtcs & (@as(u32, 1) << @intCast(bit)) != 0) {
+                    crtc = crtc_id;
+                    break;
+                }
+            }
+            if (crtc != 0) break;
+        }
+        if (crtc == 0) fail("the connected output has no CRTC it can drive", .{});
+
+        var dumb: CreateDumb = .{ .width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32 };
+        must(ioctl(fd, drmIowr(0xB2, CreateDumb), &dumb), "MODE_CREATE_DUMB");
+        var map: MapDumb = .{ .handle = dumb.handle };
+        must(ioctl(fd, drmIowr(0xB3, MapDumb), &map), "MODE_MAP_DUMB");
+        const size: usize = @intCast(dumb.size);
+        const addr = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, @intCast(map.offset));
+        if (linux.errno(addr) != .SUCCESS) fail("mmap of a dumb buffer: {s}", .{@tagName(linux.errno(addr))});
+        const pixels = @as([*]u32, @ptrFromInt(addr))[0 .. size / 4];
+        for (pixels) |*px| px.* = 0x00ff8000; // one flat colour, so a blank screen is a failure
+
+        var cmd: FbCmd2 = .{ .width = mode.hdisplay, .height = mode.vdisplay, .pixel_format = drm_format_xrgb8888 };
+        cmd.handles[0] = dumb.handle;
+        cmd.pitches[0] = dumb.pitch;
+        must(ioctl(fd, drmIowr(0xB8, FbCmd2), &cmd), "MODE_ADDFB2");
+
+        var conn_id = id;
+        var set: SetCrtc = .{ .set_connectors_ptr = @intFromPtr(&conn_id), .count_connectors = 1, .crtc_id = crtc, .fb_id = cmd.fb_id, .mode = mode };
+        const start = now();
+        must(ioctl(fd, drmIowr(0xA2, SetCrtc), &set), "MODE_SETCRTC");
+        r.add("modeset_us", now() - start);
+
+        // Then a page flip, which asks for the buffer to be swapped at the end of a frame and for
+        // word of it afterwards. The word comes from the scanout generator's own interrupt and
+        // from nothing else, so a flip that is never answered means no frame ever ends.
+        var flip: PageFlip = .{ .crtc_id = crtc, .fb_id = cmd.fb_id, .flags = page_flip_event };
+        must(ioctl(fd, drmIowr(0xB0, PageFlip), &flip), "MODE_PAGE_FLIP");
+        r.add("flip_us", awaitFlip(fd));
+
+        r.add("kms_width", mode.hdisplay);
+        r.add("kms_height", mode.vdisplay);
+        r.add("kms_clock_khz", mode.clock);
+        return;
+    }
+    fail("no connected output to set a mode on", .{});
+}
+
+/// Waits for the flip-complete event a page flip promised, and says how long it took. A display
+/// running at 60 Hz answers within a frame; two seconds of nothing means the end of a frame is
+/// never reported, which is what a scanout generator whose interrupt goes nowhere looks like.
+fn awaitFlip(fd: i32) u64 {
+    const start = now();
+    var buf: [128]u8 = undefined;
+    var tries: usize = 0;
+    while (tries < 2000) : (tries += 1) {
+        const rc = linux.read(fd, &buf, buf.len);
+        if (linux.errno(rc) == .SUCCESS and rc >= 8) {
+            if (std.mem.readInt(u32, buf[0..4], .little) == drm_event_flip_complete) return now() - start;
+            continue;
+        }
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    fail("the display never reported the end of a frame, so a page flip went unanswered", .{});
 }
 
 /// How many bytes of EDID the kernel kept for a connector, which is zero unless the monitor
@@ -528,6 +634,25 @@ pub const SetCrtc = extern struct {
     mode: ModeInfo,
 };
 
+/// A buffer the display can scan out, which is all a VideoCore VI's `vc4` offers: the
+/// VideoCore IV's own `VC4_CREATE_BO` is gone on a BCM2711, where the driver hands out plain
+/// DMA memory through KMS's dumb-buffer calls instead.
+pub const CreateDumb = extern struct {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32 = 0,
+    handle: u32 = 0,
+    pitch: u32 = 0,
+    size: u64 = 0,
+};
+
+pub const MapDumb = extern struct {
+    handle: u32,
+    pad: u32 = 0,
+    offset: u64 = 0,
+};
+
 pub const FbCmd2 = extern struct {
     fb_id: u32 = 0,
     width: u32,
@@ -612,7 +737,10 @@ pub const DrmVersion = extern struct {
 pub const V3dGetParam = extern struct { param: u32, pad: u32 = 0, value: u64 = 0 };
 
 pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
+/// Ask for word of the flip once it has happened, rather than only that it was queued.
 const page_flip_event: u32 = 1;
+/// The event that word arrives as, read off the card's own file descriptor.
+const drm_event_flip_complete: u32 = 2;
 
 /// Opens the vc4 device, waiting (up to 10 s) for the driver to make it.
 pub fn openCard() i32 {

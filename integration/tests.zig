@@ -110,6 +110,7 @@ pub const linux64 = [_]Test{
     .{ .name = "linux_boot64", .about = "Linux booting to init on a 64-bit board (cores behind the GIC)" },
     .{ .name = "linux_v3d", .about = "the kernel's v3d driver probing a VideoCore VI, and the identity its two register blocks give back; needs a board with one" },
     .{ .name = "linux_vc4", .about = "the kernel's vc4 driver on a VideoCore VI: its outputs, which socket a monitor is in, and the modes read from that monitor's EDID; needs a board with one" },
+    .{ .name = "linux_kms64", .about = "a modeset on a VideoCore VI: a dumb buffer shown on the socket a monitor is in, which is what puts a picture up; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
     .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET, the Ethernet in a Pi 4's own chip" },
