@@ -5840,7 +5840,10 @@ pub fn Arm1176(comptime Bus: type) type {
             if (unpriv_access) {
                 self.cpsr = (self.cpsr & ~@as(u32, 0x1f)) | @backingInt(Mode.usr);
             }
-            defer if (unpriv_access) {
+            // An access that faults puts the mode back before it takes the abort, not after: the
+            // abort writes CPSR, and a restore on the way out would undo the whole entry.
+            var aborted = false;
+            defer if (unpriv_access and !aborted) {
                 self.cpsr = saved_cpsr;
             };
 
@@ -5848,6 +5851,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 if (b) {
                     const val = self.read8(bus, vaddr) catch {
                         if (unpriv_access) self.cpsr = saved_cpsr;
+                        aborted = true;
                         self.enterException(.abt, 0x10, inst_pc +% 8, false);
                         return;
                     };
@@ -5856,6 +5860,7 @@ pub fn Arm1176(comptime Bus: type) type {
                 } else {
                     const val = self.read32(bus, vaddr) catch {
                         if (unpriv_access) self.cpsr = saved_cpsr;
+                        aborted = true;
                         self.enterException(.abt, 0x10, inst_pc +% 8, false);
                         return;
                     };
@@ -5871,12 +5876,14 @@ pub fn Arm1176(comptime Bus: type) type {
                 if (b) {
                     self.write8(bus, vaddr, @truncate(store_val)) catch {
                         if (unpriv_access) self.cpsr = saved_cpsr;
+                        aborted = true;
                         self.enterException(.abt, 0x10, inst_pc +% 8, false);
                         return;
                     };
                 } else {
                     self.write32(bus, vaddr, store_val) catch {
                         if (unpriv_access) self.cpsr = saved_cpsr;
+                        aborted = true;
                         self.enterException(.abt, 0x10, inst_pc +% 8, false);
                         return;
                     };
@@ -7232,32 +7239,33 @@ pub fn Arm1176(comptime Bus: type) type {
                 const cpu = self.cpu;
                 const saved = cpu.cpsr;
                 if (unprivileged) cpu.cpsr = (cpu.cpsr & ~@as(u32, 0x1f)) | @backingInt(Mode.usr);
-                defer cpu.cpsr = saved;
-                return switch (T) {
+                const v = (switch (T) {
                     u8 => cpu.read8(self.bus, addr),
                     u16 => cpu.read16(self.bus, addr),
                     u32 => cpu.read32(self.bus, addr),
                     else => @compileError("unsupported width"),
-                } catch {
-                    cpu.cpsr = saved;
+                }) catch {
+                    if (unprivileged) cpu.cpsr = saved;
                     return self.abort();
                 };
+                if (unprivileged) cpu.cpsr = saved;
+                return v;
             }
 
             pub fn write(self: *T32, comptime T: type, addr: u32, v: T, unprivileged: bool) Fault!void {
                 const cpu = self.cpu;
                 const saved = cpu.cpsr;
                 if (unprivileged) cpu.cpsr = (cpu.cpsr & ~@as(u32, 0x1f)) | @backingInt(Mode.usr);
-                defer cpu.cpsr = saved;
                 (switch (T) {
                     u8 => cpu.write8(self.bus, addr, v),
                     u16 => cpu.write16(self.bus, addr, v),
                     u32 => cpu.write32(self.bus, addr, v),
                     else => @compileError("unsupported width"),
                 }) catch {
-                    cpu.cpsr = saved;
+                    if (unprivileged) cpu.cpsr = saved;
                     return self.abort();
                 };
+                if (unprivileged) cpu.cpsr = saved;
             }
 
             pub fn readAligned(self: *T32, addr: u32) Fault!u32 {
@@ -9998,6 +10006,80 @@ test "an exception is entered in the state SCTLR.TE asks for" {
         try std.testing.expectEqual(@as(u32, 0x04), cpu.r[15]); // the undefined-instruction vector
         try std.testing.expectEqual(thumb_vectors, cpu.isThumb());
     }
+}
+
+test "a faulting load or store leaves the abort it took in place" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    const ram = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(ram);
+    var bus: TestBus = .{ .ram = ram };
+    @memset(ram, 0);
+
+    // An unprivileged access runs with CPSR's mode set to user for as long as it takes, and one
+    // that faults has to put the mode back before it takes the abort, never after: the abort
+    // writes the whole of CPSR, so a restore on the way out undoes the entry and leaves the
+    // vector running in the interrupted mode, in the interrupted instruction set, inside whatever
+    // IT block it was in. Linux's abort stub then reads the wrong banked SPSR and builds the mode
+    // to return in out of it, which is how a Thumb-2 kernel ends up running its own handlers in
+    // abort mode on the abort stack.
+    std.mem.writeInt(u16, ram[0x1000..][0..2], 0xbf5c, .little); // itt pl
+    std.mem.writeInt(u16, ram[0x1002..][0..2], 0xf8c0, .little); // strpl.w r2, [r0]
+    std.mem.writeInt(u16, ram[0x1004..][0..2], 0x2000, .little);
+    // A page table that maps only the first megabyte, so the second one faults
+    std.mem.writeInt(u32, ram[0x4000..][0..4], (0b01 << 10) | 0b10, .little);
+    const cpu = try allocator.create(Cpu);
+    defer allocator.destroy(cpu);
+    cpu.* = .{};
+    cpu.initReset(0x1000, 0, 0, 0);
+    cpu.mmu.is_cortex_a53 = true;
+    // MMU on, extended page tables, and Thumb exceptions as a Thumb-2 kernel asks for
+    cpu.mmu.writeCp15(0, 1, 0, 0, (1 << 0) | (1 << 23) | (1 << 30));
+    cpu.mmu.writeCp15(0, 2, 0, 0, 0x4000); // TTBR0
+    cpu.mmu.writeCp15(0, 3, 0, 0, 0x1); // DACR: domain 0 a client, so the descriptor decides
+    cpu.mmu.flushTlb();
+    cpu.cpsr |= PsrFlags.T; // a Thumb-2 kernel runs in Thumb throughout
+    cpu.cpsr &= ~PsrFlags.N; // pl
+    cpu.r[0] = 0x0010_0000; // the second megabyte: nothing is mapped there
+    cpu.r[2] = 0;
+
+    cpu.stepOne(&bus); // itt pl
+    try std.testing.expect((cpu.cpsr & Cpu.it_mask) != 0);
+    const before = cpu.cpsr;
+    cpu.stepOne(&bus); // the store, which faults
+
+    try std.testing.expectEqual(Mode.abt, cpu.mode());
+    try std.testing.expectEqual(@as(u32, 0x10), cpu.r[15]); // the data-abort vector
+    try std.testing.expect(cpu.isThumb());
+    try std.testing.expectEqual(@as(u32, 0), cpu.cpsr & Cpu.it_mask);
+    try std.testing.expectEqual(before, cpu.getSpsr());
 }
 
 test "a secondary core starts in the instruction set its release address names" {
