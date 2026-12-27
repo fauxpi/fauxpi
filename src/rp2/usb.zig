@@ -296,9 +296,12 @@ pub const Usb = struct {
             },
             5 => {
                 if (h.in_ep == 0) {
-                    // Not a serial port: configured, and nothing more to do
-                    h.step = Host.steps - 1;
-                    return self.startRequest();
+                    // Not a serial port: configured, and nothing more to ask it. The
+                    // requests left are the serial port's own, and a device that has no
+                    // such port takes them for its own class's -- a camera stalls on them
+                    h.step = Host.steps;
+                    h.state = .open;
+                    return;
                 }
                 // SET_LINE_CODING: 115200 baud, 8N1
                 self.startControl(.{ 0x21, 0x20, 0, 0, h.cdc_interface, 0, 7, 0 }, &.{ 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 });
@@ -472,3 +475,16 @@ const Host = struct {
         }
     }
 };
+
+test "a USB device with no serial port is left alone once it is configured" {
+    var usb: Usb = .{};
+    usb.host.state = .enumerating;
+    usb.host.step = 5;
+    // Nothing a serial port needs turned up in the configuration: a camera, say
+    usb.host.in_ep = 0;
+    usb.startRequest();
+
+    try std.testing.expectEqual(Host.State.open, usb.host.state);
+    // Not one of the serial port's own requests, which it would take for its class's
+    try std.testing.expectEqual(@as(u32, 0), usb.sie_status & sie_setup_rec);
+}
