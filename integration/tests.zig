@@ -102,10 +102,11 @@ pub const linux = [_]Test{
     .{ .name = "kms_planes", .about = "KMS/HVS features: overlay planes in every pixel format, linear, T-tiled and SAND128; scaled, reflected, rotated, alpha, blend modes; all overlays at once" },
 };
 
-/// What a Pi 4 runs of that suite. A Pi 4's graphics are a VideoCore VI, whose V3D 4.2 FauxPi
-/// models as far as the kernel's own driver probing it and no further, so none of the drawing is
-/// here, and `linux_boot` opens the card a VideoCore IV's driver makes so it is not either: a
-/// 64-bit board measures the boot itself instead, and a Pi 4 what its 3D core says it is.
+/// What a Pi 4 runs of that suite. A Pi 4's graphics are a VideoCore VI: a different 3D core
+/// behind a different driver, so none of the `kms_*` tests are here -- those go through vc4,
+/// which on that board drives the display and leaves the drawing to v3d. `linux_boot` opens the
+/// card a VideoCore IV's driver makes, so that is not here either: a 64-bit board measures the
+/// boot itself instead, and a Pi 4 what its own two drivers make of the hardware under them.
 pub const linux64 = [_]Test{
     .{ .name = "linux_boot64", .about = "Linux booting to init on a 64-bit board (cores behind the GIC)" },
     .{ .name = "linux_v3d", .about = "the kernel's v3d driver probing a VideoCore VI, and the identity its two register blocks give back; needs a board with one" },

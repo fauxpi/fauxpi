@@ -24,9 +24,10 @@ const usage =
     \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. A
     \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ and a 4b take a 32-bit ARMv7
     \\                    one of their own, an ARMv6 image hanging on a Cortex-A53, and a 64-bit
-    \\                    one (aarch64-linux-gnu-gcc) with a 64-bit init. A 4b runs only the tests
-    \\                    that do not draw, FauxPi having no VideoCore VI. Only a board with an
-    \\                    Ethernet socket (1b+, 3b+, 4b) can run the networking test
+    \\                    one (aarch64-linux-gnu-gcc) with a 64-bit init. A 4b draws with a
+    \\                    VideoCore VI rather than a VideoCore IV, so it runs the tests written
+    \\                    for that core and its own drivers instead of the vc4 ones. Only a board
+    \\                    with an Ethernet socket (1b+, 3b+, 4b) can run the networking test
     \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+ and a 4b run
     \\                    both, and boot both by default, as Raspberry Pi OS ships them both ways.
     \\                    A Zero's and a 1b+'s ARMv6 cores have no 64-bit mode at all
@@ -523,9 +524,9 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--list")) {
             std.debug.print("Bare-metal:\n", .{});
             for (integration_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Linux (--linux, or --board=zero/1b+/3b+):\n", .{});
+            std.debug.print("Linux on a VideoCore IV (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (integration_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Linux without vc4 (--board=4b, either width):\n", .{});
+            std.debug.print("Linux on a VideoCore VI (--board=4b, either width):\n", .{});
             for (integration_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
