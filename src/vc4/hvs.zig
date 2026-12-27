@@ -27,6 +27,8 @@ pub const Hvs = struct {
     pub const SCALER_CTL0_END: u32 = 1 << 31;
     pub const SCALER_CTL0_VALID: u32 = 1 << 30;
     pub const SCALER_CTL0_UNITY: u32 = 1 << 4;
+    /// A BCM2711 moved it, bit 4 being part of the pixel format's room there.
+    pub const SCALER5_CTL0_UNITY: u32 = 1 << 15;
 
     dispctrl: u32 = 1 << 31,
     dispstat: u32 = 0,
@@ -46,8 +48,9 @@ pub const Hvs = struct {
     dlist_updated: bool = false,
     frame_count: u6 = 0,
 
-    /// Whether this is a BCM2711's scaler, which keeps its display-list memory elsewhere.
-    /// `Bcm2835.setSoc` keeps this in step with the chip; nothing else should set it.
+    /// Whether this is a BCM2711's scaler, which puts its display-list memory elsewhere and has
+    /// the driver write each plane's entry in a layout of its own. `Bcm2835.setSoc` keeps this in
+    /// step with the chip; nothing else should set it.
     gen5: bool = false,
 
     /// Where display-list memory starts in the block, which the generation decides.
@@ -257,6 +260,80 @@ pub const Hvs = struct {
         return if (mux < 3) mux else null;
     }
 
+    /// One plane's entry in a display list, read out of the words the driver wrote.
+    ///
+    /// The two generations lay these out differently. A BCM2711 puts a second control word
+    /// after the position -- which is where its alpha settings went, a VideoCore IV having
+    /// kept them in the source-size word -- moves the unity flag from bit 4 to bit 15, and
+    /// widens the position and size fields by a bit or two apiece, a screen wider than 4096
+    /// pixels no longer fitting in twelve. Everything that differs between them is here, so
+    /// that the compositor works from what this returns and asks no questions about the chip.
+    const PlaneEntry = struct {
+        /// How many words the entry is, from `SCALER_CTL0_SIZE`.
+        words: usize,
+        pix_fmt: u4,
+        tiling: u2,
+        /// Scanned out at its own size: no scaler words, and a shorter entry.
+        unity: bool,
+        dst_x: u32,
+        dst_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        src_w: u32,
+        src_h: u32,
+        /// `ALPHA_MODE`: 1 is the fixed alpha, which for an opaque plane means "ignore what the
+        /// pixels say".
+        alpha_mode: u2,
+        premult: bool,
+        /// Where the plane's first pointer word is; its pitch is two words further on, the word
+        /// between being one the hardware writes.
+        ptr0_idx: usize,
+    };
+
+    /// Reads the entry at `idx`, or nothing if it ends the list, is not valid, or claims a length
+    /// that will not fit.
+    fn planeEntry(self: *const Hvs, idx: usize) ?PlaneEntry {
+        if (idx + 7 > DLIST_WORDS) return null;
+        const ctl0 = self.dlist[idx];
+        if ((ctl0 & SCALER_CTL0_END) != 0) return null;
+        const words: usize = (ctl0 >> 24) & 0x3f;
+        if (words < 7 or idx + words > DLIST_WORDS) return null;
+        if ((ctl0 & SCALER_CTL0_VALID) == 0) return null;
+
+        const unity = (ctl0 & (if (self.gen5) SCALER5_CTL0_UNITY else SCALER_CTL0_UNITY)) != 0;
+        const pos0 = self.dlist[idx + 1];
+        // A VideoCore VI's entry carries its scaler words, if any, one word further along than a
+        // VideoCore IV's, the control word it added sitting between the position and them.
+        const pos1_idx = if (self.gen5) idx + 3 else idx + 2;
+        const pos2_idx = if (unity) pos1_idx else pos1_idx + 1;
+        if (pos2_idx + 2 >= DLIST_WORDS) return null;
+        const pos2 = self.dlist[pos2_idx];
+        const alpha_word = if (self.gen5) self.dlist[idx + 2] else pos2;
+
+        const src_w: u32 = if (self.gen5) pos2 & 0x1fff else pos2 & 0xfff;
+        const src_h: u32 = if (self.gen5) (pos2 >> 16) & 0x1fff else blk: {
+            // Some bare-metal lists put a VideoCore IV's height at bit 12 rather than bit 16.
+            const raw_h16: u32 = (pos2 >> 16) & 0xfff;
+            break :blk if (raw_h16 != 0) raw_h16 else (pos2 >> 12) & 0xfff;
+        };
+        const pos1 = self.dlist[pos1_idx];
+        return .{
+            .words = words,
+            .pix_fmt = @truncate(ctl0 & 0x0f),
+            .tiling = @truncate((ctl0 >> 20) & 3),
+            .unity = unity,
+            .dst_x = if (self.gen5) pos0 & 0x3fff else pos0 & 0xfff,
+            .dst_y = if (self.gen5) (pos0 >> 16) & 0xfff else (pos0 >> 12) & 0xfff,
+            .dst_w = if (unity) src_w else (if (self.gen5) pos1 & 0x1fff else pos1 & 0xfff),
+            .dst_h = if (unity) src_h else (if (self.gen5) (pos1 >> 16) & 0x1fff else (pos1 >> 16) & 0xfff),
+            .src_w = src_w,
+            .src_h = src_h,
+            .alpha_mode = @truncate((alpha_word >> 30) & 3),
+            .premult = (alpha_word & ((1 << 29) | (1 << 28))) != 0,
+            .ptr0_idx = pos2_idx + 2,
+        };
+    }
+
     /// The channel with a display list for `output`, if there is one.
     pub fn activeChannel(self: *const Hvs, output: Output) ?usize {
         if ((self.dispctrl & (1 << 31)) == 0) return null;
@@ -298,29 +375,22 @@ pub const Hvs = struct {
         var planes_seen: usize = 0;
 
         while (idx + 7 <= DLIST_WORDS and planes_seen < 32) {
-            const ctl0 = self.dlist[idx];
-            if ((ctl0 & SCALER_CTL0_END) != 0) break;
-            const entry_words: usize = (ctl0 >> 24) & 0x3f;
+            if ((self.dlist[idx] & SCALER_CTL0_END) != 0) break;
+            const entry_words: usize = (self.dlist[idx] >> 24) & 0x3f;
             if (entry_words < 7 or idx + entry_words > DLIST_WORDS) break;
 
-            if ((ctl0 & SCALER_CTL0_VALID) != 0) {
+            if (self.planeEntry(idx)) |e| {
                 hasher.update(std.mem.sliceAsBytes(self.dlist[idx .. idx + entry_words]));
-                const pix_fmt: u4 = @truncate(ctl0 & 0x0f);
-                const unity = (ctl0 & SCALER_CTL0_UNITY) != 0;
-                const tiling: u2 = @truncate((ctl0 >> 20) & 3);
-                const pos0 = self.dlist[idx + 1];
-                const dst_x: u32 = pos0 & 0xfff;
-                const dst_y: u32 = (pos0 >> 12) & 0xfff;
+                const pix_fmt = e.pix_fmt;
+                const tiling = e.tiling;
+                const dst_x = e.dst_x;
+                const dst_y = e.dst_y;
+                const src_w = e.src_w;
+                const src_h = e.src_h;
+                const dst_w = e.dst_w;
+                const dst_h = e.dst_h;
 
-                const pos2_idx = if (unity) idx + 2 else idx + 3;
-                const pos2 = self.dlist[pos2_idx];
-                const src_w: u32 = pos2 & 0xfff;
-                const raw_h16: u32 = (pos2 >> 16) & 0xfff;
-                const src_h: u32 = if (raw_h16 != 0) raw_h16 else ((pos2 >> 12) & 0xfff);
-                const dst_w: u32 = if (unity) src_w else (self.dlist[idx + 2] & 0xfff);
-                const dst_h: u32 = if (unity) src_h else ((self.dlist[idx + 2] >> 16) & 0xfff);
-
-                const ptr0_idx = if (unity) idx + 4 else idx + 5;
+                const ptr0_idx = e.ptr0_idx;
                 if (src_w > 0 and src_h > 0 and dst_w > 0 and dst_h > 0 and ptr0_idx + 2 < DLIST_WORDS) {
                     const ptr0 = self.dlist[ptr0_idx] & vc_bus.ramMask(ram.len);
                     const pitch0 = self.dlist[ptr0_idx + 2];
@@ -383,20 +453,19 @@ pub const Hvs = struct {
         var bkgnd_cleared = false;
 
         while (idx + 7 <= DLIST_WORDS and planes_drawn < 32) {
-            const ctl0 = self.dlist[idx];
-            if ((ctl0 & SCALER_CTL0_END) != 0) break;
-            const entry_words: usize = (ctl0 >> 24) & 0x3f;
+            if ((self.dlist[idx] & SCALER_CTL0_END) != 0) break;
+            const entry_words: usize = (self.dlist[idx] >> 24) & 0x3f;
             if (entry_words < 7 or idx + entry_words > DLIST_WORDS) break;
 
-            if ((ctl0 & SCALER_CTL0_VALID) != 0) {
+            if (self.planeEntry(idx)) |e| {
                 if (!bkgnd_cleared) {
-                    if (!self.planeCoversScreenOpaquely(idx, width, height)) {
+                    if (!planeCoversScreenOpaquely(e, width, height)) {
                         const bkgnd = (self.chan_bkgnd[ch] & 0x00FFFFFF) | 0xFF000000;
                         @memset(out_argb[0 .. width * height], bkgnd);
                     }
                     bkgnd_cleared = true;
                 }
-                self.compositePlane(ram, out_argb, width, height, idx);
+                self.compositePlane(ram, out_argb, width, height, e);
                 planes_drawn += 1;
             }
             idx += entry_words;
@@ -404,25 +473,12 @@ pub const Hvs = struct {
         return planes_drawn > 0;
     }
 
-    fn planeCoversScreenOpaquely(self: *const Hvs, idx: usize, out_w: u32, out_h: u32) bool {
-        const ctl0 = self.dlist[idx];
-        const pix_fmt: u4 = @truncate(ctl0 & 0x0f);
-        const unity = (ctl0 & SCALER_CTL0_UNITY) != 0;
-        const pos0 = self.dlist[idx + 1];
-        const dst_x: u32 = pos0 & 0xfff;
-        const dst_y: u32 = (pos0 >> 12) & 0xfff;
-        if (dst_x != 0 or dst_y != 0) return false;
-
-        const pos2_idx = if (unity) idx + 2 else idx + 3;
-        if (pos2_idx >= DLIST_WORDS) return false;
-        const pos2 = self.dlist[pos2_idx];
-        const src_w: u32 = pos2 & 0xfff;
-        const raw_h16: u32 = (pos2 >> 16) & 0xfff;
-        const src_h: u32 = if (raw_h16 != 0) raw_h16 else ((pos2 >> 12) & 0xfff);
-        const alpha_mode: u2 = @truncate((pos2 >> 30) & 3);
-        const dst_w: u32 = if (unity) src_w else (self.dlist[idx + 2] & 0xfff);
-        const dst_h: u32 = if (unity) src_h else ((self.dlist[idx + 2] >> 16) & 0xfff);
-        return dst_w >= out_w and dst_h >= out_h and (alpha_mode == 1 or pix_fmt == 0 or pix_fmt == 4);
+    /// Whether this one plane fills the screen with pixels nothing shows through, in which case
+    /// painting the background first would be work for nothing.
+    fn planeCoversScreenOpaquely(e: PlaneEntry, out_w: u32, out_h: u32) bool {
+        if (e.dst_x != 0 or e.dst_y != 0) return false;
+        return e.dst_w >= out_w and e.dst_h >= out_h and
+            (e.alpha_mode == 1 or e.pix_fmt == 0 or e.pix_fmt == 4);
     }
 
     /// `n` `T`s from the start of `bytes`, wherever they are (unaligned): one vector load (made
@@ -498,30 +554,22 @@ pub const Hvs = struct {
         out_argb: []u32,
         out_w: u32,
         out_h: u32,
-        idx: usize,
+        e: PlaneEntry,
     ) void {
-        const ctl0 = self.dlist[idx];
-        const pix_fmt: u4 = @truncate(ctl0 & 0x0f);
-        const unity = (ctl0 & SCALER_CTL0_UNITY) != 0;
-        const tiling: u2 = @truncate((ctl0 >> 20) & 3);
-
-        const pos0 = self.dlist[idx + 1];
-        const dst_x: u32 = pos0 & 0xfff;
-        const dst_y: u32 = (pos0 >> 12) & 0xfff;
-
-        const pos2_idx = if (unity) idx + 2 else idx + 3;
-        const pos2 = self.dlist[pos2_idx];
-        const src_w: u32 = pos2 & 0xfff;
-        const raw_h16: u32 = (pos2 >> 16) & 0xfff;
-        const src_h: u32 = if (raw_h16 != 0) raw_h16 else ((pos2 >> 12) & 0xfff);
-        const premult = (pos2 & ((1 << 29) | (1 << 28))) != 0;
-        const alpha_mode: u2 = @truncate((pos2 >> 30) & 3);
-
-        const dst_w: u32 = if (unity) src_w else (self.dlist[idx + 2] & 0xfff);
-        const dst_h: u32 = if (unity) src_h else ((self.dlist[idx + 2] >> 16) & 0xfff);
+        const pix_fmt = e.pix_fmt;
+        const unity = e.unity;
+        const tiling = e.tiling;
+        const dst_x = e.dst_x;
+        const dst_y = e.dst_y;
+        const src_w = e.src_w;
+        const src_h = e.src_h;
+        const premult = e.premult;
+        const alpha_mode = e.alpha_mode;
+        const dst_w = e.dst_w;
+        const dst_h = e.dst_h;
         if (src_w == 0 or src_h == 0 or dst_w == 0 or dst_h == 0) return;
 
-        const ptr0_idx = if (unity) idx + 4 else idx + 5;
+        const ptr0_idx = e.ptr0_idx;
         if (ptr0_idx + 2 >= DLIST_WORDS) return;
         const ptr0 = self.dlist[ptr0_idx] & vc_bus.ramMask(ram.len);
         const pitch0 = self.dlist[ptr0_idx + 2];
@@ -960,6 +1008,99 @@ test "HVS DLIST plane compositing" {
     try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, 2, 2));
     try std.testing.expectEqual(@as(u32, 0xff00ff00), out[0]);
     try std.testing.expectEqual(@as(u32, 0xff00ff00), out[3]);
+}
+
+test "HVS reads a VideoCore VI's plane entry from the words that chip puts them in" {
+    var hvs = Hvs{ .gen5 = true };
+    const base = Hvs.DLIST_OFFSET_2711;
+
+    // A scaled plane, which is the longer of the two shapes: control, position, the second
+    // control word, the scaled size, the source size, a context word, the pointer, its context
+    // and the pitch. Its numbers are ones a VideoCore IV could not have held: a 5000-pixel
+    // source is thirteen bits of width, and a start 300 rows down sits where that chip kept
+    // nothing at all.
+    hvs.write32(base + 8 * 4, Hvs.SCALER_CTL0_VALID | (9 << 24) | (1 << 20) | 7);
+    hvs.write32(base + 9 * 4, (300 << 16) | 7);
+    hvs.write32(base + 10 * 4, (1 << 30) | (1 << 29));
+    hvs.write32(base + 11 * 4, (1080 << 16) | 1920);
+    hvs.write32(base + 12 * 4, (2000 << 16) | 5000);
+    hvs.write32(base + 13 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 14 * 4, 0xc0000100);
+    hvs.write32(base + 15 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 16 * 4, 20000);
+
+    const e = hvs.planeEntry(8).?;
+    try std.testing.expectEqual(@as(usize, 9), e.words);
+    try std.testing.expect(!e.unity);
+    try std.testing.expectEqual(@as(u4, 7), e.pix_fmt);
+    try std.testing.expectEqual(@as(u2, 1), e.tiling);
+    try std.testing.expectEqual(@as(u32, 7), e.dst_x);
+    try std.testing.expectEqual(@as(u32, 300), e.dst_y);
+    try std.testing.expectEqual(@as(u32, 1920), e.dst_w);
+    try std.testing.expectEqual(@as(u32, 1080), e.dst_h);
+    try std.testing.expectEqual(@as(u32, 5000), e.src_w);
+    try std.testing.expectEqual(@as(u32, 2000), e.src_h);
+    try std.testing.expectEqual(@as(u2, 1), e.alpha_mode);
+    try std.testing.expect(e.premult);
+    try std.testing.expectEqual(@as(usize, 14), e.ptr0_idx);
+
+    // A unity plane is a word shorter, its scaled size being the source size
+    hvs.write32(base + 8 * 4, Hvs.SCALER_CTL0_VALID | Hvs.SCALER5_CTL0_UNITY | (8 << 24) | 7);
+    hvs.write32(base + 11 * 4, (2000 << 16) | 5000);
+    hvs.write32(base + 13 * 4, 0xc0000100);
+    const u = hvs.planeEntry(8).?;
+    try std.testing.expect(u.unity);
+    try std.testing.expectEqual(@as(u32, 5000), u.dst_w);
+    try std.testing.expectEqual(@as(u32, 2000), u.dst_h);
+    try std.testing.expectEqual(@as(usize, 13), u.ptr0_idx);
+}
+
+test "HVS composites a VideoCore VI's display list, laid out as that chip's driver writes it" {
+    var hvs = Hvs{ .gen5 = true };
+    var ram: [1024]u8 = @splat(0);
+
+    // A 2x2 plane of one flat colour, as a dumb buffer handed to KMS holds it
+    for (0..4) |i| std.mem.writeInt(u32, ram[0x100 + i * 4 ..][0..4], 0x00ff8000, .little);
+
+    // The eight words a Pi 4's `vc4` writes for one unity plane, in that chip's own order:
+    // control, position, a second control word, source size, a context word the hardware
+    // fills in, the pointer, its context word, and the pitch.
+    const base = Hvs.DLIST_OFFSET_2711;
+    hvs.write32(base + 16 * 4, Hvs.SCALER_CTL0_VALID | Hvs.SCALER5_CTL0_UNITY | (8 << 24) | 7);
+    hvs.write32(base + 17 * 4, 0); // x = 0, y = 0
+    hvs.write32(base + 18 * 4, (1 << 30) | (0xfff << 4)); // a fixed alpha, fully opaque
+    hvs.write32(base + 19 * 4, (2 << 16) | 2); // two pixels by two
+    hvs.write32(base + 20 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 21 * 4, 0xc0000100);
+    hvs.write32(base + 22 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 23 * 4, 8); // eight bytes to the row
+    hvs.write32(base + 24 * 4, Hvs.SCALER_CTL0_END);
+    hvs.write32(0x0024, 16);
+
+    var out: [4]u32 = @splat(0);
+    try std.testing.expect(hvs.compositeFrame(&ram, .hdmi, &out, 2, 2));
+    try std.testing.expectEqual(@as(u32, 0xffff8000), out[0]);
+    try std.testing.expectEqual(@as(u32, 0xffff8000), out[3]);
+
+    // A VideoCore IV reads the same words as something else entirely. Its unity flag is at
+    // bit 4, which is clear here, so it takes the entry for a scaled one, reads the second
+    // control word as the scaled size, and finds a height of nothing to draw.
+    var older = Hvs{};
+    older.dlist = hvs.dlist;
+    older.displist = hvs.displist;
+    older.displact = hvs.displact;
+    var older_out: [4]u32 = @splat(0);
+    _ = older.compositeFrame(&ram, .hdmi, &older_out, 2, 2);
+    try std.testing.expect(older_out[0] != 0xffff8000);
+
+    // And the list is somewhere else as well: on this chip the offset a VideoCore IV keeps its
+    // list at is registers, and a write there is not a list entry.
+    try std.testing.expectEqual(@as(u32, 0), hvs.read32(Hvs.DLIST_OFFSET + 16 * 4));
+    hvs.write32(Hvs.DLIST_OFFSET + 16 * 4, 0xa5a5a5a5);
+    try std.testing.expectEqual(
+        Hvs.SCALER_CTL0_VALID | Hvs.SCALER5_CTL0_UNITY | @as(u32, 8 << 24) | 7,
+        hvs.read32(base + 16 * 4),
+    );
 }
 
 test "HVS T-tiled RGB565 plane compositing (direct scanout of maximized window)" {
