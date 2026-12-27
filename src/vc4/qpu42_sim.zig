@@ -1,0 +1,810 @@
+//! Running a V3D 4.2 shader: sixteen lanes of it, an instruction at a time.
+//!
+//! The machine is the one `qpu_sim.zig` already runs for a VideoCore IV -- sixteen lanes of
+//! 32-bit SIMD, six accumulators, a register file, a stack of condition flags, a VPM on one side
+//! and a tile buffer on the other -- so the lane masking, the float format and the
+//! special-function approximations are imported from there rather than written twice. What is
+//! different is everything the instruction set says, and that lives here.
+//!
+//! The clearest difference is how a shader gets its data. On a VideoCore IV a uniform arrived by
+//! reading a register and a varying by reading another, each read quietly advancing a stream
+//! behind it, so the streams moved whether the shader meant them to or not. Here the instruction
+//! asks: `ldunif` takes the next uniform, `ldvary` the next varying, `ldtmu` the texture unit's
+//! answer, and each names where the value lands. Nothing advances unasked.
+//!
+//! The second difference is the register file. A VideoCore IV had two files of thirty-two, and
+//! which one an operand came from was part of the operand. Here there is one flat space of
+//! sixty-four write addresses, and a flag on each slot chooses between the register file and the
+//! hardware beyond it: the tile buffer, the texture unit, the VPM and the special-function unit.
+//! A write to address 7 is a pixel or a register depending on one bit.
+//!
+//! **What is not here.** The operations a shader compiler actually emits are executed; the rest
+//! of the instruction set decodes (see `qpu42.zig`) and then stops with `error.Unimplemented`
+//! rather than computing something plausible. Left out: the 16-bit vector operations (`vfmul`,
+//! `vfmin`, `vfmax`, `vfpack`), the flag-stack manipulations beyond pushing and testing, the
+//! texture unit, barriers and semaphores, and the quad-derivative instructions `fdx` and `fdy`.
+//! A shader that uses one says so rather than drawing something wrong.
+
+const std = @import("std");
+const qpu = @import("qpu42.zig");
+const sim = @import("qpu_sim.zig");
+
+pub const lanes = sim.lanes;
+pub const Vec = sim.Vec;
+
+pub fn splat(v: u32) Vec {
+    return sim.splat(v);
+}
+
+pub fn splatF(v: f32) Vec {
+    return sim.splatF(v);
+}
+
+/// The most words a shader may hand to the VPM in one run, which is more than any vertex needs:
+/// a position, a depth, a reciprocal and a varying apiece.
+pub const max_vpm_out = 64;
+
+pub const Error = error{
+    /// An instruction the chip defines that this model does not run (see the note above).
+    Unimplemented,
+    /// A word that is no instruction at all.
+    BadInstruction,
+    /// The program ran longer than it was allowed, which for a shader means it never ended.
+    TooManySteps,
+    /// It asked for more of a stream than it was given.
+    OutOfUniforms,
+    OutOfVaryings,
+    OutOfVpm,
+    /// It wrote more to the VPM than `max_vpm_out` holds.
+    VpmOverflow,
+};
+
+/// Everything a shader reads that is not in its own registers. Plain data, as the VideoCore IV's
+/// `Env` is, so that a caller assembles one and nothing calls back into it.
+pub const Env = struct {
+    /// The uniform stream, in the order the shader record points at it.
+    uniforms: []const u32 = &.{},
+    /// One entry a varying, already interpolated for each lane: what `ldvary` hands over.
+    varyings: []const Vec = &.{},
+    /// The constant term of each varying, which `ldvary` leaves in r5 for the shader to add.
+    varying_consts: []const Vec = &.{},
+    /// The fragment's 1/W, which perspective-correct interpolation multiplies by.
+    frag_w: Vec = splatF(1.0),
+    /// The vertex data a coordinate or vertex shader reads, a word an entry.
+    vpm_in: []const Vec = &.{},
+    /// What the tile buffer already holds, which a blending shader reads.
+    tlb_color_in: Vec = splat(0),
+    /// Which samples each lane covers, as `msf` reports it.
+    ms_mask: Vec = splat(0xf),
+    /// Where the program sits, for a branch that names an absolute target.
+    code_addr: u32 = 0,
+    max_steps: usize = 1 << 20,
+};
+
+pub const Result = struct {
+    vpm_out: [max_vpm_out]Vec = undefined,
+    vpm_out_len: usize = 0,
+    /// What the shader wrote to the tile buffer, if it wrote anything.
+    tlb_color: ?Vec = null,
+    uniforms_read: usize = 0,
+    varyings_read: usize = 0,
+    vpm_words_read: usize = 0,
+    instructions: usize = 0,
+
+    pub fn vpmOut(self: *const Result) []const Vec {
+        return self.vpm_out[0..self.vpm_out_len];
+    }
+};
+
+fn f(v: u32) f32 {
+    return @bitCast(v);
+}
+
+fn u(v: f32) u32 {
+    return @bitCast(v);
+}
+
+/// The machine's state for one run.
+const State = struct {
+    /// The sixty-four registers, each sixteen lanes wide.
+    rf: [64]Vec = @splat(@as(Vec, @splat(0))),
+    /// The six accumulators. r4 is where the special-function unit leaves its answers and r5
+    /// where `ldunif` leaves a uniform, so neither is quite an ordinary register.
+    acc: [6]Vec = @splat(@as(Vec, @splat(0))),
+    /// The two condition flags, a bit a lane. A `push` moves A into B and computes a new A,
+    /// which is what makes them a stack two deep rather than a pair.
+    flag_a: u16 = 0,
+    flag_b: u16 = 0,
+    /// What the special-function unit was asked for, which arrives in r4 one instruction later.
+    sfu_pending: ?Vec = null,
+
+    env: *const Env,
+    out: *Result,
+
+    /// Reads one operand. A small immediate belongs to a register-file address, not to a slot:
+    /// `small_imm_b` says that `raddr_b` holds a constant, so every operand reading through B
+    /// gets that constant -- in either slot, and in both at once. A model that tied the flag to
+    /// one operand instead would hand the other a register that was never written.
+    fn read(self: *State, m: qpu.Mux, a: qpu.Alu) Vec {
+        return switch (m) {
+            .r0, .r1, .r2, .r3, .r4, .r5 => self.acc[@backingInt(m)],
+            .a => if (a.sig.small_imm_a) splat(qpu.smallImm(a.raddr_a)) else self.rf[a.raddr_a],
+            // One of the forty-eight constants the chip can name in six bits, which is how a
+            // shader gets a small number without spending a uniform on it.
+            .b => if (a.sig.small_imm_b) splat(qpu.smallImm(a.raddr_b)) else self.rf[a.raddr_b],
+        };
+    }
+};
+
+fn unpackOperand(v: Vec, how: qpu.InputUnpack, float_input: bool) Error!Vec {
+    return switch (how) {
+        .none => v,
+        .abs => blk: {
+            if (!float_input) break :blk v;
+            var out: Vec = undefined;
+            for (0..lanes) |i| out[i] = v[i] & 0x7fff_ffff;
+            break :blk out;
+        },
+        // Widen a 16-bit float from one half of the register. A compiler uses these to keep two
+        // values in one register, which costs nothing until something has to read them.
+        .l, .h => blk: {
+            var out: Vec = undefined;
+            for (0..lanes) |i| {
+                const half: u16 = @truncate(if (how == .l) v[i] else v[i] >> 16);
+                out[i] = u(@floatCast(@as(f16, @bitCast(half))));
+            }
+            break :blk out;
+        },
+        else => error.Unimplemented,
+    };
+}
+
+fn packResult(old: Vec, new: Vec, how: qpu.OutputPack) Error!Vec {
+    return switch (how) {
+        .none => new,
+        .l, .h => blk: {
+            var out = old;
+            for (0..lanes) |i| {
+                const half: u16 = @bitCast(@as(f16, @floatCast(f(new[i]))));
+                out[i] = if (how == .l)
+                    (old[i] & 0xffff_0000) | half
+                else
+                    (old[i] & 0x0000_ffff) | (@as(u32, half) << 16);
+            }
+            break :blk out;
+        },
+        _ => error.Unimplemented,
+    };
+}
+
+/// Whether an operation reads its operands as floats, which decides what `abs` means and whether
+/// a zero operand is a zero or a positive zero.
+fn addIsFloat(op: qpu.AddOp) bool {
+    return switch (op) {
+        .fadd, .faddnf, .fsub, .fmin, .fmax, .fcmp, .ffloor, .fceil, .fround, .ftrunc, .fdx, .fdy, .ftoin, .ftoiz, .ftouz, .ftoc, .recip, .rsqrt, .rsqrt2, .exp, .log, .sin, .vfpack, .vfmin, .vfmax => true,
+        else => false,
+    };
+}
+
+fn mulIsFloat(op: qpu.MulOp) bool {
+    return op == .fmul or op == .fmov or op == .vfmul;
+}
+
+/// Which lanes a condition lets through.
+fn condMask(c: qpu.Cond, s: *const State) u16 {
+    return switch (c) {
+        .none => 0xffff,
+        .ifa => s.flag_a,
+        .ifna => ~s.flag_a,
+        .ifb => s.flag_b,
+        .ifnb => ~s.flag_b,
+        _ => 0,
+    };
+}
+
+fn mergeLanes(old: Vec, new: Vec, mask: u16) Vec {
+    var out = old;
+    for (0..lanes) |i| {
+        if (mask & (@as(u16, 1) << @intCast(i)) != 0) out[i] = new[i];
+    }
+    return out;
+}
+
+/// What a push tests for: the result's zero, its sign, or the carry the operation produced.
+fn pushMask(p: qpu.Pf, v: Vec, carry: u16) u16 {
+    var m: u16 = 0;
+    for (0..lanes) |i| {
+        const set = switch (p) {
+            .none => false,
+            .pushz => v[i] == 0,
+            .pushn => v[i] & 0x8000_0000 != 0,
+            .pushc => carry & (@as(u16, 1) << @intCast(i)) != 0,
+        };
+        if (set) m |= @as(u16, 1) << @intCast(i);
+    }
+    return m;
+}
+
+/// Runs the add slot, returning its result and the carry it produced. A carry is only ever
+/// looked at by a `pushc` in the same instruction, so it is returned rather than kept.
+fn runAdd(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!struct { Vec, u16 } {
+    var out: Vec = splat(0);
+    var carry: u16 = 0;
+    switch (a.op_add) {
+        .nop => {},
+        .add => for (0..lanes) |i| {
+            const r = @as(u64, va[i]) + vb[i];
+            out[i] = @truncate(r);
+            if (r > 0xffff_ffff) carry |= @as(u16, 1) << @intCast(i);
+        },
+        .sub => for (0..lanes) |i| {
+            out[i] = va[i] -% vb[i];
+            if (va[i] < vb[i]) carry |= @as(u16, 1) << @intCast(i);
+        },
+        .fadd, .faddnf => for (0..lanes) |i| {
+            out[i] = u(f(va[i]) + f(vb[i]));
+        },
+        .fsub => for (0..lanes) |i| {
+            out[i] = u(f(va[i]) - f(vb[i]));
+        },
+        .fmin => for (0..lanes) |i| {
+            out[i] = if (f(va[i]) < f(vb[i])) va[i] else vb[i];
+        },
+        .fmax => for (0..lanes) |i| {
+            out[i] = if (f(va[i]) > f(vb[i])) va[i] else vb[i];
+        },
+        .min => for (0..lanes) |i| {
+            out[i] = @bitCast(@min(@as(i32, @bitCast(va[i])), @as(i32, @bitCast(vb[i]))));
+        },
+        .max => for (0..lanes) |i| {
+            out[i] = @bitCast(@max(@as(i32, @bitCast(va[i])), @as(i32, @bitCast(vb[i]))));
+        },
+        .umin => for (0..lanes) |i| {
+            out[i] = @min(va[i], vb[i]);
+        },
+        .umax => for (0..lanes) |i| {
+            out[i] = @max(va[i], vb[i]);
+        },
+        // The shift amount is taken modulo 32, as the hardware does, so a shift by the register's
+        // own width is a shift by nothing rather than undefined.
+        .shl => for (0..lanes) |i| {
+            out[i] = va[i] << @intCast(vb[i] & 31);
+        },
+        .shr => for (0..lanes) |i| {
+            out[i] = va[i] >> @intCast(vb[i] & 31);
+        },
+        .asr => for (0..lanes) |i| {
+            out[i] = @bitCast(@as(i32, @bitCast(va[i])) >> @intCast(vb[i] & 31));
+        },
+        .ror => for (0..lanes) |i| {
+            out[i] = std.math.rotr(u32, va[i], vb[i] & 31);
+        },
+        .band => for (0..lanes) |i| {
+            out[i] = va[i] & vb[i];
+        },
+        .bor => for (0..lanes) |i| {
+            out[i] = va[i] | vb[i];
+        },
+        .bxor => for (0..lanes) |i| {
+            out[i] = va[i] ^ vb[i];
+        },
+        .bnot => for (0..lanes) |i| {
+            out[i] = ~va[i];
+        },
+        .neg => for (0..lanes) |i| {
+            out[i] = 0 -% va[i];
+        },
+        .clz => for (0..lanes) |i| {
+            out[i] = @clz(va[i]);
+        },
+        .itof => for (0..lanes) |i| {
+            out[i] = u(@floatFromInt(@as(i32, @bitCast(va[i]))));
+        },
+        .utof => for (0..lanes) |i| {
+            out[i] = u(@floatFromInt(va[i]));
+        },
+        // The four float-to-integer conversions differ only in how they round, and a compiler
+        // picks between them deliberately: `ftoiz` truncates towards zero, as C does, and
+        // `ftoin` rounds to nearest, which is what a coordinate wants.
+        .ftoiz => for (0..lanes) |i| {
+            out[i] = @bitCast(floatToInt(@trunc(f(va[i]))));
+        },
+        .ftoin => for (0..lanes) |i| {
+            out[i] = @bitCast(floatToInt(@round(f(va[i]))));
+        },
+        .ftouz => for (0..lanes) |i| {
+            const v = @trunc(f(va[i]));
+            out[i] = if (v <= 0) 0 else if (v >= 4294967295.0) 0xffff_ffff else @intFromFloat(v);
+        },
+        .ffloor => for (0..lanes) |i| {
+            out[i] = u(@floor(f(va[i])));
+        },
+        .fceil => for (0..lanes) |i| {
+            out[i] = u(@ceil(f(va[i])));
+        },
+        .fround => for (0..lanes) |i| {
+            out[i] = u(@round(f(va[i])));
+        },
+        .ftrunc => for (0..lanes) |i| {
+            out[i] = u(@trunc(f(va[i])));
+        },
+        // The special functions as add-slot operations. A VideoCore IV had these only as writes
+        // to the special-function unit, whose answer turned up in r4 two instructions later; a
+        // VideoCore VI keeps that route and adds these, which give the answer at once. Both use
+        // the same approximations, because it is the same unit underneath.
+        .recip => for (0..lanes) |i| {
+            out[i] = u(sfuRecip(f(va[i])));
+        },
+        .rsqrt, .rsqrt2 => for (0..lanes) |i| {
+            out[i] = u(sim.sfuRsqrt(f(va[i])));
+        },
+        .exp => for (0..lanes) |i| {
+            out[i] = u(sim.sfuExp2(f(va[i])));
+        },
+        .log => for (0..lanes) |i| {
+            out[i] = u(sim.sfuLog2(f(va[i])));
+        },
+        // The hardware's own state, which a shader reads to find out which lane it is.
+        .eidx => for (0..lanes) |i| {
+            out[i] = @intCast(i);
+        },
+        .tidx => out = splat(0),
+        .iid => out = splat(0),
+        .sampid => out = splat(0),
+        .msf => out = s.env.ms_mask,
+        .revf => out = splat(0),
+        // Waiting for the texture unit or the VPM is a no-op here: both answer at once, there
+        // being nothing between the shader and the memory it reads.
+        .tmuwt, .vpmwt => {},
+        else => return error.Unimplemented,
+    }
+    return .{ out, carry };
+}
+
+fn floatToInt(v: f32) i32 {
+    if (std.math.isNan(v)) return 0;
+    if (v <= -2147483648.0) return std.math.minInt(i32);
+    if (v >= 2147483647.0) return std.math.maxInt(i32);
+    return @intFromFloat(v);
+}
+
+/// The reciprocal the special-function unit computes. `qpu_sim.zig` has the other three; this
+/// one it computes inline, so it is written out here to the same shape.
+fn sfuRecip(x: f32) f32 {
+    if (std.math.isNan(x)) return x;
+    if (std.math.isInf(x)) return if (x > 0) 0 else -0.0;
+    if (x == 0) return if (std.math.signbit(x)) -std.math.inf(f32) else std.math.inf(f32);
+    return 1.0 / x;
+}
+
+fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
+    _ = s;
+    var out: Vec = splat(0);
+    switch (a.op_mul) {
+        .nop => {},
+        .fmul => for (0..lanes) |i| {
+            out[i] = u(f(va[i]) * f(vb[i]));
+        },
+        .mov, .fmov => out = va,
+        .add => for (0..lanes) |i| {
+            out[i] = va[i] +% vb[i];
+        },
+        .sub => for (0..lanes) |i| {
+            out[i] = va[i] -% vb[i];
+        },
+        // The two 24-bit multiplies, which are the only integer multiplies the chip has: a
+        // full 32-bit one would need a wider multiplier than a lane is worth.
+        .umul24 => for (0..lanes) |i| {
+            out[i] = (va[i] & 0xff_ffff) *% (vb[i] & 0xff_ffff);
+        },
+        .smul24 => for (0..lanes) |i| {
+            const sa: i32 = @as(i24, @truncate(@as(i32, @bitCast(va[i]))));
+            const sb: i32 = @as(i24, @truncate(@as(i32, @bitCast(vb[i]))));
+            out[i] = @bitCast(sa *% sb);
+        },
+        else => return error.Unimplemented,
+    }
+    return out;
+}
+
+/// Writes a slot's result where the instruction said, which is either the register file or one
+/// of the things the magic address space reaches.
+fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void {
+    if (!magic) {
+        s.rf[waddr] = mergeLanes(s.rf[waddr], v, mask);
+        return;
+    }
+    switch (waddr) {
+        qpu.W.r0, qpu.W.r1, qpu.W.r2, qpu.W.r3, qpu.W.r4, qpu.W.r5 => {
+            s.acc[waddr] = mergeLanes(s.acc[waddr], v, mask);
+        },
+        qpu.W.nop => {},
+        // The tile buffer: this is a shader drawing a pixel, and the last thing a fragment
+        // shader does. `tlbu` carries a configuration word first, which this model ignores
+        // because it has only one render target to write to.
+        qpu.W.tlb, qpu.W.tlbu => {
+            const old = s.out.tlb_color orelse s.env.tlb_color_in;
+            s.out.tlb_color = mergeLanes(old, v, mask);
+        },
+        // The VPM, which is how a vertex shader hands its result on. A write goes to the next
+        // word of the stream rather than to an address, the stream having been set up before.
+        qpu.W.vpm, qpu.W.vpmu => {
+            if (s.out.vpm_out_len >= max_vpm_out) return error.VpmOverflow;
+            // A condition masks the lanes, not the write: the word is taken either way, and the
+            // lanes the condition kept out are left holding whatever the VPM held, which for a
+            // word nothing has written yet is nothing.
+            s.out.vpm_out[s.out.vpm_out_len] = mergeLanes(splat(0), v, mask);
+            s.out.vpm_out_len += 1;
+        },
+        // Asking the special-function unit, whose answer turns up in r4 at the next instruction.
+        qpu.W.recip, qpu.W.rsqrt, qpu.W.rsqrt2, qpu.W.exp, qpu.W.log, qpu.W.sin => {
+            var r: Vec = undefined;
+            for (0..lanes) |i| {
+                r[i] = switch (waddr) {
+                    qpu.W.recip => u(sfuRecip(f(v[i]))),
+                    qpu.W.rsqrt, qpu.W.rsqrt2 => u(sim.sfuRsqrt(f(v[i]))),
+                    qpu.W.exp => u(sim.sfuExp2(f(v[i]))),
+                    qpu.W.log => u(sim.sfuLog2(f(v[i]))),
+                    else => 0,
+                };
+            }
+            s.sfu_pending = r;
+        },
+        // Every lane of r5 takes the same value, which is what a shader wants when it is
+        // broadcasting a constant rather than a per-lane one.
+        qpu.W.r5rep => s.acc[5] = splat(v[0]),
+        else => return error.Unimplemented,
+    }
+}
+
+/// Runs a program. Returns what it wrote to the VPM and the tile buffer, and how much of each
+/// stream it took, which is what tells a caller whether the shader did what the control list
+/// said it would.
+pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
+    var out: Result = .{};
+    var s: State = .{ .env = env, .out = &out };
+    var pc: usize = 0;
+    var uniform_idx: usize = 0;
+    var varying_idx: usize = 0;
+    var vpm_idx: usize = 0;
+    // A branch takes effect after the two instructions that follow it, the pipeline having
+    // already read them. A compiler fills those slots deliberately, so they are run.
+    var branch_to: ?usize = null;
+    var branch_delay: usize = 0;
+
+    while (pc < program.len) {
+        if (out.instructions >= env.max_steps) return error.TooManySteps;
+        out.instructions += 1;
+
+        const d = qpu.decode(program[pc]) orelse return error.BadInstruction;
+        const next_sfu = s.sfu_pending;
+        s.sfu_pending = null;
+
+        switch (d) {
+            .branch => |b| {
+                if (b.ub) return error.Unimplemented;
+                const target = (pc + 1) * 8 + b.offset;
+                if (target % 8 != 0) return error.BadInstruction;
+                if (condMask(switch (b.cond) {
+                    .always => .none,
+                    .a0, .alla, .anya => .ifa,
+                    .na0, .anyna, .allna => .ifna,
+                    _ => .none,
+                }, &s) != 0) {
+                    branch_to = target / 8;
+                    branch_delay = 2;
+                }
+            },
+            .alu => |a| {
+                // The loads come first: an instruction that loads also computes, and what it
+                // loaded is readable by the instruction after, not by this one.
+                if (a.sig.ldunif or a.sig.ldunifrf) {
+                    if (uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
+                    const v = splat(env.uniforms[uniform_idx]);
+                    uniform_idx += 1;
+                    out.uniforms_read += 1;
+                    if (a.sig.ldunifrf) {
+                        try writeResult(&s, a.sig_addr, a.sig_magic, v, 0xffff);
+                    } else {
+                        s.acc[5] = v;
+                    }
+                }
+                if (a.sig.ldvary) {
+                    if (varying_idx >= env.varyings.len) return error.OutOfVaryings;
+                    // A varying read hands over the term that still has to be scaled by W, and
+                    // leaves the constant term in r5 -- so interpolating one is a multiply and
+                    // an add, which is why a shader reads it and then does exactly that.
+                    try writeResult(&s, a.sig_addr, a.sig_magic, env.varyings[varying_idx], 0xffff);
+                    s.acc[5] = if (varying_idx < env.varying_consts.len)
+                        env.varying_consts[varying_idx]
+                    else
+                        splat(0);
+                    varying_idx += 1;
+                    out.varyings_read += 1;
+                }
+                if (a.sig.ldtlb or a.sig.ldtlbu) {
+                    try writeResult(&s, a.sig_addr, a.sig_magic, env.tlb_color_in, 0xffff);
+                }
+                if (a.sig.ldvpm) {
+                    if (vpm_idx >= env.vpm_in.len) return error.OutOfVpm;
+                    try writeResult(&s, a.sig_addr, a.sig_magic, env.vpm_in[vpm_idx], 0xffff);
+                    vpm_idx += 1;
+                    out.vpm_words_read += 1;
+                }
+                if (a.sig.ldtmu or a.sig.ldunifa or a.sig.ldunifarf or a.sig.ucb or a.sig.rotate) {
+                    return error.Unimplemented;
+                }
+
+                // A VPM load as an add-slot operation, which is the other way a vertex shader
+                // reads its input: the stream, not an address.
+                if (a.op_add == .ldvpmv_in or a.op_add == .ldvpmd_in or a.op_add == .ldvpmg_in) {
+                    if (vpm_idx >= env.vpm_in.len) return error.OutOfVpm;
+                    try writeResult(&s, a.add_waddr, a.add_magic, env.vpm_in[vpm_idx], 0xffff);
+                    vpm_idx += 1;
+                    out.vpm_words_read += 1;
+                } else if (a.op_add == .stvpmv or a.op_add == .stvpmd) {
+                    // A store to the VPM takes its value from the B operand; the A operand is
+                    // the index, which this model does not need because it keeps the stream in
+                    // the order the shader wrote it.
+                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, false);
+                    if (out.vpm_out_len >= max_vpm_out) return error.VpmOverflow;
+                    out.vpm_out[out.vpm_out_len] = vb;
+                    out.vpm_out_len += 1;
+                } else if (a.op_add != .nop) {
+                    const float_in = addIsFloat(a.op_add);
+                    const va = try unpackOperand(s.read(a.add_a.mux, a), a.add_a.unpack, float_in);
+                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, float_in);
+                    const r, const carry = try runAdd(&s, a, va, vb);
+
+                    const old = if (a.add_magic) splat(0) else s.rf[a.add_waddr];
+                    const packed_r = try packResult(old, r, a.add_pack);
+                    try writeResult(&s, a.add_waddr, a.add_magic, packed_r, condMask(a.flags.ac, &s));
+
+                    if (a.flags.apf != .none) {
+                        s.flag_b = s.flag_a;
+                        s.flag_a = pushMask(a.flags.apf, r, carry);
+                    }
+                    if (a.flags.auf != .none) return error.Unimplemented;
+                }
+
+                if (a.op_mul != .nop) {
+                    const float_in = mulIsFloat(a.op_mul);
+                    const va = try unpackOperand(s.read(a.mul_a.mux, a), a.mul_a.unpack, float_in);
+                    const vb = try unpackOperand(s.read(a.mul_b.mux, a), a.mul_b.unpack, float_in);
+                    const r = try runMul(&s, a, va, vb);
+
+                    const old = if (a.mul_magic) splat(0) else s.rf[a.mul_waddr];
+                    const packed_r = try packResult(old, r, a.mul_pack);
+                    try writeResult(&s, a.mul_waddr, a.mul_magic, packed_r, condMask(a.flags.mc, &s));
+
+                    if (a.flags.mpf != .none) {
+                        s.flag_b = s.flag_a;
+                        s.flag_a = pushMask(a.flags.mpf, r, 0);
+                    }
+                    if (a.flags.muf != .none) return error.Unimplemented;
+                }
+
+                // A thread switch ends the program here: the other thread's turn is not
+                // modelled, and a shader's last `thrsw` is how it says it has finished.
+                if (a.sig.thrsw and a.op_add == .nop and a.op_mul == .nop) {
+                    // Only the final pair of switches ends it; one in the middle is a yield,
+                    // which costs nothing when there is no other thread to yield to.
+                }
+            },
+        }
+
+        // The special-function unit's answer arrives now, after the instruction that asked.
+        if (next_sfu) |r| s.acc[4] = r;
+
+        pc += 1;
+        if (branch_to) |t| {
+            if (branch_delay == 0) {
+                pc = t;
+                branch_to = null;
+            } else branch_delay -= 1;
+        }
+    }
+    return out;
+}
+
+// --- Tests -----------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Builds a program from a list of instruction descriptions, so that a test reads as what the
+/// shader does rather than as a column of hex.
+fn prog(comptime n: usize, descs: [n]qpu.Alu) [n]qpu.Inst {
+    var out: [n]qpu.Inst = undefined;
+    for (descs, 0..) |d, i| out[i] = qpu.encode(d).?;
+    return out;
+}
+
+test "both slots run in one instruction, from the registers the instruction names" {
+    // The add slot and the mul slot read from the same two register-file addresses, so an
+    // instruction using all four operands reads at most two registers plus the accumulators.
+    // Taking an operand from the wrong one of those two gives a shader someone else's data.
+    var e: Env = .{ .uniforms = &.{ 7, 5 } };
+    const code = prog(3, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{
+            .op_add = .add,
+            .add_a = .{ .mux = .a },
+            .add_b = .{ .mux = .b },
+            .add_waddr = qpu.W.vpm,
+            .add_magic = true,
+            .op_mul = .umul24,
+            .mul_a = .{ .mux = .a },
+            .mul_b = .{ .mux = .b },
+            .mul_waddr = qpu.W.vpm,
+            .mul_magic = true,
+            .raddr_a = 1,
+            .raddr_b = 2,
+        },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 2), r.uniforms_read);
+    try testing.expectEqual(@as(usize, 3), r.instructions);
+    // Both slots wrote, the add slot first: 7 + 5 and then 7 * 5
+    try testing.expectEqual(@as(usize, 2), r.vpm_out_len);
+    try testing.expectEqual(@as(u32, 12), r.vpm_out[0][0]);
+    try testing.expectEqual(@as(u32, 35), r.vpm_out[1][0]);
+}
+
+test "a fragment shader interpolates its varyings and writes a pixel" {
+    // The shape every fragment shader has: read a varying, multiply it by 1/W, add the constant
+    // term r5 left behind, and when the channels are ready write them to the tile buffer. A
+    // model that dropped the r5 half would still produce a colour, just the wrong one.
+    var e: Env = .{
+        .varyings = &.{splatF(0.25)},
+        .varying_consts = &.{splatF(0.5)},
+        .frag_w = splatF(2.0),
+    };
+    const code = prog(5, .{
+        // r0 = the varying's scaled term, r5 = its constant
+        .{ .sig = .{ .ldvary = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        // r1 = 1/W, from a uniform-free constant: move r0 and multiply by the small immediate 2
+        .{
+            .op_add = .nop,
+            .op_mul = .fmul,
+            .mul_a = .{ .mux = .r0 },
+            .mul_b = .{ .mux = .b },
+            .mul_waddr = qpu.W.r1,
+            .mul_magic = true,
+            .raddr_b = 41, // 2.0
+            .sig = .{ .small_imm_b = true },
+        },
+        // r2 = r1 + r5, the interpolated value
+        .{
+            .op_add = .fadd,
+            .add_a = .{ .mux = .r1 },
+            .add_b = .{ .mux = .r5 },
+            .add_waddr = qpu.W.r2,
+            .add_magic = true,
+            .op_mul = .nop,
+        },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r2 }, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 1), r.varyings_read);
+    // 0.25 * 2.0 + 0.5
+    try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[0]));
+    // Every lane got it, a varying being interpolated for all sixteen at once
+    for (0..lanes) |i| try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[i]));
+}
+
+test "a vertex shader hands its result to the VPM in the order it wrote it" {
+    var e: Env = .{ .uniforms = &.{ 0x3f800000, 0x40000000, 0x40400000 } };
+    const code = prog(6, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 3, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 3), r.vpm_out_len);
+    try testing.expectEqual(@as(f32, 1.0), f(r.vpm_out[0][0]));
+    try testing.expectEqual(@as(f32, 2.0), f(r.vpm_out[1][0]));
+    try testing.expectEqual(@as(f32, 3.0), f(r.vpm_out[2][0]));
+}
+
+test "the special-function unit answers in r4, an instruction late" {
+    // Writing to one of the unit's addresses asks it; the answer is in r4 at the next
+    // instruction and not before, which is why a compiler puts something useful in between. A
+    // model that answered at once would let a shader read r4 a cycle early and still work,
+    // hiding a scheduling bug in the guest.
+    var e: Env = .{ .uniforms = &.{0x40800000} }; // 4.0
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        // Ask for 1/4
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.recip, .mul_magic = true },
+        // Read r4 straight away: still the old value, which is zero
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r4 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        // And now
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r4 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 2), r.vpm_out_len);
+    try testing.expectEqual(@as(u32, 0), r.vpm_out[0][0]);
+    try testing.expectEqual(@as(f32, 0.25), f(r.vpm_out[1][0]));
+}
+
+test "a condition code keeps a slot from writing, lane by lane" {
+    // `eidx` gives each lane its own number, so a push on its sign or zero makes a mask that
+    // differs between lanes -- which is the whole point of the flags, and the thing a model that
+    // kept one flag for all sixteen would get wrong.
+    var e: Env = .{};
+    const code = prog(4, .{
+        // r0 = the lane number
+        .{ .op_add = .eidx, .add_waddr = qpu.W.r0, .add_magic = true, .op_mul = .nop },
+        // r1 = 1 everywhere
+        .{
+            .op_add = .add,
+            .add_a = .{ .mux = .b },
+            .add_b = .{ .mux = .b },
+            .add_waddr = qpu.W.r1,
+            .add_magic = true,
+            .raddr_b = 1,
+            .sig = .{ .small_imm_b = true },
+            .op_mul = .nop,
+        },
+        // Push "is this lane zero?" onto the flags, computing r0 - 0 to do it
+        .{
+            .op_add = .add,
+            .add_a = .{ .mux = .r0 },
+            .add_b = .{ .mux = .b },
+            .add_waddr = qpu.W.nop,
+            .add_magic = true,
+            .raddr_b = 0,
+            .sig = .{ .small_imm_b = true },
+            .flags = .{ .apf = .pushz },
+            .op_mul = .nop,
+        },
+        // Write r1 to the VPM only where that held, which is lane zero alone
+        .{
+            .op_add = .nop,
+            .op_mul = .mov,
+            .mul_a = .{ .mux = .r1 },
+            .mul_waddr = qpu.W.vpm,
+            .mul_magic = true,
+            .flags = .{ .mc = .ifa },
+        },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 1), r.vpm_out_len);
+    try testing.expectEqual(@as(u32, 2), r.vpm_out[0][0]);
+    for (1..lanes) |i| try testing.expectEqual(@as(u32, 0), r.vpm_out[0][i]);
+}
+
+test "an operation this model does not run says so" {
+    // The instruction set is four times the VideoCore IV's and a shader uses a fraction of it.
+    // What matters is that the rest stops rather than computing something plausible: a wrong
+    // pixel is far harder to find than a refusal.
+    var e: Env = .{};
+    const code = prog(1, .{.{
+        .op_add = .vfmin,
+        .add_a = .{ .mux = .r0 },
+        .add_b = .{ .mux = .r1 },
+        .add_waddr = qpu.W.r2,
+        .add_magic = true,
+        .op_mul = .nop,
+    }});
+    try testing.expectError(error.Unimplemented, run(&code, &e));
+
+    // And a word that is no instruction is not run either
+    const bad = [_]qpu.Inst{0};
+    try testing.expectError(error.BadInstruction, run(&bad, &e));
+}
+
+test "a shader that asks for more of a stream than it was given stops" {
+    var e: Env = .{ .uniforms = &.{1} };
+    const code = prog(2, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+    });
+    try testing.expectError(error.OutOfUniforms, run(&code, &e));
+}

@@ -728,7 +728,11 @@ fn decodeMul(inst: Inst, a: *Alu) bool {
 
     switch (a.op_mul) {
         .fmul => {
-            a.mul_pack = @fromBackingInt(@intCast(@as(u2, @truncate((op >> 4) & 3))));
+            // The multiply's opcodes start at 16, so the high nibble of its opcode counts from
+            // one rather than from zero: a multiply with no packing at all is opcode 16. A
+            // decoder that forgot to take the one back off would pack every result into half a
+            // register, halving a shader's precision without failing anywhere.
+            a.mul_pack = @fromBackingInt(@intCast(@as(u2, @truncate((((op >> 4) & 3) -% 1) & 3))));
             a.mul_a.unpack = float32Unpack(@truncate((op >> 2) & 3));
             a.mul_b.unpack = float32Unpack(@truncate(op & 3));
         },
@@ -1260,6 +1264,33 @@ test "the operations a shader is built from all read back as themselves" {
         }).?;
         try std.testing.expectEqual(op, decode(inst).?.alu.op_mul);
     }
+}
+
+test "a multiply's output packing counts from its opcode's base, not from zero" {
+    // `fmul` occupies opcodes 16 to 63, so the bits that say how to pack its result read one
+    // higher than they mean. An ordinary multiply -- no packing -- is opcode 16, not opcode 0.
+    for ([_]OutputPack{ .none, .l, .h }) |pack| {
+        const inst = encode(.{
+            .op_add = .nop,
+            .op_mul = .fmul,
+            .mul_a = .{ .mux = .r0 },
+            .mul_b = .{ .mux = .r1 },
+            .mul_pack = pack,
+            .mul_waddr = 1,
+            .mul_magic = true,
+        }).?;
+        try std.testing.expectEqual(pack, decode(inst).?.alu.mul_pack);
+    }
+    // And the plainest multiply there is really does sit at 16
+    const plain = encode(.{
+        .op_add = .nop,
+        .op_mul = .fmul,
+        .mul_a = .{ .mux = .r0 },
+        .mul_b = .{ .mux = .r1 },
+        .mul_waddr = 1,
+        .mul_magic = true,
+    }).?;
+    try std.testing.expectEqual(@as(u64, 16 | (1 << 2) | 1), (plain >> OP_MUL_SHIFT) & 0x3f);
 }
 
 test "the special-function unit is reached by writing to it, not by an opcode" {
