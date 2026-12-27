@@ -27,6 +27,76 @@ jobs:
           version: 0.17.0 # the version scripts/zig pins
       - run: zig build test --summary all
 
+  integration-baremetal:
+    name: Boot the bare-metal tests
+    needs: [test] # no point booting anything if the unit tests are broken
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0 # the version scripts/zig pins
+      # Every bare-metal test, on a Pi Zero: no kernel to build and nothing to install, so this is
+      # the cheap half of the suite. --scale is what each test does, cut from the usual 100: the
+      # question here is whether a test finishes, not how fast.
+      - run: zig build integration -- --scale 10 --log logs
+      - uses: actions/upload-artifact@v4
+        if: failure() # the serial output of each boot, and FauxPi's own messages
+        with:
+          name: integration-logs-baremetal
+          path: logs
+
+  integration-linux:
+    name: Boot the Linux tests (${{ matrix.board }})
+    needs: [test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false # one board failing is worth knowing about apart from the others
+      matrix:
+        include:
+          # A test or two a board, enough to say the boot works: a board that runs both widths
+          # (3b+, 4b) runs them at both, which is most of what these jobs are for. The Zero draws
+          # as well, that being the cheapest kernel to build.
+          - board: zero
+            slug: zero
+            tests: linux_boot linux_syscalls kms_fill
+          - board: 1b+
+            slug: 1b-plus
+            tests: linux_boot linux_network
+          - board: 3b+
+            slug: 3b-plus
+            tests: linux_boot linux_syscalls
+          - board: 4b
+            slug: 4b
+            tests: linux_boot64 linux_network
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0 # the version scripts/zig pins
+      # What building a Raspberry Pi kernel needs, beyond what the runner has.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf gcc-aarch64-linux-gnu flex bison bc libssl-dev libelf-dev
+      # The kernel tree and the kernels built from it, which is the slow part by far. The key covers
+      # the configuration fragments and run.zig, which is where the kernel's commit is pinned.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fauxpi-integration
+          key: fauxpi-integration-${{ matrix.slug }}-${{ hashFiles('integration/linux/*.config', 'integration/run.zig') }}
+          # An older entry still holds the kernel tree, which is the download; a build whose stamp
+          # no longer matches its configuration is rebuilt in place.
+          restore-keys: fauxpi-integration-${{ matrix.slug }}-
+      - run: zig build integration -- --board=${{ matrix.board }} --linux --scale 10 --log logs ${{ matrix.tests }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: integration-logs-${{ matrix.slug }}
+          path: logs
+
   snap:
     name: Build snap (${{ matrix.arch }})
     needs: [format, test] # nothing reaches the store unless these pass
