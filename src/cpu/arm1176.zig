@@ -1814,10 +1814,14 @@ pub fn Arm1176(comptime Bus: type) type {
         /// CPSR's IT state (bits 26:25 and 15:10): the Thumb-2 IT block being run.
         const it_mask: u32 = (3 << 25) | (0x3f << 10);
 
-        /// CPSR's execution state: Thumb (T), Jazelle (J) and the IT state. `MSR` leaves these as
-        /// they are whatever it is given -- only an exception return writes them -- and a Thumb-2
-        /// kernel counts on that. Its `cpu_init` walks the processor modes with `msr CPSR_c,
-        /// #<mode>`, a byte whose T is clear, and goes on executing Thumb once it is done.
+        /// CPSR's execution state: Thumb (T), Jazelle (J) and the IT state. Neither `MSR` nor `MRS`
+        /// touches these -- `MSR` leaves them as they are whatever it is given, only an exception
+        /// return writes them, and `MRS` reads them as zero whatever they hold -- and a Thumb-2
+        /// kernel counts on both halves of that. Its `cpu_init` walks the processor modes with
+        /// `msr CPSR_c, #<mode>`, a byte whose T is clear, and goes on executing Thumb once it is
+        /// done; and its exception vectors build the mode to return in by reading CPSR, flipping
+        /// the mode bits and the T bit, and writing that to SPSR, which only reaches Thumb again
+        /// because the bit it flips read as zero.
         const exec_state_mask: u32 = PsrFlags.T | (1 << 24) | it_mask;
 
         inline fn itState(self: *const Self) u8 {
@@ -4111,7 +4115,7 @@ pub fn Arm1176(comptime Bus: type) type {
                             data_r_vbase = .{ 0xffff_ffff, 0xffff_ffff };
                             data_w_vbase = .{ 0xffff_ffff, 0xffff_ffff };
                         },
-                        .mrs_cpsr_al => self.r[d.rd] = self.cpsr,
+                        .mrs_cpsr_al => self.r[d.rd] = self.cpsr & ~exec_state_mask,
                         .msr_cpsr_c_al => {
                             if (priv != 0) {
                                 const val = self.r[d.rm];
@@ -5404,7 +5408,8 @@ pub fn Arm1176(comptime Bus: type) type {
                     if ((inst & (1 << 21)) == 0) {
                         // MRS Rd, CPSR / SPSR
                         const read_spsr = (inst & (1 << 22)) != 0;
-                        self.r[rd] = if (read_spsr) self.getSpsr() else self.cpsr;
+                        // An SPSR is read whole, being data; CPSR's execution state reads as zero.
+                        self.r[rd] = if (read_spsr) self.getSpsr() else (self.cpsr & ~exec_state_mask);
                     } else {
                         // MSR CPSR/SPSR, Rm
                         const write_spsr = (inst & (1 << 22)) != 0;
@@ -9825,7 +9830,7 @@ test "the Cortex-A53 runs Armv8's VSEL and VRINTA in ARM state; the ARM1176 does
     }
 }
 
-test "MSR leaves CPSR's execution state alone, which a Thumb-2 kernel counts on" {
+test "MSR and MRS leave CPSR's execution state alone, as a Thumb-2 kernel needs" {
     const TestBus = struct {
         ram: []u8,
         pub fn hasPendingIrq(_: *const @This()) bool {
@@ -9875,7 +9880,7 @@ test "MSR leaves CPSR's execution state alone, which a Thumb-2 kernel counts on"
         0x46f5, 0xf382, 0x8100, 0xf104,
         0x0e10, 0x46f5, 0xf381, 0x8100,
         0xf104, 0x0e20, 0x46f5, 0xf380,
-        0x8100, 0xe7fe,
+        0x8100, 0xf3ef, 0x8000, 0xe7fe,
     };
     @memset(ram, 0);
     for (thumb_prog, 0..) |hw, i| std.mem.writeInt(u16, ram[0x1000 + i * 2 ..][0..2], hw, .little);
@@ -9890,10 +9895,15 @@ test "MSR leaves CPSR's execution state alone, which a Thumb-2 kernel counts on"
     cpu.mmu.is_cortex_a53 = true;
     cpu.cpsr |= PsrFlags.T;
     cpu.r[4] = 0x2000;
-    for (0..14) |_| cpu.stepOne(&bus);
+    for (0..15) |_| cpu.stepOne(&bus);
     try std.testing.expect(cpu.isThumb());
     try std.testing.expectEqual(Mode.fiq, cpu.mode());
-    try std.testing.expectEqual(@as(u32, 0x102a), cpu.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x102e), cpu.r[15]);
+    // The last of those is the `mrs r0, cpsr` an exception vector starts with, and what it reads
+    // back has no state in it: the mode is there to be flipped to the one the handler wants, and
+    // the T bit reads as zero so that flipping it names Thumb -- the core being in Thumb either way.
+    try std.testing.expectEqual(@as(u32, @backingInt(Mode.fiq)), cpu.r[0] & PsrFlags.MODE_MASK);
+    try std.testing.expectEqual(@as(u32, 0), cpu.r[0] & Cpu.exec_state_mask);
     // The stacks it gave the modes it passed through, by going back to each. FIQ's own is still
     // zero: `cpu_init` leaves that one to the code that uses it.
     try std.testing.expectEqual(@as(u32, 0), cpu.r[13]);
