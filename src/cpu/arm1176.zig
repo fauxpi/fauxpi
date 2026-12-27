@@ -5394,7 +5394,16 @@ pub fn Arm1176(comptime Bus: type) type {
 
             if (write_rd) {
                 if (rd == 15) {
-                    self.r[15] = res & ~@as(u32, 3);
+                    // Writing PC here is ALUWritePC, which from ARMv7 on, in ARM state, is an
+                    // interworking branch: the result's low bit chooses the instruction set. A
+                    // Thumb-2 zImage enters Thumb exactly that way, with `sub pc, pc, #3`, and
+                    // lands in ARM reading its own magic numbers as instructions if the bit is
+                    // dropped. An ARM1176 is ARMv6 and branches without interworking.
+                    if (self.mmu.is_cortex_a53) {
+                        self.setPcWithInterworking(res);
+                    } else {
+                        self.r[15] = res & ~@as(u32, 3);
+                    }
                 } else {
                     self.r[rd] = res;
                 }
@@ -10005,6 +10014,59 @@ test "an exception is entered in the state SCTLR.TE asks for" {
         try std.testing.expectEqual(Mode.und, cpu.mode());
         try std.testing.expectEqual(@as(u32, 0x04), cpu.r[15]); // the undefined-instruction vector
         try std.testing.expectEqual(thumb_vectors, cpu.isThumb());
+    }
+}
+
+test "a data-processing write to PC interworks on an ARMv7 core" {
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+    const Cpu = Arm1176(TestBus);
+    const allocator = std.testing.allocator;
+    const ram = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(ram);
+    var bus: TestBus = .{ .ram = ram };
+
+    // Writing PC from a data-processing instruction is ALUWritePC: from ARMv7 on it interworks in
+    // ARM state, so the result's low bit picks the instruction set, while an ARMv6 core branches
+    // and stays in ARM. A zImage leans on the ARMv7 reading at its very first branch, entering
+    // Thumb with `sub pc, pc, #3` -- a core that drops the bit reads the magic numbers that
+    // follow as ARM instructions and never saves the machine ID or the device tree it was handed.
+    for ([_]bool{ false, true }) |armv7| {
+        @memset(ram, 0);
+        std.mem.writeInt(u32, ram[0x1000..][0..4], 0xe24ff003, .little); // sub pc, pc, #3
+        const cpu = try allocator.create(Cpu);
+        defer allocator.destroy(cpu);
+        cpu.* = .{};
+        cpu.initReset(0x1000, 0, 0, 0);
+        cpu.mmu.is_cortex_a53 = armv7;
+        cpu.stepOne(&bus);
+        try std.testing.expectEqual(@as(u32, 0x1004), cpu.r[15]); // 0x1000 + 8 - 3, low bits off
+        try std.testing.expectEqual(armv7, cpu.isThumb());
     }
 }
 
