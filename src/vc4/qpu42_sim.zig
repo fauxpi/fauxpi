@@ -62,8 +62,10 @@ pub const Error = error{
 /// Everything a shader reads that is not in its own registers. Plain data, as the VideoCore IV's
 /// `Env` is, so that a caller assembles one and nothing calls back into it.
 pub const Env = struct {
-    /// The uniform stream, in the order the shader record points at it.
-    uniforms: []const u32 = &.{},
+    /// The uniform stream, in the order the shader record points at it. A caller slices it out
+    /// of the guest's own memory, where a word is four bytes but a byte slice promises nothing,
+    /// so it is read a byte at a time rather than requiring an alignment the guest never gave.
+    uniforms: []align(1) const u32 = &.{},
     /// One entry a varying, already interpolated for each lane: what `ldvary` hands over.
     varyings: []const Vec = &.{},
     /// The constant term of each varying, which `ldvary` leaves in r5 for the shader to add.
@@ -537,7 +539,7 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
 
                 // A VPM load as an add-slot operation, which is the other way a vertex shader
                 // reads its input: the stream, not an address.
-                if (a.op_add == .ldvpmv_in or a.op_add == .ldvpmd_in or a.op_add == .ldvpmg_in) {
+                if (a.op_add == .ldvpmv or a.op_add == .ldvpmd or a.op_add == .ldvpmg) {
                     if (vpm_idx >= env.vpm_in.len) return error.OutOfVpm;
                     try writeResult(&s, a.add_waddr, a.add_magic, env.vpm_in[vpm_idx], 0xffff);
                     vpm_idx += 1;

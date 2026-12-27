@@ -342,13 +342,10 @@ pub const AddOp = enum {
     vpmwt,
     flafirst,
     flnafirst,
-    ldvpmv_in,
-    ldvpmv_out,
-    ldvpmd_in,
-    ldvpmd_out,
+    ldvpmv,
+    ldvpmd,
     ldvpmp,
-    ldvpmg_in,
-    ldvpmg_out,
+    ldvpmg,
     rsqrt,
     exp,
     log,
@@ -617,11 +614,13 @@ fn decodeAdd(inst: Inst, a: *Alu) bool {
             3 => if (mux_a == 0) AddOp.flnafirst else return false,
             else => return false,
         },
-        // Which of the pair a VPM load is depends on whether it writes the register file: the
-        // "out" forms write a magic address, and the chip has no other way to tell them apart.
+        // A VPM load reads the input segment. The chip's manual names an output form of each
+        // of these as well, but the encoding carries no bit to tell the two apart -- Mesa lists
+        // them with identical masks and reads the input form -- and V3D 7.1 dropped the output
+        // forms altogether. So there is one of each here rather than a pair guessed at.
         188 => switch (mux_b) {
-            0 => if (a.add_magic) AddOp.ldvpmv_out else .ldvpmv_in,
-            1 => if (a.add_magic) AddOp.ldvpmd_out else .ldvpmd_in,
+            0 => AddOp.ldvpmv,
+            1 => .ldvpmd,
             2 => .ldvpmp,
             3 => .rsqrt,
             4 => .exp,
@@ -629,7 +628,7 @@ fn decodeAdd(inst: Inst, a: *Alu) bool {
             6 => .sin,
             7 => .rsqrt2,
         },
-        189 => if (a.add_magic) AddOp.ldvpmg_out else .ldvpmg_in,
+        189 => .ldvpmg,
         192...239 => .fcmp,
         240...244 => .vfmax,
         245 => switch (mux_b) {
@@ -873,15 +872,15 @@ fn addDesc(op: AddOp) struct { opcode: u8, mux_a: u3 = 0, mux_b: u3 = 0 } {
         .vpmwt => .{ .opcode = 187, .mux_a = 6, .mux_b = 2 },
         .flafirst => .{ .opcode = 187, .mux_a = 7, .mux_b = 2 },
         .flnafirst => .{ .opcode = 187, .mux_a = 0, .mux_b = 3 },
-        .ldvpmv_in, .ldvpmv_out => .{ .opcode = 188, .mux_b = 0 },
-        .ldvpmd_in, .ldvpmd_out => .{ .opcode = 188, .mux_b = 1 },
+        .ldvpmv => .{ .opcode = 188, .mux_b = 0 },
+        .ldvpmd => .{ .opcode = 188, .mux_b = 1 },
         .ldvpmp => .{ .opcode = 188, .mux_b = 2 },
         .rsqrt => .{ .opcode = 188, .mux_b = 3 },
         .exp => .{ .opcode = 188, .mux_b = 4 },
         .log => .{ .opcode = 188, .mux_b = 5 },
         .sin => .{ .opcode = 188, .mux_b = 6 },
         .rsqrt2 => .{ .opcode = 188, .mux_b = 7 },
-        .ldvpmg_in, .ldvpmg_out => .{ .opcode = 189 },
+        .ldvpmg => .{ .opcode = 189 },
         .fcmp => .{ .opcode = 192 },
         .vfmax => .{ .opcode = 240 },
         .fround => .{ .opcode = 245, .mux_b = 0 },
@@ -921,7 +920,7 @@ fn mulDesc(op: MulOp) struct { opcode: u6, mux_a: u3 = 0, mux_b: u3 = 0 } {
 fn addSrcCount(op: AddOp) u2 {
     return switch (op) {
         .nop, .tidx, .eidx, .lr, .vfla, .vflna, .vflb, .vflnb, .fxcd, .xcd, .fycd, .ycd, .msf, .revf, .iid, .sampid, .barrierid, .tmuwt, .vpmwt, .flafirst, .flnafirst, .flpop, .setmsf, .setrevf => 0,
-        .bnot, .neg, .recip, .rsqrt, .rsqrt2, .exp, .log, .sin, .itof, .utof, .clz, .fround, .ftoin, .ftrunc, .ftoiz, .ffloor, .ftouz, .fceil, .ftoc, .fdx, .fdy, .flapush, .flbpush, .ldvpmv_in, .ldvpmv_out, .ldvpmd_in, .ldvpmd_out, .ldvpmp => 1,
+        .bnot, .neg, .recip, .rsqrt, .rsqrt2, .exp, .log, .sin, .itof, .utof, .clz, .fround, .ftoin, .ftrunc, .ftoiz, .ffloor, .ftouz, .fceil, .ftoc, .fdx, .fdy, .flapush, .flbpush, .ldvpmv, .ldvpmd, .ldvpmp => 1,
         else => 2,
     };
 }
