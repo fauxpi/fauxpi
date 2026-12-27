@@ -461,6 +461,43 @@ test "a bin list says how big a frame is and what it holds" {
     try testing.expectEqual(@as(u5, 1), bin.draws[0].attribute_count);
 }
 
+test "a draw takes the shader record most recently named" {
+    // A bin list may point at one record, draw, point at another and draw again. A draw takes
+    // the record named before it, not the first the list mentioned -- which is how one list
+    // draws two things with two shaders, and the thing a model that latched the first would
+    // draw twice with the wrong one.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+
+    const second_record: u32 = 0x1200;
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    s.field(p, 0, 5, 2);
+    s.field(p, 5, 27, second_record >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 6);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 2), bin.draw_count);
+    try testing.expectEqual(Scene.rec, bin.draws[0].shader_record);
+    try testing.expectEqual(second_record, bin.draws[1].shader_record);
+    try testing.expectEqual(@as(u5, 1), bin.draws[0].attribute_count);
+    try testing.expectEqual(@as(u5, 2), bin.draws[1].attribute_count);
+}
+
 test "a frame comes out of memory as pixels" {
     // The whole thing, end to end: a guest's own control lists, its own shaders, its own vertex
     // data, and a triangle in the target buffer afterwards. This is the claim the rest of the
@@ -550,6 +587,11 @@ test "a store with no address throws the tile away rather than writing to zero" 
     s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
     s.field(p, 8, 16, 128);
     s.field(p, 24, 16, 128);
+    p = s.op(p, .tile_rendering_mode_cfg);
+    // Cleared to something other than zero, so that a tile written where it should not be is
+    // visible: a tile of zeros over memory that was already zero says nothing at all.
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, 0xdead_beef);
     p = s.op(p, .tile_rendering_mode_cfg);
     p = s.op(p, .tile_coordinates);
     s.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));

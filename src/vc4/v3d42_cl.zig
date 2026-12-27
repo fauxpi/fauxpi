@@ -480,14 +480,17 @@ test "a store is not a load, though a VideoCore IV used that opcode for one" {
     b.op(.store_tile_buffer_general);
     b.field(0, 4, 0); // colour buffer zero
     b.field(4, 3, @backingInt(MemoryFormat.raster));
-    b.field(28, 20, 1920 * 4); // the stride, twenty bits across three bytes
+    // Twenty bits of stride, straddling three bytes. The field is that wide because it doubles
+    // as a height in UIF blocks, and a decoder that read only the sixteen bits a 1920-pixel row
+    // needs would agree on every ordinary frame and be short on any other.
+    b.field(28, 20, 0x8_7654);
     b.field(64, 32, 0x3e00_0000);
 
     var w = Walker.init(b.list());
     const d = (try w.next()).?;
     try testing.expect(d == .store_tile_buffer_general);
     try testing.expectEqual(@as(u32, 0x3e00_0000), d.store_tile_buffer_general.address);
-    try testing.expectEqual(@as(u20, 1920 * 4), d.store_tile_buffer_general.height_in_ub_or_stride);
+    try testing.expectEqual(@as(u20, 0x8_7654), d.store_tile_buffer_general.height_in_ub_or_stride);
     try testing.expectEqual(MemoryFormat.raster, d.store_tile_buffer_general.memory_format);
 }
 
