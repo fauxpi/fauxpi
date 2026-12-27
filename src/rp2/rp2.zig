@@ -702,7 +702,9 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 const busctrl = self.plainBlock(0x4003_0000);
                 for ([_]usize{ 3, 5, 7, 9 }) |i| busctrl[i] = 0x1f;
             }
-            if (model == .rp2350) self.plainBlock(cfg.bootram)[0] = 0x4770; // bx lr
+            // (the SDK copies it into RAM and jumps there, so it has to be the right architecture's)
+            if (model == .rp2350)
+                self.plainBlock(cfg.bootram)[0] = if (riscv) h3.asm32.ret() else 0x4770; // ret / bx lr
             // And the flash's FLASH_DEVINFO: 4 MB on chip select 0, none on 1
             if (model == .rp2350) self.plainBlock(cfg.bootram)[flash_devinfo_addr / 4 & 0xff] = 0xa << 8;
             self.pads = self.plainBlock(cfg.pads);
@@ -2526,7 +2528,10 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
 
         // ---- The boot ROM -------------------------------------------------------------------------
 
-        const rom_lookup_addr = 0x100;
+        const rom_lookup_addr: u16 = 0x100;
+        /// Where the RP2350 keeps rom_table_lookup for the RISC-V cores: a halfword for the data
+        /// lookup and, right after it, one for the function lookup.
+        const rom_riscv_lookup_addr = 0x7df8;
         const rom_stubs_addr = 0x200;
         /// Where the ROM keeps a pointer to the flash's FLASH_DEVINFO (in BOOTRAM, at `flash_devinfo_addr`).
         const rom_devinfo_ptr_addr = 0x180;
@@ -2545,7 +2550,16 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 rom[0x12] = 2; // RP2350
                 rom[0x13] = 2; // ROM version (A2)
             }
-            std.mem.writeInt(u16, rom[if (model == .rp2040) 0x18 else 0x16..][0..2], @as(u16, rom_lookup_addr) | @intFromBool(!riscv), .little);
+            if (riscv) {
+                // The RISC-V side looks rom_table_lookup up at the far end of the ROM, where the
+                // chip keeps a jump to it rather than a pointer to one: the same entry serves
+                // both the function and the data lookups, which differ only in the mask passed
+                std.mem.writeInt(u16, rom[rom_riscv_lookup_addr..][0..2], rom_lookup_addr, .little);
+                std.mem.writeInt(u16, rom[rom_riscv_lookup_addr + 2 ..][0..2], rom_lookup_addr, .little);
+            } else {
+                // The Arm side's pointer, with the bit that says it is Thumb code
+                std.mem.writeInt(u16, rom[if (model == .rp2040) 0x18 else 0x16..][0..2], rom_lookup_addr | 1, .little);
+            }
             // rom_table_lookup, and a stub a function, each of them the made-up instruction
             // the chip runs itself and a return
             self.writeStub(rom_lookup_addr, 0);
@@ -3871,17 +3885,19 @@ test "a RISC-V program looks a boot ROM function up and calls it" {
     const chip = try Rp2350Riscv.init(std.testing.allocator, 64 * 1024);
     defer chip.deinit();
 
-    // The ROM keeps the address of rom_table_lookup in a halfword at 0x16. 'P3' is popcount,
-    // and the mask says a function for these cores rather than a piece of data.
+    // These cores find rom_table_lookup in a halfword at 0x7dfa, at the far end of the ROM,
+    // rather than at 0x16 where the Arm ones look. 'P3' is popcount, and the mask says a
+    // function for these cores rather than a piece of data.
     const code: u32 = 'P' | @as(u32, '3') << 8;
     for ([_]u32{
-        a.lbu(5, 0, 0x16),
-        a.lbu(6, 0, 0x17),
-        a.slli(6, 6, 8),
+        a.lui(5, 0x8000),
+        a.lbu(6, 5, -518), //          the halfword at 0x7dfa, a byte at a time
+        a.lbu(5, 5, -517),
+        a.slli(5, 5, 8),
         a.bitOp(0x00, 6, 5, 5, 6), //  or: x5 = the lookup's address
         a.lui(10, (code + 0x800) & 0xffff_f000),
         a.addi(10, 10, @bitCast(code -% ((code + 0x800) & 0xffff_f000))),
-        a.addi(11, 0, 4), //           a1 = the mask
+        a.addi(11, 0, 1), //           a1 = the mask, for a RISC-V function
         a.jalr(1, 5, 0), //            a0 = the stub for it
         a.addi(6, 10, 0),
         a.addi(10, 0, 0xff), //        popcount(0xff)
