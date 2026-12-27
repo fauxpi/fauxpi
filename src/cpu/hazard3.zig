@@ -33,6 +33,7 @@ pub const Cause = struct {
     pub const load_fault: u32 = 5;
     pub const store_misaligned: u32 = 6;
     pub const store_fault: u32 = 7;
+    pub const ecall_u: u32 = 8;
     pub const ecall_m: u32 = 11;
 };
 
@@ -63,6 +64,31 @@ const countinhibit_ir: u32 = 1 << 2;
 const mstatus_mie: u32 = 1 << 3;
 const mstatus_mpie: u32 = 1 << 7;
 const mstatus_mpp: u32 = 3 << 11;
+/// Machine mode borrows user mode's reach for loads and stores.
+const mstatus_mprv: u32 = 1 << 17;
+/// Whether user mode may wait for an interrupt.
+const mstatus_tw: u32 = 1 << 21;
+const mstatus_mask: u32 = mstatus_mie | mstatus_mpie | mstatus_mpp | mstatus_mprv | mstatus_tw;
+
+/// The levels the core runs at: Hazard3 has machine and user, and no supervisor between.
+pub const Priv = enum(u2) { user = 0, machine = 3 };
+
+/// The protection regions the RP2350's Hazard3 has, of the sixteen the standard allows;
+/// the rest are not there and read as zero.
+pub const num_pmp = 8;
+/// A region's configuration. The RP2350 has read and execute the other way round from
+/// where the standard puts them (erratum RP2350-E6).
+const pmp_x: u8 = 1 << 0;
+const pmp_w: u8 = 1 << 1;
+const pmp_r: u8 = 1 << 2;
+const pmp_a_lsb = 3;
+/// The only kind of region the chip matches: naturally aligned and a power of two.
+const pmp_a_napot: u8 = 3;
+const pmp_l: u8 = 1 << 7;
+/// An address counts four bytes at a time, and holds thirty-four bits' worth.
+const pmp_addr_mask: u32 = 0x3fff_ffff;
+/// The smallest region is thirty-two bytes, which is three of an address's low bits.
+const pmp_granule = 3;
 
 pub fn Hazard3(comptime Bus: type) type {
     return struct {
@@ -90,6 +116,17 @@ pub fn Hazard3(comptime Bus: type) type {
         minstret_offset: u64 = 0,
         /// `mcountinhibit`: which counters are stopped, and what each read while it was
         mcountinhibit: u32 = 0,
+        /// `mcounteren`: which counters user mode may read for itself.
+        mcounteren: u32 = 0,
+        /// The level the core is running at, which starts at machine.
+        priv: Priv = .machine,
+        /// The protection regions: what each covers and what it allows, and which of them
+        /// machine mode holds itself to without locking them (`pmpcfgm0`).
+        pmpcfg: [num_pmp]u8 = @splat(0),
+        pmpaddr: [num_pmp]u32 = @splat(0),
+        pmpcfgm: u32 = 0,
+        /// Which regions are on, so that a core with none need not look at them at all.
+        pmp_active: u8 = 0,
         mcycle_stopped: u64 = 0,
         minstret_stopped: u64 = 0,
         /// Instructions retired, for `minstret`.
@@ -148,12 +185,60 @@ pub fn Hazard3(comptime Bus: type) type {
             self.pc = entry;
         }
 
+        // ---- Memory protection --------------------------------------------------------------
+
+        /// What a region covers: its first and last byte.
+        const Range = struct { base: u32, last: u32 };
+
+        /// The stretch a region's address stands for. The run of ones at the bottom of the
+        /// address says how far it reaches, and the chip's own smallest is thirty-two bytes,
+        /// so the bits below that count as set however they were written.
+        fn pmpRange(a: u32) Range {
+            const addr = (a & pmp_addr_mask) | ((1 << (pmp_granule - 1)) - 1);
+            // The smallest a region on is comes to eight bytes, doubling with each further
+            // bit set at the bottom of the address
+            const bits = @ctz(~addr) + 3;
+            if (bits >= 32) return .{ .base = 0, .last = std.math.maxInt(u32) };
+            const size = @as(u32, 1) << @intCast(bits);
+            const base = (addr << 2) & ~(size - 1);
+            return .{ .base = base, .last = base + (size - 1) };
+        }
+
+        /// Whether the regions let an access of `len` bytes at `addr` go ahead. The
+        /// lowest-numbered region the address falls in is the one that decides, and where
+        /// none of them covers it, only machine mode may go on.
+        fn pmpAllows(self: *const Self, addr: u32, len: u32, want: u8, priv: Priv) bool {
+            if (self.pmp_active == 0) return priv == .machine;
+            for (self.pmpcfg, self.pmpaddr, 0..) |cfg, a, n| {
+                if (self.pmp_active & (@as(u8, 1) << @intCast(n)) == 0) continue;
+                const r = pmpRange(a);
+                const end = addr +% (len - 1);
+                if (end < r.base or addr > r.last) continue;
+                // An access only partly inside a region does not go ahead at all
+                if (addr < r.base or end > r.last) return false;
+                // A region holds machine mode to it only where it is locked, or where
+                // `pmpcfgm0` says to without locking it
+                const on_m = cfg & pmp_l != 0 or self.pmpcfgm & (@as(u32, 1) << @intCast(n)) != 0;
+                if (priv == .machine and !on_m) return true;
+                return cfg & want != 0;
+            }
+            return priv == .machine;
+        }
+
+        /// The level a load or store goes at, which machine mode can take from the level it
+        /// came from: that is what `mstatus.MPRV` is for. A fetch always goes at its own.
+        fn dataPriv(self: *const Self) Priv {
+            if (self.priv != .machine or self.mstatus & mstatus_mprv == 0) return self.priv;
+            return if (self.mstatus & mstatus_mpp == mstatus_mpp) .machine else .user;
+        }
+
         // ---- Memory -------------------------------------------------------------------------
 
         /// Loads from the bus. Hazard3 has no hardware for unaligned accesses: they trap.
         fn load(self: *Self, bus: *Bus, comptime T: type, addr: u32) Trap!T {
             const n = @bitSizeOf(T) / 8;
             if (n > 1 and addr % n != 0) return self.trap(Cause.load_misaligned, addr);
+            if (!self.pmpAllows(addr, n, pmp_r, self.dataPriv())) return self.trap(Cause.load_fault, addr);
             const v = switch (T) {
                 u8 => bus.read8(self.core_id, addr),
                 u16 => bus.read16(self.core_id, addr),
@@ -166,6 +251,10 @@ pub fn Hazard3(comptime Bus: type) type {
         fn store(self: *Self, bus: *Bus, comptime T: type, addr: u32, v: T) Trap!void {
             const n = @bitSizeOf(T) / 8;
             if (n > 1 and addr % n != 0) return self.trap(Cause.store_misaligned, addr);
+            if (!self.pmpAllows(addr, n, pmp_w, self.dataPriv())) {
+                _ = self.trap(Cause.store_fault, addr) catch {};
+                return error.Trap;
+            }
             const done = switch (T) {
                 u8 => bus.write8(self.core_id, addr, v),
                 u16 => bus.write16(self.core_id, addr, v),
@@ -198,8 +287,10 @@ pub fn Hazard3(comptime Bus: type) type {
             self.mepc = epc;
             self.mcause = cause;
             self.mtval = tval;
-            self.mstatus = (self.mstatus & ~(mstatus_mpie | mstatus_mie)) |
-                (if (self.mstatus & mstatus_mie != 0) mstatus_mpie else 0) | mstatus_mpp;
+            self.mstatus = (self.mstatus & ~(mstatus_mpie | mstatus_mie | mstatus_mpp)) |
+                (if (self.mstatus & mstatus_mie != 0) mstatus_mpie else 0) |
+                (if (self.priv == .machine) mstatus_mpp else 0);
+            self.priv = .machine;
             const base = self.mtvec & ~@as(u32, 3);
             // Vectored mode, which the SDK uses: an interrupt goes to its own entry, four
             // bytes apart; everything else goes to the base
@@ -327,6 +418,11 @@ pub fn Hazard3(comptime Bus: type) type {
                 return;
             }
             const pc = self.pc;
+            if (!self.pmpAllows(pc, 2, pmp_x, self.priv)) {
+                _ = self.trap(Cause.insn_fault, pc) catch {};
+                self.tick(1);
+                return;
+            }
             const lo = bus.read16(self.core_id, pc) catch {
                 _ = self.trap(Cause.insn_fault, pc) catch {};
                 self.tick(1);
@@ -338,6 +434,11 @@ pub fn Hazard3(comptime Bus: type) type {
                     self.pc = next;
                     self.instret += 1;
                 } else |_| {}
+                self.tick(1);
+                return;
+            }
+            if (!self.pmpAllows(pc +% 2, 2, pmp_x, self.priv)) {
+                _ = self.trap(Cause.insn_fault, pc) catch {};
                 self.tick(1);
                 return;
             }
@@ -676,7 +777,7 @@ pub fn Hazard3(comptime Bus: type) type {
                 return switch (i >> 20) {
                     // ECALL, EBREAK
                     0 => {
-                        self.enter(Cause.ecall_m, 0, pc);
+                        self.enter(if (self.priv == .machine) Cause.ecall_m else Cause.ecall_u, 0, pc);
                         return error.Trap;
                     },
                     1 => {
@@ -687,8 +788,15 @@ pub fn Hazard3(comptime Bus: type) type {
                     },
                     // MRET
                     0x302 => {
+                        if (self.priv != .machine) return self.trap(Cause.illegal_insn, i);
                         self.mstatus = (self.mstatus & ~mstatus_mie) |
                             (if (self.mstatus & mstatus_mpie != 0) mstatus_mie else 0) | mstatus_mpie;
+                        // Back to the level that was interrupted, leaving MPP at the lowest
+                        // the core has. Machine mode's reach goes back with it.
+                        const back: Priv = if (self.mstatus & mstatus_mpp == mstatus_mpp) .machine else .user;
+                        self.mstatus &= ~mstatus_mpp;
+                        if (back != .machine) self.mstatus &= ~mstatus_mprv;
+                        self.priv = back;
                         // Where the handler asked for it, the preemption levels move back a
                         // place as well, so that what the interrupted code could be
                         // interrupted by it can be interrupted by again
@@ -702,6 +810,9 @@ pub fn Hazard3(comptime Bus: type) type {
                     },
                     // WFI
                     0x105 => {
+                        // User mode may wait only where mstatus.TW lets it
+                        if (self.priv != .machine and self.mstatus & mstatus_tw != 0)
+                            return self.trap(Cause.illegal_insn, i);
                         if (!self.wakePending()) self.sleep = .wfi;
                         return next;
                     },
@@ -709,6 +820,12 @@ pub fn Hazard3(comptime Bus: type) type {
                 };
             }
             const num: u12 = @truncate(i >> 20);
+            // User mode reaches only the CSRs meant for it, and only the counters that
+            // `mcounteren` hands it
+            if (self.priv != .machine) {
+                if ((num >> 8) & 3 != 0 or !self.counterAllowed(num))
+                    return self.trap(Cause.illegal_insn, i);
+            }
             if (num >= 0xbe0 and num <= 0xbe4) return self.arrayCsr(i, pc);
             if (num == 0xbe5) return self.meicontextCsr(i, pc);
             const write_only = rd(i) == 0;
@@ -1170,10 +1287,14 @@ pub fn Hazard3(comptime Bus: type) type {
                 0xbe5 => self.meicontext,
                 0xbf0 => self.msleep,
                 0x320 => self.mcountinhibit,
+                0x3a0, 0x3a1, 0x3a2, 0x3a3 => self.pmpcfgRead(@truncate(num - 0x3a0)),
+                0x3b0...0x3bf => self.pmpaddrRead(@truncate(num - 0x3b0)),
+                0xbd0 => self.pmpcfgm,
                 // The core has these, with nothing in them to report: no interrupts are
                 // delegated, the counters a program may add are not there, and neither is
                 // a trigger for a debugger to set
-                0x303, 0x306, 0x30a, 0x310, 0x31a => 0,
+                0x306 => self.mcounteren,
+                0x303, 0x30a, 0x310, 0x31a => 0,
                 0x7a0, 0x7a1, 0x7a2 => 0,
                 0x323...0x33f => 0, // mhpmevent3-31
                 0xb03...0xb1f, 0xb83...0xb9f => 0, // mhpmcounter3-31
@@ -1192,6 +1313,59 @@ pub fn Hazard3(comptime Bus: type) type {
         fn minstretRead(self: *const Self) u64 {
             if (self.mcountinhibit & countinhibit_ir != 0) return self.minstret_stopped;
             return self.instret +% self.minstret_offset;
+        }
+
+        /// Whether the core will let user mode read a counter, one bit of `mcounteren` each.
+        fn counterAllowed(self: *const Self, num: u12) bool {
+            if (num < 0xc00 or num > 0xc9f) return true; // not one of them
+            return self.mcounteren & (@as(u32, 1) << @truncate(num & 0x1f)) != 0;
+        }
+
+        /// Four regions' configuration at a time, as `pmpcfg0` and `pmpcfg1` hold it.
+        fn pmpcfgRead(self: *const Self, which: u2) u32 {
+            var v: u32 = 0;
+            for (0..4) |b| {
+                const n = @as(usize, which) * 4 + b;
+                if (n < num_pmp) v |= @as(u32, self.pmpcfg[n]) << @intCast(b * 8);
+            }
+            return v;
+        }
+
+        fn pmpcfgWrite(self: *Self, which: u2, v: u32) void {
+            for (0..4) |b| {
+                const n = @as(usize, which) * 4 + b;
+                if (n >= num_pmp) continue;
+                // A locked region stays as it is until the core is reset
+                if (self.pmpcfg[n] & pmp_l != 0) continue;
+                const byte: u8 = @truncate(v >> @intCast(b * 8));
+                const kept = byte & (pmp_l | (3 << pmp_a_lsb) | pmp_r | pmp_w | pmp_x);
+                // The chip has no top-of-range or four-byte regions: either turns it off
+                self.pmpcfg[n] = if ((kept >> pmp_a_lsb) & 3 == pmp_a_napot)
+                    kept
+                else
+                    kept & ~@as(u8, 3 << pmp_a_lsb);
+                const bit = @as(u8, 1) << @intCast(n);
+                if ((self.pmpcfg[n] >> pmp_a_lsb) & 3 == pmp_a_napot)
+                    self.pmp_active |= bit
+                else
+                    self.pmp_active &= ~bit;
+            }
+        }
+
+        fn pmpaddrRead(self: *const Self, n: u4) u32 {
+            if (n >= num_pmp) return 0;
+            const v = self.pmpaddr[n] & pmp_addr_mask;
+            // Below the chip's smallest region the bits read as set where it is on, and as
+            // clear where it is off
+            return if ((self.pmpcfg[n] >> pmp_a_lsb) & 3 == pmp_a_napot)
+                v | ((1 << (pmp_granule - 1)) - 1)
+            else
+                v & ~@as(u32, (1 << pmp_granule) - 1);
+        }
+
+        fn pmpaddrWrite(self: *Self, n: u4, v: u32) void {
+            if (n >= num_pmp or self.pmpcfg[n] & pmp_l != 0) return;
+            self.pmpaddr[n] = v & pmp_addr_mask;
         }
 
         /// Stops and starts the counters `mcountinhibit` names, each going on from what it
@@ -1216,7 +1390,9 @@ pub fn Hazard3(comptime Bus: type) type {
         /// Writes a CSR; false where there is no such CSR, or it cannot be written.
         fn csrWrite(self: *Self, num: u12, v: u32) bool {
             switch (num) {
-                0x300 => self.mstatus = v & (mstatus_mie | mstatus_mpie | mstatus_mpp),
+                0x300 => self.mstatus = (v & (mstatus_mask & ~mstatus_mpp)) |
+                    // MPP holds machine or user, and rounds to the nearer of them
+                    (if ((v >> 11) & 3 >= 2) mstatus_mpp else 0),
                 0x301 => {}, // misa is fixed
                 0x304 => self.mie = v,
                 0x305 => self.mtvec = v,
@@ -1235,8 +1411,12 @@ pub fn Hazard3(comptime Bus: type) type {
                 },
                 0xb80, 0xb82 => {},
                 0x320 => self.writeCountInhibit(v),
+                0x3a0, 0x3a1, 0x3a2, 0x3a3 => self.pmpcfgWrite(@truncate(num - 0x3a0), v),
+                0x3b0...0x3bf => self.pmpaddrWrite(@truncate(num - 0x3b0), v),
+                0xbd0 => self.pmpcfgm = v & ((1 << num_pmp) - 1),
                 // Nothing to put in the ones the core keeps empty
-                0x303, 0x306, 0x30a, 0x310, 0x31a => {},
+                0x306 => self.mcounteren = v & 7,
+                0x303, 0x30a, 0x310, 0x31a => {},
                 0x7a0, 0x7a1, 0x7a2 => {},
                 0x323...0x33f => {},
                 0xb03...0xb1f, 0xb83...0xb9f => {},
@@ -2091,4 +2271,91 @@ test "mcountinhibit stops a RISC-V counter where it stood" {
     try std.testing.expectEqual(core.x[2], core.x[3]);
     try std.testing.expect(core.x[4] >= core.x[3]);
     try std.testing.expect(core.x[4] - core.x[3] < 8);
+}
+
+test "user level on a RISC-V core cannot reach machine's own registers" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.csrrs(5, 0x340, 0), //       mscratch, which is machine's alone
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    // User level reaches nothing at all unless a region lets it, so give it the code
+    try std.testing.expect(core.csrWrite(0x3b0, (start | 0xfff) >> 2));
+    try std.testing.expect(core.csrWrite(0x3a0, (@as(u32, pmp_a_napot) << pmp_a_lsb) | pmp_r | pmp_x));
+    core.priv = .user;
+    core.mtvec = start + 0x40;
+    core.step(&bus);
+
+    try std.testing.expectEqual(Cause.illegal_insn, core.mcause);
+    // The trap goes up to machine level, and remembers what it came from
+    try std.testing.expectEqual(Priv.machine, core.priv);
+    try std.testing.expectEqual(@as(u32, 0), core.mstatus & mstatus_mpp);
+}
+
+test "a RISC-V protection region keeps even machine mode out of a stack guard" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    for ([_]u32{
+        a.lui(3, 0x2000_0000),
+        a.addi(4, 0, 42),
+        a.sw(3, 4, 0x200), //          into the guard
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    core.mtvec = start + 0x40;
+
+    // Set up as the SDK's stack guard does: thirty-two bytes, nothing allowed in them, and
+    // machine mode held to it without the region being locked
+    const guard: u32 = 0x2000_0200;
+    try std.testing.expect(core.csrWrite(0x3b0, (guard | 0xf) >> 2));
+    try std.testing.expect(core.csrWrite(0xbd0, 1));
+    try std.testing.expect(core.csrWrite(0x3a0, @as(u32, pmp_a_napot) << pmp_a_lsb));
+
+    try std.testing.expect(!core.pmpAllows(guard, 4, pmp_w, .machine));
+    try std.testing.expect(!core.pmpAllows(guard + 28, 4, pmp_w, .machine));
+    // and only those thirty-two bytes
+    try std.testing.expect(core.pmpAllows(guard + 32, 4, pmp_w, .machine));
+    try std.testing.expect(core.pmpAllows(guard - 4, 4, pmp_w, .machine));
+
+    for (0..3) |_| core.step(&bus);
+    try std.testing.expectEqual(Cause.store_fault, core.mcause);
+    try std.testing.expectEqual(guard, core.mtval);
+    // It never reached memory
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, bus.mem[0x200..][0..4], .little));
+}
+
+test "a RISC-V region has read and execute where the RP2350 puts them, not where the standard does" {
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    core.reset(&bus, start);
+    try std.testing.expect(core.csrWrite(0x3b0, (start | 0xfff) >> 2)); // a wide region
+    try std.testing.expect(core.csrWrite(0x3a0, (@as(u32, pmp_a_napot) << pmp_a_lsb) | 4));
+
+    // Bit 2 is read, as the erratum has it, and so bit 0 is execute
+    try std.testing.expect(core.pmpAllows(start, 4, pmp_r, .user));
+    try std.testing.expect(!core.pmpAllows(start, 4, pmp_x, .user));
+    try std.testing.expect(!core.pmpAllows(start, 4, pmp_w, .user));
+}
+
+test "a RISC-V region the chip cannot match is turned off instead" {
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    core.reset(&bus, start);
+
+    for ([_]u32{ 1, 2 }) |kind| { // top of range, and four bytes
+        try std.testing.expect(core.csrWrite(0x3a0, (kind << pmp_a_lsb) | 7));
+        try std.testing.expectEqual(@as(u32, 0), core.csrRead(0x3a0).? & (3 << pmp_a_lsb));
+        try std.testing.expectEqual(@as(u8, 0), core.pmp_active);
+    }
+
+    // A locked region stays as it is, until the core is reset
+    try std.testing.expect(core.csrWrite(0x3a0, pmp_l | (@as(u32, pmp_a_napot) << pmp_a_lsb)));
+    try std.testing.expect(core.csrWrite(0x3a0, 0));
+    try std.testing.expect(core.csrRead(0x3a0).? & pmp_l != 0);
+    core.reset(&bus, start);
+    try std.testing.expectEqual(@as(u32, 0), core.csrRead(0x3a0).?);
 }
