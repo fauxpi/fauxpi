@@ -46,6 +46,15 @@ pub const Irq = struct {
 /// The external interrupt lines the chip has, as the Arm side's NVIC has.
 pub const num_irqs = 52;
 
+/// `meicontext`'s fields: the interrupt a handler is in, and the bits around setting the
+/// standard timer and soft interrupts aside while it runs.
+const meicontext_mreteirq: u32 = 1 << 0;
+const meicontext_clearts: u32 = 1 << 1;
+const meicontext_msiesave: u32 = 1 << 2;
+const meicontext_mtiesave: u32 = 1 << 3;
+const meicontext_ts: u32 = meicontext_clearts | meicontext_msiesave | meicontext_mtiesave;
+const meicontext_irq_lsb = 4;
+
 /// `mstatus`'s bits, of the few that mean anything in a machine-mode-only core.
 const mstatus_mie: u32 = 1 << 3;
 const mstatus_mpie: u32 = 1 << 7;
@@ -678,7 +687,7 @@ pub fn Hazard3(comptime Bus: type) type {
                         if (self.meicontext & 1 != 0) {
                             const ppreempt = self.meicontext >> 24 & 0xf;
                             const pppreempt = self.meicontext >> 28 & 0xf;
-                            self.meicontext = (self.meicontext & 0x0000_ffff) |
+                            self.meicontext = (self.meicontext & 0x0000_fffe) |
                                 (ppreempt << 16) | (pppreempt << 24);
                         }
                         return self.mepc;
@@ -693,6 +702,7 @@ pub fn Hazard3(comptime Bus: type) type {
             }
             const num: u12 = @truncate(i >> 20);
             if (num >= 0xbe0 and num <= 0xbe4) return self.arrayCsr(i, pc);
+            if (num == 0xbe5) return self.meicontextCsr(i, pc);
             const write_only = rd(i) == 0;
             // The immediate forms (bit 2 of funct3) take the value from the rs1 field itself
             const v = if (funct3(i) & 4 != 0) @as(u32, rs1(i)) else self.x[rs1(i)];
@@ -1073,13 +1083,45 @@ pub fn Hazard3(comptime Bus: type) type {
         /// the old preemption levels move up a place, and the new one is one above the
         /// priority of the interrupt now being handled, so that only something higher
         /// priority interrupts it.
+        /// `meicontext`, whose low bits are not plain storage: `clearts` puts the standard
+        /// timer and soft interrupts out of the way, so that a handler may let higher priority
+        /// external ones in without the two that know nothing of this controller coming too,
+        /// and hands back in the same read what `mie` had them at. Writing those bits back,
+        /// as the SDK's handler does on its way out, turns them on again.
+        fn meicontextCsr(self: *Self, i: u32, pc: u32) Trap!u32 {
+            const v = if (funct3(i) & 4 != 0) @as(u32, rs1(i)) else self.x[rs1(i)];
+            const read_only = funct3(i) & 3 != 1 and rs1(i) == 0;
+            // clearts and the two saved bits read as zero: only this access's own clear shows them
+            const stored = self.meicontext & ~@as(u32, meicontext_ts);
+            var old = stored;
+            if (!read_only) {
+                const new = switch (funct3(i) & 3) {
+                    1 => v,
+                    2 => stored | v,
+                    else => stored & ~v,
+                };
+                if (new & meicontext_clearts != 0) {
+                    if (self.mie & @as(u32, 1) << Irq.timer != 0) old |= meicontext_mtiesave;
+                    if (self.mie & @as(u32, 1) << Irq.software != 0) old |= meicontext_msiesave;
+                }
+                if (new & meicontext_mtiesave != 0) self.mie |= @as(u32, 1) << Irq.timer;
+                if (new & meicontext_msiesave != 0) self.mie |= @as(u32, 1) << Irq.software;
+                // The clear wins over the set, where firmware asks for both at once
+                if (new & meicontext_clearts != 0)
+                    self.mie &= ~(@as(u32, 1) << Irq.timer | @as(u32, 1) << Irq.software);
+                self.meicontext = new & ~@as(u32, meicontext_ts) & 0xff1f_9fff;
+            }
+            self.set(rd(i), old);
+            return pc +% 4;
+        }
+
         fn updateContext(self: *Self, next_irq: ?u32) void {
             const preempt = self.meicontext >> 16 & 0x1f;
             const ppreempt = self.meicontext >> 24 & 0xf;
-            var ctx: u32 = (self.meicontext & 0xff) | (ppreempt << 28) | (preempt & 0xf) << 24;
+            var ctx: u32 = (self.meicontext & meicontext_mreteirq) | (ppreempt << 28) | (preempt & 0xf) << 24;
             if (next_irq) |n| {
                 ctx |= (@as(u32, self.irq_priority[n]) + 1) << 16;
-                ctx |= n << 8;
+                ctx |= (n & 0x1ff) << meicontext_irq_lsb;
             } else {
                 ctx |= 1 << 15; // noirq
             }
@@ -1868,4 +1910,45 @@ test "a RISC-V interrupt handler's preemption level comes back with mret" {
     core.step(&bus);
     try std.testing.expectEqual(@as(u32, 0), core.meicontext >> 16 & 0x1f);
     try std.testing.expect(core.externalPending());
+}
+
+test "meicontext tells a RISC-V handler which interrupt it is in, and sets the timer's aside" {
+    const a = asm32;
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+
+    // What the SDK's external interrupt vector does on its way in: save meicontext and, in the
+    // same breath, put the standard timer and soft interrupts out of the way
+    for ([_]u32{
+        a.addi(1, 0, 1), //            the update bit
+        a.addi(5, 0, 2), //            and clearts
+        a.csrrw(2, 0xbe4, 1), //       meinext, asking it to move the context on
+        a.csrrs(3, 0xbe5, 5), //       meicontext.clearts, with what it saved in x3
+        a.csrrs(4, 0xbe5, 0), //       and meicontext itself, read plainly
+        a.ebreak(),
+    }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
+    core.reset(&bus, start);
+    core.mie = @as(u32, 1) << Irq.timer | @as(u32, 1) << Irq.software;
+    core.irq_enabled = 1 << 37;
+    core.setIrqLevels(1 << 37);
+    for (0..10) |_| {
+        core.step(&bus);
+        if (core.halted != null) break;
+    }
+
+    // The interrupt's own number, four bits up, is what the handler indexes its table by
+    try std.testing.expectEqual(@as(u32, 37), core.x[4] >> 4 & 0x1ff);
+    try std.testing.expectEqual(@as(u32, 37 * 4), core.x[2]);
+    // clearts hands back what mie had the two at, and they are off until they are written back
+    try std.testing.expectEqual(@as(u32, 0xc), core.x[3] & 0xf);
+    try std.testing.expectEqual(@as(u32, 0), core.mie);
+    // It reads as gone, so that saving and restoring meicontext does not set it off again
+    try std.testing.expectEqual(@as(u32, 0), core.x[4] & 0xe);
+
+    // Writing the saved value back, as the vector does on its way out, turns the two on again
+    core.halted = null;
+    core.pc = start;
+    std.mem.writeInt(u32, bus.mem[0x100..][0..4], a.csrrw(0, 0xbe5, 3), .little);
+    core.step(&bus);
+    try std.testing.expectEqual(core.mie, @as(u32, 1) << Irq.timer | @as(u32, 1) << Irq.software);
 }
