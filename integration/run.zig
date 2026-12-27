@@ -330,17 +330,16 @@ fn kernelBuild(arena: std.mem.Allocator, o: Options, kernel: Kernel) !KernelBuil
             .overlay = null,
         },
     };
-    // vc4 is built into the kernel of a board whose graphics FauxPi models, whichever width that
-    // board boots, and the drawing tests go through it. A Pi 4 draws with a VideoCore VI, whose
-    // driver is not vc4, so its kernels are built without; what that board's 3D core needs is in
-    // its own fragment instead. A kernel with vc4 and one without go to their own directories, so
-    // one board's is not rebuilt whenever the other's is wanted.
-    if (o.board.gpuModelled()) {
-        kb.config = try arena.dupe([]const u8, &.{ fragment, o.linux_config_vc4 });
-        kb.out_dir = try std.fmt.allocPrint(arena, "{s}-vc4", .{kb.out_dir});
-    } else {
-        kb.config = try arena.dupe([]const u8, &.{fragment});
-    }
+    // The graphics drivers go in on top of the fragment that makes the kernel the kernel it is,
+    // because which of them a board wants follows the board and not the width it boots: a
+    // VideoCore IV is vc4 driving the display and the drawing both, a VideoCore VI is vc4 for the
+    // display and v3d for the drawing. The same 64-bit fragment serves a 3 B+ and a Pi 4, so this
+    // cannot live there. Each pairing builds in a directory of its own, so that one board's
+    // kernel is not rebuilt whenever the other's is wanted.
+    const gpu = if (o.board.gpuModelled()) o.linux_config_vc4 else o.linux_config_v3d;
+    const suffix = if (o.board.gpuModelled()) "vc4" else "v3d";
+    kb.config = try arena.dupe([]const u8, &.{ fragment, gpu });
+    kb.out_dir = try std.fmt.allocPrint(arena, "{s}-{s}", .{ kb.out_dir, suffix });
     // Every board's overlay is built beside its kernel, because every board's `config.txt` asks
     // for one: the nodes it turns on are where a driver finds the hardware at all.
     kb.overlay = try std.fmt.allocPrint(arena, "overlays/{s}.dtbo", .{o.board.overlay()});
@@ -442,6 +441,8 @@ const Options = struct {
     linux_config64: []const u8 = "",
     /// vc4's own fragment, merged into every kernel that has a vc4 to drive.
     linux_config_vc4: []const u8 = "",
+    /// The VideoCore VI's, merged into whichever kernel the one board with that core boots.
+    linux_config_v3d: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
     /// The widths to boot, empty for every width the board has a kernel for.
@@ -492,6 +493,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.linux_config64 = a["--linux-config64=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config-vc4=")) {
             o.linux_config_vc4 = a["--linux-config-vc4=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-config-v3d=")) {
+            o.linux_config_v3d = a["--linux-config-v3d=".len..];
         } else if (std.mem.startsWith(u8, a, "--board=")) {
             const name = a["--board=".len..];
             o.board = Board.parse(name) orelse {
