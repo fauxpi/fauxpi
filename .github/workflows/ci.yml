@@ -70,7 +70,7 @@ jobs:
             tests: linux_boot linux_syscalls
           - board: 4b
             slug: 4b
-            tests: linux_boot64 linux_network
+            tests: linux_boot64 linux_network linux_usb_input
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
