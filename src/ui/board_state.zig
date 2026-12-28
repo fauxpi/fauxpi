@@ -161,6 +161,12 @@ pub const SystemStatus = struct {
         return self.hdmi1_connected and self.board_model.hdmiPorts() > 1;
     }
 
+    /// Whether anything is plugged into any of the display outputs. A display's tab is there
+    /// only while its cable is, so with nothing in there is no display to show.
+    pub fn anyDisplayPluggedIn(self: *const SystemStatus) bool {
+        return self.hdmi_connected or self.hdmi1PluggedIn() or self.dsiPluggedIn();
+    }
+
     /// Whether the shown display is plugged in.
     pub fn shownDisplayConnected(self: *const SystemStatus) bool {
         return switch (self.shownDisplay()) {

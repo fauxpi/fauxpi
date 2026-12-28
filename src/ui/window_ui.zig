@@ -961,6 +961,9 @@ pub const Shell = struct {
     /// Shows a tab that is there, if the one shown isn't (on a Raspberry Pi, its display).
     fn pickTab(sh: *Shell) void {
         if (!sh.status.board_model.isMicrocontroller()) {
+            // A display's tab goes when its cable does, so with nothing plugged in there is no
+            // display tab to be on: its pins' is what the board shows instead.
+            if (sh.pi_view == .display and !sh.status.anyDisplayPluggedIn()) sh.pi_view = .pins;
             if (sh.shownTab() != null) return;
             sh.cpu_tab = false;
             sh.device_tab = null;
@@ -991,8 +994,9 @@ pub const Shell = struct {
     pub fn tabs(sh: *const Shell, buf: *[max_tabs]Tab) []Tab {
         var n: usize = 0;
         if (!sh.status.board_model.isMicrocontroller()) {
-            // HDMI's (with no display plugged in, its "no signal"), DSI's, and its pins
-            if (sh.status.hdmi_connected or !sh.status.dsiPluggedIn()) {
+            // Each display's, while its own cable is in (with nothing behind it, its "no
+            // signal"), and then its pins'
+            if (sh.status.hdmi_connected) {
                 buf[n] = .{ .display = .hdmi };
                 n += 1;
             }
@@ -3439,16 +3443,24 @@ test "a Pi 4's two HDMI sockets plug in one at a time" {
     try testing.expect(tw.status.hdmi1_connected);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI0", "HDMI1", "GPIO" }), tabLabels(tw, &buf));
 
-    // Pulling the first out leaves the second in
+    // Pulling the first out leaves the second in, and takes the first's tab with it: a socket
+    // has a tab while its cable is in it, whichever socket it is
     tw.click(tw.targetPoint(.hdmi).?);
     try testing.expect(!tw.status.hdmi_connected);
     try testing.expect(tw.status.hdmi1_connected);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI1", "GPIO" }), tabLabels(tw, &buf));
 
     // Nothing is behind the second one yet, so its tab shows no picture
-    tw.shell.showAvailable(1);
+    tw.shell.showAvailable(0);
     tw.frame();
     try testing.expectEqual(board_state.DisplayOutput.hdmi1, tw.status.shownDisplay());
     try testing.expect(!tw.status.display_active);
+
+    // And with both out there is no display tab at all, so the pins' is what the board shows
+    tw.click(tw.targetPoint(.hdmi1).?);
+    try testing.expect(!tw.status.hdmi1_connected);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"GPIO"}), tabLabels(tw, &buf));
+    try testing.expectEqual(Shell.Tab.pins, tw.shell.shownTab().?);
 }
 
 test "a Raspberry Pi's UART has a tab once it is used, its console taking the keyboard" {
