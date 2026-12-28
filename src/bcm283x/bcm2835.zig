@@ -31,6 +31,7 @@ const audio_mod = @import("audio.zig");
 const pwm_mod = @import("pwm.zig");
 const gic_mod = @import("gic400.zig");
 const genet_mod = @import("genet.zig");
+const pcie_mod = @import("pcie.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
 const smi_mod = @import("smi.zig");
@@ -91,6 +92,12 @@ pub const Bcm2835 = struct {
         pub fn hasGenet(self: SocKind) bool {
             return self == .bcm2711;
         }
+
+        /// Whether the chip has the PCI Express root complex, and so the USB controller behind
+        /// it. Only a BCM2711 does: every earlier Pi reaches USB over its own DWC2 instead.
+        pub fn hasPcie(self: SocKind) bool {
+            return self == .bcm2711;
+        }
     };
 
     pub const TIMER_BASE: u32 = 0x20003000;
@@ -112,6 +119,7 @@ pub const Bcm2835 = struct {
     /// The BCM2711's interrupt controller; left alone on the earlier chips.
     gic: gic_mod.Gic400 = .{},
     genet: genet_mod.Genet = .{},
+    pcie: pcie_mod.Pcie = .{},
     /// Which core is making the MMIO access in hand, for the GIC's CPU interface, whose
     /// registers are the same addresses for every core and banked behind them. Only ever set
     /// and read with the device lock held, or on a board running its cores one at a time.
@@ -225,6 +233,7 @@ pub const Bcm2835 = struct {
         self.intc = .{};
         self.gic = .{};
         self.genet.init();
+        self.pcie.init();
         self.emmc2 = emmc2Reset();
         self.local_intc = .{};
         self.timer = .{};
@@ -1493,7 +1502,8 @@ pub const Bcm2835 = struct {
         return (addr -% PERIPH_BASE < (PERIPH_END - PERIPH_BASE)) or
             (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) or
             (self.soc.hasGic() and isGicAddr(addr)) or
-            (self.soc.hasGenet() and isGenetAddr(addr));
+            (self.soc.hasGenet() and isGenetAddr(addr)) or
+            (self.soc.hasPcie() and isPcieAddr(addr));
     }
 
     /// Whether `addr` is GENET's window. It is on the SCB bus rather than with the peripherals,
@@ -1501,6 +1511,12 @@ pub const Bcm2835 = struct {
     /// it where it is and the dispatch has to pick it out the way it does the GIC's.
     inline fn isGenetAddr(addr: u32) bool {
         return addr -% genet_mod.Genet.BASE_ADDR < genet_mod.Genet.SIZE;
+    }
+
+    /// Whether `addr` is the PCIe controller's own window, which is on the same SCB bus as GENET
+    /// and picked out the same way.
+    inline fn isPcieAddr(addr: u32) bool {
+        return addr -% pcie_mod.Pcie.BASE_ADDR < pcie_mod.Pcie.SIZE;
     }
 
     /// Whether `addr` (normalized onto the ARM-local bus) is one of the GIC's two windows.
@@ -1813,6 +1829,9 @@ pub const Bcm2835 = struct {
         if (self.soc.hasGenet() and isGenetAddr(addr)) {
             return self.genet.read32(addr - genet_mod.Genet.BASE_ADDR);
         }
+        if (self.soc.hasPcie() and isPcieAddr(addr)) {
+            return self.pcie.read32(addr - pcie_mod.Pcie.BASE_ADDR);
+        }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.updateIrqs();
             return self.local_intc.read32(
@@ -2027,6 +2046,11 @@ pub const Bcm2835 = struct {
             self.updateGenetIrq();
             return;
         }
+        if (self.soc.hasPcie() and isPcieAddr(addr)) {
+            self.pcie.write32(addr - pcie_mod.Pcie.BASE_ADDR, val);
+            self.updatePcieIrq();
+            return;
+        }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.local_intc.write32(addr - local_intc_mod.LocalIntc.BASE_ADDR, val);
         }
@@ -2045,6 +2069,13 @@ pub const Bcm2835 = struct {
         if (!self.soc.hasGenet()) return;
         self.gic.setSpi(genet_mod.Genet.IRQ_ID_0, self.genet.irqPending());
         self.gic.setSpi(genet_mod.Genet.IRQ_ID_1, self.genet.irqPending1());
+    }
+
+    /// Tells the GIC whether the endpoint is asking for its legacy interrupt. Like GENET's, the
+    /// line is the device tree's own rather than one of the `armctrl` banks.
+    fn updatePcieIrq(self: *Bcm2835) void {
+        if (!self.soc.hasPcie()) return;
+        self.gic.setSpi(pcie_mod.Pcie.IRQ_ID_INTA, self.pcie.intaPending());
     }
 };
 
