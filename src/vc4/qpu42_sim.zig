@@ -192,11 +192,59 @@ const State = struct {
     }
 };
 
-fn unpackOperand(v: Vec, how: qpu.InputUnpack, float_input: bool) Error!Vec {
+/// What an operation makes of the bits it is given, which decides what the unpack modes mean.
+/// The same three-bit field says "take the low half" to a 32-bit operation and "put the low half
+/// in both halves" to a vector one, so the operation has to be known before the field can be
+/// read at all.
+const OperandKind = enum {
+    /// One 32-bit float.
+    float,
+    /// One 32-bit integer, which the float-only modes leave alone.
+    integer,
+    /// Two 16-bit floats in one register, which a vector operation works on as a pair.
+    pair,
+};
+
+/// Rearranges a vector operation's operand. The result is still a pair of half floats, not a
+/// widened one: these operations do their arithmetic 16 bits at a time, which is the whole point
+/// of them, and a model that widened here would compute in single precision and round at the end.
+fn unpackPair(v: Vec, how: qpu.InputUnpack) Error!Vec {
+    return switch (how) {
+        .none => v,
+        // The register holds one 32-bit float, not a pair: narrow it and use it for both halves,
+        // which is how a shader scales a pair by a single value.
+        .replicate_32f_16 => blk: {
+            var out: Vec = undefined;
+            for (0..lanes) |i| {
+                const h: u16 = @bitCast(@as(f16, @floatCast(f(v[i]))));
+                out[i] = @as(u32, h) | @as(u32, h) << 16;
+            }
+            break :blk out;
+        },
+        .replicate_l_16, .replicate_h_16 => blk: {
+            var out: Vec = undefined;
+            for (0..lanes) |i| {
+                const h: u16 = @truncate(if (how == .replicate_l_16) v[i] else v[i] >> 16);
+                out[i] = @as(u32, h) | @as(u32, h) << 16;
+            }
+            break :blk out;
+        },
+        .swap_16 => blk: {
+            var out: Vec = undefined;
+            for (0..lanes) |i| out[i] = v[i] >> 16 | v[i] << 16;
+            break :blk out;
+        },
+        // `abs`, `l` and `h` belong to the 32-bit operations and the encoding cannot put one here.
+        else => error.Unimplemented,
+    };
+}
+
+fn unpackOperand(v: Vec, how: qpu.InputUnpack, kind: OperandKind) Error!Vec {
+    if (kind == .pair) return unpackPair(v, how);
     return switch (how) {
         .none => v,
         .abs => blk: {
-            if (!float_input) break :blk v;
+            if (kind != .float) break :blk v;
             var out: Vec = undefined;
             for (0..lanes) |i| out[i] = v[i] & 0x7fff_ffff;
             break :blk out;
@@ -235,15 +283,41 @@ fn packResult(old: Vec, new: Vec, how: qpu.OutputPack) Error!Vec {
 
 /// Whether an operation reads its operands as floats, which decides what `abs` means and whether
 /// a zero operand is a zero or a positive zero.
-fn addIsFloat(op: qpu.AddOp) bool {
+fn halfLow(v: u32) f16 {
+    return @bitCast(@as(u16, @truncate(v)));
+}
+
+fn halfHigh(v: u32) f16 {
+    return @bitCast(@as(u16, @truncate(v >> 16)));
+}
+
+/// Puts two half floats back together, the first in the low bits. Every vector operation ends
+/// here, and so does `vfpack`.
+fn pairOf(lo: f16, hi: f16) u32 {
+    const l: u16 = @bitCast(lo);
+    const h: u16 = @bitCast(hi);
+    return @as(u32, l) | @as(u32, h) << 16;
+}
+
+fn addOperandKind(op: qpu.AddOp) OperandKind {
     return switch (op) {
-        .fadd, .faddnf, .fsub, .fmin, .fmax, .fcmp, .ffloor, .fceil, .fround, .ftrunc, .fdx, .fdy, .ftoin, .ftoiz, .ftouz, .ftoc, .recip, .rsqrt, .rsqrt2, .exp, .log, .sin, .vfpack, .vfmin, .vfmax => true,
-        else => false,
+        // The vector operations, which work on two half floats at once.
+        .vfmin, .vfmax => .pair,
+        // `vfpack` is the one that crosses between: it reads two ordinary 32-bit floats and
+        // writes the pair, which is how a pair gets made in the first place.
+        .fadd, .faddnf, .fsub, .fmin, .fmax, .fcmp, .ffloor, .fceil, .fround, .ftrunc, .fdx, .fdy, .ftoin, .ftoiz, .ftouz, .ftoc, .recip, .rsqrt, .rsqrt2, .exp, .log, .sin, .vfpack => .float,
+        else => .integer,
     };
 }
 
-fn mulIsFloat(op: qpu.MulOp) bool {
-    return op == .fmul or op == .fmov or op == .vfmul;
+fn mulOperandKind(op: qpu.MulOp) OperandKind {
+    return switch (op) {
+        // Only the A operand of a vector multiply is a pair as far as the encoding goes, but B is
+        // one too: the multiply is halfwise, and B's unpack field is simply not there to use.
+        .vfmul => .pair,
+        .fmul, .fmov => .float,
+        else => .integer,
+    };
 }
 
 /// Which lanes a condition lets through.
@@ -296,6 +370,25 @@ fn runAdd(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!struct { Vec, u16 } {
         .sub => for (0..lanes) |i| {
             out[i] = va[i] -% vb[i];
             if (va[i] < vb[i]) carry |= @as(u16, 1) << @intCast(i);
+        },
+        // Two 32-bit floats become one register's worth of halves, the A operand in the low
+        // bits. This is how a fragment shader turns a colour into what the tile buffer takes,
+        // and how any pair is made at all.
+        .vfpack => for (0..lanes) |i| {
+            out[i] = pairOf(@floatCast(f(va[i])), @floatCast(f(vb[i])));
+        },
+        // The same arithmetic as `fmin` and `fmax`, twice over and sixteen bits at a time: the
+        // chip's way of doing twice the work for a shader that can spare the precision.
+        .vfmin, .vfmax => for (0..lanes) |i| {
+            const pick = struct {
+                fn f(op: qpu.AddOp, x: f16, y: f16) f16 {
+                    return if (op == .vfmin) @min(x, y) else @max(x, y);
+                }
+            }.f;
+            out[i] = pairOf(
+                pick(a.op_add, halfLow(va[i]), halfLow(vb[i])),
+                pick(a.op_add, halfHigh(va[i]), halfHigh(vb[i])),
+            );
         },
         .fadd, .faddnf => for (0..lanes) |i| {
             out[i] = u(f(va[i]) + f(vb[i]));
@@ -440,6 +533,15 @@ fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
         .nop => {},
         .fmul => for (0..lanes) |i| {
             out[i] = u(f(va[i]) * f(vb[i]));
+        },
+        // A halfwise multiply, in 16-bit arithmetic rather than in 32-bit rounded afterwards:
+        // the rounding is part of what the operation is, and a shader using it has already
+        // decided it can live with the precision.
+        .vfmul => for (0..lanes) |i| {
+            out[i] = pairOf(
+                halfLow(va[i]) * halfLow(vb[i]),
+                halfHigh(va[i]) * halfHigh(vb[i]),
+            );
         },
         .mov, .fmov => out = va,
         .add => for (0..lanes) |i| {
@@ -682,14 +784,14 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     // A store to the VPM takes its value from the B operand; the A operand is
                     // the index, which this model does not need because it keeps the stream in
                     // the order the shader wrote it.
-                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, false);
+                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, .integer);
                     if (out.vpm_out_len >= max_vpm_out) return error.VpmOverflow;
                     out.vpm_out[out.vpm_out_len] = vb;
                     out.vpm_out_len += 1;
                 } else if (a.op_add != .nop) {
-                    const float_in = addIsFloat(a.op_add);
-                    const va = try unpackOperand(s.read(a.add_a.mux, a), a.add_a.unpack, float_in);
-                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, float_in);
+                    const kind = addOperandKind(a.op_add);
+                    const va = try unpackOperand(s.read(a.add_a.mux, a), a.add_a.unpack, kind);
+                    const vb = try unpackOperand(s.read(a.add_b.mux, a), a.add_b.unpack, kind);
                     const r, const carry = try runAdd(&s, a, va, vb);
 
                     const old = if (a.add_magic) splat(0) else s.rf[a.add_waddr];
@@ -704,9 +806,9 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                 }
 
                 if (a.op_mul != .nop) {
-                    const float_in = mulIsFloat(a.op_mul);
-                    const va = try unpackOperand(s.read(a.mul_a.mux, a), a.mul_a.unpack, float_in);
-                    const vb = try unpackOperand(s.read(a.mul_b.mux, a), a.mul_b.unpack, float_in);
+                    const kind = mulOperandKind(a.op_mul);
+                    const va = try unpackOperand(s.read(a.mul_a.mux, a), a.mul_a.unpack, kind);
+                    const vb = try unpackOperand(s.read(a.mul_b.mux, a), a.mul_b.unpack, kind);
                     const r = try runMul(&s, a, va, vb);
 
                     const old = if (a.mul_magic) splat(0) else s.rf[a.mul_waddr];
@@ -921,8 +1023,10 @@ test "an operation this model does not run says so" {
     // What matters is that the rest stops rather than computing something plausible: a wrong
     // pixel is far harder to find than a refusal.
     var e: Env = .{};
+    // `fdx` compares a pixel with its neighbour in the quad, which needs the quad: a model with
+    // sixteen independent lanes has nowhere to read the neighbour from.
     const code = prog(1, .{.{
-        .op_add = .vfmin,
+        .op_add = .fdx,
         .add_a = .{ .mux = .r0 },
         .add_b = .{ .mux = .r1 },
         .add_waddr = qpu.W.r2,
@@ -1145,4 +1249,155 @@ test "the unit refuses what it has not been told, and what it cannot read" {
         });
         try testing.expectError(error.Unimplemented, run(&code, &e));
     }
+}
+
+/// The half float a value becomes, as the test below wants to say it rather than as a number.
+fn h16(v: f32) u32 {
+    const bits: u16 = @bitCast(@as(f16, @floatCast(v)));
+    return bits;
+}
+
+test "vfpack puts its first operand in the low half and its second in the high" {
+    // Which way round this goes is the whole of it. A fragment shader packs red and green with
+    // one of these and blue and alpha with the next, so a model that swapped the halves would
+    // draw every colour with its channels in pairs the wrong way round -- a picture that looks
+    // deliberate.
+    var e: Env = .{ .uniforms = &.{ u(1.0), u(0.25) } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{
+            .op_add = .vfpack,
+            .add_a = .{ .mux = .a },
+            .raddr_a = 1,
+            .add_b = .{ .mux = .b },
+            .raddr_b = 2,
+            .add_waddr = qpu.W.vpm,
+            .add_magic = true,
+            .op_mul = .nop,
+        },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(h16(1.0) | h16(0.25) << 16, r.vpmOut()[0][0]);
+    // And the halves really are different values, so a model packing one of them twice cannot
+    // pass by accident.
+    try testing.expect(h16(1.0) != h16(0.25));
+}
+
+test "a vector multiply works on both halves at once, in sixteen-bit arithmetic" {
+    // Two multiplies for the price of one, which is why a shader reaches for it. The arithmetic
+    // is 16-bit throughout: computing in single precision and rounding at the end would agree on
+    // these values and disagree on the ones a shader actually meets.
+    const a_pair = h16(2.0) | h16(3.0) << 16;
+    const b_pair = h16(0.5) | h16(4.0) << 16;
+    var e: Env = .{ .uniforms = &.{ a_pair, b_pair } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{
+            .op_add = .nop,
+            .op_mul = .vfmul,
+            .mul_a = .{ .mux = .a },
+            .raddr_a = 1,
+            .mul_b = .{ .mux = .b },
+            .raddr_b = 2,
+            .mul_waddr = qpu.W.vpm,
+            .mul_magic = true,
+        },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    // 2 * 0.5 in the low half, 3 * 4 in the high -- not one multiply applied to both.
+    try testing.expectEqual(h16(1.0) | h16(12.0) << 16, r.vpmOut()[0][0]);
+}
+
+test "a vector minimum and maximum pick a half at a time" {
+    const a_pair = h16(1.0) | h16(8.0) << 16;
+    const b_pair = h16(5.0) | h16(2.0) << 16;
+    var e: Env = .{ .uniforms = &.{ a_pair, b_pair } };
+    inline for (.{ qpu.AddOp.vfmin, qpu.AddOp.vfmax }) |op| {
+        const code = prog(4, .{
+            .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+            .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+            .{
+                .op_add = op,
+                .add_a = .{ .mux = .a },
+                .raddr_a = 1,
+                .add_b = .{ .mux = .b },
+                .raddr_b = 2,
+                .add_waddr = qpu.W.vpm,
+                .add_magic = true,
+                .op_mul = .nop,
+            },
+            .{ .op_mul = .nop },
+        });
+        const r = try run(&code, &e);
+        // Each half answers for itself, so the two halves take their values from different
+        // operands: a model that chose one operand for the whole register cannot do this.
+        const want = if (op == .vfmin) h16(1.0) | h16(2.0) << 16 else h16(5.0) | h16(8.0) << 16;
+        try testing.expectEqual(want, r.vpmOut()[0][0]);
+    }
+}
+
+test "a vector operand's unpack rearranges the halves rather than widening one" {
+    // The same three-bit field means different things to a 32-bit operation and a vector one:
+    // `l` tells the first to widen the low half into a float, and `replicate_l_16` tells the
+    // second to put the low half in both halves and stay 16-bit. A model that ran the one for
+    // the other would hand a vector multiply a single-precision number to multiply halfwise.
+    const a_pair = h16(3.0) | h16(7.0) << 16;
+    const ones = h16(1.0) | h16(1.0) << 16;
+    var e: Env = .{ .uniforms = &.{ a_pair, ones } };
+
+    inline for (.{
+        .{ qpu.InputUnpack.replicate_l_16, h16(3.0) | h16(3.0) << 16 },
+        .{ qpu.InputUnpack.replicate_h_16, h16(7.0) | h16(7.0) << 16 },
+        .{ qpu.InputUnpack.swap_16, h16(7.0) | h16(3.0) << 16 },
+    }) |case| {
+        const code = prog(4, .{
+            .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+            .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+            .{
+                .op_add = .nop,
+                .op_mul = .vfmul,
+                .mul_a = .{ .mux = .a, .unpack = case[0] },
+                .raddr_a = 1,
+                .mul_b = .{ .mux = .b },
+                .raddr_b = 2,
+                .mul_waddr = qpu.W.vpm,
+                .mul_magic = true,
+            },
+            .{ .op_mul = .nop },
+        });
+        // Multiplying by one leaves the rearranged pair as it is, so what comes out is the
+        // unpack and nothing else.
+        const r = try run(&code, &e);
+        try testing.expectEqual(@as(u32, case[1]), r.vpmOut()[0][0]);
+    }
+}
+
+test "a thirty-two bit float replicated into both halves is narrowed first" {
+    // This is the one that crosses between: the register holds a single 32-bit float, not a
+    // pair, and a shader uses it to scale both halves of a pair by one value.
+    var e: Env = .{ .uniforms = &.{ u(0.5), h16(4.0) | h16(6.0) << 16 } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{
+            .op_add = .nop,
+            .op_mul = .vfmul,
+            .mul_a = .{ .mux = .a, .unpack = .replicate_32f_16 },
+            .raddr_a = 1,
+            .mul_b = .{ .mux = .b },
+            .raddr_b = 2,
+            .mul_waddr = qpu.W.vpm,
+            .mul_magic = true,
+        },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(h16(2.0) | h16(3.0) << 16, r.vpmOut()[0][0]);
 }

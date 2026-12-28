@@ -674,7 +674,17 @@ fn decodeAdd(inst: Inst, a: *Alu) bool {
             }
             var a_unp: u2 = @truncate((op >> 2) & 3);
             var b_unp: u2 = @truncate(op & 3);
-            if (ordered) {
+            // Only the four operations whose operands commute are told apart by the order their
+            // operands come in, so only those have an order to undo -- and within their ranges
+            // `ordered` being true is exactly what named them. The other three share this field
+            // layout and nothing else: `fsub` and `fcmp` have ranges of their own and `vfpack`
+            // another, and swapping for them would decode a - b as b - a, and exchange the halves
+            // of every pair a shader packs.
+            const commutes = switch (a.op_add) {
+                .fadd, .faddnf, .fmin, .fmax => true,
+                else => false,
+            };
+            if (ordered and commutes) {
                 std.mem.swap(u2, &a_unp, &b_unp);
                 std.mem.swap(u3, &mux_a, &mux_b);
             }
@@ -976,6 +986,22 @@ pub fn encode(a: Alu) ?Inst {
             }
             add_op |= (@as(u8, a_unp) << 2) | b_unp;
         },
+        // `vfpack` reads two ordinary floats, so its operand modes are the 32-bit ones -- but it
+        // has no result packing of its own, the result being a pair already, and neither operand
+        // may ask for an absolute value. Its opcode's low four bits are the two modes.
+        .vfpack => {
+            if (a.add_pack != .none) return null;
+            const a_unp = packFloat32(a.add_a.unpack) orelse return null;
+            const b_unp = packFloat32(a.add_b.unpack) orelse return null;
+            if (a_unp == 0 or b_unp == 0) return null;
+            add_op = (add_op & ~@as(u8, 0xf)) | (@as(u8, a_unp) << 2) | b_unp;
+        },
+        // A vector minimum or maximum takes its one operand mode in the opcode's low three bits.
+        .vfmin, .vfmax => {
+            const a_unp = packFloat16(a.add_a.unpack) orelse return null;
+            if (a.add_b.unpack != .none) return null;
+            add_op = (add_op & ~@as(u8, 7)) | a_unp;
+        },
         .ffloor, .fround, .ftrunc, .fceil, .fdx, .fdy => {
             add_mux_b |= @backingInt(a.add_pack);
             const a_unp = packFloat32(a.add_a.unpack) orelse return null;
@@ -1019,6 +1045,13 @@ pub fn encode(a: Alu) ?Inst {
             const b_unp = packFloat32(a.mul_b.unpack) orelse return null;
             mul_op |= (@as(u6, a_unp) << 2) | b_unp;
         },
+        // The vector multiply's one operand mode counts up from its base opcode; its B operand
+        // has no mode field at all, the five values having used the room up.
+        .vfmul => {
+            const a_unp = packFloat16(a.mul_a.unpack) orelse return null;
+            if (a.mul_b.unpack != .none or a.mul_pack != .none) return null;
+            mul_op += a_unp;
+        },
         .fmov => {
             const pack: u3 = @backingInt(a.mul_pack);
             mul_op |= (pack >> 1) & 1;
@@ -1033,6 +1066,19 @@ pub fn encode(a: Alu) ?Inst {
     inst |= @as(u64, a.mul_waddr) << WADDR_M_SHIFT;
     if (a.mul_magic) inst |= MM_BIT;
     return inst;
+}
+
+/// The three bits a vector operation's operand mode encodes to. There is no `abs` here and no
+/// widening: these are the rearrangements of a pair, and the four 32-bit modes cannot be said.
+fn packFloat16(u: InputUnpack) ?u3 {
+    return switch (u) {
+        .none => 0,
+        .replicate_32f_16 => 1,
+        .replicate_l_16 => 2,
+        .replicate_h_16 => 3,
+        .swap_16 => 4,
+        else => null,
+    };
 }
 
 fn packFloat32(u: InputUnpack) ?u2 {
@@ -1327,4 +1373,107 @@ test "a store to the VPM uses its write address as a selector" {
     // The fourth value of that field is not an operation
     try std.testing.expectEqual(@as(?Decoded, null), decode((@as(u64, 15) << OP_MUL_SHIFT) |
         (@as(u64, 4) << MUL_B_SHIFT) | (@as(u64, 248) << OP_ADD_SHIFT) | (@as(u64, 3) << WADDR_A_SHIFT)));
+}
+
+test "a vector operation's operand mode survives the round trip" {
+    // The decoder understood these modes before the encoder could write one, so every program
+    // built here asked for the default and got it, and nothing noticed. A mode that encodes to
+    // the base opcode reads back as `none` whatever was asked for, which is the quiet kind of
+    // wrong: the instruction assembles, runs, and uses the wrong halves.
+    const modes = [_]InputUnpack{ .none, .replicate_32f_16, .replicate_l_16, .replicate_h_16, .swap_16 };
+    for (modes) |mode| {
+        for ([_]AddOp{ .vfmin, .vfmax }) |op| {
+            const inst = encode(.{
+                .op_add = op,
+                .add_a = .{ .mux = .r0, .unpack = mode },
+                .add_b = .{ .mux = .r1 },
+                .add_waddr = 3,
+                .add_magic = false,
+                .op_mul = .nop,
+            }).?;
+            const back = decode(inst).?.alu;
+            try std.testing.expectEqual(op, back.op_add);
+            try std.testing.expectEqual(mode, back.add_a.unpack);
+        }
+
+        const mul = encode(.{
+            .op_add = .nop,
+            .op_mul = .vfmul,
+            .mul_a = .{ .mux = .r0, .unpack = mode },
+            .mul_b = .{ .mux = .r1 },
+            .mul_waddr = 4,
+            .mul_magic = false,
+        }).?;
+        const back = decode(mul).?.alu;
+        try std.testing.expectEqual(MulOp.vfmul, back.op_mul);
+        try std.testing.expectEqual(mode, back.mul_a.unpack);
+    }
+
+    // `vfpack` reads two ordinary floats, so it takes the 32-bit modes on both operands -- and
+    // neither may be `abs`, there being no room in its opcode for the fourth value.
+    for ([_]InputUnpack{ .none, .l, .h }) |am| {
+        for ([_]InputUnpack{ .none, .l, .h }) |bm| {
+            const inst = encode(.{
+                .op_add = .vfpack,
+                .add_a = .{ .mux = .r0, .unpack = am },
+                .add_b = .{ .mux = .r1, .unpack = bm },
+                .add_waddr = 5,
+                .add_magic = false,
+                .op_mul = .nop,
+            }).?;
+            const back = decode(inst).?.alu;
+            try std.testing.expectEqual(AddOp.vfpack, back.op_add);
+            try std.testing.expectEqual(am, back.add_a.unpack);
+            try std.testing.expectEqual(bm, back.add_b.unpack);
+        }
+    }
+    try std.testing.expect(encode(.{
+        .op_add = .vfpack,
+        .add_a = .{ .mux = .r0, .unpack = .abs },
+        .add_b = .{ .mux = .r1 },
+        .add_waddr = 5,
+        .add_magic = false,
+        .op_mul = .nop,
+    }) == null);
+}
+
+test "only the commutative operations have their operand order undone" {
+    // Four of the float operations are told apart by which order their operands come in, so the
+    // packer swaps them and the decoder swaps back. Three more share that field layout and are
+    // named by ranges of their own -- and swapping those would be a silent disaster: `a - b`
+    // read back as `b - a`, and every packed pair with its halves exchanged.
+    const cases = [_]struct { op: AddOp, keeps_order: bool }{
+        .{ .op = .fsub, .keeps_order = true },
+        .{ .op = .fcmp, .keeps_order = true },
+        .{ .op = .vfpack, .keeps_order = true },
+        // These two the packer really does reorder, and it says so by the opcode it chose.
+        .{ .op = .fadd, .keeps_order = false },
+        .{ .op = .fmin, .keeps_order = false },
+    };
+    for (cases) |c| {
+        // Operands chosen so the ordering test is true: the A selector sorts above the B one.
+        const inst = encode(.{
+            .op_add = c.op,
+            .add_a = .{ .mux = .r1 },
+            .add_b = .{ .mux = .r0 },
+            .add_waddr = 3,
+            .add_magic = false,
+            .op_mul = .nop,
+        }).?;
+        const back = decode(inst).?.alu;
+        if (c.keeps_order) {
+            try std.testing.expectEqual(c.op, back.op_add);
+            try std.testing.expectEqual(Mux.r1, back.add_a.mux);
+            try std.testing.expectEqual(Mux.r0, back.add_b.mux);
+        } else {
+            // A commutative one comes back as itself and not as its mirror -- `fadd` and not
+            // `faddnf` -- which is the whole purpose of the ordering. Its two operands may have
+            // been exchanged on the way, and for these operations that changes no answer.
+            try std.testing.expectEqual(c.op, back.op_add);
+            const pair = [_]Mux{ back.add_a.mux, back.add_b.mux };
+            try std.testing.expect(
+                (pair[0] == .r1 and pair[1] == .r0) or (pair[0] == .r0 and pair[1] == .r1),
+            );
+        }
+    }
 }
