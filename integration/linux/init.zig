@@ -166,6 +166,7 @@ const tests = [_]Test{
     .{ .name = "kms_v3d_surfaces", .run = features.surfaces },
     .{ .name = "kms_v3d_stress", .run = features.stress },
     .{ .name = "kms_planes", .run = features.planes },
+    .{ .name = "linux_sd_card", .run = sdCard },
     // What only a Pi 4 runs, after them
     .{ .name = "linux_boot64", .run = bootOnly },
     .{ .name = "linux_v3d", .run = v3dCard },
@@ -629,6 +630,73 @@ fn usbInput(p: Params, r: *Result) void {
     }
     r.add("presses", presses);
     r.add("key", code);
+}
+
+/// Opens the card's block device, waiting for it to appear the way `openCard` does: the card is
+/// found and sized by a thread of the kernel's own, so it is not there the moment init runs.
+fn openSdCard() i32 {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const rc = linux.open("/dev/mmcblk0", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) == .SUCCESS) return @intCast(rc);
+        if (tries == 1000) fail("no /dev/mmcblk0: {s}", .{@tagName(linux.errno(rc))});
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+/// Reads the card the board booted from, over whichever controller that board reaches it with: a
+/// BCM2835's SDHOST, or a BCM2711's EMMC2, which moves the data itself rather than handing it over
+/// a word at a time. The firmware read the card before Linux started, so this is the first thing
+/// to ask the controller for it as a driver does.
+fn sdCard(p: Params, r: *Result) void {
+    const fd = openSdCard();
+    var sector: [512]u8 = undefined;
+    const rc = linux.read(fd, &sector, sector.len);
+    if (linux.errno(rc) != .SUCCESS or rc != sector.len) {
+        fail("reading the first sector: {s} ({d})", .{ @tagName(linux.errno(rc)), rc });
+    }
+    // What every partitioned card ends its first sector with, and what the kernel looked for
+    // before it would say the card had a partition on it at all.
+    if (sector[510] != 0x55 or sector[511] != 0xaa) {
+        fail("no boot signature: {x:0>2} {x:0>2}", .{ sector[510], sector[511] });
+    }
+    // The first partition entry says where the boot partition starts and how big it is, and the
+    // board was booted from it, so neither can be empty.
+    const entry = sector[0x1be..][0..16];
+    const start = std.mem.readInt(u32, entry[8..12], .little);
+    const sectors = std.mem.readInt(u32, entry[12..16], .little);
+    if (start == 0 or sectors == 0) fail("no first partition: start={d} sectors={d}", .{ start, sectors });
+
+    // And a run of the partition itself, which is the transfer a single block cannot be: several
+    // blocks at once, over as many descriptors as the driver cares to split it into. It starts at
+    // the partition's own boot sector, so what comes back is the firmware's own files rather than
+    // the empty space in front of them -- a controller that handed back nothing but zeroes would
+    // otherwise pass this.
+    const at = @as(u64, start) * 512;
+    const bytes = p.amount(256 * 1024);
+    var buf: [64 * 1024]u8 = undefined;
+    var read_total: u64 = 0;
+    var sum: u64 = 0;
+    var first: [2]u8 = .{ 0, 0 };
+    while (read_total < bytes) {
+        const want = @min(buf.len, bytes - read_total);
+        const got = linux.pread(fd, &buf, want, @intCast(at + read_total));
+        if (linux.errno(got) != .SUCCESS or got == 0) {
+            fail("reading the partition at {d}: {s}", .{ read_total, @tagName(linux.errno(got)) });
+        }
+        if (read_total == 0) first = .{ buf[510], buf[511] };
+        for (buf[0..got]) |b| sum +%= b;
+        read_total += got;
+    }
+    // The boot partition is FAT, whose own first sector ends in the same signature.
+    if (first[0] != 0x55 or first[1] != 0xaa) {
+        fail("no signature on the partition: {x:0>2} {x:0>2}", .{ first[0], first[1] });
+    }
+    if (sum == 0) fail("the card gave back {d} bytes of nothing", .{read_total});
+    r.add("bytes", read_total);
+    r.add("checksum", sum);
+    r.add("partition_sectors", sectors);
 }
 
 fn syscalls(p: Params, r: *Result) void {
