@@ -1298,8 +1298,9 @@ pub fn Hazard3(comptime Bus: type) type {
             const retired = self.minstretRead();
             return switch (num) {
                 0x300 => self.mstatus,
-                // misa: RV32 with I, M, A, C and the extensions in X
-                0x301 => (1 << 30) | (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 23),
+                // misa: RV32 with I, M, A, C, a user level, and the rest of what Hazard3
+                // has under X, none of which the standard gives a letter of its own
+                0x301 => (1 << 30) | (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 20) | (1 << 23),
                 0x304 => self.mie,
                 0x305 => self.mtvec,
                 0x340 => self.mscratch,
@@ -1311,8 +1312,12 @@ pub fn Hazard3(comptime Bus: type) type {
                 0xb02, 0xc02 => @truncate(retired),
                 0xb80, 0xc80 => @truncate(cycle >> 32),
                 0xb82, 0xc82 => @truncate(retired >> 32),
-                // mvendorid, marchid, mimpid, mconfigptr: nothing to say
-                0xf11, 0xf12, 0xf13, 0xf15 => 0,
+                // Who made the core, which design it is, and which build of it. There is no
+                // configuration structure to point mconfigptr at.
+                0xf11 => 0x493,
+                0xf12 => 0x1b,
+                0xf13 => 0x86fc_4e3f,
+                0xf15 => 0,
                 0xf14 => self.core_id,
                 0xbe5 => self.meicontext,
                 0xbf0 => self.msleep,
@@ -2435,4 +2440,24 @@ test "a RISC-V region the chip cannot match is turned off instead" {
     try std.testing.expect(core.csrRead(0x3a0).? & pmp_l != 0);
     core.reset(&bus, start);
     try std.testing.expectEqual(@as(u32, 0), core.csrRead(0x3a0).?);
+}
+
+test "a RISC-V core says which core it is and what it can do" {
+    var bus: TestBus = .{};
+    var core: Hazard3(TestBus) = .{};
+    core.reset(&bus, start);
+
+    // Thirty-two bit, with the extensions it has and a user level to drop to
+    const misa = core.csrRead(0x301).?;
+    try std.testing.expectEqual(@as(u32, 1), misa >> 30);
+    for ([_]u5{ 0, 2, 8, 12, 20, 23 }) |letter| { // A, C, I, M, U, and the rest under X
+        try std.testing.expect(misa & (@as(u32, 1) << letter) != 0);
+    }
+
+    // Who made it, which design, and which build
+    try std.testing.expectEqual(@as(u32, 0x493), core.csrRead(0xf11).?);
+    try std.testing.expectEqual(@as(u32, 0x1b), core.csrRead(0xf12).?);
+    try std.testing.expectEqual(@as(u32, 0x86fc_4e3f), core.csrRead(0xf13).?);
+    // None of them is a program's to set
+    try std.testing.expect(!core.csrWrite(0xf11, 1));
 }
