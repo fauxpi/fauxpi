@@ -121,6 +121,10 @@ pub const UsbHidComposite = struct {
 
     hub_kind: HubKind = .external,
 
+    /// Whether the keyboard and the mouse are plugged into the host controller rather than into a
+    /// hub below it, which is how a Pi 4 is wired: its sockets are the VL805's own ports.
+    direct_ports: bool = false,
+
     // Per-device USB addresses and configuration states
     hub_addr: u7 = 0,
     hub_configured: bool = false,
@@ -203,6 +207,14 @@ pub const UsbHidComposite = struct {
 
     pub fn isHubPresent(self: *const UsbHidComposite) bool {
         return self.hub_kind.isBuiltIn() or self.hub_connected;
+    }
+
+    /// Whether the keyboard and the mouse are on a bus the guest can reach at all. On a board
+    /// whose sockets hang off a hub chip, unplugging that hub takes them with it; on a Pi 4 they
+    /// come straight off the host controller's own root ports, so no hub stands between them and
+    /// the guest and none has to be there.
+    pub fn areInputDevicesReachable(self: *const UsbHidComposite) bool {
+        return self.direct_ports or self.isHubPresent();
     }
 
     pub fn isPortDeviceConnected(self: *const UsbHidComposite, port_idx: usize) bool {
@@ -502,7 +514,7 @@ pub const UsbHidComposite = struct {
 
     /// Injects a Linux evdev key press/release (from Wayland wl_keyboard.key) into the USB HID keyboard queue.
     pub fn handleEvdevKey(self: *UsbHidComposite, evdev_key: u32, pressed: bool) void {
-        if (!self.isHubPresent() or !self.keyboard_connected) return;
+        if (!self.areInputDevicesReachable() or !self.keyboard_connected) return;
         if (evdevToModifierBit(evdev_key)) |mod_bit| {
             const prev = self.kbd_state[0];
             if (pressed) {
@@ -555,7 +567,7 @@ pub const UsbHidComposite = struct {
         }
         if (!any_held) return;
         self.kbd_state = @splat(0);
-        if (self.isHubPresent() and self.keyboard_connected) {
+        if (self.areInputDevicesReachable() and self.keyboard_connected) {
             self.enqueueKbdReport(self.kbd_state);
         }
     }
@@ -569,7 +581,7 @@ pub const UsbHidComposite = struct {
     }
 
     pub fn popKbdReport(self: *UsbHidComposite) ?[8]u8 {
-        if (!self.isHubPresent() or !self.keyboard_connected) return null;
+        if (!self.areInputDevicesReachable() or !self.keyboard_connected) return null;
         if (self.kbd_count == 0) return null;
         const r = self.kbd_queue[self.kbd_head];
         self.kbd_head +%= 1;
@@ -579,7 +591,7 @@ pub const UsbHidComposite = struct {
 
     /// Sets the desired HDMI display pixel coordinate `(x, y)` for the simulated cursor.
     pub fn setMouseTarget(self: *UsbHidComposite, x: i32, y: i32) void {
-        if (!self.isHubPresent() or !self.mouse_connected) return;
+        if (!self.areInputDevicesReachable() or !self.mouse_connected) return;
         self.target_x = x;
         self.target_y = y;
         self.has_target = true;
@@ -604,7 +616,7 @@ pub const UsbHidComposite = struct {
     }
 
     pub fn handleMouseMotion(self: *UsbHidComposite, dx: i8, dy: i8, wheel: i8) void {
-        if (!self.isHubPresent() or !self.mouse_connected) return;
+        if (!self.areInputDevicesReachable() or !self.mouse_connected) return;
         if (dx == 0 and dy == 0 and wheel == 0) return;
         self.enqueueMouseReport(.{
             self.mouse_buttons,
@@ -615,7 +627,7 @@ pub const UsbHidComposite = struct {
     }
 
     pub fn handleMouseButton(self: *UsbHidComposite, button_bit: u8, pressed: bool) void {
-        if (!self.isHubPresent() or !self.mouse_connected) return;
+        if (!self.areInputDevicesReachable() or !self.mouse_connected) return;
         if (pressed) {
             self.mouse_buttons |= button_bit;
         } else {
@@ -638,7 +650,7 @@ pub const UsbHidComposite = struct {
     }
 
     pub fn popMouseReport(self: *UsbHidComposite) ?[4]u8 {
-        if (!self.isHubPresent() or !self.mouse_connected) return null;
+        if (!self.areInputDevicesReachable() or !self.mouse_connected) return null;
         if (self.has_target) {
             const dx_i32 = std.math.clamp(self.target_x - self.guest_x, -127, 127);
             const dy_i32 = std.math.clamp(self.target_y - self.guest_y, -127, 127);

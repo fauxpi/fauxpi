@@ -554,6 +554,8 @@ fn loadGuestBoot(
     soc.mailbox.board_serial = board_serial;
     soc.mailbox.mac_address = if (board_model.hasWireless()) wifi_mac_address else mac_address;
     soc.usb.hid.setHubKind(board_model.hubKind());
+    // A Pi 4's sockets come off its own host controller, with no hub chip between.
+    soc.usb.hid.direct_ports = board_model.soc().hasPcie();
     soc.usb.hid.net.guest_mac = mac_address;
     soc.sdhci.wireless_enabled = board_model.hasWireless();
     soc.sdhci.wifi.mac_address = wifi_mac_address;
@@ -688,6 +690,7 @@ fn syncWindowPeripheralsToSoc(w: *const window.Window, soc: *Bcm2835) void {
     soc.setAudioConnected(w.status.audio_connected);
     soc.setCpuTemperatureCelsius(w.status.cpu_temperature_c);
     soc.usb.hid.setHubKind(w.status.board_model.hubKind());
+    soc.usb.hid.direct_ports = w.status.board_model.soc().hasPcie();
     soc.usb.hid.hub_connected = w.status.usb_hub_connected;
     soc.usb.hid.keyboard_connected = w.status.usb_keyboard_connected;
     soc.usb.hid.mouse_connected = w.status.usb_mouse_connected;
