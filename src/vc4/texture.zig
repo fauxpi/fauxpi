@@ -27,7 +27,67 @@ pub const Type = enum(u5) {
 
 pub const Filter = enum { linear, nearest };
 pub const MipFilter = enum { none, nearest, linear };
-pub const Wrap = enum(u2) { repeat = 0, clamp = 1, mirror = 2, border = 3 };
+
+/// How a coordinate outside the image is brought into it. The first four are what a VideoCore IV
+/// has, in its own numbering; a V3D 4.2 numbers them the same and adds `mirror_once`, giving the
+/// field a third bit. Both cores wrap by the same arithmetic, so one enum and one `wrapCoord`
+/// below serve the two of them -- a VideoCore IV config simply never carries the last value,
+/// its own field being two bits wide.
+pub const Wrap = enum(u3) { repeat = 0, clamp = 1, mirror = 2, border = 3, mirror_once = 4 };
+
+/// Brings a coordinate in pixels into an image `size` across, the way `mode` says. Null where the
+/// mode is `border` and the coordinate falls outside: that is the one case that reads no texel at
+/// all, taking the sampler's border colour instead of memory.
+///
+/// A coordinate that is not a number is taken as zero, and one far outside is clamped before it
+/// is made an integer, because a float too large to convert is undefined behaviour in Zig and a
+/// texture lookup is not: a shader may ask for any coordinate it likes.
+pub fn wrapCoord(coord: f32, size: u32, mode: Wrap) ?u32 {
+    const n: i64 = @max(size, 1);
+    const i: i64 = if (std.math.isNan(coord)) 0 else @intFromFloat(std.math.clamp(coord, -1e9, 1e9));
+    return switch (mode) {
+        .repeat => @intCast(@mod(i, n)),
+        .clamp => @intCast(std.math.clamp(i, 0, n - 1)),
+        .border => if (i < 0 or i >= n) null else @intCast(i),
+        .mirror => blk: {
+            const m = @mod(i, 2 * n);
+            break :blk @intCast(if (m < n) m else 2 * n - 1 - m);
+        },
+        // Mirrored once and then held: a coordinate two images out stays at the far edge rather
+        // than coming back again, which is what makes it different from `mirror`.
+        .mirror_once => blk: {
+            const a = if (i < 0) -i - 1 else i;
+            break :blk @intCast(@min(a, n - 1));
+        },
+    };
+}
+
+/// The width in pixels of a 64-byte microtile, which follows how wide a pixel is: a microtile is
+/// always 64 bytes, so the more a pixel takes the fewer fit across it. Both 3D cores store a
+/// texture in microtiles of this shape and differ only in how they arrange the tiles, which is
+/// why the shape is said once here and the arrangements separately.
+pub fn utileWidth(cpp: u32) u32 {
+    return switch (cpp) {
+        1, 2 => 8,
+        4, 8 => 4,
+        16 => 2,
+        else => 4,
+    };
+}
+
+pub fn utileHeight(cpp: u32) u32 {
+    return switch (cpp) {
+        1 => 8,
+        2, 4 => 4,
+        8, 16 => 2,
+        else => 4,
+    };
+}
+
+/// Where a pixel sits inside its own microtile: raster order within the tile.
+pub fn utileOffset(cpp: u32, x: u32, y: u32) u32 {
+    return x * cpp + y * utileWidth(cpp) * cpp;
+}
 
 pub const Config = struct {
     offset: u32 = 0,
@@ -70,8 +130,10 @@ pub fn p1(c: Config) u32 {
         (c.width & 2047) << 8 |
         mag << 7 |
         min << 4 |
-        @as(u32, @backingInt(c.wrap_t)) << 2 |
-        @as(u32, @backingInt(c.wrap_s));
+        // Two bits apiece: this chip has no fifth wrap mode, so a config carrying one could not
+        // be encoded and is masked off here rather than running into the filter field above it.
+        (@as(u32, @backingInt(c.wrap_t)) & 3) << 2 |
+        (@as(u32, @backingInt(c.wrap_s)) & 3);
 }
 
 pub fn decodeConfig(param0: u32, param1: u32) Config {
@@ -557,4 +619,47 @@ test "detileTextureToBgra matches per-texel reference across T-tiled, LT-tiled, 
             }
         }
     }
+}
+
+test "both cores agree on the shape of a microtile" {
+    // `texelOffsetOf` above works the shape out in shifts, because it is on the path every
+    // VideoCore IV texel read takes; `utileWidth` and the two with it say the same thing plainly,
+    // for the V3D 4.2 sampler that arranges the tiles differently. Two statements of one fact
+    // drift apart unless something holds them together, which is what this is.
+    for ([_]u32{ 1, 2, 4 }) |cpp| {
+        const uw = utileWidth(cpp);
+        const uh = utileHeight(cpp);
+        try std.testing.expectEqual(@as(u32, 64), uw * uh * cpp);
+        const format: Format = switch (cpp) {
+            1 => .a8,
+            2 => .rgb565,
+            else => .xrgb8888,
+        };
+        // A microtile at the origin of a linear-tiled image is laid out the same by both: the
+        // offsets within it are the whole of the address there.
+        var y: u32 = 0;
+        while (y < uh) : (y += 1) {
+            var x: u32 = 0;
+            while (x < uw) : (x += 1) {
+                try std.testing.expectEqual(
+                    texelOffsetOf(format, uw, uh, x, y),
+                    utileOffset(cpp, x, y),
+                );
+            }
+        }
+    }
+}
+
+test "the wrap modes a VideoCore IV has mean on it what they mean on a V3D 4.2" {
+    // The two cores number these the same and wrap by the same arithmetic, which is why there is
+    // one of these functions and not two. The fifth mode is a V3D 4.2's alone.
+    try std.testing.expectEqual(@as(u32, 3), wrapCoord(-1, 4, .repeat).?);
+    try std.testing.expectEqual(@as(u32, 0), wrapCoord(0, 4, .repeat).?);
+    try std.testing.expectEqual(@as(u32, 0), wrapCoord(-5, 4, .clamp).?);
+    try std.testing.expect(wrapCoord(-1, 4, .border) == null);
+    try std.testing.expectEqual(@as(u32, 3), wrapCoord(4, 4, .mirror).?);
+    try std.testing.expectEqual(@as(u32, 3), wrapCoord(-9, 4, .mirror_once).?);
+    // A coordinate no integer can hold still answers, because a shader may ask for one.
+    try std.testing.expectEqual(@as(u32, 3), wrapCoord(1e30, 4, .clamp).?);
+    try std.testing.expectEqual(@as(u32, 0), wrapCoord(std.math.nan(f32), 4, .clamp).?);
 }

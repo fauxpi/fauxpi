@@ -3056,18 +3056,11 @@ fn sampleConfig(memory: []const u8, p: texture.Config, s: f32, t: f32) Error!u32
 /// A texel past the edge, wrapped to the border (its colour instead).
 const border_texel: u32 = 0x8000_0000;
 
+/// This core's wrapping, which is `texture.wrapCoord` with a sentinel in place of an absent
+/// answer: the callers below test a bit of the result rather than branching on an optional, and
+/// they do it on two coordinates at once.
 fn wrap(coord: f32, size: u32, mode: texture.Wrap) u32 {
-    const n: i64 = @max(size, 1);
-    const i: i64 = if (std.math.isNan(coord)) 0 else @intFromFloat(std.math.clamp(coord, -1e9, 1e9));
-    return switch (mode) {
-        .repeat => @intCast(@mod(i, n)),
-        .clamp => @intCast(std.math.clamp(i, 0, n - 1)),
-        .mirror => blk: {
-            const m = @mod(i, 2 * n);
-            break :blk @intCast(if (m < n) m else 2 * n - 1 - m);
-        },
-        .border => if (i < 0 or i >= n) border_texel else @intCast(i),
-    };
+    return texture.wrapCoord(coord, size, mode) orelse border_texel;
 }
 
 pub fn referenceTexelOffset(width: u32, height: u32, x: u32, y: u32) u32 {
