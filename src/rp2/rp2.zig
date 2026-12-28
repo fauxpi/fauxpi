@@ -518,6 +518,8 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
         pub const cfg = @field(layouts, @tagName(model));
         /// Whether this is the RISC-V pair of cores (the RP2350's Hazard3s).
         pub const riscv = arch == .riscv;
+        /// SIO's machine-mode timer, which the RP2350 has and either sort of core can use.
+        const has_mtime = model == .rp2350;
         pub const Core = if (riscv) h3.Hazard3(Self) else m33.CortexM(Self, cfg.arch);
 
         comptime {
@@ -971,7 +973,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 until = @min(until orelse c, c);
             };
             if (self.trng.nextIrqCycle()) |c| until = @min(until orelse c, c);
-            if (self.riscvTimerWake()) |c| until = @min(until orelse c, c);
+            if (self.machineTimerWake()) |c| until = @min(until orelse c, c);
             // A core polling goes round its loop once more after this, to see what changed
             // (before it could skip ahead again)
             for (&self.polls) |*w| w.polling = false;
@@ -1134,7 +1136,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
         /// Fires the alarms that are due, and sets the cores' interrupt lines.
         fn update(self: *Self) void {
             const now = self.nowUs();
-            if (riscv) self.riscvTimerIrq();
+            self.machineTimerIrq();
             // PIO catches up (its stalled state machines look again if the pins changed)
             self.wlanUpdate();
             if (self.pins_dirty) self.wlanPins();
@@ -1192,13 +1194,13 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
             // The platform timer's interrupt reaches a core two ways: as the standard timer
             // interrupt, and as one of SIO's, which is the one the SDK would rather a program
             // took, as it gives way to a higher priority handler
-            const mtime_now: u64 = if (riscv) self.riscvTime() else 0;
+            const mtime_now: u64 = if (has_mtime) self.machineTime() else 0;
             for (&self.cores, 0..) |*core, n| {
                 var own = levels;
                 const f = &self.fifo[n];
-                if (riscv) if (cfg.irq.sio_mtimecmp) |m| {
+                if (cfg.irq.sio_mtimecmp) |m| {
                     if (mtime_now >= self.mtimecmp[n]) own |= @as(u64, 1) << m;
-                };
+                }
                 if (f.count != 0 or f.underflow or self.fifo[n ^ 1].overflow) own |= @as(u64, 1) << (sio_irq_fifo + if (cfg.irq.sio_fifo_per_core) @as(u6, @intCast(n)) else 0);
                 if (cfg.irq.sio_bell) |b| {
                     if (self.doorbells[n] != 0) own |= @as(u64, 1) << b;
@@ -2356,7 +2358,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
 
         /// What SIO's machine-mode timer counts to by now, and what that does to each core's
         /// timer interrupt.
-        fn riscvTime(self: *Self) u64 {
+        fn machineTime(self: *Self) u64 {
             const now = self.cores[0].cycles;
             if (self.mtime_ctrl & 1 != 0 and now > self.mtime_at) {
                 const per = if (self.mtime_ctrl & 2 != 0) 1 else cfg.cycles_per_us;
@@ -2370,9 +2372,9 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
         }
 
         /// The cycle a core's platform timer is next due at, to sleep no further than.
-        fn riscvTimerWake(self: *Self) ?u64 {
-            if (!riscv or self.mtime_ctrl & 1 == 0) return null;
-            const now = self.riscvTime();
+        fn machineTimerWake(self: *Self) ?u64 {
+            if (!has_mtime or self.mtime_ctrl & 1 == 0) return null;
+            const now = self.machineTime();
             const per: u64 = if (self.mtime_ctrl & 2 != 0) 1 else cfg.cycles_per_us;
             var at: ?u64 = null;
             for (self.mtimecmp) |cmp| {
@@ -2385,17 +2387,21 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
 
         /// Raises or lowers each core's timer interrupt, which it takes where its handler is
         /// ready for it.
-        fn riscvTimerIrq(self: *Self) void {
-            if (!riscv) return;
-            const now = self.riscvTime();
-            for (&self.cores, 0..) |*core, n| {
-                const bit = @as(u32, 1) << 7; // mip.MTIP
-                if (now >= self.mtimecmp[n]) core.mip |= bit else core.mip &= ~bit;
+        fn machineTimerIrq(self: *Self) void {
+            if (!has_mtime) return;
+            _ = self.machineTime();
+            // A RISC-V core takes it as the standard timer interrupt as well. An Arm one
+            // has only SIO's, which goes out with the chip's other interrupts.
+            if (riscv) {
+                for (&self.cores, 0..) |*core, n| {
+                    const bit = @as(u32, 1) << 7; // mip.MTIP
+                    if (self.mtime >= self.mtimecmp[n]) core.mip |= bit else core.mip &= ~bit;
+                }
             }
         }
 
-        fn writeRiscvTimer(self: *Self, core: u1, off: u32, v: u32) void {
-            _ = self.riscvTime();
+        fn writeMachineTimer(self: *Self, core: u1, off: u32, v: u32) void {
+            _ = self.machineTime();
             switch (off) {
                 0x1a0 => self.mtime_ctrl = v & 7,
                 0x1b0 => self.mtime = (self.mtime & ~@as(u64, 0xffff_ffff)) | v,
@@ -2403,7 +2409,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 0x1b8 => self.mtimecmp[core] = (self.mtimecmp[core] & ~@as(u64, 0xffff_ffff)) | v,
                 else => self.mtimecmp[core] = (self.mtimecmp[core] & 0xffff_ffff) | @as(u64, v) << 32,
             }
-            self.riscvTimerIrq();
+            self.machineTimerIrq();
         }
 
         fn readSio(self: *Self, core: u1, sio_off: u32) u32 {
@@ -2418,11 +2424,11 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
                 0x014 => @truncate(self.gpio_out >> 32),
                 0x030 => @truncate(self.gpio_oe),
                 0x034 => @truncate(self.gpio_oe >> 32),
-                0x1a0 => if (riscv) self.mtime_ctrl else 0,
-                0x1b0 => if (riscv) @truncate(self.riscvTime()) else 0,
-                0x1b4 => if (riscv) @truncate(self.riscvTime() >> 32) else 0,
-                0x1b8 => if (riscv) @truncate(self.mtimecmp[core]) else 0,
-                0x1bc => if (riscv) @truncate(self.mtimecmp[core] >> 32) else 0,
+                0x1a0 => if (has_mtime) self.mtime_ctrl else 0,
+                0x1b0 => if (has_mtime) @truncate(self.machineTime()) else 0,
+                0x1b4 => if (has_mtime) @truncate(self.machineTime() >> 32) else 0,
+                0x1b8 => if (has_mtime) @truncate(self.mtimecmp[core]) else 0,
+                0x1bc => if (has_mtime) @truncate(self.mtimecmp[core] >> 32) else 0,
                 0x050 => self.fifo[core].status(&self.fifo[core ^ 1]),
                 0x058 => self.fifo[core].pop(),
                 0x05c => self.spinlocks,
@@ -2447,7 +2453,7 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
             const lo = @as(u64, v);
             const hi = @as(u64, v) << 32;
             switch (off) {
-                0x1a0, 0x1b0, 0x1b4, 0x1b8, 0x1bc => if (riscv) self.writeRiscvTimer(core, off, v),
+                0x1a0, 0x1b0, 0x1b4, 0x1b8, 0x1bc => if (has_mtime) self.writeMachineTimer(core, off, v),
                 0x010 => self.gpio_out = (self.gpio_out & ~@as(u64, 0xffff_ffff)) | lo,
                 0x014 => self.gpio_out = (self.gpio_out & 0xffff_ffff) | hi,
                 0x018 => self.gpio_out |= lo,
@@ -3968,4 +3974,39 @@ test "a RISC-V program looks a boot ROM function up and calls it" {
     try std.testing.expect(core.halted == .breakpoint);
     try std.testing.expect(core.x[6] != 0); // it found a stub
     try std.testing.expectEqual(@as(u32, 8), core.x[7]);
+}
+
+test "the RP2350's machine-mode timer serves its Arm cores as well" {
+    // The vector table, then a branch to itself
+    const hex = "0020082009000010fee7";
+    var image: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&image, hex);
+    const chip = try Rp2350.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    @memcpy(chip.flash[0..image.len], &image);
+    chip.boot();
+
+    const sio: u32 = 0xd000_0000;
+    try chip.write32(0, sio + 0x1b8, 1000); // MTIMECMP, a thousand microseconds out
+    try chip.write32(0, sio + 0x1bc, 0);
+    try std.testing.expectEqual(@as(u32, 1000), try chip.read32(0, sio + 0x1b8));
+
+    const core = &chip.cores[0];
+    const bit = @as(u64, 1) << 29; // SIO_IRQ_MTIMECMP
+    while (core.irq_level & bit == 0 and chip.nowUs() < 2000) chip.step();
+
+    // It comes through, when it is due and not before
+    try std.testing.expect(core.irq_level & bit != 0);
+    try std.testing.expect(chip.nowUs() >= 1000);
+    try std.testing.expect(try chip.read32(0, sio + 0x1b0) >= 1000);
+}
+
+test "the RP2040 has no machine-mode timer to read" {
+    const chip = try Rp2040.init(std.testing.allocator, 64 * 1024);
+    defer chip.deinit();
+    const sio: u32 = 0xd000_0000;
+
+    try chip.write32(0, sio + 0x1b8, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try chip.read32(0, sio + 0x1b0));
+    try std.testing.expectEqual(@as(u32, 0), try chip.read32(0, sio + 0x1b8));
 }
