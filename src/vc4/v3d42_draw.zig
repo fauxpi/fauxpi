@@ -703,12 +703,21 @@ pub const tile_size = 64;
 
 /// What a triangle needs besides its vertices to be drawn.
 pub const RasterOptions = struct {
-    /// Whether a fragment behind what is already there is thrown away. A frame that draws back
-    /// to front turns this off and relies on the order instead.
-    depth_test: bool = true,
-    /// Which winding counts as the front, and whether the other is thrown away.
-    cull_backfaces: bool = false,
+    /// How a fragment's depth is compared with the depth already there. There is no separate
+    /// switch: a frame that wants no test sends `always`, which is what the driver does, so a
+    /// model that only ever tested one way would draw such a frame back to front.
+    depth_func: cl.CompareFunc = .less,
+    /// Whether a fragment that passes writes its depth back.
+    depth_update: bool = true,
+    /// Which facings are drawn, and which winding is the front. Neither drawn is how a driver
+    /// discards the rasteriser's output; both is no culling at all.
+    draw_forward: bool = true,
+    draw_reverse: bool = true,
     front_is_clockwise: bool = true,
+    /// Whether this primitive has a facing to be culled by. A point or a line does not: the chip
+    /// takes both as forward facing however the quad they were widened into happens to wind, so
+    /// a frame that culls back faces still draws its points.
+    has_facing: bool = true,
     /// How the colour arriving is mixed with the colour already there, when it is at all.
     blend: ?Blend = null,
     /// Which channels to leave as they were, one bit each in the order red, green, blue, alpha.
@@ -894,6 +903,24 @@ fn tlbPixel(r: *const sim.Result) sim.Error!sim.Vec {
 /// writes a colour per lane to the tile buffer, which is read back here and put where the lanes
 /// came from. A model that ran the shader a pixel at a time would agree on every pixel of a
 /// simple shader and disagree on anything that looks across lanes.
+/// Whether a fragment at depth `z` passes the test against the `stored` depth already there.
+///
+/// The chip holds eight comparisons and a frame picks one. Equality is an exact comparison, as it
+/// is in the chip: the depth buffer holds what a shader wrote, and two fragments that wrote the
+/// same number are equal whatever rounding went before.
+fn depthPasses(f: cl.CompareFunc, z: f32, stored: f32) bool {
+    return switch (f) {
+        .never => false,
+        .less => z < stored,
+        .equal => z == stored,
+        .lequal => z <= stored,
+        .greater => z > stored,
+        .notequal => z != stored,
+        .gequal => z >= stored,
+        .always => true,
+    };
+}
+
 pub fn rasterizeTriangle(
     fs_program: []const qpu.Inst,
     fs_uniforms: []align(1) const u32,
@@ -907,7 +934,8 @@ pub fn rasterizeTriangle(
     opts: RasterOptions,
 ) sim.Error!void {
     const cw = isClockwise(v0, v1, v2);
-    if (opts.cull_backfaces and cw != opts.front_is_clockwise) return;
+    const forward = !opts.has_facing or cw == opts.front_is_clockwise;
+    if (!(if (forward) opts.draw_forward else opts.draw_reverse)) return;
 
     // Which way the edge functions point follows the winding, so the test is against the
     // triangle's own sign rather than against a fixed one.
@@ -995,7 +1023,7 @@ const Batch = struct {
 
         const z = b0 * self.v[0].z + b1 * self.v[1].z + b2 * self.v[2].z;
         const i = y * self.tile.width + x;
-        if (self.opts.depth_test and z >= self.tile.depth[i]) return false;
+        if (!depthPasses(self.opts.depth_func, z, self.tile.depth[i])) return false;
 
         // Perspective-correct interpolation: the weights interpolate 1/W linearly, and the W a
         // shader is given is one over that. Interpolating W itself would be wrong by exactly
@@ -1057,7 +1085,7 @@ const Batch = struct {
                 if (result.tlb_mask >> @intCast(lane) & 1 == 0) continue;
                 const i = self.py[lane] * self.tile.width + self.px[lane];
                 self.tile.color[i] = try colorToWrite(self.opts, color[lane], self.tile.color[i]);
-                self.tile.depth[i] = self.z[lane];
+                if (self.opts.depth_update) self.tile.depth[i] = self.z[lane];
             }
         }
         self.count = 0;
@@ -1275,7 +1303,7 @@ test "a fragment behind what is already drawn is thrown away" {
 
     // And with the test turned off it draws anyway, which is what a frame sorted back to front
     // relies on
-    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{ .depth_test = false });
+    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{ .depth_func = .always });
     try testing.expectEqual(@as(u32, 0xff00_00ff), tile.at(4, 4));
 }
 
@@ -1291,11 +1319,11 @@ test "a triangle facing away is culled only when the frame asks" {
     // Wound the other way, so it faces away
     var tile: Tile = .{};
     tile.clear(0, 1.0);
-    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_reverse = false, .front_is_clockwise = true });
     try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
 
     // The same triangle wound the other way round is drawn
-    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .draw_reverse = false, .front_is_clockwise = true });
     try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(4, 4));
 
     // And with culling off, either winding draws -- the sign of the edge functions following the
@@ -1878,4 +1906,115 @@ fn countPainted(tile: *const Tile) u32 {
         if (px != 0) n += 1;
     }
     return n;
+}
+
+test "each of the eight depth comparisons keeps the fragments it names" {
+    // The chip holds eight and a frame picks one. A model that only ever tested less-than draws
+    // a frame asking for greater-or-equal back to front and loses one asking for equal outright.
+    const cases = [_]struct { f: cl.CompareFunc, near: bool, same: bool, far: bool }{
+        .{ .f = .never, .near = false, .same = false, .far = false },
+        .{ .f = .less, .near = true, .same = false, .far = false },
+        .{ .f = .equal, .near = false, .same = true, .far = false },
+        .{ .f = .lequal, .near = true, .same = true, .far = false },
+        .{ .f = .greater, .near = false, .same = false, .far = true },
+        .{ .f = .notequal, .near = true, .same = false, .far = true },
+        .{ .f = .gequal, .near = false, .same = true, .far = true },
+        .{ .f = .always, .near = true, .same = true, .far = true },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c.near, depthPasses(c.f, 0.25, 0.5));
+        try testing.expectEqual(c.same, depthPasses(c.f, 0.5, 0.5));
+        try testing.expectEqual(c.far, depthPasses(c.f, 0.75, 0.5));
+    }
+}
+
+test "a frame that does not write depth leaves it for the next triangle to test against" {
+    // Testing against a depth buffer the frame is not building: the colour lands, the depth does
+    // not move, so a triangle behind the first still passes the test the first one passed.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    var tile: Tile = .{};
+    tile.clear(0, 1.0);
+
+    const near = colorUniforms(0xff00_0000);
+    const far = colorUniforms(0xff00_00ff);
+    const a: ShadedVertex = .{ .xy = pack(0, 0), .z = 0.2 };
+    const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
+    const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
+    var d = a;
+    var e = b;
+    var f_ = c;
+    d.z = 0.8;
+    e.z = 0.8;
+    f_.z = 0.8;
+
+    try rasterizeTriangle(fs, &near, null, &tile, a, b, c, .{ .depth_update = false });
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
+    try testing.expectEqual(@as(f32, 1.0), tile.depth[4 * tile.width + 4]);
+    // The far triangle is still in front of the cleared depth, so it draws over the near one.
+    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{ .depth_update = false });
+    try testing.expectEqual(@as(u32, 0xff00_00ff), tile.at(4, 4));
+
+    // With the writes on, the first triangle's depth stands and the second is thrown away.
+    tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &near, null, &tile, a, b, c, .{});
+    // Interpolated across the triangle, so near enough 0.2 rather than exactly it.
+    try testing.expectApproxEqAbs(@as(f32, 0.2), tile.depth[4 * tile.width + 4], 1e-5);
+    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{});
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
+}
+
+test "which facings are drawn is two switches, not one" {
+    // Both off is how a driver discards the rasteriser's output: a frame that wants nothing
+    // drawn says so here rather than by sending no draws.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
+    const v1: ShadedVertex = .{ .xy = pack(40, 0) };
+    const v2: ShadedVertex = .{ .xy = pack(0, 40) };
+
+    var tile: Tile = .{};
+    tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .draw_forward = false, .draw_reverse = false });
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_forward = false, .draw_reverse = false });
+    try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
+
+    // Only the facing away: the triangle wound the other way is the one that lands.
+    tile.clear(0, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .draw_forward = false });
+    try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_forward = false });
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(4, 4));
+}
+
+test "a point is drawn whichever way the quad it was widened into winds" {
+    // A point and a line have no facing: the chip takes both as forward facing. A model that
+    // culled them by the winding of the quad would drop half of a frame's points, and which
+    // half would depend on nothing the frame said.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    var tile: Tile = .{};
+
+    for ([2]bool{ true, false }) |front_cw| {
+        tile.clear(0, 1.0);
+        const quad = pointTriangles(vertexAt(20, 20), 6, 0).?;
+        for (quad) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{
+            .draw_reverse = false,
+            .front_is_clockwise = front_cw,
+            .has_facing = false,
+        });
+        try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(20, 20));
+    }
+
+    // Taken as a triangle instead, one of the two windings is culled -- which is the thing the
+    // flag turns off.
+    tile.clear(0, 1.0);
+    const quad = pointTriangles(vertexAt(20, 20), 6, 0).?;
+    for (quad) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{
+        .draw_forward = false,
+        .front_is_clockwise = true,
+    });
+    try testing.expectEqual(@as(u32, 0), tile.at(20, 20));
 }

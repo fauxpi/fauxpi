@@ -240,6 +240,83 @@ pub fn indexSize(t: IndexType) u32 {
     };
 }
 
+/// How a fragment's depth is compared with the depth already in the tile. There is no separate
+/// switch for the test: a frame that does not want one sends `always` and turns the depth writes
+/// off, which is what the driver does.
+pub const CompareFunc = enum(u3) {
+    never = 0,
+    less = 1,
+    equal = 2,
+    lequal = 3,
+    greater = 4,
+    notequal = 5,
+    gequal = 6,
+    always = 7,
+};
+
+/// How a line's ends are shaped: cut where the line leaves the pixel's diamond, or square across
+/// the direction it runs. The second is what a driver asks for when it smooths lines.
+pub const LineRasterization = enum(u2) {
+    diamond_exit = 0,
+    perp_end_caps = 1,
+    _,
+};
+
+/// The state a Cfg Bits packet sets: which facings are drawn, how depth is tested and whether it
+/// is written, and the switches for blending, stencil and multisampling.
+///
+/// Every field of it is one draw's business, so like the blending packets it belongs to the draw
+/// recorded under it rather than to the list.
+pub const CfgBits = struct {
+    /// Whether a primitive facing the front is drawn, and whether one facing away is. Both off
+    /// is how a driver discards the rasteriser's output altogether. A point or a line is always
+    /// taken as forward facing, whichever way its widened quad happens to wind.
+    forward_facing: bool,
+    reverse_facing: bool,
+    /// Which winding is the front: clockwise on screen when this is set.
+    clockwise: bool,
+    depth_offset: bool,
+    line_rasterization: LineRasterization,
+    /// Zero for one sample a pixel; anything else asks for four.
+    oversample: u2,
+    wireframe: bool,
+    depth_test_function: CompareFunc,
+    /// Whether a fragment that passes the test writes its depth back. A frame that tests against
+    /// a depth buffer it is not building turns this off.
+    z_updates: bool,
+    early_z: bool,
+    early_z_updates: bool,
+    stencil: bool,
+    /// The master switch for blending, which the per-target mask in Blend Enables is under: the
+    /// driver sets both together, and a target blends only when both say so.
+    blend: bool,
+    point_fill: bool,
+    provoking_vertex: bool,
+
+    /// What the fields mean before a list has sent the packet: everything drawn, depth tested
+    /// and written the way the rest of this model did before it read the packet at all. The
+    /// chip's own reset state is not documented in Mesa's tables, and a guess of all-zero would
+    /// draw neither facing -- a frame that came out empty for want of a packet rather than for
+    /// want of a draw.
+    pub const default: CfgBits = .{
+        .forward_facing = true,
+        .reverse_facing = true,
+        .clockwise = true,
+        .depth_offset = false,
+        .line_rasterization = .diamond_exit,
+        .oversample = 0,
+        .wireframe = false,
+        .depth_test_function = .less,
+        .z_updates = true,
+        .early_z = false,
+        .early_z_updates = false,
+        .stencil = false,
+        .blend = true,
+        .point_fill = false,
+        .provoking_vertex = false,
+    };
+};
+
 /// A draw whose vertex numbers are read out of a buffer rather than counted up from a first one.
 /// `index_offset` is a count of bytes into that buffer, not of indices: a draw that starts part
 /// way through a shared index buffer says so here, and the driver has already multiplied.
@@ -332,6 +409,7 @@ pub const Decoded = union(enum) {
     /// driver sends the complement of the mask the application gave it, so a set bit here keeps
     /// a channel as it was.
     color_write_masks: struct { mask: u32 },
+    cfg_bits: CfgBits,
     /// How wide a point is drawn, in pixels, for the draws that follow -- unless the shader
     /// record says each vertex carries its own size, in which case this is not consulted.
     point_size: struct { size: f32 },
@@ -535,6 +613,23 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             return .{ .blend_constant_color = .{ .rgba = rgba } };
         },
         .color_write_masks => return .{ .color_write_masks = .{ .mask = @truncate(bits(body, 0, 32)) } },
+        .cfg_bits => return .{ .cfg_bits = .{
+            .forward_facing = bits(body, 0, 1) != 0,
+            .reverse_facing = bits(body, 1, 1) != 0,
+            .clockwise = bits(body, 2, 1) != 0,
+            .depth_offset = bits(body, 3, 1) != 0,
+            .line_rasterization = @fromBackingInt(@as(u2, @truncate(bits(body, 4, 2)))),
+            .oversample = @truncate(bits(body, 6, 2)),
+            .wireframe = bits(body, 11, 1) != 0,
+            .depth_test_function = @fromBackingInt(@as(u3, @truncate(bits(body, 12, 3)))),
+            .z_updates = bits(body, 15, 1) != 0,
+            .early_z = bits(body, 16, 1) != 0,
+            .early_z_updates = bits(body, 17, 1) != 0,
+            .stencil = bits(body, 18, 1) != 0,
+            .blend = bits(body, 19, 1) != 0,
+            .point_fill = bits(body, 20, 1) != 0,
+            .provoking_vertex = bits(body, 21, 1) != 0,
+        } },
         .point_size => return .{
             .point_size = .{ .size = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))) },
         },
@@ -785,4 +880,51 @@ test "the packets a frame is made of read back as what was written" {
     const tile = (try w.next()).?.tile_coordinates;
     try testing.expectEqual(@as(u12, 2), tile.column);
     try testing.expectEqual(@as(u12, 3), tile.row);
+}
+
+test "configuration bits come out of the one word they are packed into" {
+    // Fifteen switches in three payload bytes, each at an offset the chip's table gives it. Read
+    // one a bit out and a frame culls when it meant to blend, or tests depth the other way.
+    var b: Builder = .{};
+    b.op(.cfg_bits);
+    b.field(0, 1, 1); // forward facing drawn
+    b.field(2, 1, 1); // clockwise primitives are the front
+    b.field(4, 2, @backingInt(LineRasterization.perp_end_caps));
+    b.field(6, 2, 1); // oversampled
+    b.field(12, 3, @backingInt(CompareFunc.gequal));
+    b.field(15, 1, 1); // depth written
+    b.field(18, 1, 1); // stencil
+    b.field(19, 1, 1); // blending
+
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    const c = (try w.next()).?.cfg_bits;
+    try testing.expect(c.forward_facing);
+    try testing.expect(!c.reverse_facing);
+    try testing.expect(c.clockwise);
+    try testing.expect(!c.depth_offset);
+    try testing.expectEqual(LineRasterization.perp_end_caps, c.line_rasterization);
+    try testing.expectEqual(@as(u2, 1), c.oversample);
+    try testing.expect(!c.wireframe);
+    try testing.expectEqual(CompareFunc.gequal, c.depth_test_function);
+    try testing.expect(c.z_updates);
+    try testing.expect(!c.early_z);
+    try testing.expect(c.stencil);
+    try testing.expect(c.blend);
+    try testing.expect(!c.provoking_vertex);
+}
+
+test "a configuration of nothing draws neither facing" {
+    // All zero is how a driver throws the rasteriser's output away, so it must read back as
+    // both facings off rather than as a packet that was not there.
+    var b: Builder = .{};
+    b.op(.cfg_bits);
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    const c = (try w.next()).?.cfg_bits;
+    try testing.expect(!c.forward_facing);
+    try testing.expect(!c.reverse_facing);
+    try testing.expectEqual(CompareFunc.never, c.depth_test_function);
+    // And that is not what a list which never sent the packet gets.
+    try testing.expect(CfgBits.default.forward_facing and CfgBits.default.reverse_facing);
 }

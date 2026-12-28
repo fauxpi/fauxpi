@@ -61,6 +61,10 @@ pub const Draw = struct {
     /// sets neither gets one pixel, which is what the chip resets them to.
     point_size: f32 = 1,
     line_width: f32 = 1,
+    /// Which facings this draw draws, how it tests depth and whether it writes it, and the
+    /// master switches for blending and stencil -- the Cfg Bits packet in force when the draw
+    /// was recorded.
+    cfg: cl.CfgBits = cl.CfgBits.default,
 };
 
 /// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
@@ -76,6 +80,9 @@ pub const Indices = struct {
 /// The blending a draw was recorded under. Enabling blending without a configuration leaves the
 /// chip with nothing to blend by, so it is taken as off: a default of add-one-zero would be
 /// indistinguishable from no blending at all and would hide the driver's omission.
+///
+/// `on` is both switches: Cfg Bits holds the master one and Blend Enables the mask of targets
+/// under it, and the driver sets them together.
 fn currentBlend(on: bool, cfg: ?cl.BlendCfg, constant: [4]f32) ?draw_mod.Blend {
     if (!on) return null;
     return .{ .cfg = cfg orelse return null, .constant = constant };
@@ -222,6 +229,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_attributes: u5 = 0;
     var current_point_size: f32 = 1;
     var current_line_width: f32 = 1;
+    var current_cfg: cl.CfgBits = cl.CfgBits.default;
 
     while (try w.next()) |packet| switch (packet) {
         .tile_binning_mode_cfg => |cfg| {
@@ -239,6 +247,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         },
         .blend_constant_color => |c| current_constant = c.rgba,
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
+        .cfg_bits => |c| current_cfg = c,
         .point_size => |ps| current_point_size = ps.size,
         .line_width => |lw| current_line_width = lw.width,
         .vertex_array_prims => |d| {
@@ -252,10 +261,11 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .first_vertex = d.index_of_first_vertex,
                 .shader_record = current_record,
                 .attribute_count = current_attributes,
-                .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
+                .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
+                .cfg = current_cfg,
             };
             out.draw_count += 1;
         },
@@ -282,10 +292,11 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                     .kind = d.index_type,
                     .offset = d.index_offset,
                 },
-                .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
+                .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
+                .cfg = current_cfg,
             };
             out.draw_count += 1;
         },
@@ -454,6 +465,14 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
                     .blend = d.blend,
                     .write_mask = d.write_mask,
+                    .depth_func = d.cfg.depth_test_function,
+                    .depth_update = d.cfg.z_updates,
+                    .draw_forward = d.cfg.forward_facing,
+                    .draw_reverse = d.cfg.reverse_facing,
+                    .front_is_clockwise = d.cfg.clockwise,
+                    // A point or a line has no facing of its own: the quad it was widened into
+                    // winds whichever way its ends happened to fall.
+                    .has_facing = corners == 3,
                 });
             }
         }
@@ -1737,4 +1756,252 @@ test "a draw is recorded with the point size and line width in force when it was
     const plain = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
     try testing.expectEqual(@as(f32, 1), plain.draws[0].point_size);
     try testing.expectEqual(@as(f32, 1), plain.draws[0].line_width);
+}
+
+/// Writes a Cfg Bits packet at `p` and returns where the next packet goes.
+fn cfgBits(s: Scene, p: u32, c: cl.CfgBits) u32 {
+    s.field(p, 0, 1, @intFromBool(c.forward_facing));
+    s.field(p, 1, 1, @intFromBool(c.reverse_facing));
+    s.field(p, 2, 1, @intFromBool(c.clockwise));
+    s.field(p, 12, 3, @backingInt(c.depth_test_function));
+    s.field(p, 15, 1, @intFromBool(c.z_updates));
+    s.field(p, 19, 1, @intFromBool(c.blend));
+    return s.op(p, .cfg_bits);
+}
+
+test "a draw is recorded with the configuration bits in force when it was" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, .{
+        .forward_facing = true,
+        .reverse_facing = false,
+        .clockwise = true,
+        .depth_offset = false,
+        .line_rasterization = .diamond_exit,
+        .oversample = 0,
+        .wireframe = false,
+        .depth_test_function = .gequal,
+        .z_updates = false,
+        .early_z = false,
+        .early_z_updates = false,
+        .stencil = false,
+        .blend = true,
+        .point_fill = false,
+        .provoking_vertex = false,
+    });
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+
+    // A second draw under a configuration that discards everything: the first keeps the one it
+    // was recorded under rather than the list's last.
+    p = cfgBits(s, p, .{
+        .forward_facing = false,
+        .reverse_facing = false,
+        .clockwise = false,
+        .depth_offset = false,
+        .line_rasterization = .diamond_exit,
+        .oversample = 0,
+        .wireframe = false,
+        .depth_test_function = .never,
+        .z_updates = false,
+        .early_z = false,
+        .early_z_updates = false,
+        .stencil = false,
+        .blend = false,
+        .point_fill = false,
+        .provoking_vertex = false,
+    });
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 2), bin.draw_count);
+    try testing.expectEqual(cl.CompareFunc.gequal, bin.draws[0].cfg.depth_test_function);
+    try testing.expect(bin.draws[0].cfg.forward_facing and !bin.draws[0].cfg.reverse_facing);
+    try testing.expect(!bin.draws[0].cfg.z_updates);
+    try testing.expectEqual(cl.CompareFunc.never, bin.draws[1].cfg.depth_test_function);
+    try testing.expect(!bin.draws[1].cfg.forward_facing);
+
+    // A list that sends none draws both facings and tests depth as the model did before it read
+    // the packet at all.
+    p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+    const plain = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expect(plain.draws[0].cfg.forward_facing and plain.draws[0].cfg.reverse_facing);
+    try testing.expectEqual(cl.CompareFunc.less, plain.draws[0].cfg.depth_test_function);
+}
+
+/// Renders `s`'s one triangle under `c` and counts the pixels it painted.
+fn paintedUnder(s: Scene, m: *mmu.Mmu, ram: []u8, colour: u32, c: cl.CfgBits) !u32 {
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, c);
+    s.field(p, 0, 8, 4); // triangles
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = buildRenderList(s, 1, 1, 0xff00_0000);
+    const bin = try runBin(m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(m, Scene.rcl, rcl_end, &bin);
+    var n: u32 = 0;
+    for (0..64) |y| for (0..64) |x| {
+        if (pixelAt(ram, @intCast(x), @intCast(y), 1) == colour) n += 1;
+    };
+    return n;
+}
+
+test "the facing a frame culls is the one the configuration names" {
+    // Back-face culling, end to end. Nothing read these bits before: a frame that asked to cull
+    // got every triangle drawn, which looks right until something is drawn inside out.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    // Wound clockwise on screen, which these bits can call either facing.
+    const s = buildScene(ram, colour, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.clockwise = true; // clockwise is the front, and this triangle is clockwise
+
+    c.forward_facing = true;
+    c.reverse_facing = true;
+    const both = try paintedUnder(s, &m, ram, colour, c);
+    try testing.expect(both > 500);
+
+    // Culled as a front face.
+    c.forward_facing = false;
+    c.reverse_facing = true;
+    try testing.expectEqual(@as(u32, 0), try paintedUnder(s, &m, ram, colour, c));
+
+    // Kept as a front face, with the backs culled instead.
+    c.forward_facing = true;
+    c.reverse_facing = false;
+    try testing.expectEqual(both, try paintedUnder(s, &m, ram, colour, c));
+
+    // And with the other winding called the front, the same triangle is a back face: the bit
+    // decides which, so reading it the wrong way round culls exactly the wrong half of a frame.
+    c.clockwise = false;
+    try testing.expectEqual(@as(u32, 0), try paintedUnder(s, &m, ram, colour, c));
+}
+
+test "a frame's depth function comes from its configuration bits" {
+    // The scene's vertices sit at 0.5 and the tile is cleared to 1.0, so less-than draws and
+    // greater-than does not. A model hardwired to one of them gets the other frame backwards.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    const s = buildScene(ram, colour, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.depth_test_function = .less;
+    const near = try paintedUnder(s, &m, ram, colour, c);
+    try testing.expect(near > 500);
+
+    c.depth_test_function = .greater;
+    try testing.expectEqual(@as(u32, 0), try paintedUnder(s, &m, ram, colour, c));
+
+    c.depth_test_function = .never;
+    try testing.expectEqual(@as(u32, 0), try paintedUnder(s, &m, ram, colour, c));
+
+    c.depth_test_function = .always;
+    try testing.expectEqual(near, try paintedUnder(s, &m, ram, colour, c));
+}
+
+test "blending needs the master switch as well as the target's" {
+    // Cfg Bits holds the master switch and Blend Enables the mask of targets under it. The
+    // driver sets both together, so a frame with the mask and not the switch does not blend --
+    // and a model that read only the mask would blend a frame that asked not to.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0x8000_00ff, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const under = struct {
+        fn run(sc: Scene, mm: *mmu.Mmu, master: bool) !?draw_mod.Blend {
+            var c = cl.CfgBits.default;
+            c.blend = master;
+            var p = binListHead(sc, 1, 1);
+            p = cfgBits(sc, p, c);
+            sc.field(p, 0, 8, 1); // target zero's own switch, on either way
+            p = sc.op(p, .blend_enables);
+            sc.field(p, 24, 4, 1);
+            sc.field(p, 20, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+            sc.field(p, 16, 4, @backingInt(cl.BlendFactor.src_alpha));
+            sc.field(p, 12, 4, @backingInt(cl.BlendMode.add));
+            sc.field(p, 8, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+            sc.field(p, 4, 4, @backingInt(cl.BlendFactor.one));
+            sc.field(p, 0, 4, @backingInt(cl.BlendMode.add));
+            p = sc.op(p, .blend_cfg);
+            sc.field(p, 0, 8, 4);
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            return bin.draws[0].blend;
+        }
+    };
+
+    try testing.expect(try under.run(s, &m, true) != null);
+    try testing.expect(try under.run(s, &m, false) == null);
+}
+
+test "a point is drawn under a configuration that culls the facing its quad has" {
+    // A point's quad winds whichever way its ends happened to fall, and the chip takes points
+    // and lines as forward facing whatever that winding is. Here the quad is clockwise and the
+    // configuration calls counter-clockwise the front, so a model that culled points by their
+    // winding would drop this one -- and most frames cull something.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    const s = buildScene(ram, colour, .{ .{ 16, 16 }, .{ 44, 20 }, .{ 30, 44 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const points = struct {
+        fn run(sc: Scene, mm: *mmu.Mmu, r: []u8, c: cl.CfgBits) !u32 {
+            var p = binListHead(sc, 1, 1);
+            p = cfgBits(sc, p, c);
+            sc.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 8.0))));
+            p = sc.op(p, .point_size);
+            sc.field(p, 0, 8, 0); // points
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const rcl_end = buildRenderList(sc, 1, 1, 0xff00_0000);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+            var n: u32 = 0;
+            for (0..64) |y| for (0..64) |x| {
+                if (pixelAt(r, @intCast(x), @intCast(y), 1) == 0xff20_4080) n += 1;
+            };
+            return n;
+        }
+    };
+
+    var c = cl.CfgBits.default;
+    c.clockwise = false; // counter-clockwise is the front, and the quad is clockwise
+    c.forward_facing = true;
+    c.reverse_facing = false;
+    try testing.expectEqual(@as(u32, 3 * 8 * 8), try points.run(s, &m, ram, c));
+
+    // Points are discarded when the forward facing is off, though: that bit is the one that
+    // decides for them, which is why a driver turns it on even for a frame culling front faces.
+    c.forward_facing = false;
+    c.reverse_facing = true;
+    try testing.expectEqual(@as(u32, 0), try points.run(s, &m, ram, c));
 }
