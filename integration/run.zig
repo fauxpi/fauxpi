@@ -169,6 +169,12 @@ const Board = enum {
         return self != .four_b;
     }
 
+    /// Whether its USB sockets are behind a PCI Express link rather than on the SoC. Only a Pi 4's
+    /// are: every earlier board reaches USB over its own DWC2, which needs none of those drivers.
+    fn usbOverPcie(self: Board) bool {
+        return self == .four_b;
+    }
+
     /// The display and 3D overlay its `config.txt` asks for, which is what turns those nodes on:
     /// a board's own device tree ships them disabled. A Pi 4's is the `-pi4` one -- the same
     /// nodes, at the addresses a BCM2711 keeps them at, and its 3D core among them.
@@ -340,6 +346,13 @@ fn kernelBuild(arena: std.mem.Allocator, o: Options, kernel: Kernel) !KernelBuil
     const suffix = if (o.board.gpuModelled()) "vc4" else "v3d";
     kb.config = try arena.dupe([]const u8, &.{ fragment, gpu });
     kb.out_dir = try std.fmt.allocPrint(arena, "{s}-{s}", .{ kb.out_dir, suffix });
+    // A board whose USB is behind PCI Express needs the drivers for getting there, which no
+    // earlier board's kernel has any use for. Its kernels build in a directory of their own for
+    // the same reason the graphics pairings do.
+    if (o.board.usbOverPcie()) {
+        kb.config = try arena.dupe([]const u8, &.{ fragment, gpu, o.linux_config_usb });
+        kb.out_dir = try std.fmt.allocPrint(arena, "{s}-usb", .{kb.out_dir});
+    }
     // Every board's overlay is built beside its kernel, because every board's `config.txt` asks
     // for one: the nodes it turns on are where a driver finds the hardware at all.
     kb.overlay = try std.fmt.allocPrint(arena, "overlays/{s}.dtbo", .{o.board.overlay()});
@@ -443,6 +456,8 @@ const Options = struct {
     linux_config_vc4: []const u8 = "",
     /// The VideoCore VI's, merged into whichever kernel the one board with that core boots.
     linux_config_v3d: []const u8 = "",
+    /// PCI Express and xHCI, merged into the kernels of the one board whose USB is behind them.
+    linux_config_usb: []const u8 = "",
     tests: std.ArrayList([]const u8) = .empty,
     modes: std.ArrayList([]const u8) = .empty,
     /// The widths to boot, empty for every width the board has a kernel for.
@@ -495,6 +510,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.linux_config_vc4 = a["--linux-config-vc4=".len..];
         } else if (std.mem.startsWith(u8, a, "--linux-config-v3d=")) {
             o.linux_config_v3d = a["--linux-config-v3d=".len..];
+        } else if (std.mem.startsWith(u8, a, "--linux-config-usb=")) {
+            o.linux_config_usb = a["--linux-config-usb=".len..];
         } else if (std.mem.startsWith(u8, a, "--board=")) {
             const name = a["--board=".len..];
             o.board = Board.parse(name) orelse {
@@ -825,8 +842,13 @@ fn runTest(arena: std.mem.Allocator, io: std.Io, o: Options, boots: Kernel, cach
     const stderr_file = try std.Io.Dir.cwd().createFile(io, stderr_path, .{});
     defer stderr_file.close(io);
     const boot_start = now(io);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ o.fauxpi, "--headless", "--sd", image, "--model", o.board.model(), "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode });
+    // The keyboard test needs a key pressed at it, and a headless run has nobody at the keys, so
+    // FauxPi is asked to type one once the guest has the keyboard open.
+    if (std.mem.eql(u8, name, "linux_usb_input")) try argv.appendSlice(arena, &.{ "--type", "a" });
     var child = try std.process.spawn(io, .{
-        .argv = &.{ o.fauxpi, "--headless", "--sd", image, "--model", o.board.model(), "--hdmi-size", size, "--profile", profile_path, "--v3d", v3d_mode },
+        .argv = argv.items,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .{ .file = stderr_file },

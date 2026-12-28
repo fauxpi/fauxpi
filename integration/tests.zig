@@ -116,4 +116,5 @@ pub const linux64 = [_]Test{
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
     .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET, the Ethernet in a Pi 4's own chip" },
+    .{ .name = "linux_usb_input", .about = "a key press read from a USB keyboard, over the PCI Express link and the xHCI behind it; needs a board whose USB is there" },
 };

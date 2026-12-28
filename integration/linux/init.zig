@@ -172,6 +172,8 @@ const tests = [_]Test{
     .{ .name = "linux_vc4", .run = vc4Card },
     .{ .name = "linux_v3d_submit", .run = v3dSubmit },
     .{ .name = "linux_kms64", .run = modeset64 },
+    // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
+    .{ .name = "linux_usb_input", .run = usbInput },
 };
 
 /// The boot: the kernel to init, and the vc4 driver to its device.
@@ -556,6 +558,77 @@ fn network(p: Params, r: *Result) void {
     r.add("round_trips", answered);
     r.add("lost", lost);
     r.add("bytes", (answered + lost) * request.len + answered * reply.len);
+}
+
+/// Opens the keyboard's input device, waiting for it to appear. Which `/dev/input/event*` it is
+/// cannot be assumed: a board's own devices are there too -- a Pi 4's two HDMI sockets each put a
+/// jack detector in front of the keyboard -- so each is opened and asked its name.
+///
+/// Bounded the way `openCard` is: a device that has not turned up in ten seconds is not going to,
+/// and saying so beats leaving the boot to the runner's watchdog, which can only report that the
+/// test never finished.
+fn openKeyboard() i32 {
+    // EVIOCGNAME(64): what the driver calls the device, which is the only way to tell them apart.
+    const EVIOCGNAME: u32 = (2 << 30) | (64 << 16) | ('E' << 8) | 0x06;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        for (0..16) |i| {
+            var path: [24:0]u8 = @splat(0);
+            _ = std.fmt.bufPrint(&path, "/dev/input/event{d}", .{i}) catch unreachable;
+            const rc = linux.open(&path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            const fd: i32 = @intCast(rc);
+            var buf: [64]u8 = @splat(0);
+            if (linux.errno(linux.ioctl(fd, EVIOCGNAME, @intFromPtr(&buf))) == .SUCCESS and
+                std.mem.indexOf(u8, &buf, "Keyboard") != null)
+            {
+                return fd;
+            }
+            _ = linux.close(fd);
+        }
+        if (tries == 1000) fail("no keyboard in /dev/input", .{});
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+/// Takes a key press from the keyboard plugged into the board. Everything between the key and
+/// here is under test: the PCI Express link, the xHCI controller behind it, the rings the driver
+/// drives it with, and the HID device on one of its root ports.
+///
+/// Nobody is at the keys of a headless run, so FauxPi types for us: the runner passes `--type`,
+/// and FauxPi sends the text once the guest has the keyboard open.
+fn usbInput(p: Params, r: *Result) void {
+    _ = p;
+    const fd = openKeyboard();
+    // What the kernel delivers for each event: when, what kind, which code, and what it did. The
+    // time is two longs, so this is 16 bytes on a 32-bit kernel and 24 on a 64-bit one, which is
+    // why it is written in terms of `usize` rather than either.
+    const Event = extern struct { time: [2]usize, kind: u16, code: u16, value: i32 };
+    const EV_KEY = 1;
+
+    var presses: u64 = 0;
+    var code: u64 = 0;
+    const deadline = now() + 10_000_000;
+    while (presses == 0) {
+        var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&pfd, 1, 1000);
+        var buf: [16 * @sizeOf(Event)]u8 = undefined;
+        const rc = linux.read(fd, &buf, buf.len);
+        if (linux.errno(rc) == .SUCCESS and rc > 0) {
+            var off: usize = 0;
+            while (off + @sizeOf(Event) <= rc) : (off += @sizeOf(Event)) {
+                const e: *align(1) const Event = @ptrCast(&buf[off]);
+                if (e.kind == EV_KEY and e.value == 1) {
+                    presses += 1;
+                    code = e.code;
+                }
+            }
+        }
+        if (now() > deadline) fail("no key came from the USB keyboard in ten seconds", .{});
+    }
+    r.add("presses", presses);
+    r.add("key", code);
 }
 
 fn syscalls(p: Params, r: *Result) void {

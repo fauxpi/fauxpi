@@ -207,6 +207,7 @@ fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *st
     run.addPrefixedFileArg("--linux-config64=", b.path("integration/linux/linux64.config"));
     run.addPrefixedFileArg("--linux-config-vc4=", b.path("integration/linux/vc4.config"));
     run.addPrefixedFileArg("--linux-config-v3d=", b.path("integration/linux/v3d.config"));
+    run.addPrefixedFileArg("--linux-config-usb=", b.path("integration/linux/usb.config"));
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
