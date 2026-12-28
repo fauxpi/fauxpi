@@ -684,6 +684,11 @@ pub const Tile = struct {
     origin_y: u32 = 0,
     width: u32 = tile_size,
     height: u32 = tile_size,
+    /// How many samples a pixel of this tile holds: one, or four when the frame is
+    /// multisampled. The buffers below are the same memory either way, which is the reason a
+    /// multisampled frame's tiles are half as wide and half as tall -- the chip has one tile
+    /// buffer and four samples of a 64-by-64 tile would not fit in it.
+    samples: u32 = 1,
     color: [tile_size * tile_size]u32 = @splat(0),
     depth: [tile_size * tile_size]f32 = @splat(1.0),
 
@@ -692,14 +697,58 @@ pub const Tile = struct {
         @memset(&self.depth, depth);
     }
 
+    /// Where a pixel's sample `s` sits in the buffers: the samples of one pixel are together,
+    /// so that a resolve reads four words in a row.
+    pub fn index(self: *const Tile, x: u32, y: u32, s: u32) usize {
+        return (@as(usize, y) * self.width + x) * self.samples + s;
+    }
+
+    /// A pixel's first sample, which for a single-sampled tile is the pixel.
     pub fn at(self: *const Tile, x: u32, y: u32) u32 {
-        return self.color[y * self.width + x];
+        return self.color[self.index(x, y, 0)];
+    }
+
+    /// A pixel's colour as a store resolves it: the mean of its samples, which is what makes a
+    /// multisampled edge a gradient rather than a staircase.
+    pub fn resolved(self: *const Tile, x: u32, y: u32) u32 {
+        if (self.samples == 1) return self.at(x, y);
+        var sum: [4]u32 = @splat(0);
+        for (0..self.samples) |s| {
+            const px = self.color[self.index(x, y, @intCast(s))];
+            for (&sum, 0..) |*c, k| c.* += (px >> @intCast(k * 8)) & 0xff;
+        }
+        var out: u32 = 0;
+        for (sum, 0..) |c, k| {
+            out |= ((c + self.samples / 2) / self.samples) << @intCast(k * 8);
+        }
+        return out;
     }
 };
 
-/// How wide and tall a tile is. The chip supports smaller ones for multisampled frames, but a
-/// single-sampled frame on a BCM2711 uses this.
+/// How wide and tall a tile is, single-sampled: the most colour and depth the chip's tile buffer
+/// holds at thirty-two bits a pixel.
 pub const tile_size = 64;
+
+/// How wide and tall a multisampled tile is. Four samples a pixel take four times the memory and
+/// the buffer does not grow, so the tile shrinks by half each way -- which means a multisampled
+/// frame is walked in four times as many tiles, and a model that kept the larger tile would
+/// write every tile of such a frame to the wrong place.
+pub const ms_tile_size = 32;
+
+/// How many samples a pixel holds when a frame is multisampled.
+pub const ms_samples = 4;
+
+/// Where sample `s` of a pixel sits inside it, in pixels from its top left corner.
+///
+/// Four samples are a rotated grid rather than the corners of a square: no two share a row or a
+/// column, so an edge at any angle crosses them one at a time and a long thin triangle still
+/// covers some of them. The offsets are the chip's own (Mesa's `v3d_get_sample_position`).
+/// A single-sampled pixel has one sample, at its centre.
+pub fn samplePosition(samples: u32, s: u32) [2]f32 {
+    if (samples <= 1) return .{ 0.5, 0.5 };
+    const x_eighths = [4]f32{ -1, 3, -3, 1 };
+    return .{ 0.5 + x_eighths[s & 3] * 0.125, 0.125 + @as(f32, @floatFromInt(s & 3)) * 0.25 };
+}
 
 /// What a triangle needs besides its vertices to be drawn.
 pub const RasterOptions = struct {
@@ -724,6 +773,18 @@ pub const RasterOptions = struct {
     /// Written the way the packet carries it, which is the opposite way round from the mask an
     /// application asks for.
     write_mask: u4 = 0,
+    /// How many samples a pixel of the tile holds, which the rendering mode configuration sets
+    /// for the whole frame.
+    samples: u32 = 1,
+    /// Whether coverage is worked out at each sample's own position rather than at the pixel's
+    /// centre. The two are separate: the tile buffer is multisampled by the rendering mode
+    /// configuration and the rasteriser is oversampled by Cfg Bits, and a frame that has the
+    /// first without the second writes the same colour to all four samples of every pixel it
+    /// covers -- which is how a driver blits into a multisampled buffer.
+    oversample: bool = false,
+    /// Which samples this frame writes at all, from Sample State. A mask of nothing draws
+    /// nothing, which is how a frame turns a draw off without removing it.
+    sample_mask: u4 = 0xf,
 };
 
 /// What blending a target takes: the two modes, their four factors, and the constant colour any
@@ -996,45 +1057,97 @@ const Batch = struct {
     px: [lanes]u32 = @splat(0),
     py: [lanes]u32 = @splat(0),
     z: [lanes]f32 = @splat(0),
+    /// Which of each pixel's samples this triangle covered and the depth test let through, and
+    /// the depth interpolated at each of them. A single-sampled pixel has one, which is the
+    /// pixel: the same arithmetic, with the sample at the centre.
+    cover_mask: [lanes]u4 = @splat(0),
+    sample_z: [lanes][ms_samples]f32 = @splat(@splat(0)),
     w: [lanes]f32 = @splat(1),
     vary: [max_varyings]sim.Vec = @splat(@as(sim.Vec, @splat(0))),
     vary_const: [max_varyings]sim.Vec = @splat(@as(sim.Vec, @splat(0))),
     frag_w: sim.Vec = @splat(0),
     frag_z: sim.Vec = @splat(0),
 
-    /// Adds a pixel to the batch if the triangle covers it and it passes the depth test.
-    /// Returns whether it was added.
+    /// The three edge functions at a point, signed so that all three are positive inside the
+    /// triangle whichever way it winds.
+    fn edgesAt(self: *const Batch, cx: f32, cy: f32) [3]f32 {
+        return .{
+            edge(self.v[1].x(), self.v[1].y(), self.v[2].x(), self.v[2].y(), cx, cy) * self.sign,
+            edge(self.v[2].x(), self.v[2].y(), self.v[0].x(), self.v[0].y(), cx, cy) * self.sign,
+            edge(self.v[0].x(), self.v[0].y(), self.v[1].x(), self.v[1].y(), cx, cy) * self.sign,
+        };
+    }
+
+    /// The barycentric weights of a point, whether or not the triangle covers it: the edge
+    /// functions divided by the area, which is why an edge function is what the chip computes.
+    /// Outside the triangle one of them is negative, and what they give is an extrapolation.
+    fn weightsOf(self: *const Batch, e: [3]f32) [3]f32 {
+        return .{ e[0] / self.area, e[1] / self.area, e[2] / self.area };
+    }
+
+    /// The weights of a point the triangle covers, or null when it does not.
+    fn weightsAt(self: *const Batch, cx: f32, cy: f32) ?[3]f32 {
+        const e = self.edgesAt(cx, cy);
+        if (e[0] < 0 or e[1] < 0 or e[2] < 0) return null;
+        // A point exactly on an edge goes to one triangle of the pair that share it, not both.
+        if ((e[0] == 0 and !self.shares[0]) or (e[1] == 0 and !self.shares[1]) or
+            (e[2] == 0 and !self.shares[2])) return null;
+        return self.weightsOf(e);
+    }
+
+    fn depthAt(self: *const Batch, b: [3]f32) f32 {
+        return b[0] * self.v[0].z + b[1] * self.v[1].z + b[2] * self.v[2].z;
+    }
+
+    /// Adds a pixel to the batch if the triangle covers any of its samples and they pass the
+    /// depth test. Returns whether it was added.
     fn cover(self: *Batch, x: u32, y: u32) bool {
-        const cx = @as(f32, @floatFromInt(self.tile.origin_x + x)) + 0.5;
-        const cy = @as(f32, @floatFromInt(self.tile.origin_y + y)) + 0.5;
-        const e0 = edge(self.v[1].x(), self.v[1].y(), self.v[2].x(), self.v[2].y(), cx, cy) * self.sign;
-        const e1 = edge(self.v[2].x(), self.v[2].y(), self.v[0].x(), self.v[0].y(), cx, cy) * self.sign;
-        const e2 = edge(self.v[0].x(), self.v[0].y(), self.v[1].x(), self.v[1].y(), cx, cy) * self.sign;
-        if (e0 < 0 or e1 < 0 or e2 < 0) return false;
-        // A pixel exactly on an edge goes to one triangle of the pair that share it, not both.
-        if ((e0 == 0 and !self.shares[0]) or (e1 == 0 and !self.shares[1]) or
-            (e2 == 0 and !self.shares[2])) return false;
+        const fx = @as(f32, @floatFromInt(self.tile.origin_x + x));
+        const fy = @as(f32, @floatFromInt(self.tile.origin_y + y));
 
-        // The three edge functions, divided by the triangle's area, are the barycentric weights:
-        // the chip computes them this way too, which is why an edge function is what it has.
-        const b0 = e0 / self.area;
-        const b1 = e1 / self.area;
-        const b2 = e2 / self.area;
+        // Coverage, sample by sample. A sample of a pixel the rasteriser is not oversampling
+        // sits at the pixel's centre like every other, so the four stand or fall together --
+        // which is the whole difference between a multisampled buffer written by a draw and one
+        // written by a blit.
+        var mask: u4 = 0;
+        var zs: [ms_samples]f32 = @splat(0);
+        for (0..@min(self.tile.samples, ms_samples)) |s| {
+            // The sample mask applies only to a multisampled frame, which is what GL says and
+            // what the chip does: a single-sampled draw is not turned off by it.
+            if (self.tile.samples > 1 and self.opts.sample_mask >> @intCast(s) & 1 == 0) continue;
+            const off = samplePosition(if (self.opts.oversample) self.tile.samples else 1, @intCast(s));
+            const b = self.weightsAt(fx + off[0], fy + off[1]) orelse continue;
+            const z = self.depthAt(b);
+            if (!depthPasses(self.opts.depth_func, z, self.tile.depth[self.tile.index(x, y, @intCast(s))])) continue;
+            zs[s] = z;
+            mask |= @as(u4, 1) << @intCast(s);
+        }
+        if (mask == 0) return false;
 
-        const z = b0 * self.v[0].z + b1 * self.v[1].z + b2 * self.v[2].z;
-        const i = y * self.tile.width + x;
-        if (!depthPasses(self.opts.depth_func, z, self.tile.depth[i])) return false;
+        // The varyings are interpolated at the pixel's centre whichever samples were covered,
+        // which is what the chip does: a fragment shader runs once a pixel, not once a sample.
+        // For a pixel the triangle covers only partly, the centre may lie outside it, and the
+        // weights then extrapolate -- as they do in the chip.
+        const centre = self.weightsAt(fx + 0.5, fy + 0.5) orelse
+            self.weightsOf(self.edgesAt(fx + 0.5, fy + 0.5));
+        const z = self.depthAt(centre);
 
         // Perspective-correct interpolation: the weights interpolate 1/W linearly, and the W a
         // shader is given is one over that. Interpolating W itself would be wrong by exactly
         // the amount that makes a texture on a sloping surface look like a cheap one.
-        const recip_w = b0 * self.v[0].recip_w + b1 * self.v[1].recip_w + b2 * self.v[2].recip_w;
+        const recip_w = centre[0] * self.v[0].recip_w + centre[1] * self.v[1].recip_w +
+            centre[2] * self.v[2].recip_w;
         const w: f32 = if (recip_w == 0) 0 else 1.0 / recip_w;
 
         const lane = self.count;
+        const b0 = centre[0];
+        const b1 = centre[1];
+        const b2 = centre[2];
         self.px[lane] = x;
         self.py[lane] = y;
         self.z[lane] = z;
+        self.cover_mask[lane] = mask;
+        self.sample_z[lane] = zs;
         self.w[lane] = w;
         self.frag_w[lane] = @bitCast(w);
         self.frag_z[lane] = @bitCast(z);
@@ -1083,9 +1196,15 @@ const Batch = struct {
                 // what a discarded fragment needs: painting it black would be worse than not
                 // drawing it at all.
                 if (result.tlb_mask >> @intCast(lane) & 1 == 0) continue;
-                const i = self.py[lane] * self.tile.width + self.px[lane];
-                self.tile.color[i] = try colorToWrite(self.opts, color[lane], self.tile.color[i]);
-                if (self.opts.depth_update) self.tile.depth[i] = self.z[lane];
+                // Only the samples the triangle covered. A multisampled edge is a gradient
+                // because a pixel along it keeps some of its old samples and takes some new
+                // ones, and the store averages the four.
+                for (0..@min(self.tile.samples, ms_samples)) |s| {
+                    if (self.cover_mask[lane] >> @intCast(s) & 1 == 0) continue;
+                    const i = self.tile.index(self.px[lane], self.py[lane], @intCast(s));
+                    self.tile.color[i] = try colorToWrite(self.opts, color[lane], self.tile.color[i]);
+                    if (self.opts.depth_update) self.tile.depth[i] = self.sample_z[lane][s];
+                }
             }
         }
         self.count = 0;
@@ -2017,4 +2136,183 @@ test "a point is drawn whichever way the quad it was widened into winds" {
         .front_is_clockwise = true,
     });
     try testing.expectEqual(@as(u32, 0), tile.at(20, 20));
+}
+
+test "the four samples of a pixel are a rotated grid, no two sharing a row or a column" {
+    // A square of four would leave a near-horizontal edge crossing two at once, and the
+    // gradient along it would have two steps rather than four.
+    var xs: [4]f32 = undefined;
+    var ys: [4]f32 = undefined;
+    for (0..4) |s| {
+        const p = samplePosition(4, @intCast(s));
+        xs[s] = p[0];
+        ys[s] = p[1];
+        // Inside the pixel, which is where a sample of it has to be.
+        try testing.expect(p[0] > 0 and p[0] < 1 and p[1] > 0 and p[1] < 1);
+    }
+    for (0..4) |a| for (a + 1..4) |b| {
+        try testing.expect(xs[a] != xs[b]);
+        try testing.expect(ys[a] != ys[b]);
+    };
+    // A pixel with one sample has it at the centre, which is what makes the single-sampled path
+    // the same arithmetic rather than a second one.
+    try testing.expectEqual([2]f32{ 0.5, 0.5 }, samplePosition(1, 0));
+}
+
+test "a store resolves a pixel's samples to their mean" {
+    var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    tile.clear(0xff00_0000, 1.0);
+    // Three samples white and one left black: three quarters of the way to white, which is the
+    // gradient a multisampled edge is made of.
+    for (0..3) |s| tile.color[tile.index(5, 5, @intCast(s))] = 0xffff_ffff;
+    const px = tile.resolved(5, 5);
+    try testing.expectEqual(@as(u32, 0xbf), px & 0xff);
+    try testing.expectEqual(@as(u32, 0xbf), (px >> 8) & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), px >> 24);
+    // The first sample on its own is the other thing a store can write, and it is not the mean.
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(5, 5));
+
+    // A single-sampled pixel resolves to itself, with no arithmetic to get wrong.
+    var plain: Tile = .{};
+    plain.clear(0xff12_3456, 1.0);
+    try testing.expectEqual(@as(u32, 0xff12_3456), plain.resolved(5, 5));
+}
+
+test "a multisampled edge covers some of a pixel's samples and not others" {
+    // The whole of multisampling: a pixel the edge runs through keeps some of its old samples
+    // and takes some new ones, so the resolve gives a part-way colour rather than one or other.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    tile.clear(0xff00_0000, 1.0);
+
+    // A triangle whose right edge is vertical, falling halfway through column ten: two of that
+    // column's samples are to its left and two to its right.
+    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .xy = packXy(10.5, 0) };
+    const v2: ShadedVertex = .{ .xy = packXy(10.5, 30) };
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
+        .samples = ms_samples,
+        .oversample = true,
+    });
+
+    // Well inside: every sample covered, so the resolve is the colour itself.
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.resolved(2, 2));
+    // Along the edge: part way between the two, which is neither of them.
+    const mixed = tile.resolved(10, 2);
+    try testing.expect(mixed & 0xff > 0 and mixed & 0xff < 0xff);
+    // Beyond it: nothing.
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.resolved(12, 2));
+
+    // Without the oversampling the same triangle writes all four samples of every pixel its
+    // centre falls in, so no pixel comes out part way: that is the difference the bit makes.
+    var flat: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    flat.clear(0xff00_0000, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &flat, v0, v1, v2, .{
+        .samples = ms_samples,
+        .oversample = false,
+    });
+    for (0..ms_tile_size) |x| {
+        const px = flat.resolved(@intCast(x), 2);
+        try testing.expect(px == 0xffff_ffff or px == 0xff00_0000);
+    }
+}
+
+test "the sample mask keeps a multisampled draw out of the samples it names" {
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    tile.clear(0xff00_0000, 1.0);
+
+    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .xy = packXy(20, 0) };
+    const v2: ShadedVertex = .{ .xy = packXy(0, 20) };
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
+        .samples = ms_samples,
+        .oversample = true,
+        .sample_mask = 0b0011,
+    });
+    // Two samples of four, so halfway to white even well inside the triangle.
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.color[tile.index(2, 2, 0)]);
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.color[tile.index(2, 2, 2)]);
+    try testing.expect(tile.resolved(2, 2) & 0xff > 0x7d and tile.resolved(2, 2) & 0xff < 0x82);
+
+    // A mask of nothing draws nothing, which is how a frame turns a draw off.
+    tile.clear(0xff00_0000, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
+        .samples = ms_samples,
+        .oversample = true,
+        .sample_mask = 0,
+    });
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.resolved(2, 2));
+
+    // And it is ignored for a single-sampled frame, which is what GL says and what the chip
+    // does -- a model that applied it anyway would lose the draw altogether.
+    var plain: Tile = .{};
+    plain.clear(0xff00_0000, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &plain, v0, v1, v2, .{ .sample_mask = 0b1110 });
+    try testing.expectEqual(@as(u32, 0xffff_ffff), plain.at(2, 2));
+}
+
+test "each sample of a multisampled pixel has its own depth" {
+    // A triangle passing through another at an angle hides part of a pixel and not the rest,
+    // which only comes out if the depth buffer has a value a sample rather than a value a pixel.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    tile.clear(0xff00_0000, 1.0);
+
+    // A flat triangle at 0.5 over the whole corner.
+    const far = colorUniforms(0xff00_00ff);
+    // At 0.52 rather than 0.5, so that where the sloping triangle crosses it falls in the middle
+    // of a pixel rather than exactly on the boundary between two.
+    const a: ShadedVertex = .{ .xy = packXy(0, 0), .z = 0.52 };
+    const b: ShadedVertex = .{ .xy = packXy(20, 0), .z = 0.52 };
+    const c: ShadedVertex = .{ .xy = packXy(0, 20), .z = 0.52 };
+    try rasterizeTriangle(fs, &far, null, &tile, a, b, c, .{ .samples = ms_samples, .oversample = true });
+    for (0..ms_samples) |s| {
+        try testing.expectApproxEqAbs(@as(f32, 0.52), tile.depth[tile.index(2, 2, @intCast(s))], 1e-5);
+    }
+
+    // A second triangle sloping from in front of it to behind it across the same pixels: at the
+    // pixel where they cross, some samples are nearer and some are farther.
+    const near = colorUniforms(0xffff_0000);
+    var d = a;
+    var e = b;
+    var f_ = c;
+    d.z = 0.1;
+    e.z = 0.9;
+    f_.z = 0.1;
+    try rasterizeTriangle(fs, &near, null, &tile, d, e, f_, .{ .samples = ms_samples, .oversample = true });
+
+    // Somewhere along the crossing, a pixel with both colours in it.
+    var mixed: u32 = 0;
+    for (0..20) |x| {
+        var seen_near = false;
+        var seen_far = false;
+        for (0..ms_samples) |s| {
+            const px = tile.color[tile.index(@intCast(x), 1, @intCast(s))];
+            if (px == 0xffff_0000) seen_near = true;
+            if (px == 0xff00_00ff) seen_far = true;
+        }
+        if (seen_near and seen_far) mixed += 1;
+    }
+    try testing.expect(mixed > 0);
+
+    // And each sample keeps the depth interpolated at its own position, not the pixel's: a
+    // sloping triangle leaves four different values in one pixel. Writing the centre's depth to
+    // all four would leave nothing for the next draw's per-sample test to tell apart.
+    var sloped: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
+    sloped.clear(0xff00_0000, 1.0);
+    try rasterizeTriangle(fs, &near, null, &sloped, d, e, f_, .{
+        .samples = ms_samples,
+        .oversample = true,
+    });
+    var depths: [ms_samples]f32 = undefined;
+    for (0..ms_samples) |s| depths[s] = sloped.depth[sloped.index(8, 1, @intCast(s))];
+    for (0..ms_samples) |p| for (p + 1..ms_samples) |q| {
+        try testing.expect(depths[p] != depths[q]);
+    };
 }

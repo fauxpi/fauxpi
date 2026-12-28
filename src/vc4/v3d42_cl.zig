@@ -159,6 +159,16 @@ pub const RenderCommon = struct {
 
 /// Where in memory a tile's colour goes, and in what shape. `address` is zero for a store whose
 /// buffer the packet does not name, which is how a frame throws a tile away.
+/// How a store turns a multisampled tile into the pixels it writes. A frame that resolves its
+/// samples says `four_x`; one writing a multisampled texture for something else to read says
+/// `all_samples` and writes four times as much.
+pub const DecimateMode = enum(u2) {
+    sample_zero = 0,
+    four_x = 1,
+    all_samples = 3,
+    _,
+};
+
 pub const TileBufferGeneral = struct {
     buffer_to_store: u4,
     /// How the pixels are to be written: which of the chip's sixty-odd formats.
@@ -169,6 +179,9 @@ pub const TileBufferGeneral = struct {
     height_in_ub_or_stride: u20,
     address: u32,
     clear_buffer_being_stored: bool,
+    /// How the samples of a multisampled tile become the pixels written. Meaningless for a
+    /// single-sampled tile, whose pixels are its samples.
+    decimate_mode: DecimateMode,
 };
 
 /// Where the shader records are, which is how one packet stands for three shaders, their
@@ -409,6 +422,10 @@ pub const Decoded = union(enum) {
     /// driver sends the complement of the mask the application gave it, so a set bit here keeps
     /// a channel as it was.
     color_write_masks: struct { mask: u32 },
+    /// Which samples a multisampled frame writes at all. The sixteen bits of coverage that
+    /// travel with it are not read: they scale a fragment's alpha for a smoothed line, which
+    /// this model does not draw, and a field nobody reads is worse than one that is not there.
+    sample_state: struct { mask: u4 },
     cfg_bits: CfgBits,
     /// How wide a point is drawn, in pixels, for the draws that follow -- unless the shader
     /// record says each vertex carries its own size, in which case this is not consulted.
@@ -557,6 +574,7 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
                 .memory_format = @fromBackingInt(@intCast(@as(u3, @truncate(bits(body, 4, 3))))),
                 .output_image_format = @truncate(bits(body, 12, 6)),
                 .clear_buffer_being_stored = bits(body, 18, 1) != 0,
+                .decimate_mode = @fromBackingInt(@as(u2, @truncate(bits(body, 10, 2)))),
                 // Twenty bits that straddle three bytes, and the only thing that says where the
                 // next row of a raster buffer begins.
                 .height_in_ub_or_stride = @truncate(bits(body, 28, 20)),
@@ -613,6 +631,7 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             return .{ .blend_constant_color = .{ .rgba = rgba } };
         },
         .color_write_masks => return .{ .color_write_masks = .{ .mask = @truncate(bits(body, 0, 32)) } },
+        .sample_state => return .{ .sample_state = .{ .mask = @truncate(bits(body, 0, 4)) } },
         .cfg_bits => return .{ .cfg_bits = .{
             .forward_facing = bits(body, 0, 1) != 0,
             .reverse_facing = bits(body, 1, 1) != 0,

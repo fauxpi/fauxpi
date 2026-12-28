@@ -65,6 +65,8 @@ pub const Draw = struct {
     /// master switches for blending and stencil -- the Cfg Bits packet in force when the draw
     /// was recorded.
     cfg: cl.CfgBits = cl.CfgBits.default,
+    /// Which of a multisampled pixel's samples this draw writes, from Sample State.
+    sample_mask: u4 = 0xf,
 };
 
 /// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
@@ -194,6 +196,10 @@ fn primitiveTriangles(
 pub const BinResult = struct {
     width: u32 = 0,
     height: u32 = 0,
+    /// Whether the frame holds four samples a pixel, from Tile Binning Mode Cfg. The render list
+    /// says so too, and the two have to agree: the binner sorts primitives into tiles of one
+    /// size and the renderer draws tiles of another if they do not.
+    multisample: bool = false,
     draws: [max_draws]Draw = undefined,
     draw_count: usize = 0,
     draws_dropped: usize = 0,
@@ -230,11 +236,14 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_point_size: f32 = 1;
     var current_line_width: f32 = 1;
     var current_cfg: cl.CfgBits = cl.CfgBits.default;
+    // Every sample written, until a Sample State packet narrows it.
+    var current_sample_mask: u4 = 0xf;
 
     while (try w.next()) |packet| switch (packet) {
         .tile_binning_mode_cfg => |cfg| {
             out.width = cfg.width_in_pixels;
             out.height = cfg.height_in_pixels;
+            out.multisample = cfg.multisample;
         },
         .gl_shader_state => |s| {
             current_record = s.address;
@@ -248,6 +257,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         .blend_constant_color => |c| current_constant = c.rgba,
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
         .cfg_bits => |c| current_cfg = c,
+        .sample_state => |ss| current_sample_mask = ss.mask,
         .point_size => |ps| current_point_size = ps.size,
         .line_width => |lw| current_line_width = lw.width,
         .vertex_array_prims => |d| {
@@ -266,6 +276,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
+                .sample_mask = current_sample_mask,
             };
             out.draw_count += 1;
         },
@@ -297,6 +308,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
+                .sample_mask = current_sample_mask,
             };
             out.draw_count += 1;
         },
@@ -315,7 +327,22 @@ const RenderState = struct {
     store_address: u32 = 0,
     store_stride: u32 = 0,
     store_format: cl.MemoryFormat = .raster,
+    /// Whether the tile buffer holds four samples a pixel. It decides the size of a tile as well
+    /// as its depth, the buffer being the same memory either way.
+    multisample: bool = false,
+    /// How the store turns those samples into pixels.
+    decimate: cl.DecimateMode = .four_x,
 };
+
+/// How wide and tall this frame's tiles are: half as much each way when it is multisampled,
+/// because four samples of a 64-by-64 tile would not fit in the chip's tile buffer.
+fn tileExtent(state: *const RenderState) u32 {
+    return if (state.multisample) draw_mod.ms_tile_size else tile_size;
+}
+
+fn sampleCount(state: *const RenderState) u32 {
+    return if (state.multisample) draw_mod.ms_samples else 1;
+}
 
 /// Walks a render list, drawing each tile it visits and writing it where the list says.
 ///
@@ -325,7 +352,11 @@ const RenderState = struct {
 pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error!usize {
     if (end < start) return 0;
     var w = cl.Walker.init(m, start, end);
-    var state: RenderState = .{ .width = bin.width, .height = bin.height };
+    var state: RenderState = .{
+        .width = bin.width,
+        .height = bin.height,
+        .multisample = bin.multisample,
+    };
     var tile: Tile = .{};
     var tiles_drawn: usize = 0;
     var tile_valid = false;
@@ -334,6 +365,7 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         .render_common => |c| {
             state.width = c.width_in_pixels;
             state.height = c.height_in_pixels;
+            state.multisample = c.multisample;
         },
         // The clear colour arrives in pieces, the first of which holds the colour a
         // single-sampled 32-bit target is cleared to.
@@ -345,6 +377,7 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
             state.store_address = s.address;
             state.store_stride = s.height_in_ub_or_stride;
             state.store_format = s.memory_format;
+            state.decimate = s.decimate_mode;
             // A store with no address is how a frame throws a tile away, which a depth buffer
             // nobody reads back is stored as.
             if (tile_valid and s.address != 0) storeTile(m, &tile, &state);
@@ -357,8 +390,8 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         // A supertile is a block of tiles the chip walks together. Each of its tiles is drawn in
         // turn, which is what the implicit tile list inside it would have done.
         .supertile_coordinates => |s| {
-            const across = tilesAcross(state.width);
-            const down = tilesDown(state.height);
+            const across = tilesAcross(state.width, tileExtent(&state));
+            const down = tilesDown(state.height, tileExtent(&state));
             for (0..supertile_tiles) |dy| {
                 for (0..supertile_tiles) |dx| {
                     const col = @as(u32, s.column) * supertile_tiles + @as(u32, @intCast(dx));
@@ -387,12 +420,12 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
 /// size is what a driver picks for a single-sampled frame on a BCM2711.
 const supertile_tiles = 4;
 
-pub fn tilesAcross(width: u32) u32 {
-    return (width + tile_size - 1) / tile_size;
+pub fn tilesAcross(width: u32, extent: u32) u32 {
+    return (width + extent - 1) / extent;
 }
 
-pub fn tilesDown(height: u32) u32 {
-    return (height + tile_size - 1) / tile_size;
+pub fn tilesDown(height: u32, extent: u32) u32 {
+    return (height + extent - 1) / extent;
 }
 
 /// Clears a tile and draws into it every primitive whose box reaches it.
@@ -404,12 +437,16 @@ fn beginTile(
     column: u12,
     row: u12,
 ) Error!void {
-    if (column >= tilesAcross(state.width) or row >= tilesDown(state.height)) {
+    const extent = tileExtent(state);
+    if (column >= tilesAcross(state.width, extent) or row >= tilesDown(state.height, extent)) {
         return error.TileOutsideFrame;
     }
     tile.* = .{
-        .origin_x = @as(u32, column) * tile_size,
-        .origin_y = @as(u32, row) * tile_size,
+        .origin_x = @as(u32, column) * extent,
+        .origin_y = @as(u32, row) * extent,
+        .width = extent,
+        .height = extent,
+        .samples = sampleCount(state),
     };
     tile.clear(state.clear_color, state.clear_z);
     try drawInto(m, tile, bin, state);
@@ -423,10 +460,11 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
     var fs_unif_buf: [max_uniforms]u32 = undefined;
     var shaded: [draw_mod.lanes]draw_mod.ShadedVertex = undefined;
 
-    const across = tilesAcross(state.width);
-    const down = tilesDown(state.height);
-    const col = tile.origin_x / tile_size;
-    const row = tile.origin_y / tile_size;
+    const extent = tileExtent(state);
+    const across = tilesAcross(state.width, extent);
+    const down = tilesDown(state.height, extent);
+    const col = tile.origin_x / extent;
+    const row = tile.origin_y / extent;
 
     for (bin.list()) |d| {
         const rec = record.readRecord(m, d.shader_record);
@@ -460,7 +498,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
             var tris: [2][3]draw_mod.ShadedVertex = undefined;
             const n = primitiveTriangles(d, rec.disable_implicit_point_line_varyings, shaded[0..corners], &tris);
             for (tris[0..n]) |t| {
-                const span = draw_mod.tileSpan(t[0], t[1], t[2], tile_size, tile_size, across, down);
+                const span = draw_mod.tileSpan(t[0], t[1], t[2], extent, extent, across, down);
                 if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
                     .blend = d.blend,
@@ -473,6 +511,13 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                     // A point or a line has no facing of its own: the quad it was widened into
                     // winds whichever way its ends happened to fall.
                     .has_facing = corners == 3,
+                    .samples = tile.samples,
+                    // The tile buffer is multisampled by the rendering mode configuration and
+                    // the rasteriser is oversampled by Cfg Bits. Both, and a draw's edges come
+                    // out as a gradient; the first alone, and it writes every sample the same,
+                    // which is what a blit into a multisampled buffer wants.
+                    .oversample = d.cfg.oversample != 0,
+                    .sample_mask = d.sample_mask,
                 });
             }
         }
@@ -499,7 +544,13 @@ fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
             const fx = tile.origin_x + x;
             if (fx >= state.width) break;
             const dst = state.store_address +% @as(u32, @intCast(fy * state.store_stride + fx * 4));
-            m.write32(dst, tile.color[y * tile.width + x]);
+            // How the samples of a multisampled pixel become the one word written: averaged,
+            // which is the point of multisampling, or the first of them for a frame that asked
+            // for no resolve. A single-sampled pixel is its own sample either way.
+            m.write32(dst, switch (state.decimate) {
+                .sample_zero => tile.at(@intCast(x), @intCast(y)),
+                else => tile.resolved(@intCast(x), @intCast(y)),
+            });
         }
     }
 }
@@ -1763,6 +1814,7 @@ fn cfgBits(s: Scene, p: u32, c: cl.CfgBits) u32 {
     s.field(p, 0, 1, @intFromBool(c.forward_facing));
     s.field(p, 1, 1, @intFromBool(c.reverse_facing));
     s.field(p, 2, 1, @intFromBool(c.clockwise));
+    s.field(p, 6, 2, c.oversample);
     s.field(p, 12, 3, @backingInt(c.depth_test_function));
     s.field(p, 15, 1, @intFromBool(c.z_updates));
     s.field(p, 19, 1, @intFromBool(c.blend));
@@ -2004,4 +2056,200 @@ test "a point is drawn under a configuration that culls the facing its quad has"
     c.forward_facing = false;
     c.reverse_facing = true;
     try testing.expectEqual(@as(u32, 0), try points.run(s, &m, ram, c));
+}
+
+/// A bin list head and a render list for a multisampled frame `across` by `down` tiles, where a
+/// tile is half the size it would otherwise be. Returns where the bin list's next packet goes.
+fn msBinListHead(s: Scene, across: u32, down: u32) u32 {
+    @memset(s.ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 14, 1, 1); // four samples a pixel
+    s.field(p, 32, 16, across * draw_mod.ms_tile_size - 1);
+    s.field(p, 48, 16, down * draw_mod.ms_tile_size - 1);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    return s.op(p, .gl_shader_state);
+}
+
+fn msRenderList(s: Scene, across: u32, down: u32, clear: u32, decimate: cl.DecimateMode) u32 {
+    @memset(s.ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, across * draw_mod.ms_tile_size);
+    s.field(p, 24, 16, down * draw_mod.ms_tile_size);
+    s.field(p, 42, 1, 1); // four samples a pixel here too
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, clear);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    for (0..down) |row| {
+        for (0..across) |col| {
+            s.field(p, 0, 12, @intCast(col));
+            s.field(p, 12, 12, @intCast(row));
+            p = s.op(p, .tile_coordinates);
+
+            s.field(p, 0, 4, 0);
+            s.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+            s.field(p, 10, 2, @backingInt(decimate));
+            s.field(p, 28, 20, across * draw_mod.ms_tile_size * 4);
+            s.field(p, 64, 32, Scene.target);
+            p = s.op(p, .store_tile_buffer_general);
+        }
+    }
+    return s.op(p, .end_of_rendering);
+}
+
+test "a multisampled frame is walked in tiles half the size" {
+    // Four samples of a 64-by-64 tile would not fit in the chip's tile buffer, so a
+    // multisampled frame's tiles are 32 by 32 -- four times as many of them. A model that kept
+    // the larger tile would write three quarters of such a frame nowhere near where it belongs.
+    try testing.expectEqual(@as(u32, 2), tilesAcross(128, tile_size));
+    try testing.expectEqual(@as(u32, 4), tilesAcross(128, draw_mod.ms_tile_size));
+    try testing.expectEqual(@as(u32, 4), tilesDown(128, draw_mod.ms_tile_size));
+    // A frame that does not divide evenly still gets a tile for the remainder.
+    try testing.expectEqual(@as(u32, 3), tilesAcross(65, draw_mod.ms_tile_size));
+}
+
+test "a multisampled frame's edge comes out as a gradient rather than a staircase" {
+    // End to end, through both lists: the binning configuration says four samples, the
+    // rendering configuration says four samples, Cfg Bits oversamples the rasteriser, and the
+    // store resolves. Any one of those missing and the edge is a hard step.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    // A sloping edge, which is where the steps would show.
+    const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 60, 10 }, .{ 4, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.oversample = 1;
+    var p = msBinListHead(s, 2, 2);
+    p = cfgBits(s, p, c);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = msRenderList(s, 2, 2, clear, .four_x);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expect(bin.multisample);
+    try testing.expectEqual(@as(usize, 4), try runRender(&m, Scene.rcl, rcl_end, &bin));
+
+    // Pixels that are neither the colour nor the clear: the part-way ones along the slope.
+    var partial: u32 = 0;
+    var inside: u32 = 0;
+    for (0..64) |y| for (0..64) |x| {
+        const px = pixelAt(ram, @intCast(x), @intCast(y), 1);
+        if (px == colour) inside += 1 else if (px != clear) partial += 1;
+    };
+    try testing.expect(inside > 500);
+    // A sloping edge about sixty pixels long, most of whose pixels take some samples and not
+    // others. Without multisampling there would be none of these at all.
+    try testing.expect(partial > 20);
+}
+
+test "a multisampled frame whose rasteriser is not oversampled writes whole pixels" {
+    // The two bits are separate: the tile buffer is multisampled by the rendering mode
+    // configuration and the rasteriser is oversampled by Cfg Bits. A frame with the first and
+    // not the second writes the same colour to all four samples of every pixel it covers, which
+    // is how a driver blits into a multisampled buffer -- and a model that oversampled anyway
+    // would blur the edges of a blit that should be sharp.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 60, 10 }, .{ 4, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.oversample = 0;
+    var p = msBinListHead(s, 2, 2);
+    p = cfgBits(s, p, c);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = msRenderList(s, 2, 2, clear, .four_x);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 4), try runRender(&m, Scene.rcl, rcl_end, &bin));
+
+    var inside: u32 = 0;
+    for (0..64) |y| for (0..64) |x| {
+        const px = pixelAt(ram, @intCast(x), @intCast(y), 1);
+        if (px == colour) inside += 1 else try testing.expectEqual(clear, px);
+    };
+    try testing.expect(inside > 500);
+}
+
+test "a multisampled store that does not resolve writes the first sample alone" {
+    // The same frame stored two ways. Taking sample zero is what a frame wants when something
+    // else will read the samples; averaging them is what a frame being displayed wants, and a
+    // model that always averaged would give the first kind the wrong pixels.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 4, 4 }, .{ 60, 10 }, .{ 4, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const run = struct {
+        fn go(sc: Scene, mm: *mmu.Mmu, r: []u8, decimate: cl.DecimateMode) !u32 {
+            var c = cl.CfgBits.default;
+            c.oversample = 1;
+            var p = msBinListHead(sc, 2, 2);
+            p = cfgBits(sc, p, c);
+            sc.field(p, 0, 8, 4);
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const rcl_end = msRenderList(sc, 2, 2, 0xff00_0000, decimate);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+            var n: u32 = 0;
+            for (0..64) |y| for (0..64) |x| {
+                const px = pixelAt(r, @intCast(x), @intCast(y), 1);
+                if (px != 0xffff_ffff and px != 0xff00_0000) n += 1;
+            };
+            return n;
+        }
+    };
+
+    try testing.expect(try run.go(s, &m, ram, .four_x) > 20);
+    // Sample zero is either covered or not, so every pixel is one colour or the other.
+    try testing.expectEqual(@as(u32, 0), try run.go(s, &m, ram, .sample_zero));
+}
+
+test "a draw is recorded with the sample mask in force when it was" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 4, 0b0101);
+    p = s.op(p, .sample_state);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(u4, 0b0101), bin.draws[0].sample_mask);
+
+    // A list that sends no Sample State writes every sample, not none of them.
+    p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+    const plain = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(u4, 0xf), plain.draws[0].sample_mask);
 }
