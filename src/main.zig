@@ -127,6 +127,9 @@ const CliOptions = struct {
     clock: ClockMode = .realtime,
     /// Where to write where the time went (`profile.zig`), when the run ends.
     profile_path: ?[]const u8 = null,
+    /// `--type`: a short text to type on the emulated USB keyboard, for a headless guest that has
+    /// no one at the keys.
+    type_text: ?[]const u8 = null,
     /// Security of the emulated Wi-Fi access point, and its WPA2 passphrase (the board settings'
     /// while null)
     wifi_security: ?ui_board_state.WifiSecurity = null,
@@ -277,6 +280,9 @@ fn printUsage(sandboxed: bool) void {
         \\  --strict            Stop if the guest uses firmware calls or peripherals fauxpi does not emulate
         \\  --profile <file>    Write where the time went (JSON) to <file> when the run ends; headless runs
         \\                      compose the display too, as a window would
+        \\  --type <text>       Type <text> on the USB keyboard, once a second while the guest has it
+        \\                      open, for a headless run with no one at the keys (letters, digits,
+        \\                      space, return)
         \\  --v3d <mode>        Where V3D draws: gpu (default; vertices shaded on the GPU too),
         \\                      gpu-fragments (vertices shaded on the CPU) or cpu
         \\  --help              Show this help message
@@ -450,6 +456,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             opts.strict = true;
         } else if (std.mem.eql(u8, arg, "--profile")) {
             opts.profile_path = args.next() orelse {
+                printUsage(sandboxed);
+                return 1;
+            };
+        } else if (std.mem.eql(u8, arg, "--type")) {
+            opts.type_text = args.next() orelse {
                 printUsage(sandboxed);
                 return 1;
             };
@@ -1269,6 +1280,9 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     var pico: PicoRun = .{ .io = threaded.io(), .opts = opts };
     defer pico.deinit(wl_win);
 
+    // When `--type` last sent its text to the keyboard, in the board's own microseconds.
+    var typed_at: u64 = 0;
+
     while (true) {
         if (wl_win) |w| {
             if (w.closed) break;
@@ -1504,6 +1518,21 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             }
         }
         soc.updateIrqs();
+
+        // `--type`: the text goes to the keyboard once a second, for as long as the run lasts.
+        // Once, when the guest configures the keyboard, would not do: the kernel has the device
+        // then, but whatever is going to read from it has not opened it yet, and an input event
+        // reaches only what was already listening. Nothing here can see that happen, so the text
+        // keeps coming and whoever starts listening gets it within the second.
+        if (opts.type_text) |text| {
+            if (soc.usb.hid.kbd_configured and
+                soc.usb.hid.kbd_count == 0 and
+                soc.timer.counter -% typed_at >= 1_000_000)
+            {
+                typed_at = soc.timer.counter;
+                soc.usb.hid.typeText(text);
+            }
+        }
 
         const guest_ready_for_realtime_sleep = (wl_win != null) and
             (soc.hvs.isActive(.hdmi) or soc.hvs.isActive(.dsi) or soc.mailbox.fb_allocated) and

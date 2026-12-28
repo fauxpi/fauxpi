@@ -161,6 +161,10 @@ pub const UsbHidComposite = struct {
     kbd_state: [8]u8 = @splat(0),
     // Queued 8-byte keyboard reports
     kbd_queue: [16][8]u8 = undefined,
+
+    /// How many reports the guest's controller has taken off the queue, which is how a caller
+    /// tells that what it typed got through rather than piling up unread.
+    kbd_reports_taken: u32 = 0,
     kbd_head: u4 = 0,
     kbd_tail: u4 = 0,
     kbd_count: u5 = 0,
@@ -586,7 +590,36 @@ pub const UsbHidComposite = struct {
         const r = self.kbd_queue[self.kbd_head];
         self.kbd_head +%= 1;
         self.kbd_count -= 1;
+        self.kbd_reports_taken +%= 1;
         return r;
+    }
+
+    /// Types `text` on the keyboard: a press and a release for each character it can produce.
+    /// Only what a report can say without a modifier is typed -- letters, digits, space and
+    /// return -- and anything else is skipped rather than guessed at.
+    pub fn typeText(self: *UsbHidComposite, text: []const u8) void {
+        for (text) |c| {
+            const usage = asciiToHidUsage(c) orelse continue;
+            var report: [8]u8 = @splat(0);
+            report[2] = usage;
+            self.enqueueKbdReport(report);
+            self.enqueueKbdReport(@splat(0));
+        }
+    }
+
+    /// The HID usage a character is produced by, where one shift-free key produces it.
+    fn asciiToHidUsage(c: u8) ?u8 {
+        return switch (c) {
+            'a'...'z' => 0x04 + (c - 'a'),
+            'A'...'Z' => 0x04 + (c - 'A'),
+            '1'...'9' => 0x1e + (c - '1'),
+            '0' => 0x27,
+            '\n', '\r' => 0x28, // return
+            ' ' => 0x2c,
+            '-' => 0x2d,
+            '.' => 0x37,
+            else => null,
+        };
     }
 
     /// Sets the desired HDMI display pixel coordinate `(x, y)` for the simulated cursor.
