@@ -15,6 +15,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const scene = @import("scene");
+const scene42 = @import("scene42");
 const integration_tests = @import("integration_tests");
 const features = @import("features.zig");
 
@@ -176,6 +177,7 @@ const tests = [_]Test{
     .{ .name = "linux_v3d", .run = v3dCard },
     .{ .name = "linux_vc4", .run = vc4Card },
     .{ .name = "linux_v3d_submit", .run = v3dSubmit },
+    .{ .name = "linux_v3d_draw", .run = v3dDraw },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -284,6 +286,106 @@ fn v3dSubmit(p: Params, r: *Result) void {
     if (e == .TIME) fail("the core never finished the job it was given", .{});
     must(e, "V3D_WAIT_BO");
     r.add("job_us", now() - waited);
+}
+
+/// A frame drawn on a VideoCore VI, from the guest's own memory, and read back pixel by pixel.
+///
+/// `v3dSubmit` proves a job can be given to the core and come back finished; it submits almost
+/// nothing and looks at nothing. This builds a real frame -- a shader record, three shaders, an
+/// attribute array, a bin list and a render list -- in a buffer the driver allocated, at the
+/// addresses the driver handed back, submits it, and then checks the pixels. Every address in
+/// those lists is in the core's own space, so the frame only appears if the page table is walked;
+/// every field is at the bit offset the chip's table gives it, so it only appears if the model
+/// reads them where the hardware does.
+fn v3dDraw(p: Params, r: *Result) void {
+    _ = p;
+    const fd = openDriverCard("v3d");
+    defer _ = linux.close(fd);
+
+    var bo: V3dCreateBo = .{ .size = scene42.buffer_size };
+    must(ioctl(fd, drmIowr(0x42, V3dCreateBo), &bo), "V3D_CREATE_BO");
+    if (bo.offset == 0) fail("the core was given a buffer at address zero", .{});
+
+    var map: V3dMmapBo = .{ .handle = bo.handle };
+    must(ioctl(fd, drmIowr(0x43, V3dMmapBo), &map), "V3D_MMAP_BO");
+    const addr = linux.mmap(null, bo.size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, @intCast(map.offset));
+    if (linux.errno(addr) != .SUCCESS) fail("mmap of a V3D buffer: {s}", .{@tagName(linux.errno(addr))});
+    const buf = @as([*]u8, @ptrFromInt(addr))[0..bo.size];
+    @memset(buf, 0);
+
+    // A triangle well inside the frame, so that whichever way the core rounds an edge there are
+    // plenty of pixels that are unambiguously in and unambiguously out.
+    const verts = [3][2]i32{ .{ 16, 16 }, .{ 112, 16 }, .{ 16, 112 } };
+    // Neither black nor white, and every channel different, so that a colour arriving with its
+    // channels in the wrong order or its halves exchanged is a colour that does not match.
+    const color: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    const built = now();
+    const bounds = scene42.build(buf, bo.offset, verts, color, clear);
+    r.add("build_us", now() - built);
+
+    var handle = bo.handle;
+    var submit: V3dSubmitCl = .{
+        .bcl_start = bo.offset + scene42.bcl,
+        .bcl_end = bo.offset + bounds.bcl_end,
+        .rcl_start = bo.offset + scene42.rcl,
+        .rcl_end = bo.offset + bounds.rcl_end,
+        .qma = bo.offset + scene42.tile_alloc,
+        .qms = scene42.tile_alloc_size,
+        .qts = bo.offset + scene42.tile_state,
+        .bo_handles = @intFromPtr(&handle),
+        .bo_handle_count = 1,
+    };
+    const start = now();
+    must(ioctl(fd, drmIowr(0x40, V3dSubmitCl), &submit), "V3D_SUBMIT_CL");
+
+    var wait: V3dWaitBo = .{ .handle = bo.handle, .timeout_ns = 1_000_000_000 };
+    const e = ioctl(fd, drmIowr(0x41, V3dWaitBo), &wait);
+    if (e == .TIME) fail("the core never finished the frame it was given", .{});
+    must(e, "V3D_WAIT_BO");
+    r.add("frame_us", now() - start);
+
+    // Every pixel is either the colour the shader wrote or the colour the tile was cleared to.
+    // A third value means something reached the frame that neither of them put there.
+    var drawn: u32 = 0;
+    var background: u32 = 0;
+    var expected: u32 = 0;
+    var y: u32 = 0;
+    while (y < scene42.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < scene42.width) : (x += 1) {
+            const at = scene42.target + (y * scene42.width + x) * 4;
+            const px = std.mem.readInt(u32, buf[at..][0..4], .little);
+            if (scene42.covers(verts, x, y)) expected += 1;
+            if (px == color) {
+                drawn += 1;
+            } else if (px == clear) {
+                background += 1;
+            } else {
+                fail("pixel {d},{d} is 0x{x:0>8}, which is neither the colour drawn nor the clear", .{ x, y, px });
+            }
+        }
+    }
+
+    // The frame has a triangle in it, of about the size the corners describe. The bound either
+    // side is what makes this a test: an empty frame, a filled one, or a triangle the wrong way
+    // round all fail it, and they are the three things a broken core actually produces.
+    if (drawn == 0) fail("nothing was drawn: the whole frame is the clear colour", .{});
+    if (background == 0) fail("everything was drawn: the triangle covered the whole frame", .{});
+    const low = expected - expected / 8;
+    const high = expected + expected / 8;
+    if (drawn < low or drawn > high) {
+        fail("{d} pixels drawn, where the triangle's own corners say about {d}", .{ drawn, expected });
+    }
+    r.add("drawn_px", drawn);
+
+    // And two pixels named outright, so that a count landing in range by luck is not enough:
+    // one well inside the triangle and one well outside it.
+    const inside = std.mem.readInt(u32, buf[scene42.target + (24 * scene42.width + 24) * 4 ..][0..4], .little);
+    if (inside != color) fail("the pixel at 24,24 is inside the triangle but was not drawn", .{});
+    const outside = std.mem.readInt(u32, buf[scene42.target + (100 * scene42.width + 100) * 4 ..][0..4], .little);
+    if (outside != clear) fail("the pixel at 100,100 is outside the triangle but was drawn", .{});
 }
 
 /// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the

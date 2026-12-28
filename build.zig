@@ -1,5 +1,21 @@
 const std = @import("std");
 
+/// The guest-side builder for a V3D 4.2 frame, with the model's own packet and record
+/// declarations behind it so that the two sides cannot disagree on what a packet is called.
+fn sceneForV3d42(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const m = b.createModule(.{
+        .root_source_file = b.path("integration/scene42.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    m.addImport("v3d42_format", b.createModule(.{
+        .root_source_file = b.path("src/vc4/v3d42_format.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    }));
+    return m;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const explicit_optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode (default: ReleaseFast)");
@@ -151,12 +167,14 @@ fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *st
     const linux_qpu = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm_linux, .optimize = .ReleaseFast });
     const linux_scene = b.createModule(.{ .root_source_file = b.path("integration/scene.zig"), .target = arm_linux, .optimize = .ReleaseFast });
     linux_scene.addImport("qpu", linux_qpu);
+    const linux_scene42 = sceneForV3d42(b, arm_linux);
     const init_mod = b.createModule(.{
         .root_source_file = b.path("integration/linux/init.zig"),
         .target = arm_linux,
         .optimize = .ReleaseFast,
     });
     init_mod.addImport("scene", linux_scene);
+    init_mod.addImport("scene42", linux_scene42);
     init_mod.addImport("integration_tests", tests_mod);
     const init = b.addExecutable(.{ .name = "init", .root_module = init_mod });
     const install_init = b.addInstallFile(init.getEmittedBin(), "integration/init");
@@ -171,12 +189,14 @@ fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *st
     const linux64_qpu = b.createModule(.{ .root_source_file = b.path("src/vc4/qpu.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
     const linux64_scene = b.createModule(.{ .root_source_file = b.path("integration/scene.zig"), .target = arm64_linux, .optimize = .ReleaseFast });
     linux64_scene.addImport("qpu", linux64_qpu);
+    const linux64_scene42 = sceneForV3d42(b, arm64_linux);
     const init64_mod = b.createModule(.{
         .root_source_file = b.path("integration/linux/init.zig"),
         .target = arm64_linux,
         .optimize = .ReleaseFast,
     });
     init64_mod.addImport("scene", linux64_scene);
+    init64_mod.addImport("scene42", linux64_scene42);
     init64_mod.addImport("integration_tests", tests_mod);
     const init64 = b.addExecutable(.{ .name = "init64", .root_module = init64_mod });
     b.step("integration-init64", "Build the 64-bit Linux tests' init (zig-out/integration/init64)")

@@ -73,7 +73,7 @@ jobs:
             tests: linux_boot linux_syscalls linux_temperature
           - board: 4b
             slug: 4b
-            tests: linux_boot64 linux_network linux_usb_input linux_sd_card linux_temperature
+            tests: linux_boot64 linux_network linux_usb_input linux_sd_card linux_temperature linux_v3d linux_v3d_submit linux_v3d_draw
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
