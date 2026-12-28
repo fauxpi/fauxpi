@@ -47,6 +47,11 @@ pub const ShaderRecord = struct {
     enable_clipping: bool,
     fragment_shader_does_z_writes: bool,
     turn_off_early_z: bool,
+    /// Whether to stop the rasteriser supplying a point's or a line's own coordinates as the
+    /// first varyings a fragment shader reads. The bit says *disable*, so a record that sets
+    /// nothing gets them -- and a shader compiled without them would read its own first varying
+    /// out of the coordinate's place.
+    disable_implicit_point_line_varyings: bool,
     /// How many varyings the fragment shader reads, which has to match what the vertex shader
     /// wrote: the two meet in a stream with nothing in it to say where one varying ends.
     number_of_varyings: u8,
@@ -109,6 +114,7 @@ pub fn readRecord(m: *mmu.Mmu, addr: u32) ShaderRecord {
         .enable_clipping = flags & (1 << 1) != 0,
         .fragment_shader_does_z_writes = flags & (1 << 8) != 0,
         .turn_off_early_z = flags & (1 << 9) != 0,
+        .disable_implicit_point_line_varyings = flags & (1 << 18) != 0,
         .number_of_varyings = @truncate(flags >> 24),
         .default_attribute_values = m.read32(addr + 8),
         .fragment = shaderAddrAt(m, addr + 12, addr + 16),

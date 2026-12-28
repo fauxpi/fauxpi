@@ -56,6 +56,11 @@ pub const Draw = struct {
     /// list ends with.
     blend: ?draw_mod.Blend = null,
     write_mask: u4 = 0,
+    /// How wide this draw's points and lines are drawn, in pixels. Both are list state like the
+    /// blending above, so a draw carries what was in force when it was recorded. A list that
+    /// sets neither gets one pixel, which is what the chip resets them to.
+    point_size: f32 = 1,
+    line_width: f32 = 1,
 };
 
 /// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
@@ -76,46 +81,62 @@ fn currentBlend(on: bool, cfg: ?cl.BlendCfg, constant: [4]f32) ?draw_mod.Blend {
     return .{ .cfg = cfg orelse return null, .constant = constant };
 }
 
-/// How many triangles a draw holds, which depends on what its mode says it is made of: separate
-/// triangles take three vertices each, while a strip or a fan takes one more vertex per triangle
-/// after the first.
-pub fn triangleCount(d: Draw) u32 {
+/// How many primitives a draw holds, which depends on what its mode says it is made of: points
+/// are one vertex each and separate lines and triangles two and three, while a strip, a loop or a
+/// fan shares vertices and so holds nearly as many primitives as it has vertices.
+pub fn primitiveCount(d: Draw) u32 {
     return switch (cl.primitiveOf(d.mode)) {
+        .points => d.length,
+        .lines => d.length / 2,
+        // A loop closes back on its first vertex, so it draws as many lines as it has vertices;
+        // a strip stops at the last one and draws one fewer.
+        .line_loop => if (d.length >= 2) d.length else 0,
+        .line_strip => if (d.length >= 2) d.length - 1 else 0,
         .triangles => d.length / 3,
         .triangle_strip, .triangle_fan => if (d.length >= 3) d.length - 2 else 0,
-        else => 0,
+        _ => 0,
     };
 }
 
-/// Which of a draw's vertices make triangle `t` -- by position in the draw, not by vertex number.
-/// A strip shares two vertices with the triangle before it and a fan pivots on its first, and
-/// that is the whole of the difference between the three shapes.
-fn trianglePositions(d: Draw, t: u32) [3]u32 {
+/// Which of a draw's vertices make primitive `p` -- by position in the draw, not by vertex
+/// number. Only the first `cl.verticesPerPrimitive` of the three are the primitive's; the rest
+/// are left where a run of three would have put them and are not read.
+///
+/// A strip shares vertices with the primitive before it, a loop wraps round to its first and a
+/// fan pivots on it, and that is the whole of the difference between the shapes.
+fn primitivePositions(d: Draw, p: u32) [3]u32 {
     return switch (cl.primitiveOf(d.mode)) {
+        .points => .{ p, p + 1, p + 2 },
+        .lines => .{ p * 2, p * 2 + 1, p * 2 + 2 },
+        // The last line of a loop runs from the last vertex back to the first.
+        .line_loop => .{ p, if (d.length == 0) 0 else (p + 1) % d.length, p + 2 },
+        .line_strip => .{ p, p + 1, p + 2 },
         // Every other triangle of a strip is given back to front, so that all of them wind the
         // same way round and facing means one thing across the run.
-        .triangle_strip => if (t % 2 == 0) .{ t, t + 1, t + 2 } else .{ t + 1, t, t + 2 },
-        .triangle_fan => .{ 0, t + 1, t + 2 },
-        else => .{ t * 3, t * 3 + 1, t * 3 + 2 },
+        .triangle_strip => if (p % 2 == 0) .{ p, p + 1, p + 2 } else .{ p + 1, p, p + 2 },
+        .triangle_fan => .{ 0, p + 1, p + 2 },
+        else => .{ p * 3, p * 3 + 1, p * 3 + 2 },
     };
 }
 
-/// The vertex numbers triangle `t` is drawn from: its positions in the draw, each looked up in
-/// the index buffer when the draw has one.
+/// The vertex numbers primitive `p` is drawn from: its positions in the draw, each looked up in
+/// the index buffer when the draw has one. Only `corners` of them are looked up, a point and a
+/// line having no third vertex to read.
 ///
 /// Nothing when an index would be read from outside the buffer the setup packet described. That
 /// bound is the only thing between a draw whose length is wrong and whatever memory follows the
 /// indices, and the chip faults rather than reading it -- so a draw that asks is given nothing,
 /// not the words that happen to be there.
-fn triangleVertices(m: *mmu.Mmu, d: Draw, t: u32) ?[3]u32 {
-    var out = trianglePositions(d, t);
+fn primitiveVertices(m: *mmu.Mmu, d: Draw, p: u32, corners: u8) ?[3]u32 {
+    var out = primitivePositions(d, p);
+    const used = (&out)[0..@min(corners, out.len)];
     const idx = d.indices orelse {
-        for (&out) |*v| v.* +%= d.first_vertex;
+        for (used) |*v| v.* +%= d.first_vertex;
         return out;
     };
     const size = cl.indexSize(idx.kind);
     if (size == 0) return null;
-    for (&out) |*v| {
+    for (used) |*v| {
         const at = @as(u64, idx.offset) + @as(u64, v.*) * size;
         if (at + size > idx.size) return null;
         const a = idx.address +% @as(u32, @truncate(at));
@@ -126,6 +147,40 @@ fn triangleVertices(m: *mmu.Mmu, d: Draw, t: u32) ?[3]u32 {
         };
     }
     return out;
+}
+
+/// The triangles primitive `p` of a draw is rasterised as, written into `out`, and how many of
+/// them there are.
+///
+/// A triangle is itself. A point becomes a square and a line a quad, because the chip has one
+/// rasteriser and it rasterises triangles: a model that left them as they came would draw a point
+/// and a line as nothing at all.
+fn primitiveTriangles(
+    d: Draw,
+    disable_implicit: bool,
+    shaded: []const draw_mod.ShadedVertex,
+    out: *[2][3]draw_mod.ShadedVertex,
+) usize {
+    const prim = cl.primitiveOf(d.mode);
+    const shift = draw_mod.implicitVaryings(prim, disable_implicit);
+    switch (prim) {
+        .points => {
+            // A shader that writes each point's own size overrides the list's, which is what the
+            // record's flag is for: a draw of stars all one size needs neither.
+            const size = shaded[0].point_size orelse d.point_size;
+            out.* = draw_mod.pointTriangles(shaded[0], size, shift) orelse return 0;
+            return 2;
+        },
+        .lines, .line_loop, .line_strip => {
+            out.* = draw_mod.lineTriangles(shaded[0], shaded[1], d.line_width, shift) orelse return 0;
+            return 2;
+        },
+        .triangles, .triangle_strip, .triangle_fan => {
+            out[0] = .{ shaded[0], shaded[1], shaded[2] };
+            return 1;
+        },
+        _ => return 0,
+    }
 }
 
 /// What the bin list said about the frame.
@@ -165,6 +220,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_constant: [4]f32 = @splat(0);
     var current_write_mask: u4 = 0;
     var current_attributes: u5 = 0;
+    var current_point_size: f32 = 1;
+    var current_line_width: f32 = 1;
 
     while (try w.next()) |packet| switch (packet) {
         .tile_binning_mode_cfg => |cfg| {
@@ -182,6 +239,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         },
         .blend_constant_color => |c| current_constant = c.rgba,
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
+        .point_size => |ps| current_point_size = ps.size,
+        .line_width => |lw| current_line_width = lw.width,
         .vertex_array_prims => |d| {
             if (out.draw_count == max_draws) {
                 out.draws_dropped += 1;
@@ -195,6 +254,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .attribute_count = current_attributes,
                 .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
+                .point_size = current_point_size,
+                .line_width = current_line_width,
             };
             out.draw_count += 1;
         },
@@ -223,6 +284,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 },
                 .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
+                .point_size = current_point_size,
+                .line_width = current_line_width,
             };
             out.draw_count += 1;
         },
@@ -359,34 +422,40 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
         const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse continue;
         const fs_uniforms = readUniforms(m, rec.fragment.uniforms, &fs_unif_buf);
 
-        // One triangle at a time. A batch of sixteen lanes would shade five whole triangles and
-        // part of a sixth, so the batches are cut to triangles here rather than carried across:
-        // the pixels come out the same and a triangle's three vertices stay together, which is
-        // what deciding where it goes needs. A strip or a fan shades its shared vertices again
-        // for each triangle that uses them, which the hardware's own cache saves it from and
-        // this does not need to.
-        const triangles = triangleCount(d);
-        for (0..triangles) |t| {
-            const verts = triangleVertices(m, d, @intCast(t)) orelse continue;
+        // One primitive at a time. A batch of sixteen lanes would shade five whole triangles and
+        // part of a sixth, so the batches are cut to primitives here rather than carried across:
+        // the pixels come out the same and a primitive's vertices stay together, which is what
+        // deciding where it goes needs. A strip or a fan shades its shared vertices again for
+        // each primitive that uses them, which the hardware's own cache saves it from and this
+        // does not need to.
+        const corners = cl.verticesPerPrimitive(cl.primitiveOf(d.mode));
+        if (corners == 0) continue;
+        const prims = primitiveCount(d);
+        for (0..prims) |p| {
+            const verts = primitiveVertices(m, d, @intCast(p), corners) orelse continue;
             draw_mod.shadeBatch(
                 m,
                 rec,
                 d.attribute_count,
                 d.shader_record,
                 .vertex,
-                &verts,
+                verts[0..corners],
                 &program_buf,
                 &vpm_buf,
                 &unif_buf,
                 &shaded,
             ) catch continue;
 
-            const span = draw_mod.tileSpan(shaded[0], shaded[1], shaded[2], tile_size, tile_size, across, down);
-            if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
-            try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, shaded[0], shaded[1], shaded[2], .{
-                .blend = d.blend,
-                .write_mask = d.write_mask,
-            });
+            var tris: [2][3]draw_mod.ShadedVertex = undefined;
+            const n = primitiveTriangles(d, rec.disable_implicit_point_line_varyings, shaded[0..corners], &tris);
+            for (tris[0..n]) |t| {
+                const span = draw_mod.tileSpan(t[0], t[1], t[2], tile_size, tile_size, across, down);
+                if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
+                try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
+                    .blend = d.blend,
+                    .write_mask = d.write_mask,
+                });
+            }
         }
     }
 }
@@ -1007,10 +1076,10 @@ test "a textured triangle reaches the frame, through the page table like everyth
     try testing.expect(cleared > 1000);
 }
 
-test "a draw's shape says how its vertices make triangles" {
+test "a draw's shape says how many primitives its vertices make" {
     const of = struct {
         fn count(mode: u8, length: u32) u32 {
-            return triangleCount(.{ .mode = mode, .length = length, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 });
+            return primitiveCount(.{ .mode = mode, .length = length, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 });
         }
     };
     // Separate triangles take three vertices each and a spare vertex draws nothing.
@@ -1023,10 +1092,50 @@ test "a draw's shape says how its vertices make triangles" {
     try testing.expectEqual(@as(u32, 0), of.count(5, 2));
     // Transform feedback is a switch on the shape, not a shape of its own.
     try testing.expectEqual(@as(u32, 4), of.count(5 | 0x10, 6));
-    // And the shapes that are not triangles make none.
-    try testing.expectEqual(@as(u32, 0), of.count(0, 9)); // points
-    try testing.expectEqual(@as(u32, 0), of.count(1, 9)); // lines
-    try testing.expectEqual(@as(u32, 0), of.count(3, 9)); // a line strip
+    // A point is one vertex and a separate line two, so nine vertices are nine points and four
+    // lines with one left over.
+    try testing.expectEqual(@as(u32, 9), of.count(0, 9));
+    try testing.expectEqual(@as(u32, 4), of.count(1, 9));
+    // A strip stops at its last vertex and a loop goes back to its first, so a loop draws one
+    // line more than a strip of the same length.
+    try testing.expectEqual(@as(u32, 8), of.count(3, 9));
+    try testing.expectEqual(@as(u32, 9), of.count(2, 9));
+    // One vertex is no line at all, however it is joined up.
+    try testing.expectEqual(@as(u32, 0), of.count(2, 1));
+    try testing.expectEqual(@as(u32, 0), of.count(3, 1));
+    // A shape V3D 4.2 does not define draws nothing, rather than three vertices at a time.
+    try testing.expectEqual(@as(u32, 0), of.count(7, 9));
+}
+
+test "a line loop's last line runs back to its first vertex" {
+    var ram: [4096]u8 = @splat(0);
+    var m: mmu.Mmu = .{ .ram = &ram };
+    const loop: Draw = .{ .mode = 2, .length = 4, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
+    try testing.expectEqual([2]u32{ 0, 1 }, primitiveVertices(&m, loop, 0, 2).?[0..2].*);
+    try testing.expectEqual([2]u32{ 2, 3 }, primitiveVertices(&m, loop, 2, 2).?[0..2].*);
+    // The fourth line closes the shape rather than running off the end of the draw.
+    try testing.expectEqual([2]u32{ 3, 0 }, primitiveVertices(&m, loop, 3, 2).?[0..2].*);
+
+    // A strip of the same vertices has no such line: its last one ends where the draw does.
+    const strip: Draw = .{ .mode = 3, .length = 4, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
+    try testing.expectEqual(@as(u32, 3), primitiveCount(strip));
+    try testing.expectEqual([2]u32{ 2, 3 }, primitiveVertices(&m, strip, 2, 2).?[0..2].*);
+}
+
+test "a point draw looks up one index and a line draw two" {
+    var ram: [4096]u8 = @splat(0);
+    var m: mmu.Mmu = .{ .ram = &ram };
+    // Three indices, and a buffer bounded at just those three: a lookup of a fourth is refused.
+    for ([3]u16{ 11, 12, 13 }, 0..) |v, i| std.mem.writeInt(u16, ram[0x100 + i * 2 ..][0..2], v, .little);
+    const idx: Indices = .{ .address = 0x100, .size = 6, .kind = .sixteen, .offset = 0 };
+
+    // A line's third position would be the fourth index, past the buffer -- so a model that
+    // looked up all three corners whatever the shape was would refuse this draw outright.
+    const lines: Draw = .{ .mode = 1, .length = 2, .first_vertex = 0, .shader_record = 0, .attribute_count = 0, .indices = idx };
+    try testing.expectEqual([2]u32{ 11, 12 }, primitiveVertices(&m, lines, 0, 2).?[0..2].*);
+
+    const points: Draw = .{ .mode = 0, .length = 3, .first_vertex = 0, .shader_record = 0, .attribute_count = 0, .indices = idx };
+    try testing.expectEqual(@as(u32, 13), primitiveVertices(&m, points, 2, 1).?[0]);
 }
 
 test "a strip walks along and a fan turns about its first vertex" {
@@ -1039,20 +1148,20 @@ test "a strip walks along and a fan turns about its first vertex" {
     // The first triangle is the first three vertices, and each one after it drops the oldest and
     // takes the next. Every other triangle has its first two given the other way round, so that
     // all of them wind the same way: without that, half a strip faces backwards and is culled.
-    try testing.expectEqual([3]u32{ 0, 1, 2 }, triangleVertices(&m, strip, 0).?);
-    try testing.expectEqual([3]u32{ 2, 1, 3 }, triangleVertices(&m, strip, 1).?);
-    try testing.expectEqual([3]u32{ 2, 3, 4 }, triangleVertices(&m, strip, 2).?);
+    try testing.expectEqual([3]u32{ 0, 1, 2 }, primitiveVertices(&m, strip, 0, 3).?);
+    try testing.expectEqual([3]u32{ 2, 1, 3 }, primitiveVertices(&m, strip, 1, 3).?);
+    try testing.expectEqual([3]u32{ 2, 3, 4 }, primitiveVertices(&m, strip, 2, 3).?);
 
     // A fan keeps its first vertex and sweeps the rest past it.
     const fan: Draw = .{ .mode = 6, .length = 5, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
-    try testing.expectEqual([3]u32{ 0, 1, 2 }, triangleVertices(&m, fan, 0).?);
-    try testing.expectEqual([3]u32{ 0, 2, 3 }, triangleVertices(&m, fan, 1).?);
-    try testing.expectEqual([3]u32{ 0, 3, 4 }, triangleVertices(&m, fan, 2).?);
+    try testing.expectEqual([3]u32{ 0, 1, 2 }, primitiveVertices(&m, fan, 0, 3).?);
+    try testing.expectEqual([3]u32{ 0, 2, 3 }, primitiveVertices(&m, fan, 1, 3).?);
+    try testing.expectEqual([3]u32{ 0, 3, 4 }, primitiveVertices(&m, fan, 2, 3).?);
 
     // And a draw that starts part way along the vertex array carries that offset into all of it.
     const later: Draw = .{ .mode = 4, .length = 6, .first_vertex = 100, .shader_record = 0, .attribute_count = 0 };
-    try testing.expectEqual([3]u32{ 100, 101, 102 }, triangleVertices(&m, later, 0).?);
-    try testing.expectEqual([3]u32{ 103, 104, 105 }, triangleVertices(&m, later, 1).?);
+    try testing.expectEqual([3]u32{ 100, 101, 102 }, primitiveVertices(&m, later, 0, 3).?);
+    try testing.expectEqual([3]u32{ 103, 104, 105 }, primitiveVertices(&m, later, 1, 3).?);
 }
 
 test "an indexed draw takes its vertex numbers out of memory, at each of the three widths" {
@@ -1076,16 +1185,16 @@ test "an indexed draw takes its vertex numbers out of memory, at each of the thr
     var d = base;
 
     d.indices = .{ .address = 0x100, .size = 3, .kind = .eight, .offset = 0 };
-    try testing.expectEqual([3]u32{ 7, 9, 200 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 7, 9, 200 }, primitiveVertices(&m, d, 0, 3).?);
     // A sixteen-bit index reaches past what a byte can say, which is why the width is a field.
     d.indices = .{ .address = 0x200, .size = 6, .kind = .sixteen, .offset = 0 };
-    try testing.expectEqual([3]u32{ 7, 9, 1000 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 7, 9, 1000 }, primitiveVertices(&m, d, 0, 3).?);
     d.indices = .{ .address = 0x300, .size = 12, .kind = .thirty_two, .offset = 0 };
-    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, primitiveVertices(&m, d, 0, 3).?);
 
     // An indexed draw ignores the first vertex: the buffer says which vertices, outright.
     d.first_vertex = 50;
-    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, primitiveVertices(&m, d, 0, 3).?);
 }
 
 test "an index offset is counted in bytes, not in indices" {
@@ -1106,7 +1215,7 @@ test "an index offset is counted in bytes, not in indices" {
         // Three indices in, which for four-byte indices is twelve bytes.
         .indices = .{ .address = 0x100, .size = 64, .kind = .thirty_two, .offset = 12 },
     };
-    try testing.expectEqual([3]u32{ 3, 4, 5 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 3, 4, 5 }, primitiveVertices(&m, d, 0, 3).?);
 }
 
 test "an index from outside the buffer is refused rather than read" {
@@ -1128,26 +1237,26 @@ test "an index from outside the buffer is refused rather than read" {
         // Room for four indices only, where the draw asks for six.
         .indices = .{ .address = 0x100, .size = 16, .kind = .thirty_two, .offset = 0 },
     };
-    try testing.expectEqual([3]u32{ 1, 2, 3 }, triangleVertices(&m, d, 0).?);
-    try testing.expect(triangleVertices(&m, d, 1) == null);
+    try testing.expectEqual([3]u32{ 1, 2, 3 }, primitiveVertices(&m, d, 0, 3).?);
+    try testing.expect(primitiveVertices(&m, d, 1, 3) == null);
 
     // An index must fit whole. Three vertices need twelve bytes, and eleven is not enough for
     // the third of them even though it is enough to begin it.
     d.length = 3;
     d.indices.?.size = 12;
-    try testing.expectEqual([3]u32{ 1, 2, 3 }, triangleVertices(&m, d, 0).?);
+    try testing.expectEqual([3]u32{ 1, 2, 3 }, primitiveVertices(&m, d, 0, 3).?);
     d.indices.?.size = 11;
-    try testing.expect(triangleVertices(&m, d, 0) == null);
+    try testing.expect(primitiveVertices(&m, d, 0, 3) == null);
 
     // An offset past the end is refused for the same reason, however small the draw.
     d.indices.?.size = 16;
     d.indices.?.offset = 16;
-    try testing.expect(triangleVertices(&m, d, 0) == null);
+    try testing.expect(primitiveVertices(&m, d, 0, 3) == null);
 
     // And a width the chip does not have is not guessed at.
     d.indices.?.offset = 0;
     d.indices.?.kind = @fromBackingInt(3);
-    try testing.expect(triangleVertices(&m, d, 0) == null);
+    try testing.expect(primitiveVertices(&m, d, 0, 3) == null);
 }
 
 test "an indexed draw in a bin list carries the buffer the packet before it named" {
@@ -1407,4 +1516,225 @@ test "two triangles over one another blend where they overlap" {
     try testing.expectEqual(@as(u32, 0xff), inside >> 24);
     // Outside it the background is untouched, which says the blend did not run everywhere.
     try testing.expectEqual(@as(u32, 0xffff_0000), at.px(ram, 100, 100));
+}
+
+/// Starts a bin list over: a frame `across` by `down` tiles and the shader record, with the
+/// address the next packet goes at returned. The tests below each write a different draw after
+/// this, and the small ones take one tile rather than four so that they are not four renders.
+fn binListHead(s: Scene, across: u32, down: u32) u32 {
+    @memset(s.ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 32, 16, across * tile_size - 1);
+    s.field(p, 48, 16, down * tile_size - 1);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    return s.op(p, .gl_shader_state);
+}
+
+fn pixelAt(ram: []const u8, x: u32, y: u32, across: u32) u32 {
+    return std.mem.readInt(u32, ram[Scene.target + (y * across * tile_size + x) * 4 ..][0..4], .little);
+}
+
+test "a point draw paints a square of the size the list asked for" {
+    // Points reach the tile buffer as squares or not at all: the rasteriser draws triangles, so
+    // a point left as one vertex is a primitive of no area and comes out as nothing.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    const clear: u32 = 0xff00_0000;
+    const s = buildScene(ram, colour, .{ .{ 16, 16 }, .{ 44, 20 }, .{ 30, 44 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 8.0))));
+    p = s.op(p, .point_size);
+    s.field(p, 0, 8, 0); // points
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = buildRenderList(s, 1, 1, clear);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(f32, 8), bin.draws[0].point_size);
+    try testing.expectEqual(@as(u32, 3), primitiveCount(bin.draws[0]));
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    var painted: u32 = 0;
+    for (0..64) |y| for (0..64) |x| {
+        if (pixelAt(ram, @intCast(x), @intCast(y), 1) == colour) painted += 1;
+    };
+    // Three squares eight pixels across, none of which overlap.
+    try testing.expectEqual(@as(u32, 3 * 8 * 8), painted);
+    // Each centred on its vertex, four pixels out each way.
+    try testing.expectEqual(colour, pixelAt(ram, 16, 16, 1));
+    try testing.expectEqual(colour, pixelAt(ram, 19, 19, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 16, 11, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 21, 16, 1));
+    try testing.expectEqual(colour, pixelAt(ram, 44, 20, 1));
+    try testing.expectEqual(colour, pixelAt(ram, 30, 44, 1));
+}
+
+test "a point of no size draws nothing, and the list's size is what says so" {
+    // A list that never sets a size gets a point a pixel across, so three pixels rather than
+    // none -- but a size of zero is a point the list asked not to have, and drawing it as the
+    // single pixel it rounds to would put it on screen anyway.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xff20_4080, .{ .{ 16, 16 }, .{ 44, 20 }, .{ 30, 44 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const counted = struct {
+        fn run(sc: Scene, mm: *mmu.Mmu, r: []u8, size: ?f32) !u32 {
+            var p = binListHead(sc, 1, 1);
+            if (size) |v| {
+                sc.field(p, 0, 32, @as(u32, @bitCast(v)));
+                p = sc.op(p, .point_size);
+            }
+            sc.field(p, 0, 8, 0);
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const rcl_end = buildRenderList(sc, 1, 1, 0xff00_0000);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+            var n: u32 = 0;
+            for (0..64) |y| for (0..64) |x| {
+                if (pixelAt(r, @intCast(x), @intCast(y), 1) == 0xff20_4080) n += 1;
+            };
+            return n;
+        }
+    };
+
+    try testing.expectEqual(@as(u32, 3), try counted.run(s, &m, ram, null));
+    try testing.expectEqual(@as(u32, 0), try counted.run(s, &m, ram, 0));
+    try testing.expectEqual(@as(u32, 3 * 4 * 4), try counted.run(s, &m, ram, 4));
+}
+
+test "a line draw paints a band between its two ends" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    const clear: u32 = 0xff00_0000;
+    // A line across the tile, and a third vertex no line of two uses.
+    const s = buildScene(ram, colour, .{ .{ 12, 30 }, .{ 52, 30 }, .{ 0, 0 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 6.0))));
+    p = s.op(p, .line_width);
+    s.field(p, 0, 8, 1); // lines
+    s.field(p, 8, 32, 2);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = buildRenderList(s, 1, 1, clear);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(u32, 1), primitiveCount(bin.draws[0]));
+    try testing.expectEqual(@as(f32, 6), bin.draws[0].line_width);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    var painted: u32 = 0;
+    for (0..64) |y| for (0..64) |x| {
+        if (pixelAt(ram, @intCast(x), @intCast(y), 1) == colour) painted += 1;
+    };
+    // Forty pixels along and six across: a line widened along its own direction rather than
+    // across it would be forty-six long and one thick.
+    try testing.expectEqual(@as(u32, 40 * 6), painted);
+    try testing.expectEqual(colour, pixelAt(ram, 30, 30, 1));
+    try testing.expectEqual(colour, pixelAt(ram, 30, 28, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 30, 20, 1));
+    // And it stops at its ends rather than running the width of the frame.
+    try testing.expectEqual(clear, pixelAt(ram, 5, 30, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 60, 30, 1));
+}
+
+test "a line strip leaves its shape open where a loop closes it" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xff20_4080;
+    // Three corners of a right triangle. A strip draws the two sides that meet at the right
+    // angle; a loop draws the hypotenuse as well, which runs through the middle of the box.
+    const s = buildScene(ram, colour, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 50, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const drawn = struct {
+        fn run(sc: Scene, mm: *mmu.Mmu, r: []u8, mode: u8) !u32 {
+            var p = binListHead(sc, 1, 1);
+            sc.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 2.0))));
+            p = sc.op(p, .line_width);
+            sc.field(p, 0, 8, mode);
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const rcl_end = buildRenderList(sc, 1, 1, 0xff00_0000);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+            var n: u32 = 0;
+            for (0..64) |y| for (0..64) |x| {
+                if (pixelAt(r, @intCast(x), @intCast(y), 1) == 0xff20_4080) n += 1;
+            };
+            return n;
+        }
+    };
+
+    const strip = try drawn.run(s, &m, ram, 3);
+    // Both sides are there: along the top and down the right.
+    try testing.expectEqual(colour, pixelAt(ram, 30, 10, 1));
+    try testing.expectEqual(colour, pixelAt(ram, 50, 30, 1));
+    // And the shape is open: the diagonal between the far corners is y = x, which the strip
+    // does not draw.
+    try testing.expectEqual(@as(u32, 0xff00_0000), pixelAt(ram, 30, 30, 1));
+
+    const loop = try drawn.run(s, &m, ram, 2);
+    // The loop's extra line closes it, and it is the longest of the three.
+    try testing.expectEqual(colour, pixelAt(ram, 30, 30, 1));
+    try testing.expect(loop > strip + 30);
+}
+
+test "a draw is recorded with the point size and line width in force when it was" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 2, 2);
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 8.0))));
+    p = s.op(p, .point_size);
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 3.0))));
+    p = s.op(p, .line_width);
+    s.field(p, 0, 8, 0);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+
+    // A second draw after a new point size: the line width it never set stays as it was, and
+    // the first draw keeps the size it was recorded with rather than the list's last.
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 2.0))));
+    p = s.op(p, .point_size);
+    s.field(p, 0, 8, 0);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 2), bin.draw_count);
+    try testing.expectEqual(@as(f32, 8), bin.draws[0].point_size);
+    try testing.expectEqual(@as(f32, 3), bin.draws[0].line_width);
+    try testing.expectEqual(@as(f32, 2), bin.draws[1].point_size);
+    try testing.expectEqual(@as(f32, 3), bin.draws[1].line_width);
+
+    // A list that sets neither gets one pixel of each, which is what the chip resets them to.
+    p = binListHead(s, 2, 2);
+    s.field(p, 0, 8, 0);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+    const plain = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(f32, 1), plain.draws[0].point_size);
+    try testing.expectEqual(@as(f32, 1), plain.draws[0].line_width);
 }

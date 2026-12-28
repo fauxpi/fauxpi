@@ -210,6 +210,18 @@ pub fn transformFeedback(mode: u8) bool {
     return mode & 0x10 != 0;
 }
 
+/// How many vertices one primitive of a shape is drawn from: a point one, a line two, a triangle
+/// three. Zero for a mode V3D 4.2 does not define, which draws nothing rather than reading three
+/// vertices and making a triangle of whatever they were.
+pub fn verticesPerPrimitive(p: Primitive) u8 {
+    return switch (p) {
+        .points => 1,
+        .lines, .line_loop, .line_strip => 2,
+        .triangles, .triangle_strip, .triangle_fan => 3,
+        _ => 0,
+    };
+}
+
 /// How wide one index is. The field holds the width's position rather than the width, so that
 /// three sizes fit in two bits.
 pub const IndexType = enum(u2) {
@@ -320,6 +332,11 @@ pub const Decoded = union(enum) {
     /// driver sends the complement of the mask the application gave it, so a set bit here keeps
     /// a channel as it was.
     color_write_masks: struct { mask: u32 },
+    /// How wide a point is drawn, in pixels, for the draws that follow -- unless the shader
+    /// record says each vertex carries its own size, in which case this is not consulted.
+    point_size: struct { size: f32 },
+    /// How wide a line is drawn, in pixels, for the draws that follow.
+    line_width: struct { width: f32 },
     clip_window: struct { x: u16, y: u16, width: u16, height: u16 },
     viewport_offset: struct { x: i16, y: i16 },
     clipper_xy_scaling: struct { x: f32, y: f32 },
@@ -518,6 +535,12 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             return .{ .blend_constant_color = .{ .rgba = rgba } };
         },
         .color_write_masks => return .{ .color_write_masks = .{ .mask = @truncate(bits(body, 0, 32)) } },
+        .point_size => return .{
+            .point_size = .{ .size = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))) },
+        },
+        .line_width => return .{
+            .line_width = .{ .width = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))) },
+        },
         .clip_window => return .{ .clip_window = .{
             .x = @truncate(bits(body, 0, 16)),
             .y = @truncate(bits(body, 16, 16)),

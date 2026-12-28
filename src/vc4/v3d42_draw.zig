@@ -44,6 +44,10 @@ pub const ShadedVertex = struct {
     /// One over the clip-space W, which is what makes a varying's interpolation perspective
     /// correct: the rasteriser multiplies by it rather than dividing.
     recip_w: f32 = 1,
+    /// How wide a point drawn at this vertex is, in pixels, when the shader wrote it -- which it
+    /// does only when the shader record says it will. Null when it did not, and the control
+    /// list's own point size stands for every point in the draw.
+    point_size: ?f32 = null,
     /// What a vertex shader wrote after the position, which the fragment shader reads back as
     /// its varyings. Empty after a coordinate shader, which computes none.
     varyings: [max_varyings]f32 = @splat(0),
@@ -75,13 +79,18 @@ pub const Error = sim.Error || error{
 /// A coordinate shader writes the clip-space position as well, because the clipper needs it: so
 /// seven words where a vertex shader writes three. Count them wrong and every vertex's position
 /// is read from the middle of the one before it.
-pub fn fixedOutputWords(stage: Stage) usize {
-    return switch (stage) {
+///
+/// A point size, when the shader record says the shader writes one, goes between 1/Wc and the
+/// varyings -- so it costs a word here as well as being a word to read. Leave it out of the count
+/// and the first varying is read from the size, and every varying after it one place early.
+pub fn fixedOutputWords(stage: Stage, point_size: bool) usize {
+    const fixed: usize = switch (stage) {
         // Xc, Yc, Zc, Wc, then Xs|Ys, Zs, 1/Wc
         .coordinate => 7,
         // Xs|Ys, Zs, 1/Wc
         .vertex => 3,
     };
+    return fixed + @intFromBool(point_size);
 }
 
 /// Where in a stage's output the screen position begins.
@@ -165,7 +174,8 @@ pub fn shadeBatch(
     };
     const result = try sim.run(program, &env);
 
-    const fixed = fixedOutputWords(stage);
+    const sized = rec.point_size_in_shaded_vertex_data;
+    const fixed = fixedOutputWords(stage, sized);
     if (result.vpm_out_len < fixed) return error.ShaderWroteTooLittle;
     const pos = screenPositionOffset(stage);
     const varyings = result.vpm_out_len - fixed;
@@ -175,6 +185,7 @@ pub fn shadeBatch(
             .xy = result.vpm_out[pos][lane],
             .z = @bitCast(result.vpm_out[pos + 1][lane]),
             .recip_w = @bitCast(result.vpm_out[pos + 2][lane]),
+            .point_size = if (sized) @as(f32, @bitCast(result.vpm_out[pos + 3][lane])) else null,
             .varying_count = @intCast(@min(varyings, max_varyings)),
         };
         for (0..v.varying_count) |k| {
@@ -207,6 +218,24 @@ pub fn isClockwise(v0: ShadedVertex, v1: ShadedVertex, v2: ShadedVertex) bool {
     return edge(v0.x(), v0.y(), v1.x(), v1.y(), v2.x(), v2.y()) < 0;
 }
 
+/// Whether a pixel whose centre falls exactly on the edge from `a` to `b` belongs to this
+/// triangle: the top-left rule, which gives it to the triangle the edge is a top or a left edge
+/// of and to no other.
+///
+/// Without a rule of some kind a pixel on a shared edge belongs to both triangles. A quad drawn
+/// as two of them then blends its diagonal twice, and -- what shows first -- a point or a line
+/// whose edges land on pixel corners comes out twice the size it asked for: a one-pixel point at
+/// a whole coordinate sits on the corner of four pixels and would paint all four.
+///
+/// The edge function is `A * (x - ax) + B * (y - ay)`, so `A` and `B` are the inward normal: a
+/// left edge has the interior to its right and a top edge, with y downwards, below it.
+pub fn edgeIncludesItsOwn(sign: f32, ax: f32, ay: f32, bx: f32, by: f32) bool {
+    const a_coef = sign * (by - ay);
+    if (a_coef > 0) return true; // a left edge
+    if (a_coef < 0) return false; // a right one
+    return -sign * (bx - ax) > 0; // horizontal: a top edge, or a bottom one
+}
+
 /// Which tiles of a frame a triangle touches, as a rectangle of tile coordinates. The binner's
 /// whole job is this: a primitive goes in the tile list of every tile its bounding box reaches,
 /// and the renderer then draws each tile from its own list.
@@ -235,6 +264,119 @@ fn clampTile(coord: f32, size: u32, tiles: u32) u32 {
     if (coord < 0) return 0;
     const t = @as(u32, @intFromFloat(coord)) / size;
     return @min(t, tiles -| 1);
+}
+
+/// Packs a screen position back into the word a shader wrote it in: X and Y as two 12.4
+/// fixed-point numbers, X in the low half.
+///
+/// Nothing in a frame does this except the widening of a point or a line, whose corners are
+/// positions no shader ever wrote. Everything downstream reads a position out of this word, so a
+/// corner that is not put back into it is not a corner the rasteriser can see.
+pub fn packXy(px: f32, py: f32) u32 {
+    const lo: u16 = @bitCast(toFixed(px));
+    const hi: u16 = @bitCast(toFixed(py));
+    return @as(u32, lo) | @as(u32, hi) << 16;
+}
+
+/// One coordinate in sixteenths of a pixel, clamped to what the sixteen bits hold: a point drawn
+/// far outside the frame would otherwise wrap around and come back inside it.
+fn toFixed(v: f32) i16 {
+    const sixteenths = @round(v * 16.0);
+    if (!(sixteenths > -32768.0)) return -32768;
+    if (!(sixteenths < 32767.0)) return 32767;
+    return @intFromFloat(sixteenths);
+}
+
+/// How many varyings the rasteriser puts in front of the ones the vertex shader wrote: two for a
+/// point, which is given its coordinates across the sprite, and one for a line, which is given
+/// how far along it the fragment lies.
+///
+/// They come first because Mesa's compiler allocates them first, and the shader record's count of
+/// varyings does not include them. A record may turn them off, and a shader compiled without them
+/// needs that: it would otherwise read its own first varying out of the coordinate's place.
+pub fn implicitVaryings(prim: cl.Primitive, disabled: bool) u8 {
+    if (disabled) return 0;
+    return switch (prim) {
+        .points => 2,
+        .lines, .line_loop, .line_strip => 1,
+        else => 0,
+    };
+}
+
+/// Moves a vertex's varyings up by `shift` places, to leave room at the front for the ones the
+/// rasteriser supplies itself. The ones pushed past the last slot are lost, as they are in the
+/// chip, which has the same number of them.
+fn shiftVaryings(v: *ShadedVertex, shift: u8) void {
+    if (shift == 0) return;
+    var k: usize = @min(v.varying_count, max_varyings);
+    while (k > 0) {
+        k -= 1;
+        if (k + shift < max_varyings) v.varyings[k + shift] = v.varyings[k];
+    }
+    for (0..@min(shift, max_varyings)) |i| v.varyings[i] = 0;
+    v.varying_count = @intCast(@min(@as(usize, v.varying_count) + shift, max_varyings));
+}
+
+/// The two triangles a point is drawn as: a square `size` pixels across, centred on the vertex,
+/// with the coordinates across it running from zero at the left and top to one at the right and
+/// bottom in the first two varyings.
+///
+/// The chip has one rasteriser and it rasterises triangles, so a point reaches the tile buffer
+/// this way or not at all. None when the point has no size, which covers nothing: a square of no
+/// width is not a pixel, it is nothing.
+pub fn pointTriangles(v: ShadedVertex, size: f32, shift: u8) ?[2][3]ShadedVertex {
+    if (!(size > 0)) return null;
+    const half = size * 0.5;
+    const cx = v.x();
+    const cy = v.y();
+    var corners: [4]ShadedVertex = @splat(v);
+    for (&corners, [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |*c, st| {
+        shiftVaryings(c, shift);
+        c.xy = packXy(cx + (st[0] * 2 - 1) * half, cy + (st[1] * 2 - 1) * half);
+        if (shift >= 2) {
+            c.varyings[0] = st[0];
+            c.varyings[1] = st[1];
+        }
+    }
+    return .{
+        .{ corners[0], corners[1], corners[2] },
+        .{ corners[0], corners[2], corners[3] },
+    };
+}
+
+/// The two triangles a line from `a` to `b` is drawn as: a quad `width` pixels wide, widened
+/// across whichever axis the line runs along less, which is how a line without antialiasing is
+/// drawn. The first varying runs from zero at `a` to one at `b`.
+///
+/// None when the two ends are the same point, which has no direction to be widened across.
+pub fn lineTriangles(a: ShadedVertex, b: ShadedVertex, width: f32, shift: u8) ?[2][3]ShadedVertex {
+    const ax = a.x();
+    const ay = a.y();
+    const bx = b.x();
+    const by = b.y();
+    if (ax == bx and ay == by) return null;
+
+    // A line is at least a pixel wide however thin the list asked for: a width of zero would
+    // round to no pixels at all, and the chip draws the thinnest line it can instead.
+    const half = @max(width, 1) * 0.5;
+    const steep = @abs(bx - ax) < @abs(by - ay);
+    const ox: f32 = if (steep) half else 0;
+    const oy: f32 = if (steep) 0 else half;
+
+    var ends: [4]ShadedVertex = .{ a, b, b, a };
+    const along = [4]f32{ 0, 1, 1, 0 };
+    const side = [4]f32{ -1, -1, 1, 1 };
+    for (&ends, along, side) |*e, t, sgn| {
+        const px = (if (t == 0) ax else bx) + sgn * ox;
+        const py = (if (t == 0) ay else by) + sgn * oy;
+        shiftVaryings(e, shift);
+        e.xy = packXy(px, py);
+        if (shift >= 1) e.varyings[0] = t;
+    }
+    return .{
+        .{ ends[0], ends[1], ends[2] },
+        .{ ends[0], ends[2], ends[3] },
+    };
 }
 
 // --- Tests -----------------------------------------------------------------------------------
@@ -336,8 +478,10 @@ test "a coordinate shader writes four more words than a vertex shader" {
     // Zc and Wc before the screen position -- and the screen position is therefore at word four
     // of its output and word zero of a vertex shader's. Reading it from the wrong word gives
     // every vertex a position taken from the middle of the one before it.
-    try testing.expectEqual(@as(usize, 7), fixedOutputWords(.coordinate));
-    try testing.expectEqual(@as(usize, 3), fixedOutputWords(.vertex));
+    try testing.expectEqual(@as(usize, 7), fixedOutputWords(.coordinate, false));
+    try testing.expectEqual(@as(usize, 3), fixedOutputWords(.vertex, false));
+    try testing.expectEqual(@as(usize, 8), fixedOutputWords(.coordinate, true));
+    try testing.expectEqual(@as(usize, 4), fixedOutputWords(.vertex, true));
 
     var s: Scene = .{};
     var m = s.mem();
@@ -776,7 +920,19 @@ pub fn rasterizeTriangle(
     const y0: u32 = clampToTile(@min(v0.y(), @min(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
     const y1: u32 = clampToTile(@max(v0.y(), @max(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
 
-    var batch: Batch = .{ .tile = tile, .v = .{ v0, v1, v2 }, .sign = sign, .area = area, .opts = opts, .memory = memory };
+    var batch: Batch = .{
+        .tile = tile,
+        .v = .{ v0, v1, v2 },
+        .sign = sign,
+        .area = area,
+        .opts = opts,
+        .memory = memory,
+        .shares = .{
+            edgeIncludesItsOwn(sign, v1.x(), v1.y(), v2.x(), v2.y()),
+            edgeIncludesItsOwn(sign, v2.x(), v2.y(), v0.x(), v0.y()),
+            edgeIncludesItsOwn(sign, v0.x(), v0.y(), v1.x(), v1.y()),
+        },
+    };
     var y = y0;
     while (y <= y1) : (y += 1) {
         var x = x0;
@@ -802,6 +958,9 @@ const Batch = struct {
     sign: f32,
     area: f32,
     opts: RasterOptions,
+    /// For each edge, whether a pixel exactly on it is this triangle's -- the top-left rule,
+    /// worked out once for the triangle rather than once a pixel.
+    shares: [3]bool = @splat(true),
 
     memory: ?*mmu.Mmu = null,
 
@@ -824,6 +983,9 @@ const Batch = struct {
         const e1 = edge(self.v[2].x(), self.v[2].y(), self.v[0].x(), self.v[0].y(), cx, cy) * self.sign;
         const e2 = edge(self.v[0].x(), self.v[0].y(), self.v[1].x(), self.v[1].y(), cx, cy) * self.sign;
         if (e0 < 0 or e1 < 0 or e2 < 0) return false;
+        // A pixel exactly on an edge goes to one triangle of the pair that share it, not both.
+        if ((e0 == 0 and !self.shares[0]) or (e1 == 0 and !self.shares[1]) or
+            (e2 == 0 and !self.shares[2])) return false;
 
         // The three edge functions, divided by the triangle's area, are the barycentric weights:
         // the chip computes them this way too, which is why an edge function is what it has.
@@ -1470,4 +1632,250 @@ test "alpha is blended by its own mode, not the colour's" {
     const got = try colorToWrite(.{ .blend = b }, 0x4040_4040, 0x8080_8080);
     try testing.expectEqual(@as(u32, 0xc0), got & 0xff);
     try testing.expectEqual(@as(u32, 0x80), got >> 24);
+}
+
+/// A vertex at a pixel position, for the widening tests: they care where a corner lands, which is
+/// read back out of the packed word, so the position has to go in through the same packing.
+fn vertexAt(px: f32, py: f32) ShadedVertex {
+    return .{ .xy = packXy(px, py) };
+}
+
+const Bounds = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
+
+/// The rectangle a set of corners spans, in pixels.
+fn boundsOf(corners: []const ShadedVertex) Bounds {
+    var out: Bounds = .{ .x0 = corners[0].x(), .y0 = corners[0].y(), .x1 = corners[0].x(), .y1 = corners[0].y() };
+    for (corners[1..]) |c| {
+        out.x0 = @min(out.x0, c.x());
+        out.y0 = @min(out.y0, c.y());
+        out.x1 = @max(out.x1, c.x());
+        out.y1 = @max(out.y1, c.y());
+    }
+    return out;
+}
+
+test "a position put back into the packed word comes out where it went in" {
+    // Sixteenths of a pixel are what the word holds, so these are the positions widening makes.
+    for ([_][2]f32{ .{ 0, 0 }, .{ 10.5, 20.25 }, .{ -3.5, 7.0 }, .{ 100.0625, 0.9375 } }) |p| {
+        const v: ShadedVertex = .{ .xy = packXy(p[0], p[1]) };
+        try testing.expectEqual(p[0], v.x());
+        try testing.expectEqual(p[1], v.y());
+    }
+    // Far outside the frame the word runs out of bits, and a coordinate is held at the end of
+    // its range rather than wrapping round to the other side of the screen.
+    const far: ShadedVertex = .{ .xy = packXy(10_000, -10_000) };
+    try testing.expect(far.x() > 2000);
+    try testing.expect(far.y() < -2000);
+}
+
+test "a point is drawn as a square of its own size about the vertex" {
+    const quad = pointTriangles(vertexAt(40, 24), 6, 0).?;
+    // Both triangles are corners of one square, three pixels out from the vertex each way.
+    const all = [_]ShadedVertex{ quad[0][0], quad[0][1], quad[0][2], quad[1][0], quad[1][1], quad[1][2] };
+    const b = boundsOf(&all);
+    try testing.expectEqual(@as(f32, 37), b.x0);
+    try testing.expectEqual(@as(f32, 43), b.x1);
+    try testing.expectEqual(@as(f32, 21), b.y0);
+    try testing.expectEqual(@as(f32, 27), b.y1);
+    // And the pair is a square rather than two triangles of the same one: between them they
+    // cover both of the corners the first triangle leaves out.
+    try testing.expect(sameSide(quad[0][0], quad[0][1], quad[0][2], 42.5, 21.5) or
+        sameSide(quad[1][0], quad[1][1], quad[1][2], 42.5, 21.5));
+    try testing.expect(sameSide(quad[0][0], quad[0][1], quad[0][2], 37.5, 26.5) or
+        sameSide(quad[1][0], quad[1][1], quad[1][2], 37.5, 26.5));
+}
+
+test "a point with no size is not drawn at all" {
+    // A square of no width covers nothing, and drawing it as the single pixel it rounds to would
+    // put a point on screen that the list asked not to have.
+    try testing.expect(pointTriangles(vertexAt(40, 24), 0, 0) == null);
+    try testing.expect(pointTriangles(vertexAt(40, 24), -2, 0) == null);
+    try testing.expect(pointTriangles(vertexAt(40, 24), 1, 0) != null);
+}
+
+test "a point's own coordinates run across it, and push the shader's varyings up" {
+    var v = vertexAt(40, 24);
+    v.varyings[0] = 0.75;
+    v.varying_count = 1;
+
+    const quad = pointTriangles(v, 8, 2).?;
+    const all = [_]ShadedVertex{ quad[0][0], quad[0][1], quad[0][2], quad[1][2] };
+    for (all) |c| {
+        // The coordinates say where in the square the corner is: zero at the left and top.
+        try testing.expectEqual(@as(f32, if (c.x() < 40) 0 else 1), c.varyings[0]);
+        try testing.expectEqual(@as(f32, if (c.y() < 24) 0 else 1), c.varyings[1]);
+        // What the vertex shader wrote is still there, two places along -- the rasteriser's own
+        // varyings come first, and a shader compiled for a point expects them there.
+        try testing.expectEqual(@as(f32, 0.75), c.varyings[2]);
+        try testing.expectEqual(@as(u8, 3), c.varying_count);
+    }
+
+    // With them turned off the shader's varying stays where it was written.
+    const plain = pointTriangles(v, 8, 0).?;
+    try testing.expectEqual(@as(f32, 0.75), plain[0][0].varyings[0]);
+    try testing.expectEqual(@as(u8, 1), plain[0][0].varying_count);
+}
+
+test "a line is widened across whichever way it runs along less" {
+    // A line that runs mostly sideways is made taller, not wider: widening it along its own
+    // direction would lengthen it instead of thickening it.
+    const flat = lineTriangles(vertexAt(10, 50), vertexAt(70, 54), 4, 0).?;
+    const fb = boundsOf(&[_]ShadedVertex{ flat[0][0], flat[0][1], flat[0][2], flat[1][2] });
+    try testing.expectEqual(@as(f32, 10), fb.x0);
+    try testing.expectEqual(@as(f32, 70), fb.x1);
+    try testing.expectEqual(@as(f32, 48), fb.y0);
+    try testing.expectEqual(@as(f32, 56), fb.y1);
+
+    const steep = lineTriangles(vertexAt(50, 10), vertexAt(54, 70), 4, 0).?;
+    const sb = boundsOf(&[_]ShadedVertex{ steep[0][0], steep[0][1], steep[0][2], steep[1][2] });
+    try testing.expectEqual(@as(f32, 48), sb.x0);
+    try testing.expectEqual(@as(f32, 56), sb.x1);
+    try testing.expectEqual(@as(f32, 10), sb.y0);
+    try testing.expectEqual(@as(f32, 70), sb.y1);
+}
+
+test "a line is a pixel wide however thin the list asked for, and none with no length" {
+    const thin = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 0, 0).?;
+    const b = boundsOf(&[_]ShadedVertex{ thin[0][0], thin[0][1], thin[0][2], thin[1][2] });
+    try testing.expectEqual(@as(f32, 49.5), b.y0);
+    try testing.expectEqual(@as(f32, 50.5), b.y1);
+
+    // Two ends in the same place have no direction to be widened across, so there is no quad to
+    // make of them -- a zero-length line is not a point.
+    try testing.expect(lineTriangles(vertexAt(10, 50), vertexAt(10, 50), 4, 0) == null);
+}
+
+test "a line's own varying runs from one end to the other" {
+    const quad = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 4, 1).?;
+    for ([_]ShadedVertex{ quad[0][0], quad[0][1], quad[0][2], quad[1][2] }) |c| {
+        try testing.expectEqual(@as(f32, if (c.x() == 10) 0 else 1), c.varyings[0]);
+        try testing.expectEqual(@as(u8, 1), c.varying_count);
+    }
+}
+
+test "the rasteriser's own varyings are two for a point, one for a line, none for a triangle" {
+    try testing.expectEqual(@as(u8, 2), implicitVaryings(.points, false));
+    try testing.expectEqual(@as(u8, 1), implicitVaryings(.lines, false));
+    try testing.expectEqual(@as(u8, 1), implicitVaryings(.line_loop, false));
+    try testing.expectEqual(@as(u8, 1), implicitVaryings(.line_strip, false));
+    try testing.expectEqual(@as(u8, 0), implicitVaryings(.triangles, false));
+    // The record's bit says *disable*, and a shader compiled without them needs that: it reads
+    // its own first varying from where the coordinate would otherwise be.
+    try testing.expectEqual(@as(u8, 0), implicitVaryings(.points, true));
+    try testing.expectEqual(@as(u8, 0), implicitVaryings(.lines, true));
+}
+
+/// A program that copies `n` uniforms straight to the VPM, which is how these tests put a known
+/// set of words in a stage's output.
+fn uniformsToVpm(n: usize, buf: []qpu.Inst) []const qpu.Inst {
+    var k: usize = 0;
+    for (0..n) |_| {
+        buf[k] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop }).?;
+        buf[k + 1] = qpu.encode(.{
+            .op_add = .nop,
+            .op_mul = .mov,
+            .mul_a = .{ .mux = .a },
+            .raddr_a = 1,
+            .mul_waddr = qpu.W.vpm,
+            .mul_magic = true,
+        }).?;
+        k += 2;
+    }
+    return buf[0..k];
+}
+
+test "a point's size is read from the vertex, between the position and the varyings" {
+    // The shader record says whether a shader writes each point's own size, and the word goes
+    // after 1/Wc. A model that did not expect it would read the size as the first varying, and
+    // every varying after it one place early -- a point shaded with the wrong colours entirely.
+    var s: Scene = .{};
+    var m = s.mem();
+    s.record1(0, 1, 1);
+    s.put32(Scene.rec_addr, 1 << 0); // point size in shaded vertex data
+    s.put32(Scene.unif_addr + 0, 0x0140_00a0); // X = 10, Y = 20 in sixteenths
+    s.put32(Scene.unif_addr + 4, @bitCast(@as(f32, 0.5)));
+    s.put32(Scene.unif_addr + 8, @bitCast(@as(f32, 0.25)));
+    s.put32(Scene.unif_addr + 12, @bitCast(@as(f32, 7.0))); // the size
+    s.put32(Scene.unif_addr + 16, @bitCast(@as(f32, 0.75))); // and one varying after it
+
+    var code: [32]qpu.Inst = undefined;
+    s.program(Scene.vs_addr, uniformsToVpm(5, &code));
+
+    var buf: [32]qpu.Inst = undefined;
+    var vpm: [32]sim.Vec = undefined;
+    var unifs: [16]u32 = undefined;
+    var out: [lanes]ShadedVertex = undefined;
+    const rec = record.readRecord(&m, Scene.rec_addr);
+    try testing.expect(rec.point_size_in_shaded_vertex_data);
+    try shadeBatch(&m, rec, 1, Scene.rec_addr, .vertex, &.{0}, &buf, &vpm, &unifs, &out);
+    try testing.expectEqual(@as(f32, 10.0), out[0].x());
+    try testing.expectEqual(@as(?f32, 7.0), out[0].point_size);
+    // One varying, and it is the word after the size rather than the size itself.
+    try testing.expectEqual(@as(u8, 1), out[0].varying_count);
+    try testing.expectEqual(@as(f32, 0.75), out[0].varyings[0]);
+
+    // With the flag clear the same five words are a position and two varyings: the size is not
+    // the shader's to give, and the control list's own point size stands instead.
+    s.put32(Scene.rec_addr, 0);
+    const plain = record.readRecord(&m, Scene.rec_addr);
+    try shadeBatch(&m, plain, 1, Scene.rec_addr, .vertex, &.{0}, &buf, &vpm, &unifs, &out);
+    try testing.expectEqual(@as(?f32, null), out[0].point_size);
+    try testing.expectEqual(@as(u8, 2), out[0].varying_count);
+    try testing.expectEqual(@as(f32, 7.0), out[0].varyings[0]);
+}
+
+test "a pixel exactly on a shared edge belongs to one of the two triangles" {
+    // Two triangles of one quad, over the pixel at the middle of their shared diagonal. Without
+    // a fill rule both of them claim it; the rule gives it to the one the diagonal is a left
+    // edge of, and a quad drawn as a pair then has no seam that is drawn twice.
+    const a = vertexAt(10, 10);
+    const b = vertexAt(20, 10);
+    const c = vertexAt(20, 20);
+    const d = vertexAt(10, 20);
+
+    var tile: Tile = .{ .origin_x = 0, .origin_y = 0 };
+    tile.clear(0, 1.0);
+    var fs_buf: [16]qpu.Inst = undefined;
+    const fs = flatShader(&fs_buf);
+    const unifs = colorUniforms(0xffff_ffff);
+
+    // The quad, as the widening of a point or a line makes it: a, b, c then a, c, d.
+    try rasterizeTriangle(fs, &unifs, null, &tile, a, b, c, .{});
+    const after_first = countPainted(&tile);
+    try rasterizeTriangle(fs, &unifs, null, &tile, a, c, d, .{});
+    const after_both = countPainted(&tile);
+
+    // Between them they cover the square once each way: ten by ten pixels, which only comes out
+    // if the diagonal belongs to exactly one of the two.
+    try testing.expectEqual(@as(u32, 100), after_both);
+    // And the diagonal itself is in the first triangle, not the second.
+    try testing.expect(after_first > 50 and after_first < 60);
+}
+
+test "a one-pixel point at a whole coordinate paints one pixel" {
+    // The size the rule shows up at. A square half a pixel out from a whole coordinate has every
+    // one of its edges on a pixel corner, so without a rule all four neighbours are covered.
+    var tile: Tile = .{ .origin_x = 0, .origin_y = 0 };
+    tile.clear(0, 1.0);
+    var fs_buf: [16]qpu.Inst = undefined;
+    const fs = flatShader(&fs_buf);
+    const unifs = colorUniforms(0xffff_ffff);
+
+    const quad = pointTriangles(vertexAt(16, 16), 1, 0).?;
+    for (quad) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{});
+    try testing.expectEqual(@as(u32, 1), countPainted(&tile));
+
+    // Two pixels across is four pixels, which needs no rule at all: its edges fall between them.
+    tile.clear(0, 1.0);
+    const wider = pointTriangles(vertexAt(16, 16), 2, 0).?;
+    for (wider) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{});
+    try testing.expectEqual(@as(u32, 4), countPainted(&tile));
+}
+
+fn countPainted(tile: *const Tile) u32 {
+    var n: u32 = 0;
+    for (tile.color[0 .. tile.width * tile.height]) |px| {
+        if (px != 0) n += 1;
+    }
+    return n;
 }
