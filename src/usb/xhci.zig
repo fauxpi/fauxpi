@@ -176,6 +176,10 @@ pub const Xhci = struct {
     const SLOT_STATE_ENABLED = 0;
     const SLOT_STATE_DEFAULT = 1;
     const SLOT_STATE_ADDRESSED = 2;
+    /// What an endpoint context's state field says of an endpoint the controller is driving. The
+    /// driver reads it back before it queues anything, and will not queue to an endpoint that is
+    /// anything else.
+    const EP_STATE_RUNNING = 1;
     const SLOT_STATE_CONFIGURED = 3;
 
     /// How big a context is. The controller reports the smaller of the two sizes, which keeps a
@@ -183,7 +187,10 @@ pub const Xhci = struct {
     const CONTEXT_SIZE = 32;
 
     usbcmd: u32 = 0,
-    usbsts: u32 = STS_HCH | STS_CNR,
+    /// Halted, and ready: a real controller holds CNR up while it brings itself up after a reset,
+    /// and the driver waits for it to drop before it touches anything but this register. Nothing
+    /// here takes any time to be ready, so CNR is never raised and the wait ends at once.
+    usbsts: u32 = STS_HCH,
     dnctrl: u32 = 0,
     config: u32 = 0,
     crcr_lo: u32 = 0,
@@ -221,6 +228,10 @@ pub const Xhci = struct {
     /// The RAM the controller reaches as a bus master. It is set each time the SoC hands work to
     /// the controller, so that nothing here holds a slice across a resize.
     ram: []u8 = &.{},
+
+    /// The board's own microsecond count, as every access brings it in. The frame counter is read
+    /// off it, which is the only thing here that cares what time it is.
+    micros: u64 = 0,
 
     pub const Port = struct {
         /// Everything but the change bits and the speed, which are kept apart so that a write
@@ -279,7 +290,8 @@ pub const Xhci = struct {
 
     // ---- Register access ----
 
-    pub fn read32(self: *Xhci, offset: u32) u32 {
+    pub fn read32(self: *Xhci, offset: u32, micros: u64) u32 {
+        self.micros = micros;
         if (offset < CAPLENGTH) return self.readCapability(offset);
         if (offset -% XECP < 0x100) return readExtendedCapability(offset - XECP);
         if (offset -% RTSOFF < 0x100) return self.readRuntime(offset - RTSOFF);
@@ -287,8 +299,9 @@ pub const Xhci = struct {
         return self.readOperational(offset - CAPLENGTH);
     }
 
-    pub fn write32(self: *Xhci, offset: u32, val: u32, ram: []u8, hid: *UsbHidComposite) void {
+    pub fn write32(self: *Xhci, offset: u32, val: u32, ram: []u8, hid: *UsbHidComposite, micros: u64) void {
         self.ram = ram;
+        self.micros = micros;
         if (offset < CAPLENGTH) return; // the capability registers are read-only
         if (offset -% XECP < 0x100) return;
         if (offset -% RTSOFF < 0x100) return self.writeRuntime(offset - RTSOFF, val);
@@ -405,7 +418,11 @@ pub const Xhci = struct {
     }
 
     fn readRuntime(self: *const Xhci, offset: u32) u32 {
-        if (offset == 0x00) return 0; // MFINDEX, which nothing here counts
+        // The microframe the bus is in, counted off the board's own clock: one every 125 us,
+        // wrapping at 14 bits. The driver spins on this before a control transfer on a VL805, and
+        // gives up on it after 200 us if it has not moved, so a register stuck at zero costs that
+        // wait on every transfer and says so in the log each time.
+        if (offset == 0x00) return @truncate((self.micros / 125) & 0x3fff);
         if (offset < 0x20) return 0;
         return switch (offset - 0x20) {
             IR_IMAN => self.iman,
@@ -758,7 +775,7 @@ pub const Xhci = struct {
         const state: u32 = if (block_set_address) SLOT_STATE_DEFAULT else SLOT_STATE_ADDRESSED;
         self.write32Guest(s.context + 12, (state << 27) | s.address);
         // And the control endpoint, running, with the ring it was given.
-        self.write32Guest(s.context + CONTEXT_SIZE, 1);
+        self.write32Guest(s.context + CONTEXT_SIZE, (self.read32Guest(in_ep0) & ~@as(u32, 0x7)) | EP_STATE_RUNNING);
         self.write32Guest(s.context + CONTEXT_SIZE + 4, self.read32Guest(in_ep0 + 4));
         self.write64(s.context + CONTEXT_SIZE + 8, self.read64(in_ep0 + 8));
         return .{ .code = COMP_SUCCESS, .slot_id = slot_id };
@@ -795,9 +812,12 @@ pub const Xhci = struct {
                 .ring = self.read64(in_ep + 8) & ~@as(u64, 0xf),
                 .cycle = self.read32Guest(in_ep + 8) & 1 != 0,
             };
-            // The output context says the endpoint is running, with what it was configured with.
+            // The output context says the endpoint is running, with what it was configured
+            // with. The rest of that first word is kept as the driver wrote it, the polling
+            // interval among it: the driver reads the interval back from here and puts it in
+            // every transfer it queues, so a word of its own invention leaves it with none.
             const out_ep = s.context + CONTEXT_SIZE * dci;
-            self.write32Guest(out_ep, 1);
+            self.write32Guest(out_ep, (self.read32Guest(in_ep) & ~@as(u32, 0x7)) | EP_STATE_RUNNING);
             self.write32Guest(out_ep + 4, info);
             self.write64(out_ep + 8, self.read64(in_ep + 8));
         }
@@ -965,48 +985,48 @@ test "the capability registers describe a controller a driver can use" {
     var xhci: Xhci = undefined;
     xhci.init();
 
-    const cap = xhci.read32(0x00);
+    const cap = xhci.read32(0x00, 0);
     try std.testing.expectEqual(Xhci.CAPLENGTH, cap & 0xff);
     try std.testing.expectEqual(Xhci.HCIVERSION, cap >> 16);
 
-    const hcs1 = xhci.read32(0x04);
+    const hcs1 = xhci.read32(0x04, 0);
     try std.testing.expectEqual(@as(u32, Xhci.MAX_SLOTS), hcs1 & 0xff);
     try std.testing.expectEqual(@as(u32, 1), (hcs1 >> 8) & 0x7ff); // one interrupter
     try std.testing.expectEqual(@as(u32, Xhci.MAX_PORTS), hcs1 >> 24);
 
     // 64-bit capable with 32-byte contexts, and the extended capabilities where we put them.
-    const hcc1 = xhci.read32(0x10);
+    const hcc1 = xhci.read32(0x10, 0);
     try std.testing.expectEqual(@as(u32, 1), hcc1 & 1);
     try std.testing.expectEqual(@as(u32, 0), (hcc1 >> 2) & 1);
     try std.testing.expectEqual(Xhci.XECP / 4, hcc1 >> 16);
 
-    try std.testing.expectEqual(Xhci.DBOFF, xhci.read32(0x14));
-    try std.testing.expectEqual(Xhci.RTSOFF, xhci.read32(0x18));
+    try std.testing.expectEqual(Xhci.DBOFF, xhci.read32(0x14, 0));
+    try std.testing.expectEqual(Xhci.RTSOFF, xhci.read32(0x18, 0));
 
     // Halted and not yet ready, which is what the driver resets from.
-    try std.testing.expect(xhci.read32(Xhci.CAPLENGTH + Xhci.OP_USBSTS) & Xhci.STS_HCH != 0);
+    try std.testing.expect(xhci.read32(Xhci.CAPLENGTH + Xhci.OP_USBSTS, 0) & Xhci.STS_HCH != 0);
 }
 
 test "the extended capabilities split the ports between USB 2 and USB 3" {
     var xhci: Xhci = undefined;
     xhci.init();
 
-    const first = xhci.read32(Xhci.XECP);
+    const first = xhci.read32(Xhci.XECP, 0);
     try std.testing.expectEqual(@as(u32, 0x02), first & 0xff); // supported protocol
     try std.testing.expectEqual(@as(u32, 0x0200), first >> 16); // USB 2.0
     const next = (first >> 8) & 0xff;
     try std.testing.expectEqual(@as(u32, 4), next); // four words along
 
-    const ports2 = xhci.read32(Xhci.XECP + 0x08);
+    const ports2 = xhci.read32(Xhci.XECP + 0x08, 0);
     try std.testing.expectEqual(@as(u32, 1), ports2 & 0xff);
     try std.testing.expectEqual(@as(u32, Xhci.NUM_USB2_PORTS), (ports2 >> 8) & 0xff);
 
-    const second = xhci.read32(Xhci.XECP + next * 4);
+    const second = xhci.read32(Xhci.XECP + next * 4, 0);
     try std.testing.expectEqual(@as(u32, 0x02), second & 0xff);
     try std.testing.expectEqual(@as(u32, 0x0300), second >> 16); // USB 3.0
     try std.testing.expectEqual(@as(u32, 0), (second >> 8) & 0xff); // the last one
 
-    const ports3 = xhci.read32(Xhci.XECP + next * 4 + 0x08);
+    const ports3 = xhci.read32(Xhci.XECP + next * 4 + 0x08, 0);
     try std.testing.expectEqual(@as(u32, Xhci.NUM_USB2_PORTS + 1), ports3 & 0xff);
     try std.testing.expectEqual(@as(u32, Xhci.NUM_USB3_PORTS), (ports3 >> 8) & 0xff);
 }
@@ -1030,6 +1050,8 @@ const TestHarness = struct {
 
     ram: []u8,
     hid: UsbHidComposite,
+    /// A clock of its own, moved on a microframe at each access, so the frame counter advances.
+    micros: u64,
     xhci: Xhci,
     /// Where the test has read up to on the event ring, which is what the driver's own dequeue
     /// pointer would be.
@@ -1040,7 +1062,7 @@ const TestHarness = struct {
 
     fn init(ram: []u8) TestHarness {
         @memset(ram, 0);
-        var h = TestHarness{ .ram = ram, .hid = .{}, .xhci = undefined };
+        var h = TestHarness{ .ram = ram, .hid = .{}, .xhci = undefined, .micros = 0 };
         h.xhci.init();
         h.xhci.attachDefaultDevices();
         // A Pi 4's keyboard and mouse hang off the controller itself, with no hub chip.
@@ -1051,11 +1073,13 @@ const TestHarness = struct {
     }
 
     fn wr(self: *TestHarness, offset: u32, val: u32) void {
-        self.xhci.write32(offset, val, self.ram, &self.hid);
+        self.micros += 125;
+        self.xhci.write32(offset, val, self.ram, &self.hid, self.micros);
     }
 
     fn rd(self: *TestHarness, offset: u32) u32 {
-        return self.xhci.read32(offset);
+        self.micros += 125;
+        return self.xhci.read32(offset, self.micros);
     }
 
     fn op(offset: u32) u32 {

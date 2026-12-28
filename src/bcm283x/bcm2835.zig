@@ -1712,21 +1712,33 @@ pub const Bcm2835 = struct {
     /// an interrupt's affinity with exactly that store, and collapsed to a word it landed in the
     /// wrong lane and cleared the other three interrupts' targets, which stopped the GIC from
     /// delivering them to any core at all.
+    /// `val`, as wide as `bytes`, put into the word `old` at the lane `addr` names. What a
+    /// register that takes a narrow write makes of one: the rest of the word is left alone.
+    inline fn narrowLaneInto(old: u32, addr: u32, val: u32, bytes: u5) u32 {
+        const shift: u5 = @intCast((addr & 3) * 8);
+        const width: u32 = switch (bytes) {
+            1 => 0xff,
+            2 => 0xffff,
+            else => 0xffff_ffff,
+        };
+        return (old & ~(width << shift)) | ((val & width) << shift);
+    }
+
     inline fn cpuWriteMmioNarrow(self: *Bcm2835, addr: u32, val: u32, bytes: u5) void {
         const word = addr & ~@as(u32, 3);
         if (self.soc.hasGic() and isGicAddr(addr)) {
             const dist = addr -% gic_mod.Gic400.DIST_BASE < gic_mod.Gic400.DIST_SIZE;
             const base = if (dist) gic_mod.Gic400.DIST_BASE else gic_mod.Gic400.CPU_BASE;
             if (gic_mod.Gic400.takesBytes(dist, addr - base)) {
-                const shift: u5 = @intCast((addr & 3) * 8);
-                const width: u32 = switch (bytes) {
-                    1 => 0xff,
-                    2 => 0xffff,
-                    else => 0xffff_ffff,
-                };
-                const lane = width << shift;
                 const old = self.gic.read32(self.mmio_core, dist, word - base);
-                self.cpuWriteMmio32(word, (old & ~lane) | ((val & width) << shift));
+                self.cpuWriteMmio32(word, narrowLaneInto(old, addr, val, bytes));
+                return;
+            }
+        }
+        if (self.soc.hasPcie() and isPcieAddr(addr)) {
+            const off = word - pcie_mod.Pcie.BASE_ADDR;
+            if (pcie_mod.Pcie.takesBytes(off)) {
+                self.cpuWriteMmio32(word, narrowLaneInto(self.pcie.read32(off), addr, val, bytes));
                 return;
             }
         }
@@ -1849,7 +1861,7 @@ pub const Bcm2835 = struct {
         if (self.soc.hasPcie()) {
             if (isPcieAddr(addr)) return self.pcie.read32(addr - pcie_mod.Pcie.BASE_ADDR);
             if (self.xhci_window) |w| {
-                if (addr -% w.base < w.end - w.base) return self.xhci.read32(addr - w.base);
+                if (addr -% w.base < w.end - w.base) return self.xhci.read32(addr - w.base, self.timer.counter);
             }
         }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
@@ -2077,7 +2089,7 @@ pub const Bcm2835 = struct {
             }
             if (self.xhci_window) |w| {
                 if (addr -% w.base < w.end - w.base) {
-                    self.xhci.write32(addr - w.base, val, self.vc_ram, &self.usb.hid);
+                    self.xhci.write32(addr - w.base, val, self.vc_ram, &self.usb.hid, self.timer.counter);
                     self.updatePcieIrq();
                     return;
                 }

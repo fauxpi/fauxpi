@@ -393,6 +393,9 @@ pub const Pcie = struct {
             0x0c => 0x0001_0000,
             // The capability list, which holds only the PCI Express capability.
             0x34 => EXP_CAP,
+            // No expansion ROM: the bridge carries none, and a host that found one writable here
+            // would set a window aside for firmware that does not exist.
+            0x38 => 0,
             EXP_CAP => (@as(u32, expFlags()) << 16) | 0x0010,
             // Link capability: what Broadcom's register says, which the driver has by then set
             // the lane count in, over 5 GT/s.
@@ -414,6 +417,14 @@ pub const Pcie = struct {
 
     /// A configuration access to something past the root port. Only bus 1 device 0 function 0 is
     /// there; everything else reads as all ones, which is how a bus says nothing answered.
+    /// Whether the register at `offset` takes a write narrower than a word. Configuration space
+    /// does, and Linux depends on it: a bridge's bus numbers are written a byte at a time and a
+    /// command register a halfword at a time. The chip's own registers around that space do not,
+    /// which is how every other peripheral here behaves.
+    pub fn takesBytes(offset: u32) bool {
+        return offset < RC_CFG_SIZE or offset -% EXT_CFG_DATA < 0x1000;
+    }
+
     fn readDownstreamConfig(self: *const Pcie, offset: u32) u32 {
         if (!self.link_up or !self.indexIsVl805()) return 0xffff_ffff;
         return self.vl805.readConfig(offset & ~@as(u32, 3));
