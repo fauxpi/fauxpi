@@ -1244,25 +1244,51 @@ pub const ArasanSdhci = struct {
         self.regs[0x58 / 4] = desc;
     }
 
-    /// One descriptor's worth of data, between the card and `addr`. It goes through the same
-    /// word-at-a-time path the data port uses, so every kind of transfer the controller knows
-    /// moves the same whichever way the driver asked for it.
+    /// One descriptor's worth of data, between the card and `addr`.
+    ///
+    /// Whole blocks go in one piece, through the same bulk path the board's own DMA controller
+    /// uses when it empties the data port. That matters more than it looks: a descriptor names up
+    /// to 64 KiB and a table up to 4096 of them, and the whole walk happens inside the one store
+    /// that starts it, with the guest stopped meanwhile. Moved four bytes at a time, with a
+    /// lookup into the card's backing file for each, one transfer can take seconds of a guest's
+    /// time -- enough for Linux to complain that a timer interrupt took ten of them, and enough
+    /// to leave a card being resized at boot looking hung.
+    ///
+    /// What is left over at either end goes the word-at-a-time way, so nothing here can move
+    /// differently from the data port.
     fn runAdmaRun(self: *ArasanSdhci, sd: ?*SdHost, addr: u32, len: usize) void {
         const writing = switch (self.pio_mode) {
             .write_wifi, .write_sd_image => true,
             else => false,
         };
         var moved: usize = 0;
-        while (moved < len and self.pio_mode != .none) : (moved += 4) {
+        while (moved < len and self.pio_mode != .none) {
             const at = self.ramWord(addr + @as(u32, @intCast(moved))) orelse {
                 self.int_status |= SDHCI_INT_ADMA_ERROR;
                 return;
             };
+            // As many whole blocks as this descriptor still names and the transfer still wants.
+            const blocks = if (self.pio_block_pos == 0 and self.pio_blksz != 0)
+                @min((len - moved) / self.pio_blksz, self.pio_blocks_rem)
+            else
+                0;
+            const bulk = blocks * self.pio_blksz;
+            if (bulk != 0 and at + bulk <= self.ram.len) {
+                const done = if (writing)
+                    self.tryWriteDataBulk(sd, self.ram[at..][0..bulk])
+                else
+                    self.tryReadDataBulk(sd, self.ram[at..][0..bulk]);
+                if (done) {
+                    moved += bulk;
+                    continue;
+                }
+            }
             if (writing) {
                 self.writePioBuffer(std.mem.readInt(u32, self.ram[at..][0..4], .little), sd);
             } else {
                 std.mem.writeInt(u32, self.ram[at..][0..4], self.readPioBuffer(sd), .little);
             }
+            moved += 4;
         }
     }
 
