@@ -2509,3 +2509,71 @@ test "a store of the depth buffer does not put the colour at its address" {
     // Nothing at all where a colour store would have put the triangle.
     try testing.expectEqual(@as(u32, 0), pixelAt(ram, 8, 8, 1));
 }
+
+test "the stencil a tile starts from is the one the frame's clear values name" {
+    // A tile is drawn from nothing every time, so the value a later draw tests against is
+    // whatever the Z/Stencil Clear Values packet put there. A model that always started the
+    // buffer at zero would mask off every frame that cleared it to anything else.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    // One draw that paints only where the stencil already holds 0x5a, writing none itself.
+    const run = struct {
+        fn go(r: []u8, mm: *mmu.Mmu, clear_stencil: u32) !u32 {
+            @memset(r, 0);
+            const s = buildScene(r, colour, .{ .{ 4, 4 }, .{ 40, 4 }, .{ 4, 40 } });
+            var c = cl.CfgBits.default;
+            c.stencil = true;
+
+            var st = plainStencil();
+            st.ref = 0x5a;
+            st.test_function = .equal;
+            st.write_mask = 0;
+
+            var p = binListHead(s, 1, 1);
+            p = cfgBits(s, p, c);
+            p = stencilCfg(s, p, st);
+            s.field(p, 0, 8, 4);
+            s.field(p, 8, 32, 3);
+            p = s.op(p, .vertex_array_prims);
+            _ = s.op(p, .halt);
+
+            // The render list, with a Z/Stencil Clear Values packet before the tile begins.
+            @memset(r[Scene.rcl .. Scene.rcl + 0x400], 0);
+            var q = Scene.rcl;
+            s.field(q, 0, 4, @backingInt(cl.RenderModeCfg.common));
+            s.field(q, 4, 4, 1);
+            s.field(q, 8, 16, tile_size);
+            s.field(q, 24, 16, tile_size);
+            q = s.op(q, .tile_rendering_mode_cfg);
+            s.field(q, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+            s.field(q, 8, 32, clear);
+            q = s.op(q, .tile_rendering_mode_cfg);
+            s.field(q, 0, 4, @backingInt(cl.RenderModeCfg.zs_clear_values));
+            s.field(q, 8, 8, clear_stencil);
+            s.field(q, 16, 32, @as(u32, @bitCast(@as(f32, 1.0))));
+            q = s.op(q, .tile_rendering_mode_cfg);
+            s.field(q, 0, 12, 0);
+            s.field(q, 12, 12, 0);
+            q = s.op(q, .tile_coordinates);
+            s.field(q, 0, 4, 0);
+            s.field(q, 4, 3, @backingInt(cl.MemoryFormat.raster));
+            s.field(q, 28, 20, tile_size * 4);
+            s.field(q, 64, 32, Scene.target);
+            q = s.op(q, .store_tile_buffer_general);
+            const rcl_end = s.op(q, .end_of_rendering);
+
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+            return pixelAt(r, 8, 8, 1);
+        }
+    };
+
+    // Cleared to what the test looks for: the draw goes through.
+    try testing.expectEqual(colour, try run.go(ram, &m, 0x5a));
+    // Cleared to anything else: it does not.
+    try testing.expectEqual(clear, try run.go(ram, &m, 0x5b));
+}
