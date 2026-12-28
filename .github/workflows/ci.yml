@@ -58,10 +58,11 @@ jobs:
         include:
           # A test or two a board, enough to say the boot works: a board that runs both widths
           # (3b+, 4b) runs them at both, which is most of what these jobs are for. The Zero draws
-          # as well, that being the cheapest kernel to build.
+          # as well, that being the cheapest kernel to build. Two boards read their card, there
+          # being two controllers that reach one: a Zero's SDHOST and a Pi 4's EMMC2.
           - board: zero
             slug: zero
-            tests: linux_boot linux_syscalls kms_fill
+            tests: linux_boot linux_syscalls kms_fill linux_sd_card
           - board: 1b+
             slug: 1b-plus
             tests: linux_boot linux_network
@@ -70,7 +71,7 @@ jobs:
             tests: linux_boot linux_syscalls
           - board: 4b
             slug: 4b
-            tests: linux_boot64 linux_network linux_usb_input
+            tests: linux_boot64 linux_network linux_usb_input linux_sd_card
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
