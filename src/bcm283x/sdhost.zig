@@ -1,5 +1,6 @@
 const std = @import("std");
 const host_posix = @import("../host/posix.zig");
+const vc_bus = @import("vc_bus.zig");
 pub const qcow2 = @import("../boot/qcow2.zig");
 
 /// BCM2835 SDHOST Controller (`brcm,bcm2835-sdhost`) at `0x20202000` (size `0x100`).
@@ -637,6 +638,13 @@ pub const SdHost = struct {
 /// Supports both:
 /// - Onboard CYW43430 / BCM43430 Wi-Fi SDIO chip when GPIO 34..39 are muxed to ALT3 (`emmc_gpio34`).
 /// - Primary SDHC card slot when GPIO 48..53 are muxed to ALT3 (`emmc_gpio48`, e.g. upstream DTBs or `dtoverlay=sdio`).
+///
+/// A BCM2711's own EMMC2 (`brcm,bcm2711-emmc2`, `mmc@7e340000`) is the same controller at an
+/// address of its own, and is where that board's card is. It is driven differently: a Pi's Arasan
+/// is told by its driver that it cannot do DMA at all, so the data goes a word at a time through
+/// the data port, while an EMMC2 is read for what it says it can do, and the driver then leaves
+/// the moving to the controller. Both ways are here. SDMA is advertised as the chip advertises it
+/// but is not modelled: a host that can do ADMA2 never chooses it.
 pub const ArasanSdhci = struct {
     pub const BASE_ADDR: u32 = 0x20300000;
     pub const SIZE: u32 = 0x100;
@@ -664,6 +672,22 @@ pub const ArasanSdhci = struct {
     pub const SDHCI_INT_CARD_INT: u32 = 0x00000100;
     pub const SDHCI_INT_ERROR: u32 = 0x00008000;
     pub const SDHCI_INT_TIMEOUT: u32 = 0x00010000;
+    pub const SDHCI_INT_ADMA_ERROR: u32 = 0x02000000;
+
+    // SDHCI_HOST_CONTROL (0x28): which of the ways of moving data the host has been put in.
+    pub const CTRL_DMA_MASK: u32 = 0x18;
+    pub const CTRL_ADMA32: u32 = 0x10;
+
+    // An ADMA2 descriptor's first word: what it is, and how much it names.
+    const DESC_VALID: u32 = 1 << 0;
+    const DESC_END: u32 = 1 << 1;
+    const DESC_ACT_SHIFT: u5 = 4;
+    const DESC_ACT_NOP: u32 = 0;
+    const DESC_ACT_TRAN: u32 = 2;
+    const DESC_ACT_LINK: u32 = 3;
+    /// How many descriptors one transfer may be made of before the table is called broken. A
+    /// table that links to itself would otherwise be walked for ever.
+    const MAX_DESCRIPTORS: usize = 4096;
 
     pub const Target = enum {
         none,
@@ -695,6 +719,10 @@ pub const ArasanSdhci = struct {
     pio_addr: u17 = 0,
     pio_incr: bool = false,
     sd_transfer_offset: u64 = 0,
+
+    /// The board's memory, which the controller reaches on its own when it is moving the data
+    /// itself. The SoC hands it over with each write, a write being what starts a transfer.
+    ram: []u8 = &.{},
 
     fn initRegs() [SIZE / 4]u32 {
         var r: [SIZE / 4]u32 = @splat(0);
@@ -830,6 +858,7 @@ pub const ArasanSdhci = struct {
         }
         if (target == .sd_card) {
             self.executeSdCardCommand(trns_cmd, sd.?);
+            self.runAdma(sd);
             return;
         }
 
@@ -938,6 +967,9 @@ pub const ArasanSdhci = struct {
                 self.int_status |= SDHCI_INT_TIMEOUT;
             },
         }
+        // A chip on this bus is driven through the data port today, its driver being told the
+        // controller cannot do DMA; this is here so that it still works if one ever is not.
+        self.runAdma(sd);
     }
 
     fn executeSdCardCommand(self: *ArasanSdhci, trns_cmd: u32, sd: *SdHost) void {
@@ -1150,6 +1182,88 @@ pub const ArasanSdhci = struct {
             self.int_status |= SDHCI_INT_SPACE_AVAIL;
         }
         return true;
+    }
+
+    /// Where a bus address the controller was given lands in the board's memory, or null when it
+    /// names nothing there. The aliases the VideoCore bus puts memory behind are stripped the way
+    /// every other master's addresses are: a BCM2711 hands its DMA masters addresses from
+    /// `0xc0000000` up, and they mean the bottom of RAM.
+    fn ramWord(self: *const ArasanSdhci, bus_addr: u32) ?usize {
+        if (self.ram.len == 0) return null;
+        const off = bus_addr & vc_bus.ramMask(self.ram.len);
+        return if (@as(usize, off) + 4 <= self.ram.len) @as(usize, off) else null;
+    }
+
+    /// Moves a whole transfer itself, as ADMA2 does. The driver leaves a table of descriptors in
+    /// memory, each naming a run of bytes somewhere in it, and says where the table starts; the
+    /// controller walks the table, moves the data, and tells the driver when the last of it has
+    /// gone. A driver that has put the host in that mode queues no words through the data port
+    /// and waits for the transfer to end, so a controller that only knew the port would be waited
+    /// on for ever -- which is what a Pi 4 initialising a card used to do.
+    ///
+    /// The data itself goes the same way it does a word at a time, so that what a card gives and
+    /// takes cannot differ between the two ways of asking for it.
+    fn runAdma(self: *ArasanSdhci, sd: ?*SdHost) void {
+        if (self.pio_mode == .none) return;
+        if (self.regs[0x28 / 4] & CTRL_DMA_MASK != CTRL_ADMA32) return;
+
+        var desc = self.regs[0x58 / 4];
+        var walked: usize = 0;
+        while (self.pio_mode != .none) {
+            walked += 1;
+            if (walked > MAX_DESCRIPTORS) {
+                self.int_status |= SDHCI_INT_ADMA_ERROR;
+                break;
+            }
+            const at = self.ramWord(desc) orelse {
+                self.int_status |= SDHCI_INT_ADMA_ERROR;
+                break;
+            };
+            const attr = std.mem.readInt(u32, self.ram[at..][0..4], .little);
+            const addr = if (self.ramWord(desc + 4)) |a|
+                std.mem.readInt(u32, self.ram[a..][0..4], .little)
+            else
+                0;
+            if (attr & DESC_VALID == 0) break;
+            switch ((attr >> DESC_ACT_SHIFT) & 3) {
+                DESC_ACT_LINK => {
+                    desc = addr;
+                    continue;
+                },
+                DESC_ACT_TRAN => {
+                    // A length of zero asks for the most one descriptor can name.
+                    const len: usize = if (attr >> 16 == 0) 65536 else attr >> 16;
+                    self.runAdmaRun(sd, addr, len);
+                },
+                else => {}, // A nop names no data.
+            }
+            if (attr & DESC_END != 0) break;
+            desc += 8;
+        }
+        // Where the walk got to, which is what a driver reads back after an error.
+        self.regs[0x58 / 4] = desc;
+    }
+
+    /// One descriptor's worth of data, between the card and `addr`. It goes through the same
+    /// word-at-a-time path the data port uses, so every kind of transfer the controller knows
+    /// moves the same whichever way the driver asked for it.
+    fn runAdmaRun(self: *ArasanSdhci, sd: ?*SdHost, addr: u32, len: usize) void {
+        const writing = switch (self.pio_mode) {
+            .write_wifi, .write_sd_image => true,
+            else => false,
+        };
+        var moved: usize = 0;
+        while (moved < len and self.pio_mode != .none) : (moved += 4) {
+            const at = self.ramWord(addr + @as(u32, @intCast(moved))) orelse {
+                self.int_status |= SDHCI_INT_ADMA_ERROR;
+                return;
+            };
+            if (writing) {
+                self.writePioBuffer(std.mem.readInt(u32, self.ram[at..][0..4], .little), sd);
+            } else {
+                std.mem.writeInt(u32, self.ram[at..][0..4], self.readPioBuffer(sd), .little);
+            }
+        }
     }
 
     fn readPioBuffer(self: *ArasanSdhci, sd: ?*SdHost) u32 {
@@ -1379,4 +1493,76 @@ test "ArasanSdhci secondary SD card routing (GPIO 48..53 ALT3) supports SDHC ide
         _ = sdhci.read32WithSd(0x20, &sd);
     }
     try std.testing.expect((sdhci.read32WithSd(0x30, &sd) & ArasanSdhci.SDHCI_INT_DATA_END) != 0);
+}
+
+test "ArasanSdhci moves a transfer itself when the host is put in ADMA2" {
+    var sd = SdHost{ .pins_routed = false };
+    var disk: [4096]u8 = @splat(0);
+    // Two sectors of something to tell apart, at sectors 1 and 2.
+    for (0..512) |i| disk[512 + i] = @truncate(i);
+    for (0..512) |i| disk[1024 + i] = @truncate(511 - i);
+    sd.attachMutableSlice(&disk);
+
+    var ram: [4096]u8 = @splat(0);
+    var sdhci = ArasanSdhci{ .routed_to_sd_card = true };
+    sdhci.ram = &ram;
+    sdhci.write32WithSd(0x34, 0xffffffff, &sd);
+    sdhci.write32WithSd(0x38, 0xffffffff, &sd);
+    // The host control register: 32-bit ADMA2, which is what the driver puts an EMMC2 in.
+    sdhci.write32WithSd(0x28, ArasanSdhci.CTRL_ADMA32, &sd);
+
+    // A table of two descriptors, splitting one sector between two places in memory, as a driver
+    // scattering a page at a time does. The table is at 0, the halves land at 2048 and 3072.
+    const desc = struct {
+        fn put(mem: []u8, at: usize, attr: u32, addr: u32) void {
+            std.mem.writeInt(u32, mem[at..][0..4], attr, .little);
+            std.mem.writeInt(u32, mem[at + 4 ..][0..4], addr, .little);
+        }
+    };
+    const tran = (ArasanSdhci.DESC_ACT_TRAN << ArasanSdhci.DESC_ACT_SHIFT) | ArasanSdhci.DESC_VALID;
+    desc.put(&ram, 0, (256 << 16) | tran, 2048);
+    desc.put(&ram, 8, (256 << 16) | tran | ArasanSdhci.DESC_END, 3072);
+    sdhci.write32WithSd(0x58, 0, &sd);
+
+    // CMD17 for sector 1, with the transfer mode saying the controller is to move the data.
+    sdhci.write32WithSd(0x30, 0xffffffff, &sd);
+    sdhci.write32WithSd(0x04, (1 << 16) | 512, &sd);
+    sdhci.write32WithSd(0x08, 1, &sd);
+    sdhci.write32WithSd(0x0c, (17 << 24) | (0x3a << 16) | 0x0011, &sd);
+
+    // The sector is in memory, in the two halves the table asked for, and the driver was told the
+    // transfer had finished -- without a single word going through the data port.
+    try std.testing.expectEqualSlices(u8, disk[512..768], ram[2048..2304]);
+    try std.testing.expectEqualSlices(u8, disk[768..1024], ram[3072..3328]);
+    try std.testing.expect((sdhci.read32WithSd(0x30, &sd) & ArasanSdhci.SDHCI_INT_DATA_END) != 0);
+    try std.testing.expect(!sdhci.dreqReady());
+
+    // A table that is reached through a link, which is how a driver spills past one page of them.
+    @memset(ram[2048..], 0);
+    desc.put(&ram, 0, (ArasanSdhci.DESC_ACT_LINK << ArasanSdhci.DESC_ACT_SHIFT) | ArasanSdhci.DESC_VALID, 64);
+    desc.put(&ram, 64, (512 << 16) | tran | ArasanSdhci.DESC_END, 2048);
+    sdhci.write32WithSd(0x30, 0xffffffff, &sd);
+    sdhci.write32WithSd(0x58, 0, &sd);
+    sdhci.write32WithSd(0x08, 2, &sd);
+    sdhci.write32WithSd(0x0c, (17 << 24) | (0x3a << 16) | 0x0011, &sd);
+    try std.testing.expectEqualSlices(u8, disk[1024..1536], ram[2048..2560]);
+
+    // And a write, which goes the other way: what is in memory reaches the card.
+    for (0..512) |i| ram[2048 + i] = @truncate(i * 3);
+    desc.put(&ram, 0, (512 << 16) | tran | ArasanSdhci.DESC_END, 2048);
+    sdhci.write32WithSd(0x30, 0xffffffff, &sd);
+    sdhci.write32WithSd(0x58, 0, &sd);
+    sdhci.write32WithSd(0x08, 3, &sd);
+    sdhci.write32WithSd(0x0c, (24 << 24) | (0x3a << 16) | 0x0001, &sd);
+    try std.testing.expectEqualSlices(u8, ram[2048..2560], disk[1536..2048]);
+    try std.testing.expect((sdhci.read32WithSd(0x30, &sd) & ArasanSdhci.SDHCI_INT_DATA_END) != 0);
+
+    // A table that goes nowhere is an error rather than a wait: a driver that is told neither
+    // would sit on the transfer until its own timeout.
+    desc.put(&ram, 0, (ArasanSdhci.DESC_ACT_LINK << ArasanSdhci.DESC_ACT_SHIFT) | ArasanSdhci.DESC_VALID, 0);
+    sdhci.write32WithSd(0x30, 0xffffffff, &sd);
+    sdhci.write32WithSd(0x58, 0, &sd);
+    sdhci.write32WithSd(0x08, 1, &sd);
+    sdhci.write32WithSd(0x0c, (17 << 24) | (0x3a << 16) | 0x0011, &sd);
+    try std.testing.expect((sdhci.read32WithSd(0x30, &sd) & ArasanSdhci.SDHCI_INT_ADMA_ERROR) != 0);
 }

@@ -2018,11 +2018,15 @@ pub const Bcm2835 = struct {
                 .emmc2 => if (self.soc != .bcm2711) {
                     self.reportUnmappedMmio(addr);
                 } else if (addr -% EMMC2_BASE < sdhost_mod.ArasanSdhci.SIZE) {
+                    // A write can start a transfer the controller moves itself, so it is given
+                    // the memory it would reach to do that before the write goes in.
+                    self.emmc2.ram = self.vc_ram;
                     self.emmc2.write32WithSd(addr - EMMC2_BASE, val, &self.sdhost);
                     self.updateIrqsBank2();
                 },
                 .sdhci => if (addr -% sdhost_mod.ArasanSdhci.BASE_ADDR < sdhost_mod.ArasanSdhci.SIZE) {
                     const offset = addr - sdhost_mod.ArasanSdhci.BASE_ADDR;
+                    self.sdhci.ram = self.vc_ram;
                     self.sdhci.write32WithSd(offset, val, &self.sdhost);
                     if (!self.dma.stepping) {
                         if (offset == 0x0c and self.sdhci.dreqReady()) {
