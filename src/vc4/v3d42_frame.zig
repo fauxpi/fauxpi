@@ -47,7 +47,72 @@ pub const Draw = struct {
     first_vertex: u32,
     shader_record: u32,
     attribute_count: u5,
+    /// Where this draw's vertex numbers come from, when they are not simply counted up from
+    /// `first_vertex`.
+    indices: ?Indices = null,
 };
+
+/// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
+/// are and how wide they are from the draw's own packet, how far they go from the setup packet
+/// before it.
+pub const Indices = struct {
+    address: u32,
+    size: u32,
+    kind: cl.IndexType,
+    offset: u32,
+};
+
+/// How many triangles a draw holds, which depends on what its mode says it is made of: separate
+/// triangles take three vertices each, while a strip or a fan takes one more vertex per triangle
+/// after the first.
+pub fn triangleCount(d: Draw) u32 {
+    return switch (cl.primitiveOf(d.mode)) {
+        .triangles => d.length / 3,
+        .triangle_strip, .triangle_fan => if (d.length >= 3) d.length - 2 else 0,
+        else => 0,
+    };
+}
+
+/// Which of a draw's vertices make triangle `t` -- by position in the draw, not by vertex number.
+/// A strip shares two vertices with the triangle before it and a fan pivots on its first, and
+/// that is the whole of the difference between the three shapes.
+fn trianglePositions(d: Draw, t: u32) [3]u32 {
+    return switch (cl.primitiveOf(d.mode)) {
+        // Every other triangle of a strip is given back to front, so that all of them wind the
+        // same way round and facing means one thing across the run.
+        .triangle_strip => if (t % 2 == 0) .{ t, t + 1, t + 2 } else .{ t + 1, t, t + 2 },
+        .triangle_fan => .{ 0, t + 1, t + 2 },
+        else => .{ t * 3, t * 3 + 1, t * 3 + 2 },
+    };
+}
+
+/// The vertex numbers triangle `t` is drawn from: its positions in the draw, each looked up in
+/// the index buffer when the draw has one.
+///
+/// Nothing when an index would be read from outside the buffer the setup packet described. That
+/// bound is the only thing between a draw whose length is wrong and whatever memory follows the
+/// indices, and the chip faults rather than reading it -- so a draw that asks is given nothing,
+/// not the words that happen to be there.
+fn triangleVertices(m: *mmu.Mmu, d: Draw, t: u32) ?[3]u32 {
+    var out = trianglePositions(d, t);
+    const idx = d.indices orelse {
+        for (&out) |*v| v.* +%= d.first_vertex;
+        return out;
+    };
+    const size = cl.indexSize(idx.kind);
+    if (size == 0) return null;
+    for (&out) |*v| {
+        const at = @as(u64, idx.offset) + @as(u64, v.*) * size;
+        if (at + size > idx.size) return null;
+        const a = idx.address +% @as(u32, @truncate(at));
+        v.* = switch (idx.kind) {
+            .eight => m.read8(a),
+            .sixteen => m.read16(a),
+            else => m.read32(a),
+        };
+    }
+    return out;
+}
 
 /// What the bin list said about the frame.
 pub const BinResult = struct {
@@ -78,6 +143,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     if (end < start) return out;
     var w = cl.Walker.init(m, start, end);
     var current_record: u32 = 0;
+    var current_indices: ?cl.IndexBufferSetup = null;
     var current_attributes: u5 = 0;
 
     while (try w.next()) |packet| switch (packet) {
@@ -89,6 +155,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
             current_record = s.address;
             current_attributes = s.number_of_attribute_arrays;
         },
+        .index_buffer_setup => |b| current_indices = b,
         .vertex_array_prims => |d| {
             if (out.draw_count == max_draws) {
                 out.draws_dropped += 1;
@@ -100,6 +167,32 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .first_vertex = d.index_of_first_vertex,
                 .shader_record = current_record,
                 .attribute_count = current_attributes,
+            };
+            out.draw_count += 1;
+        },
+        .indexed_prim_list => |d| {
+            if (out.draw_count == max_draws) {
+                out.draws_dropped += 1;
+                continue;
+            }
+            // A draw whose indices were never set up has nowhere to read them from. Letting it
+            // through would read vertex numbers from address zero and draw whatever they named.
+            const b = current_indices orelse {
+                out.draws_dropped += 1;
+                continue;
+            };
+            out.draws[out.draw_count] = .{
+                .mode = d.mode,
+                .length = d.length,
+                .first_vertex = 0,
+                .shader_record = current_record,
+                .attribute_count = current_attributes,
+                .indices = .{
+                    .address = b.address,
+                    .size = b.size,
+                    .kind = d.index_type,
+                    .offset = d.index_offset,
+                },
             };
             out.draw_count += 1;
         },
@@ -236,20 +329,22 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
         const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse continue;
         const fs_uniforms = readUniforms(m, rec.fragment.uniforms, &fs_unif_buf);
 
-        // Three vertices at a time. A batch of sixteen shades five whole triangles and part of a
-        // sixth, so the batches are cut to triangles here rather than carried across: the pixels
-        // come out the same and a triangle's three vertices stay together, which is what the
-        // binner needs to know where it goes.
-        var base: u32 = 0;
-        while (base + 3 <= d.length) : (base += 3) {
+        // One triangle at a time. A batch of sixteen lanes would shade five whole triangles and
+        // part of a sixth, so the batches are cut to triangles here rather than carried across:
+        // the pixels come out the same and a triangle's three vertices stay together, which is
+        // what deciding where it goes needs. A strip or a fan shades its shared vertices again
+        // for each triangle that uses them, which the hardware's own cache saves it from and
+        // this does not need to.
+        const triangles = triangleCount(d);
+        for (0..triangles) |t| {
+            const verts = triangleVertices(m, d, @intCast(t)) orelse continue;
             draw_mod.shadeBatch(
                 m,
                 rec,
                 d.attribute_count,
                 d.shader_record,
                 .vertex,
-                d.first_vertex + base,
-                3,
+                &verts,
                 &program_buf,
                 &vpm_buf,
                 &unif_buf,
@@ -877,4 +972,277 @@ test "a textured triangle reaches the frame, through the page table like everyth
     // did not cover all of them, so neither can a shader that ran everywhere.
     try testing.expect(textured > 1000);
     try testing.expect(cleared > 1000);
+}
+
+test "a draw's shape says how its vertices make triangles" {
+    const of = struct {
+        fn count(mode: u8, length: u32) u32 {
+            return triangleCount(.{ .mode = mode, .length = length, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 });
+        }
+    };
+    // Separate triangles take three vertices each and a spare vertex draws nothing.
+    try testing.expectEqual(@as(u32, 2), of.count(4, 6));
+    try testing.expectEqual(@as(u32, 2), of.count(4, 8));
+    // A strip or a fan takes one more vertex for each triangle after the first, which is the
+    // whole reason to send one: six vertices are four triangles here and two above.
+    try testing.expectEqual(@as(u32, 4), of.count(5, 6));
+    try testing.expectEqual(@as(u32, 4), of.count(6, 6));
+    try testing.expectEqual(@as(u32, 0), of.count(5, 2));
+    // Transform feedback is a switch on the shape, not a shape of its own.
+    try testing.expectEqual(@as(u32, 4), of.count(5 | 0x10, 6));
+    // And the shapes that are not triangles make none.
+    try testing.expectEqual(@as(u32, 0), of.count(0, 9)); // points
+    try testing.expectEqual(@as(u32, 0), of.count(1, 9)); // lines
+    try testing.expectEqual(@as(u32, 0), of.count(3, 9)); // a line strip
+}
+
+test "a strip walks along and a fan turns about its first vertex" {
+    const ram = try testing.allocator.alloc(u8, 0x100);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const strip: Draw = .{ .mode = 5, .length = 5, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
+    // The first triangle is the first three vertices, and each one after it drops the oldest and
+    // takes the next. Every other triangle has its first two given the other way round, so that
+    // all of them wind the same way: without that, half a strip faces backwards and is culled.
+    try testing.expectEqual([3]u32{ 0, 1, 2 }, triangleVertices(&m, strip, 0).?);
+    try testing.expectEqual([3]u32{ 2, 1, 3 }, triangleVertices(&m, strip, 1).?);
+    try testing.expectEqual([3]u32{ 2, 3, 4 }, triangleVertices(&m, strip, 2).?);
+
+    // A fan keeps its first vertex and sweeps the rest past it.
+    const fan: Draw = .{ .mode = 6, .length = 5, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
+    try testing.expectEqual([3]u32{ 0, 1, 2 }, triangleVertices(&m, fan, 0).?);
+    try testing.expectEqual([3]u32{ 0, 2, 3 }, triangleVertices(&m, fan, 1).?);
+    try testing.expectEqual([3]u32{ 0, 3, 4 }, triangleVertices(&m, fan, 2).?);
+
+    // And a draw that starts part way along the vertex array carries that offset into all of it.
+    const later: Draw = .{ .mode = 4, .length = 6, .first_vertex = 100, .shader_record = 0, .attribute_count = 0 };
+    try testing.expectEqual([3]u32{ 100, 101, 102 }, triangleVertices(&m, later, 0).?);
+    try testing.expectEqual([3]u32{ 103, 104, 105 }, triangleVertices(&m, later, 1).?);
+}
+
+test "an indexed draw takes its vertex numbers out of memory, at each of the three widths" {
+    const ram = try testing.allocator.alloc(u8, 0x1000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    // Three indices naming vertices far apart, written at each width the chip reads.
+    ram[0x100] = 7;
+    ram[0x101] = 9;
+    ram[0x102] = 200;
+    std.mem.writeInt(u16, ram[0x200..][0..2], 7, .little);
+    std.mem.writeInt(u16, ram[0x202..][0..2], 9, .little);
+    std.mem.writeInt(u16, ram[0x204..][0..2], 1000, .little);
+    std.mem.writeInt(u32, ram[0x300..][0..4], 7, .little);
+    std.mem.writeInt(u32, ram[0x304..][0..4], 9, .little);
+    std.mem.writeInt(u32, ram[0x308..][0..4], 100_000, .little);
+
+    const base: Draw = .{ .mode = 4, .length = 3, .first_vertex = 0, .shader_record = 0, .attribute_count = 0 };
+    var d = base;
+
+    d.indices = .{ .address = 0x100, .size = 3, .kind = .eight, .offset = 0 };
+    try testing.expectEqual([3]u32{ 7, 9, 200 }, triangleVertices(&m, d, 0).?);
+    // A sixteen-bit index reaches past what a byte can say, which is why the width is a field.
+    d.indices = .{ .address = 0x200, .size = 6, .kind = .sixteen, .offset = 0 };
+    try testing.expectEqual([3]u32{ 7, 9, 1000 }, triangleVertices(&m, d, 0).?);
+    d.indices = .{ .address = 0x300, .size = 12, .kind = .thirty_two, .offset = 0 };
+    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, triangleVertices(&m, d, 0).?);
+
+    // An indexed draw ignores the first vertex: the buffer says which vertices, outright.
+    d.first_vertex = 50;
+    try testing.expectEqual([3]u32{ 7, 9, 100_000 }, triangleVertices(&m, d, 0).?);
+}
+
+test "an index offset is counted in bytes, not in indices" {
+    // The driver has already multiplied by the width when it writes this field, so a model that
+    // multiplies again reads from four times as far along and draws another draw's triangles.
+    const ram = try testing.allocator.alloc(u8, 0x1000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    for (0..16) |i| std.mem.writeInt(u32, ram[0x100 + i * 4 ..][0..4], @intCast(i), .little);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    const d: Draw = .{
+        .mode = 4,
+        .length = 3,
+        .first_vertex = 0,
+        .shader_record = 0,
+        .attribute_count = 0,
+        // Three indices in, which for four-byte indices is twelve bytes.
+        .indices = .{ .address = 0x100, .size = 64, .kind = .thirty_two, .offset = 12 },
+    };
+    try testing.expectEqual([3]u32{ 3, 4, 5 }, triangleVertices(&m, d, 0).?);
+}
+
+test "an index from outside the buffer is refused rather than read" {
+    // The size the setup packet gave is the only bound there is. Reading past it would take
+    // whatever follows the indices as a vertex number and draw a triangle from it, which is how
+    // a draw with a wrong length turns into a picture of the memory after the buffer.
+    const ram = try testing.allocator.alloc(u8, 0x1000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    for (0..16) |i| std.mem.writeInt(u32, ram[0x100 + i * 4 ..][0..4], @intCast(i + 1), .little);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var d: Draw = .{
+        .mode = 4,
+        .length = 6,
+        .first_vertex = 0,
+        .shader_record = 0,
+        .attribute_count = 0,
+        // Room for four indices only, where the draw asks for six.
+        .indices = .{ .address = 0x100, .size = 16, .kind = .thirty_two, .offset = 0 },
+    };
+    try testing.expectEqual([3]u32{ 1, 2, 3 }, triangleVertices(&m, d, 0).?);
+    try testing.expect(triangleVertices(&m, d, 1) == null);
+
+    // An index must fit whole. Three vertices need twelve bytes, and eleven is not enough for
+    // the third of them even though it is enough to begin it.
+    d.length = 3;
+    d.indices.?.size = 12;
+    try testing.expectEqual([3]u32{ 1, 2, 3 }, triangleVertices(&m, d, 0).?);
+    d.indices.?.size = 11;
+    try testing.expect(triangleVertices(&m, d, 0) == null);
+
+    // An offset past the end is refused for the same reason, however small the draw.
+    d.indices.?.size = 16;
+    d.indices.?.offset = 16;
+    try testing.expect(triangleVertices(&m, d, 0) == null);
+
+    // And a width the chip does not have is not guessed at.
+    d.indices.?.offset = 0;
+    d.indices.?.kind = @fromBackingInt(3);
+    try testing.expect(triangleVertices(&m, d, 0) == null);
+}
+
+test "an indexed draw in a bin list carries the buffer the packet before it named" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    // Rewrite the draw as an indexed one, with the buffer set up before it. The old list is
+    // cleared first: `field` sets the bits it is given and leaves the rest, so a payload written
+    // over another packet's would carry that packet's bits as well.
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 32, 0x6000);
+    s.field(p, 32, 32, 64);
+    p = s.op(p, .index_buffer_setup);
+    s.field(p, 0, 6, 4); // triangles
+    s.field(p, 6, 2, @backingInt(cl.IndexType.sixteen));
+    s.field(p, 8, 31, 3);
+    s.field(p, 40, 32, 8);
+    p = s.op(p, .indexed_prim_list);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 1), bin.draw_count);
+    const d = bin.draws[0];
+    try testing.expectEqual(@as(u32, 0x6000), d.indices.?.address);
+    try testing.expectEqual(@as(u32, 64), d.indices.?.size);
+    try testing.expectEqual(cl.IndexType.sixteen, d.indices.?.kind);
+    try testing.expectEqual(@as(u32, 8), d.indices.?.offset);
+    // The record still comes from the shader state before it, as it does for any other draw.
+    try testing.expectEqual(Scene.rec, d.shader_record);
+
+    // With no buffer set up there is nowhere to read the numbers from, so the draw is dropped
+    // rather than reading them from address zero and drawing whatever they named. The list is
+    // built again without the setup packet rather than having it struck out: opcode zero is
+    // halt, so a packet blanked where it lies ends the list instead of being skipped.
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 6, 4);
+    s.field(p, 8, 31, 3);
+    p = s.op(p, .indexed_prim_list);
+    _ = s.op(p, .halt);
+    const none = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 0), none.draw_count);
+    try testing.expectEqual(@as(usize, 1), none.draws_dropped);
+}
+
+test "the same triangle drawn by index comes out where it was drawn by counting" {
+    // The end of it: a frame whose vertices are named by an index buffer, against the same frame
+    // whose vertices are counted off in order. The three vertices are put far apart in the array
+    // and junk is left where a counting draw would look, so a model that ignored the indices
+    // draws from the junk and the two pictures do not match.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const verts = [3][2]i32{ .{ 20, 20 }, .{ 90, 30 }, .{ 40, 100 } };
+    const colour: u32 = 0xff40_8020;
+
+    @memset(ram, 0);
+    _ = buildScene(ram, colour, verts);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const rcl_end = buildRenderList(.{ .ram = ram }, 2, 2, 0xff00_0000);
+    const counted_bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &counted_bin);
+    var expected: [128 * 128]u32 = undefined;
+    for (&expected, 0..) |*px, i| px.* = std.mem.readInt(u32, ram[Scene.target + i * 4 ..][0..4], .little);
+
+    // Now the same thing by index: vertices at 5, 11 and 2 of the array, named in that order.
+    @memset(ram, 0);
+    const s = buildScene(ram, colour, verts);
+    const where = [3]u32{ 5, 11, 7 };
+    for (verts, where) |v, slot| {
+        const at = Scene.attrs + slot * 12;
+        s.put32(at + 0, pack16(v[0], v[1]));
+        s.put32(at + 4, @bitCast(@as(f32, 0.5)));
+        s.put32(at + 8, @bitCast(@as(f32, 1.0)));
+    }
+    // What a counting draw would have read is now a triangle somewhere else entirely.
+    for (0..3) |i| {
+        const at = Scene.attrs + @as(u32, @intCast(i)) * 12;
+        s.put32(at + 0, pack16(@intCast(100 + i * 5), 110));
+        s.put32(at + 4, @bitCast(@as(f32, 0.5)));
+        s.put32(at + 8, @bitCast(@as(f32, 1.0)));
+    }
+    for (where, 0..) |slot, i| {
+        std.mem.writeInt(u16, ram[0x6000 + i * 2 ..][0..2], @intCast(slot), .little);
+    }
+
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 32, 0x6000);
+    s.field(p, 32, 32, 6);
+    p = s.op(p, .index_buffer_setup);
+    s.field(p, 0, 6, 4);
+    s.field(p, 6, 2, @backingInt(cl.IndexType.sixteen));
+    s.field(p, 8, 31, 3);
+    p = s.op(p, .indexed_prim_list);
+    _ = s.op(p, .halt);
+
+    _ = buildRenderList(s, 2, 2, 0xff00_0000);
+    const indexed_bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &indexed_bin);
+
+    var drawn: usize = 0;
+    for (expected, 0..) |want, i| {
+        const got = std.mem.readInt(u32, ram[Scene.target + i * 4 ..][0..4], .little);
+        try testing.expectEqual(want, got);
+        if (want == colour) drawn += 1;
+    }
+    // And the triangle really is in both, rather than both being empty.
+    try testing.expect(drawn > 1000);
 }

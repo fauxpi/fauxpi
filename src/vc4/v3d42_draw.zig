@@ -104,10 +104,10 @@ pub fn loadVpm(
     shader_record_addr: u32,
     attribute_count: u5,
     stage: Stage,
-    first_vertex: u32,
-    count: usize,
+    vertices: []const u32,
     out: []sim.Vec,
 ) usize {
+    const count = vertices.len;
     var words: usize = 0;
     for (0..attribute_count) |i| {
         const a = record.readAttribute(m, shader_record_addr, @intCast(i));
@@ -119,7 +119,7 @@ pub fn loadVpm(
             if (words >= out.len) return words;
             var v: sim.Vec = @splat(0);
             for (0..@min(count, lanes)) |lane| {
-                v[lane] = record.attributeComponent(m, a, first_vertex + @as(u32, @intCast(lane)), @intCast(c));
+                v[lane] = record.attributeComponent(m, a, vertices[lane], @intCast(c));
             }
             out[words] = v;
             words += 1;
@@ -136,8 +136,10 @@ pub fn shadeBatch(
     attribute_count: u5,
     shader_record_addr: u32,
     stage: Stage,
-    first_vertex: u32,
-    count: usize,
+    /// The vertex numbers to shade, one a lane. An ordinary draw hands over a run of them and an
+    /// indexed one whatever its index buffer named, which is the only difference between the two
+    /// by the time it gets here.
+    vertices: []const u32,
     program_buf: []qpu.Inst,
     vpm_buf: []sim.Vec,
     uniform_buf: []u32,
@@ -149,7 +151,8 @@ pub fn shadeBatch(
     };
     const program = record.readProgram(m, addr.code, program_buf) orelse return error.ShaderTooLong;
 
-    const vpm_words = loadVpm(m, shader_record_addr, attribute_count, stage, first_vertex, count, vpm_buf);
+    const count = vertices.len;
+    const vpm_words = loadVpm(m, shader_record_addr, attribute_count, stage, vertices, vpm_buf);
 
     var env: sim.Env = .{
         .uniforms = readUniforms(m, addr.uniforms, uniform_buf),
@@ -307,18 +310,23 @@ test "the two shaders read different amounts of the same attribute" {
     }
 
     var vpm: [32]sim.Vec = undefined;
-    const cs_words = loadVpm(&m, Scene.rec_addr, 1, .coordinate, 0, lanes, &vpm);
+    const all: [lanes]u32 = blk: {
+        var v: [lanes]u32 = undefined;
+        for (&v, 0..) |*n, i| n.* = @intCast(i);
+        break :blk v;
+    };
+    const cs_words = loadVpm(&m, Scene.rec_addr, 1, .coordinate, &all, &vpm);
     try testing.expectEqual(@as(usize, 2), cs_words);
     try testing.expectEqual(@as(f32, 0.0), @as(f32, @bitCast(vpm[0][0])));
     try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(vpm[1][0])));
     try testing.expectEqual(@as(f32, 10.0), @as(f32, @bitCast(vpm[0][1])));
 
-    const vs_words = loadVpm(&m, Scene.rec_addr, 1, .vertex, 0, lanes, &vpm);
+    const vs_words = loadVpm(&m, Scene.rec_addr, 1, .vertex, &all, &vpm);
     try testing.expectEqual(@as(usize, 4), vs_words);
     try testing.expectEqual(@as(f32, 3.0), @as(f32, @bitCast(vpm[3][0])));
 
     // And a draw that starts part way along the array reads from there
-    _ = loadVpm(&m, Scene.rec_addr, 1, .vertex, 2, 4, &vpm);
+    _ = loadVpm(&m, Scene.rec_addr, 1, .vertex, &.{ 2, 3, 4, 5 }, &vpm);
     try testing.expectEqual(@as(f32, 20.0), @as(f32, @bitCast(vpm[0][0])));
 }
 
@@ -404,7 +412,7 @@ test "a shaded vertex's position is read from where its stage writes it" {
     var vpm: [32]sim.Vec = undefined;
     var unifs: [16]u32 = undefined;
     var out: [lanes]ShadedVertex = undefined;
-    try shadeBatch(&m, rec, 1, Scene.rec_addr, .coordinate, 0, 3, &buf, &vpm, &unifs, &out);
+    try shadeBatch(&m, rec, 1, Scene.rec_addr, .coordinate, &.{ 0, 1, 2 }, &buf, &vpm, &unifs, &out);
     try testing.expectEqual(@as(f32, 10.0), out[0].x());
     try testing.expectEqual(@as(f32, 20.0), out[0].y());
     try testing.expectEqual(@as(f32, 0.5), out[0].z);
@@ -441,7 +449,7 @@ test "a shader that writes too little is not read as a vertex" {
     var vpm: [32]sim.Vec = undefined;
     var unifs: [16]u32 = undefined;
     var out: [lanes]ShadedVertex = undefined;
-    try testing.expectError(error.ShaderWroteTooLittle, shadeBatch(&m, rec, 1, Scene.rec_addr, .vertex, 0, 3, &buf, &vpm, &unifs, &out));
+    try testing.expectError(error.ShaderWroteTooLittle, shadeBatch(&m, rec, 1, Scene.rec_addr, .vertex, &.{ 0, 1, 2 }, &buf, &vpm, &unifs, &out));
 }
 
 test "a triangle goes in the list of every tile its box reaches" {

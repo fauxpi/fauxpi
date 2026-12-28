@@ -188,6 +188,66 @@ pub const VertexArrayPrims = struct {
     index_of_first_vertex: u32,
 };
 
+/// What a draw is made of. The values above fifteen are the same shapes again with transform
+/// feedback turned on -- bit four is the switch, not part of the shape -- so `primitiveOf` takes
+/// it off and `transformFeedback` reads it.
+pub const Primitive = enum(u3) {
+    points = 0,
+    lines = 1,
+    line_loop = 2,
+    line_strip = 3,
+    triangles = 4,
+    triangle_strip = 5,
+    triangle_fan = 6,
+    _,
+};
+
+pub fn primitiveOf(mode: u8) Primitive {
+    return @fromBackingInt(@as(u3, @truncate(mode & 7)));
+}
+
+pub fn transformFeedback(mode: u8) bool {
+    return mode & 0x10 != 0;
+}
+
+/// How wide one index is. The field holds the width's position rather than the width, so that
+/// three sizes fit in two bits.
+pub const IndexType = enum(u2) {
+    eight = 0,
+    sixteen = 1,
+    thirty_two = 2,
+    _,
+};
+
+pub fn indexSize(t: IndexType) u32 {
+    return switch (t) {
+        .eight => 1,
+        .sixteen => 2,
+        .thirty_two => 4,
+        _ => 0,
+    };
+}
+
+/// A draw whose vertex numbers are read out of a buffer rather than counted up from a first one.
+/// `index_offset` is a count of bytes into that buffer, not of indices: a draw that starts part
+/// way through a shared index buffer says so here, and the driver has already multiplied.
+pub const IndexedPrimList = struct {
+    mode: u8,
+    index_type: IndexType,
+    length: u32,
+    primitive_restarts: bool,
+    index_offset: u32,
+};
+
+/// Where the indices are, and how far they go. The size is the whole buffer's, so it is a bound
+/// on what a draw may read rather than a count of what it will: the chip faults on a read past
+/// it, which is the only thing standing between a draw with a wrong length and the memory after
+/// the buffer.
+pub const IndexBufferSetup = struct {
+    address: u32,
+    size: u32,
+};
+
 /// One packet, read. Only the packets that carry state a renderer needs are given fields; the
 /// rest are recognised by their opcode and their length, which is all a walk needs of them.
 pub const Decoded = union(enum) {
@@ -200,6 +260,8 @@ pub const Decoded = union(enum) {
     load_tile_buffer_general: TileBufferGeneral,
     gl_shader_state: GlShaderState,
     vertex_array_prims: VertexArrayPrims,
+    indexed_prim_list: IndexedPrimList,
+    index_buffer_setup: IndexBufferSetup,
     clip_window: struct { x: u16, y: u16, width: u16, height: u16 },
     viewport_offset: struct { x: i16, y: i16 },
     clipper_xy_scaling: struct { x: f32, y: f32 },
@@ -363,6 +425,21 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             .mode = @truncate(bits(body, 0, 8)),
             .length = @truncate(bits(body, 8, 32)),
             .index_of_first_vertex = @truncate(bits(body, 40, 32)),
+        } },
+        .indexed_prim_list => return .{
+            .indexed_prim_list = .{
+                // The mode has only six bits here: the index's width takes the two above it, which a
+                // draw counting its own vertices has no need of.
+                .mode = @truncate(bits(body, 0, 6)),
+                .index_type = @fromBackingInt(@as(u2, @truncate(bits(body, 6, 2)))),
+                .length = @truncate(bits(body, 8, 31)),
+                .primitive_restarts = bits(body, 39, 1) != 0,
+                .index_offset = @truncate(bits(body, 40, 32)),
+            },
+        },
+        .index_buffer_setup => return .{ .index_buffer_setup = .{
+            .address = @truncate(bits(body, 0, 32)),
+            .size = @truncate(bits(body, 32, 32)),
         } },
         .clip_window => return .{ .clip_window = .{
             .x = @truncate(bits(body, 0, 16)),
