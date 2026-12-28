@@ -239,6 +239,56 @@ pub const IndexedPrimList = struct {
     index_offset: u32,
 };
 
+/// What each of the two colours being blended is multiplied by first. The pairs are a value and
+/// one minus it, which is why they sit next to each other: a blend almost always wants both ends
+/// of the same quantity, one for the colour arriving and one for the colour already there.
+pub const BlendFactor = enum(u4) {
+    zero = 0,
+    one = 1,
+    src_color = 2,
+    inv_src_color = 3,
+    dst_color = 4,
+    inv_dst_color = 5,
+    src_alpha = 6,
+    inv_src_alpha = 7,
+    dst_alpha = 8,
+    inv_dst_alpha = 9,
+    const_color = 10,
+    inv_const_color = 11,
+    const_alpha = 12,
+    inv_const_alpha = 13,
+    src_alpha_saturate = 14,
+    _,
+};
+
+/// What is then done with the two. The first five are arithmetic on the pair; the four after them
+/// are the advanced equations, which ignore the factors entirely and combine the colours by a
+/// formula of their own.
+pub const BlendMode = enum(u4) {
+    add = 0,
+    sub = 1,
+    rsub = 2,
+    min = 3,
+    max = 4,
+    mul = 5,
+    screen = 6,
+    darken = 7,
+    lighten = 8,
+    _,
+};
+
+/// How one render target blends. Colour and alpha are blended apart, with their own factors and
+/// their own mode, which is what lets a target keep its alpha while its colour is mixed.
+pub const BlendCfg = struct {
+    render_target_mask: u4,
+    color_mode: BlendMode,
+    color_src: BlendFactor,
+    color_dst: BlendFactor,
+    alpha_mode: BlendMode,
+    alpha_src: BlendFactor,
+    alpha_dst: BlendFactor,
+};
+
 /// Where the indices are, and how far they go. The size is the whole buffer's, so it is a bound
 /// on what a draw may read rather than a count of what it will: the chip faults on a read past
 /// it, which is the only thing standing between a draw with a wrong length and the memory after
@@ -262,6 +312,14 @@ pub const Decoded = union(enum) {
     vertex_array_prims: VertexArrayPrims,
     indexed_prim_list: IndexedPrimList,
     index_buffer_setup: IndexBufferSetup,
+    blend_enables: struct { mask: u8 },
+    blend_cfg: BlendCfg,
+    /// The four channels of the constant colour a blend may ask for, as half floats.
+    blend_constant_color: struct { rgba: [4]f32 },
+    /// Which channels NOT to write, four bits a render target. The sense is backwards: the
+    /// driver sends the complement of the mask the application gave it, so a set bit here keeps
+    /// a channel as it was.
+    color_write_masks: struct { mask: u32 },
     clip_window: struct { x: u16, y: u16, width: u16, height: u16 },
     viewport_offset: struct { x: i16, y: i16 },
     clipper_xy_scaling: struct { x: f32, y: f32 },
@@ -441,6 +499,25 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             .address = @truncate(bits(body, 0, 32)),
             .size = @truncate(bits(body, 32, 32)),
         } },
+        .blend_enables => return .{ .blend_enables = .{ .mask = @truncate(bits(body, 0, 8)) } },
+        .blend_cfg => return .{ .blend_cfg = .{
+            .render_target_mask = @truncate(bits(body, 24, 4)),
+            .color_dst = @fromBackingInt(@as(u4, @truncate(bits(body, 20, 4)))),
+            .color_src = @fromBackingInt(@as(u4, @truncate(bits(body, 16, 4)))),
+            .color_mode = @fromBackingInt(@as(u4, @truncate(bits(body, 12, 4)))),
+            .alpha_dst = @fromBackingInt(@as(u4, @truncate(bits(body, 8, 4)))),
+            .alpha_src = @fromBackingInt(@as(u4, @truncate(bits(body, 4, 4)))),
+            .alpha_mode = @fromBackingInt(@as(u4, @truncate(bits(body, 0, 4)))),
+        } },
+        .blend_constant_color => {
+            var rgba: [4]f32 = undefined;
+            for (&rgba, 0..) |*c, i| {
+                const half: u16 = @truncate(bits(body, @intCast(i * 16), 16));
+                c.* = @floatCast(@as(f16, @bitCast(half)));
+            }
+            return .{ .blend_constant_color = .{ .rgba = rgba } };
+        },
+        .color_write_masks => return .{ .color_write_masks = .{ .mask = @truncate(bits(body, 0, 32)) } },
         .clip_window => return .{ .clip_window = .{
             .x = @truncate(bits(body, 0, 16)),
             .y = @truncate(bits(body, 16, 16)),

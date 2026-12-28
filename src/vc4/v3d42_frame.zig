@@ -50,6 +50,12 @@ pub const Draw = struct {
     /// Where this draw's vertex numbers come from, when they are not simply counted up from
     /// `first_vertex`.
     indices: ?Indices = null,
+    /// How this draw's colours reach the tile: blended with what is there, and with whichever
+    /// channels the write mask protects left alone. Both are set in the bin list before the
+    /// draw, so each draw carries what was in force when it was recorded rather than what the
+    /// list ends with.
+    blend: ?draw_mod.Blend = null,
+    write_mask: u4 = 0,
 };
 
 /// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
@@ -61,6 +67,14 @@ pub const Indices = struct {
     kind: cl.IndexType,
     offset: u32,
 };
+
+/// The blending a draw was recorded under. Enabling blending without a configuration leaves the
+/// chip with nothing to blend by, so it is taken as off: a default of add-one-zero would be
+/// indistinguishable from no blending at all and would hide the driver's omission.
+fn currentBlend(on: bool, cfg: ?cl.BlendCfg, constant: [4]f32) ?draw_mod.Blend {
+    if (!on) return null;
+    return .{ .cfg = cfg orelse return null, .constant = constant };
+}
 
 /// How many triangles a draw holds, which depends on what its mode says it is made of: separate
 /// triangles take three vertices each, while a strip or a fan takes one more vertex per triangle
@@ -144,6 +158,12 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var w = cl.Walker.init(m, start, end);
     var current_record: u32 = 0;
     var current_indices: ?cl.IndexBufferSetup = null;
+    // Render target zero is the only one a frame here has, so a packet aimed at the others is
+    // read and does nothing -- which is what the chip does with it too when they are not there.
+    var current_blend_on = false;
+    var current_blend_cfg: ?cl.BlendCfg = null;
+    var current_constant: [4]f32 = @splat(0);
+    var current_write_mask: u4 = 0;
     var current_attributes: u5 = 0;
 
     while (try w.next()) |packet| switch (packet) {
@@ -156,6 +176,12 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
             current_attributes = s.number_of_attribute_arrays;
         },
         .index_buffer_setup => |b| current_indices = b,
+        .blend_enables => |b| current_blend_on = b.mask & 1 != 0,
+        .blend_cfg => |c| if (c.render_target_mask & 1 != 0) {
+            current_blend_cfg = c;
+        },
+        .blend_constant_color => |c| current_constant = c.rgba,
+        .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
         .vertex_array_prims => |d| {
             if (out.draw_count == max_draws) {
                 out.draws_dropped += 1;
@@ -167,6 +193,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .first_vertex = d.index_of_first_vertex,
                 .shader_record = current_record,
                 .attribute_count = current_attributes,
+                .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
+                .write_mask = current_write_mask,
             };
             out.draw_count += 1;
         },
@@ -193,6 +221,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                     .kind = d.index_type,
                     .offset = d.index_offset,
                 },
+                .blend = currentBlend(current_blend_on, current_blend_cfg, current_constant),
+                .write_mask = current_write_mask,
             };
             out.draw_count += 1;
         },
@@ -353,7 +383,10 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
 
             const span = draw_mod.tileSpan(shaded[0], shaded[1], shaded[2], tile_size, tile_size, across, down);
             if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
-            try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, shaded[0], shaded[1], shaded[2], .{});
+            try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, shaded[0], shaded[1], shaded[2], .{
+                .blend = d.blend,
+                .write_mask = d.write_mask,
+            });
         }
     }
 }
@@ -1245,4 +1278,133 @@ test "the same triangle drawn by index comes out where it was drawn by counting"
     }
     // And the triangle really is in both, rather than both being empty.
     try testing.expect(drawn > 1000);
+}
+
+test "a draw is recorded with the blending that was in force when it was" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+
+    s.field(p, 0, 8, 1); // target zero blends
+    p = s.op(p, .blend_enables);
+    s.field(p, 24, 4, 1); // and this configuration is target zero's
+    s.field(p, 20, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+    s.field(p, 16, 4, @backingInt(cl.BlendFactor.src_alpha));
+    s.field(p, 12, 4, @backingInt(cl.BlendMode.add));
+    s.field(p, 8, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+    s.field(p, 4, 4, @backingInt(cl.BlendFactor.one));
+    s.field(p, 0, 4, @backingInt(cl.BlendMode.add));
+    p = s.op(p, .blend_cfg);
+    // Half, as a half float, in the red channel.
+    s.field(p, 0, 16, @as(u16, @bitCast(@as(f16, 0.5))));
+    p = s.op(p, .blend_constant_color);
+    s.field(p, 0, 32, 0b0100); // blue kept
+    p = s.op(p, .color_write_masks);
+
+    // A second configuration, for a target this frame does not have. It must be read and left
+    // alone: taking it would blend target zero by another target's rules, which is what a frame
+    // with two targets and different blending on each would look like.
+    s.field(p, 24, 4, 0b0010);
+    s.field(p, 20, 4, @backingInt(cl.BlendFactor.zero));
+    s.field(p, 16, 4, @backingInt(cl.BlendFactor.zero));
+    s.field(p, 12, 4, @backingInt(cl.BlendMode.max));
+    s.field(p, 8, 4, @backingInt(cl.BlendFactor.zero));
+    s.field(p, 4, 4, @backingInt(cl.BlendFactor.zero));
+    s.field(p, 0, 4, @backingInt(cl.BlendMode.max));
+    p = s.op(p, .blend_cfg);
+
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 1), bin.draw_count);
+    const d = bin.draws[0];
+    try testing.expectEqual(cl.BlendFactor.src_alpha, d.blend.?.cfg.color_src);
+    try testing.expectEqual(cl.BlendFactor.inv_src_alpha, d.blend.?.cfg.color_dst);
+    try testing.expectEqual(cl.BlendFactor.one, d.blend.?.cfg.alpha_src);
+    try testing.expectEqual(@as(f32, 0.5), d.blend.?.constant[0]);
+    try testing.expectEqual(@as(u4, 0b0100), d.write_mask);
+
+    // Blending turned off again before the draw leaves it off, which is the whole point of
+    // keeping the state against the draw rather than against the list.
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    p = s.op(p, .blend_enables); // a mask of nothing
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+    const off = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expect(off.draws[0].blend == null);
+}
+
+test "two triangles over one another blend where they overlap" {
+    // The end of it, in a real frame: one triangle drawn half-transparent over another, and the
+    // overlap a mix of the two rather than the later one outright.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    // Half-transparent red, which the shader hands over as four channels.
+    const s = buildScene(ram, 0x8000_00ff, .{ .{ 10, 10 }, .{ 110, 10 }, .{ 10, 110 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    @memset(ram[Scene.bcl .. Scene.bcl + 0x400], 0);
+    var p = Scene.bcl;
+    s.field(p, 32, 16, 127);
+    s.field(p, 48, 16, 127);
+    p = s.op(p, .tile_binning_mode_cfg);
+    s.field(p, 0, 5, 1);
+    s.field(p, 5, 27, Scene.rec >> 5);
+    p = s.op(p, .gl_shader_state);
+    s.field(p, 0, 8, 1);
+    p = s.op(p, .blend_enables);
+    s.field(p, 24, 4, 1);
+    s.field(p, 20, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+    s.field(p, 16, 4, @backingInt(cl.BlendFactor.src_alpha));
+    s.field(p, 12, 4, @backingInt(cl.BlendMode.add));
+    s.field(p, 8, 4, @backingInt(cl.BlendFactor.inv_src_alpha));
+    s.field(p, 4, 4, @backingInt(cl.BlendFactor.one));
+    s.field(p, 0, 4, @backingInt(cl.BlendMode.add));
+    p = s.op(p, .blend_cfg);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    // Over an opaque blue background, so the mix is plain to see.
+    const rcl_end = buildRenderList(s, 2, 2, 0xffff_0000);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    const at = struct {
+        fn px(r: []const u8, x: u32, y: u32) u32 {
+            return std.mem.readInt(u32, r[Scene.target + (y * 128 + x) * 4 ..][0..4], .little);
+        }
+    };
+    // Inside the triangle: half red, half blue, and opaque.
+    const inside = at.px(ram, 30, 30);
+    try testing.expect(inside & 0xff >= 0x7e and inside & 0xff <= 0x81);
+    try testing.expect((inside >> 16) & 0xff >= 0x7e and (inside >> 16) & 0xff <= 0x80);
+    try testing.expectEqual(@as(u32, 0xff), inside >> 24);
+    // Outside it the background is untouched, which says the blend did not run everywhere.
+    try testing.expectEqual(@as(u32, 0xffff_0000), at.px(ram, 100, 100));
 }

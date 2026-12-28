@@ -18,6 +18,7 @@
 const std = @import("std");
 const qpu = @import("qpu42.zig");
 const sim = @import("qpu42_sim.zig");
+const cl = @import("v3d42_cl.zig");
 const record = @import("v3d42_shader.zig");
 const mmu = @import("v3d42_mmu.zig");
 
@@ -564,7 +565,111 @@ pub const RasterOptions = struct {
     /// Which winding counts as the front, and whether the other is thrown away.
     cull_backfaces: bool = false,
     front_is_clockwise: bool = true,
+    /// How the colour arriving is mixed with the colour already there, when it is at all.
+    blend: ?Blend = null,
+    /// Which channels to leave as they were, one bit each in the order red, green, blue, alpha.
+    /// Written the way the packet carries it, which is the opposite way round from the mask an
+    /// application asks for.
+    write_mask: u4 = 0,
 };
+
+/// What blending a target takes: the two modes, their four factors, and the constant colour any
+/// of them may name.
+pub const Blend = struct {
+    cfg: cl.BlendCfg,
+    constant: [4]f32 = @splat(0),
+};
+
+/// A colour as the blender works on it: four channels from nought to one, red first.
+const Rgba = [4]f32;
+
+fn unpackRgba(px: u32) Rgba {
+    var out: Rgba = undefined;
+    for (&out, 0..) |*c, i| {
+        c.* = @as(f32, @floatFromInt(@as(u8, @truncate(px >> @intCast(i * 8))))) / 255.0;
+    }
+    return out;
+}
+
+fn packRgba(c: Rgba) u32 {
+    var px: u32 = 0;
+    for (c, 0..) |v, i| {
+        const scaled = std.math.clamp(v, 0.0, 1.0) * 255.0 + 0.5;
+        px |= @as(u32, @intFromFloat(scaled)) << @intCast(i * 8);
+    }
+    return px;
+}
+
+/// What one factor comes to for one channel. `channel` is which of the four is being worked out,
+/// because the colour factors multiply a channel by its own counterpart while the alpha ones
+/// multiply by alpha whichever channel they are applied to.
+fn blendFactor(f: cl.BlendFactor, channel: usize, src: Rgba, dst: Rgba, con: Rgba) sim.Error!f32 {
+    return switch (f) {
+        .zero => 0,
+        .one => 1,
+        .src_color => src[channel],
+        .inv_src_color => 1 - src[channel],
+        .dst_color => dst[channel],
+        .inv_dst_color => 1 - dst[channel],
+        .src_alpha => src[3],
+        .inv_src_alpha => 1 - src[3],
+        .dst_alpha => dst[3],
+        .inv_dst_alpha => 1 - dst[3],
+        .const_color => con[channel],
+        .inv_const_color => 1 - con[channel],
+        .const_alpha => con[3],
+        .inv_const_alpha => 1 - con[3],
+        // The one factor that is not a plain quantity: it fades out as the destination fills up,
+        // so that drawing over an opaque pixel adds nothing. Alpha itself is not faded.
+        .src_alpha_saturate => if (channel == 3) 1 else @min(src[3], 1 - dst[3]),
+        _ => error.Unimplemented,
+    };
+}
+
+/// Mixes the colour a shader wrote with the colour already in the tile.
+///
+/// Colour and alpha are blended apart, each with its own mode and its own pair of factors, which
+/// is what lets a target keep its alpha while its colour is mixed. The five arithmetic modes
+/// multiply each colour by its factor first; `min` and `max` do not, and take the two colours as
+/// they are -- a factor applied before a minimum would change which of them won.
+fn blendPixel(b: Blend, src: Rgba, dst: Rgba) sim.Error!Rgba {
+    var out: Rgba = undefined;
+    for (&out, 0..) |*c, i| {
+        const mode = if (i == 3) b.cfg.alpha_mode else b.cfg.color_mode;
+        if (mode == .min or mode == .max) {
+            c.* = if (mode == .min) @min(src[i], dst[i]) else @max(src[i], dst[i]);
+            continue;
+        }
+        const sf = try blendFactor(if (i == 3) b.cfg.alpha_src else b.cfg.color_src, i, src, dst, b.constant);
+        const df = try blendFactor(if (i == 3) b.cfg.alpha_dst else b.cfg.color_dst, i, src, dst, b.constant);
+        const sv = src[i] * sf;
+        const dv = dst[i] * df;
+        c.* = switch (mode) {
+            .add => sv + dv,
+            .sub => sv - dv,
+            .rsub => dv - sv,
+            // The advanced equations are a different thing wearing the same field: they ignore
+            // the factors and combine the colours by a formula of their own. Nothing here has
+            // ever seen one, so they are refused rather than approximated with an add.
+            else => return error.Unimplemented,
+        };
+    }
+    return out;
+}
+
+/// The colour to leave in a pixel: blended if the target blends, then with the channels the
+/// write mask protects taken back from what was there.
+fn colorToWrite(opts: RasterOptions, src_px: u32, dst_px: u32) sim.Error!u32 {
+    if (opts.blend == null and opts.write_mask == 0) return src_px;
+    const dst = unpackRgba(dst_px);
+    const src = unpackRgba(src_px);
+    const mixed = if (opts.blend) |b| try blendPixel(b, src, dst) else src;
+    var out = mixed;
+    for (&out, 0..) |*c, i| {
+        if (opts.write_mask >> @intCast(i) & 1 != 0) c.* = dst[i];
+    }
+    return packRgba(out);
+}
 
 /// Draws one triangle into a tile, running the fragment shader over the pixels it covers.
 ///
@@ -789,7 +894,7 @@ const Batch = struct {
                 // drawing it at all.
                 if (result.tlb_mask >> @intCast(lane) & 1 == 0) continue;
                 const i = self.py[lane] * self.tile.width + self.px[lane];
-                self.tile.color[i] = color[lane];
+                self.tile.color[i] = try colorToWrite(self.opts, color[lane], self.tile.color[i]);
                 self.tile.depth[i] = self.z[lane];
             }
         }
@@ -1202,4 +1307,167 @@ test "a fragment whose write was conditioned out keeps the pixel it had" {
     // Nothing is a third colour: a lane that did not draw kept the clear exactly, rather than
     // taking some part of what the shader worked out.
     try testing.expectEqual(@as(usize, 24 * 24), painted + kept);
+}
+
+/// The blend every ordinary transparency uses: the colour arriving scaled by its own alpha, over
+/// the colour already there scaled by what is left.
+fn overBlend() Blend {
+    return .{ .cfg = .{
+        .render_target_mask = 1,
+        .color_mode = .add,
+        .color_src = .src_alpha,
+        .color_dst = .inv_src_alpha,
+        .alpha_mode = .add,
+        .alpha_src = .one,
+        .alpha_dst = .inv_src_alpha,
+    } };
+}
+
+test "a half-transparent colour over another lands halfway between them" {
+    // What blending is for. Red at half alpha over blue gives a purple: half of each, and an
+    // alpha that has gone up rather than being replaced.
+    const src = 0x8000_00ff; // red, alpha 0x80
+    const dst = 0xffff_0000; // opaque blue
+    const got = try colorToWrite(.{ .blend = overBlend() }, src, dst);
+
+    const r = got & 0xff;
+    const b = (got >> 16) & 0xff;
+    // 0x80 is a hair over a half, so red lands a hair over half of 0xff and blue a hair under.
+    try testing.expect(r >= 0x80 and r <= 0x81);
+    try testing.expect(b >= 0x7e and b <= 0x80);
+    try testing.expectEqual(@as(u32, 0), (got >> 8) & 0xff);
+    // One plus the rest of the way to one: an opaque thing under a half-transparent one stays
+    // opaque, which is why the alpha factors are not the colour ones.
+    try testing.expectEqual(@as(u32, 0xff), got >> 24);
+}
+
+test "a colour that is fully one way or the other is left alone by the blend" {
+    // The two ends of the same blend, which is the cheapest check that the factors are not
+    // swapped: an opaque colour replaces what is there, and a clear one changes nothing.
+    const dst = 0xff00_8040;
+    try testing.expectEqual(@as(u32, 0xff20_4080), try colorToWrite(.{ .blend = overBlend() }, 0xff20_4080, dst));
+    const clear = try colorToWrite(.{ .blend = overBlend() }, 0x0020_4080, dst);
+    try testing.expectEqual(@as(u32, 0x8040), clear & 0xffff);
+}
+
+test "the modes that are arithmetic on the pair each do their own arithmetic" {
+    const with = struct {
+        fn mode(m: cl.BlendMode) !u32 {
+            var b = overBlend();
+            b.cfg.color_mode = m;
+            b.cfg.alpha_mode = m;
+            b.cfg.color_src = .one;
+            b.cfg.color_dst = .one;
+            b.cfg.alpha_src = .one;
+            b.cfg.alpha_dst = .one;
+            return colorToWrite(.{ .blend = b }, 0xff40_4040, 0xff80_8080);
+        }
+    };
+    // Both factors one, so each mode shows itself plainly: 0x40 and 0x80 added, subtracted each
+    // way round, and the smaller and larger of the two.
+    try testing.expectEqual(@as(u32, 0xc0), try with.mode(.add) & 0xff);
+    try testing.expectEqual(@as(u32, 0), try with.mode(.sub) & 0xff); // 0x40 - 0x80, clamped up
+    try testing.expectEqual(@as(u32, 0x40), try with.mode(.rsub) & 0xff);
+    try testing.expectEqual(@as(u32, 0x40), try with.mode(.min) & 0xff);
+    try testing.expectEqual(@as(u32, 0x80), try with.mode(.max) & 0xff);
+
+    // The advanced equations are a different thing in the same field. Approximating one with an
+    // add would draw something plausible and wrong, so they are refused.
+    try testing.expectError(error.Unimplemented, with.mode(.mul));
+    try testing.expectError(error.Unimplemented, with.mode(.screen));
+    try testing.expectError(error.Unimplemented, with.mode(.darken));
+    try testing.expectError(error.Unimplemented, with.mode(.lighten));
+}
+
+test "min and max ignore the factors rather than applying them first" {
+    // A factor applied before a minimum would decide which of the two won, which is not what a
+    // minimum means. Zero on both sides would make every pixel black if the factors were used.
+    var b = overBlend();
+    b.cfg.color_mode = .min;
+    b.cfg.alpha_mode = .min;
+    b.cfg.color_src = .zero;
+    b.cfg.color_dst = .zero;
+    b.cfg.alpha_src = .zero;
+    b.cfg.alpha_dst = .zero;
+    try testing.expectEqual(@as(u32, 0x40), try colorToWrite(.{ .blend = b }, 0xff40_4040, 0xff80_8080) & 0xff);
+}
+
+test "a factor that names the constant colour reads the constant colour" {
+    var b = overBlend();
+    b.cfg.color_src = .const_color;
+    b.cfg.color_dst = .zero;
+    b.constant = .{ 0.5, 0.0, 0.0, 1.0 };
+    // Red times a half; green times nothing, because the constant's green is nothing.
+    const got = try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0);
+    try testing.expectEqual(@as(u32, 0x80), got & 0xff);
+    try testing.expectEqual(@as(u32, 0), (got >> 8) & 0xff);
+
+    // And its alpha separately, which is a different channel of the same packet.
+    b.cfg.color_src = .const_alpha;
+    b.constant = .{ 0.0, 0.0, 0.0, 0.5 };
+    try testing.expectEqual(@as(u32, 0x80), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
+}
+
+test "saturating alpha fades as the pixel underneath fills up" {
+    // The one factor that is not a plain quantity. Over an empty pixel it is the whole of the
+    // source's alpha; over a full one it is nothing, so drawing again adds nothing.
+    var b = overBlend();
+    b.cfg.color_src = .src_alpha_saturate;
+    b.cfg.color_dst = .one;
+    try testing.expectEqual(@as(u32, 0xff), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
+    // Half full underneath leaves a hair under half, since 0x80 of 0xff is a hair over a half.
+    const half = try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0x8000_0000) & 0xff;
+    try testing.expect(half >= 0x7e and half <= 0x80);
+    try testing.expectEqual(@as(u32, 0), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0xff00_0000) & 0xff);
+}
+
+test "the write mask keeps the channels it names, and it is the opposite way round" {
+    // The driver sends the complement of what the application asked for, so a set bit means do
+    // not write. A model that took it straight would write exactly the channels it must not.
+    const src = 0xffff_ffff;
+    const dst = 0x1020_3040;
+    // Blue and alpha kept, red and green written.
+    const got = try colorToWrite(.{ .write_mask = 0b1100 }, src, dst);
+    try testing.expectEqual(@as(u32, 0xff), got & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), (got >> 8) & 0xff);
+    try testing.expectEqual(@as(u32, 0x20), (got >> 16) & 0xff);
+    try testing.expectEqual(@as(u32, 0x10), got >> 24);
+
+    // All four kept leaves the pixel exactly as it was: a draw with nothing to write writes
+    // nothing, rather than a rounded version of what was there.
+    try testing.expectEqual(dst, try colorToWrite(.{ .write_mask = 0b1111 }, src, dst));
+    // And none kept is the ordinary case, which must not go through the rounding either.
+    try testing.expectEqual(src, try colorToWrite(.{ .write_mask = 0 }, src, dst));
+}
+
+test "a masked channel is taken back after the blend, not before it" {
+    // The order matters: the blend reads the destination it is mixing with, and the mask then
+    // decides which of the results are kept. Masking first would blend against a colour that is
+    // not there.
+    var b = overBlend();
+    b.cfg.color_src = .dst_color;
+    b.cfg.color_dst = .zero;
+    // Red is masked off, so the pixel keeps its own red -- but green is blended against the
+    // destination's green, which the mask has nothing to do with.
+    const got = try colorToWrite(.{ .blend = b, .write_mask = 0b0001 }, 0xffff_ffff, 0xff00_8040);
+    try testing.expectEqual(@as(u32, 0x40), got & 0xff);
+    try testing.expectEqual(@as(u32, 0x80), (got >> 8) & 0xff);
+}
+
+test "alpha is blended by its own mode, not the colour's" {
+    // Colour and alpha have a mode each, and a target that mixes its colours while keeping the
+    // greater of the two alphas is an ordinary thing to ask for. Every other test here happens
+    // to set both modes the same, which would let one stand in for the other unnoticed.
+    var b = overBlend();
+    b.cfg.color_mode = .add;
+    b.cfg.color_src = .one;
+    b.cfg.color_dst = .one;
+    b.cfg.alpha_mode = .max;
+    // Factors a maximum pays no attention to, so using the colour's mode here would give black.
+    b.cfg.alpha_src = .zero;
+    b.cfg.alpha_dst = .zero;
+
+    const got = try colorToWrite(.{ .blend = b }, 0x4040_4040, 0x8080_8080);
+    try testing.expectEqual(@as(u32, 0xc0), got & 0xff);
+    try testing.expectEqual(@as(u32, 0x80), got >> 24);
 }
