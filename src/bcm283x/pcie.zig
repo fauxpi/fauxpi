@@ -109,6 +109,9 @@ pub const Pcie = struct {
 
     pub const NUM_OUT_WINS = 4;
 
+    /// A run of CPU addresses, as the dispatch caches one.
+    pub const CpuRange = struct { base: u32, end: u32 };
+
     /// How many 4 KiB pages of configuration space a bus has: 256 functions, one page each.
     const ECAM_BUS_STRIDE: u32 = 1 << 20;
     const ECAM_DEVFN_STRIDE: u32 = 1 << 12;
@@ -452,6 +455,29 @@ pub const Pcie = struct {
     pub fn barOffset(self: *const Pcie, cpu_addr: u64) ?u32 {
         const pci_addr = self.cpuToPci(cpu_addr) orelse return null;
         return self.vl805.barOffset(pci_addr);
+    }
+
+    /// Where the endpoint's BAR answers in CPU addresses, or null if it is not reachable: the
+    /// link is down, memory space is off, or no outbound window covers where the BAR was put.
+    ///
+    /// The dispatch caches this rather than walking the windows on every access, since where a
+    /// PCI device answers is the one part of the memory map a guest decides and the check would
+    /// otherwise sit on the path of every load and store the guest makes.
+    pub fn barCpuRange(self: *const Pcie) ?CpuRange {
+        if (!self.link_up or !self.vl805.memoryEnabled()) return null;
+        const bar = self.vl805.barBase();
+        if (bar == 0) return null;
+        for (self.out_win) |w| {
+            const range = w.cpuRange() orelse continue;
+            const pci_base = w.pciBase();
+            if (bar < pci_base or bar + Vl805.BAR_SIZE > pci_base + (range.end - range.base)) continue;
+            const cpu = range.base + (bar - pci_base);
+            // The bus is 32-bit, so a window the firmware put above 4 GiB is out of reach. A Pi 4
+            // device tree says 0x6_00000000 for it, which is why FauxPi moves that window down.
+            if (cpu + Vl805.BAR_SIZE > std.math.maxInt(u32)) continue;
+            return .{ .base = @intCast(cpu), .end = @intCast(cpu + Vl805.BAR_SIZE) };
+        }
+        return null;
     }
 
     /// Whether the endpoint is asking for its legacy interrupt.

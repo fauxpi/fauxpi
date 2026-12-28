@@ -32,6 +32,7 @@ const pwm_mod = @import("pwm.zig");
 const gic_mod = @import("gic400.zig");
 const genet_mod = @import("genet.zig");
 const pcie_mod = @import("pcie.zig");
+const xhci_mod = @import("../usb/xhci.zig");
 const local_intc_mod = @import("local_intc.zig");
 const spi_mod = @import("spi.zig");
 const smi_mod = @import("smi.zig");
@@ -120,6 +121,12 @@ pub const Bcm2835 = struct {
     gic: gic_mod.Gic400 = .{},
     genet: genet_mod.Genet = .{},
     pcie: pcie_mod.Pcie = .{},
+    xhci: xhci_mod.Xhci = .{},
+
+    /// Where the USB controller behind the PCIe link answers, as the driver's own windows and
+    /// BAR put it. Kept here rather than worked out per access: it is checked on every load and
+    /// store that is not plainly SDRAM, and walking the windows there would cost the guest.
+    xhci_window: ?pcie_mod.Pcie.CpuRange = null,
     /// Which core is making the MMIO access in hand, for the GIC's CPU interface, whose
     /// registers are the same addresses for every core and banked behind them. Only ever set
     /// and read with the device lock held, or on a board running its cores one at a time.
@@ -234,6 +241,9 @@ pub const Bcm2835 = struct {
         self.gic = .{};
         self.genet.init();
         self.pcie.init();
+        self.xhci.init();
+        self.xhci.attachDefaultDevices();
+        self.xhci_window = null;
         self.emmc2 = emmc2Reset();
         self.local_intc = .{};
         self.timer = .{};
@@ -1191,6 +1201,7 @@ pub const Bcm2835 = struct {
         self.hvs.notifyVblank();
         self.usb.hid.syncCursorFeedback(self.hvs.getCursorHotspot(self.vc_ram));
         self.usb.tickSof(self.vc_ram);
+        self.pollXhci();
         self.updateIrqs();
     }
 
@@ -1503,7 +1514,13 @@ pub const Bcm2835 = struct {
             (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) or
             (self.soc.hasGic() and isGicAddr(addr)) or
             (self.soc.hasGenet() and isGenetAddr(addr)) or
-            (self.soc.hasPcie() and isPcieAddr(addr));
+            (self.soc.hasPcie() and (isPcieAddr(addr) or self.isXhciAddr(addr)));
+    }
+
+    /// Whether `addr` is in the USB controller's BAR, as the cached window says.
+    inline fn isXhciAddr(self: *const Bcm2835, addr: u32) bool {
+        const w = self.xhci_window orelse return false;
+        return addr -% w.base < w.end - w.base;
     }
 
     /// Whether `addr` is GENET's window. It is on the SCB bus rather than with the peripherals,
@@ -1829,8 +1846,11 @@ pub const Bcm2835 = struct {
         if (self.soc.hasGenet() and isGenetAddr(addr)) {
             return self.genet.read32(addr - genet_mod.Genet.BASE_ADDR);
         }
-        if (self.soc.hasPcie() and isPcieAddr(addr)) {
-            return self.pcie.read32(addr - pcie_mod.Pcie.BASE_ADDR);
+        if (self.soc.hasPcie()) {
+            if (isPcieAddr(addr)) return self.pcie.read32(addr - pcie_mod.Pcie.BASE_ADDR);
+            if (self.xhci_window) |w| {
+                if (addr -% w.base < w.end - w.base) return self.xhci.read32(addr - w.base);
+            }
         }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.updateIrqs();
@@ -2046,10 +2066,22 @@ pub const Bcm2835 = struct {
             self.updateGenetIrq();
             return;
         }
-        if (self.soc.hasPcie() and isPcieAddr(addr)) {
-            self.pcie.write32(addr - pcie_mod.Pcie.BASE_ADDR, val);
-            self.updatePcieIrq();
-            return;
+        if (self.soc.hasPcie()) {
+            if (isPcieAddr(addr)) {
+                self.pcie.write32(addr - pcie_mod.Pcie.BASE_ADDR, val);
+                // A write may have moved a window, the BAR, or the link, any of which changes
+                // where the controller answers.
+                self.xhci_window = self.pcie.barCpuRange();
+                self.updatePcieIrq();
+                return;
+            }
+            if (self.xhci_window) |w| {
+                if (addr -% w.base < w.end - w.base) {
+                    self.xhci.write32(addr - w.base, val, self.vc_ram, &self.usb.hid);
+                    self.updatePcieIrq();
+                    return;
+                }
+            }
         }
         if (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) {
             self.local_intc.write32(addr - local_intc_mod.LocalIntc.BASE_ADDR, val);
@@ -2072,10 +2104,20 @@ pub const Bcm2835 = struct {
     }
 
     /// Tells the GIC whether the endpoint is asking for its legacy interrupt. Like GENET's, the
-    /// line is the device tree's own rather than one of the `armctrl` banks.
+    /// line is the device tree's own rather than one of the `armctrl` banks. What the controller
+    /// behind the BAR wants is what the endpoint reports, so the two are brought into step here.
     fn updatePcieIrq(self: *Bcm2835) void {
         if (!self.soc.hasPcie()) return;
+        self.pcie.vl805.irq_asserted = self.xhci.irq;
         self.gic.setSpi(pcie_mod.Pcie.IRQ_ID_INTA, self.pcie.intaPending());
+    }
+
+    /// Hands the USB controller whatever the keyboard and the mouse have produced, and brings its
+    /// root ports into step with what the window says is plugged in.
+    pub fn pollXhci(self: *Bcm2835) void {
+        if (!self.soc.hasPcie()) return;
+        self.xhci.poll(self.vc_ram, &self.usb.hid);
+        self.updatePcieIrq();
     }
 };
 
