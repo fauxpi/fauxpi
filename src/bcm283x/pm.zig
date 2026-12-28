@@ -165,32 +165,100 @@ pub const AsbBridge = struct {
     }
 };
 
-/// BCM2835 Hardware RNG (`brcm,bcm2835-rng`) at `0x20104000` (size `0x10`).
+/// Hardware RNG at `0x20104000`. Two unrelated blocks have lived there, and they answer different
+/// registers: a BCM2835's own (`brcm,bcm2835-rng`), three registers in `0x10` bytes, and the
+/// BCM2711's RNG200 (`brcm,bcm2711-rng200`), whose device tree asks for `0x28`. `rng200` says
+/// which of them this is.
 pub const Rng = struct {
     pub const BASE_ADDR: u32 = 0x20104000;
-    pub const SIZE: u32 = 0x10;
+    /// Enough for either, the RNG200's FIFO count at `0x24` included.
+    pub const SIZE: u32 = 0x28;
 
+    /// How many words the FIFO is reported to hold. The driver takes up to this many at a time.
+    const FIFO_WORDS: u32 = 4;
+    /// RNG200 control: the bits that turn the generator on. The driver sets them all.
+    const CTRL_RBGEN_MASK: u32 = 0x1fff;
+    /// RNG200 interrupt status: that the generator has finished starting up.
+    const INT_STARTUP_TRANSITIONS_MET: u32 = 0x00020000;
+
+    rng200: bool = false,
     ctrl: u32 = 0,
     state: u32 = 0x9e3779b9,
+    /// RNG200: how many random bits the generator has made since it was turned on, which is what
+    /// the driver waits on before it trusts the FIFO -- a real generator is still warming up. It
+    /// waits for more than sixteen of them in a loop with no timeout at all, so a count that
+    /// stays at zero hangs whichever core got there, for as long as the board runs.
+    bits: u32 = 0,
+    int_status: u32 = 0,
+    bit_threshold: u32 = 0,
+    fifo_threshold: u32 = 0,
+
+    /// Whether the generator is running, which is all that the FIFO's having anything in it
+    /// depends on here.
+    fn enabled(self: *const Rng) bool {
+        return self.ctrl & CTRL_RBGEN_MASK != 0;
+    }
+
+    fn next(self: *Rng) u32 {
+        var x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state = x;
+        return x;
+    }
 
     pub fn read32(self: *Rng, offset: u32) u32 {
+        if (self.rng200) return switch (offset) {
+            0x00 => self.ctrl,
+            0x0c => self.bits,
+            0x10 => self.bit_threshold,
+            0x18 => self.int_status,
+            0x20 => blk: {
+                // A word taken is a word made again behind it.
+                self.bits +%= 32;
+                break :blk self.next();
+            },
+            0x24 => if (self.enabled()) (self.fifo_threshold << 8) | FIFO_WORDS else 0,
+            else => 0,
+        };
         return switch (offset) {
             0x00 => self.ctrl,
-            0x04 => (4 << 24) | 0x40000, // 4 words available, warmup count reached
-            0x08 => {
-                var x = self.state;
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                self.state = x;
-                return x;
-            },
+            0x04 => (FIFO_WORDS << 24) | 0x40000, // words available, warmup count reached
+            0x08 => self.next(),
             else => 0,
         };
     }
 
     pub fn write32(self: *Rng, offset: u32, val: u32) void {
-        if (offset == 0x00) self.ctrl = val;
+        if (!self.rng200) {
+            if (offset == 0x00) self.ctrl = val;
+            return;
+        }
+        switch (offset) {
+            0x00 => {
+                const was_on = self.enabled();
+                self.ctrl = val;
+                // Nothing here takes any time to warm up, so by the time the generator is on it
+                // has already made what the driver is about to wait for.
+                if (!was_on and self.enabled()) {
+                    self.bits = FIFO_WORDS * 32;
+                    self.int_status |= INT_STARTUP_TRANSITIONS_MET;
+                }
+            },
+            // Either reset puts the generator back to having made nothing, as the driver's own
+            // recovery expects; it turns it on again afterwards.
+            0x04, 0x08 => if (val & 1 != 0) {
+                self.bits = 0;
+                self.int_status = 0;
+                self.ctrl = 0;
+            },
+            0x10 => self.bit_threshold = val,
+            // Writing the status clears whatever was written, which is how the driver acts on it.
+            0x18 => self.int_status &= ~val,
+            0x24 => self.fifo_threshold = (val >> 8) & 0xff,
+            else => {},
+        }
     }
 };
 
@@ -256,4 +324,44 @@ test "BCM2835 PowerManager PM_WDOG 65536 Hz countdown, petting, disarming, and e
     try std.testing.expectEqual(@as(u32, 0), pm.read32(PowerManager.PM_WDOG));
     try std.testing.expect(pm.reboot_requested);
     try std.testing.expect((pm.read32(PowerManager.PM_RSTS) & PowerManager.PM_RSTS_HADWRH_SET) != 0);
+}
+
+test "a Pi 4's RNG200 says it has warmed up and has words to give" {
+    var rng: Rng = .{ .rng200 = true };
+
+    // Nothing to give before the generator is turned on.
+    try std.testing.expectEqual(@as(u32, 0), rng.read32(0x24) & 0xff);
+
+    // What `bcm2711_rng200_init` writes: the bit-count threshold, the FIFO's, then the control
+    // register that turns the generator on.
+    rng.write32(0x10, 0x40000);
+    rng.write32(0x24, 2 << 8);
+    rng.write32(0x00, (0x3 << 13) | 0x1fff);
+
+    // The driver then waits for the generator to have made more than sixteen bits, in a loop with
+    // no timeout at all: a count left at zero spins a core for as long as the board runs, and the
+    // boot gets no further. It is also the register a BCM2835's RNG does not have, so this is
+    // only answered where the board's own is an RNG200.
+    try std.testing.expect(rng.read32(0x0c) > 16);
+
+    // And for a word to be there, which it reads from the FIFO.
+    try std.testing.expect(rng.read32(0x24) & 0xff > 0);
+    try std.testing.expectEqual(@as(u32, 2), (rng.read32(0x24) >> 8) & 0xff);
+    const word = rng.read32(0x20);
+    try std.testing.expect(word != 0);
+    try std.testing.expect(rng.read32(0x20) != word);
+
+    // Nothing says the generator has failed, which would have the driver reset it instead.
+    try std.testing.expectEqual(@as(u32, 0), rng.read32(0x18) & 0x8000_0020);
+
+    // A reset puts it back to having made nothing, as the driver's own recovery expects.
+    rng.write32(0x04, 1);
+    try std.testing.expectEqual(@as(u32, 0), rng.read32(0x0c));
+    try std.testing.expectEqual(@as(u32, 0), rng.read32(0x24) & 0xff);
+
+    // A board whose RNG is the BCM2835's own still answers that one's registers, where the status
+    // is at 0x04 -- which is the RNG200's reset, and would read as nothing at all.
+    var old: Rng = .{};
+    try std.testing.expectEqual(@as(u32, (4 << 24) | 0x40000), old.read32(0x04));
+    try std.testing.expect(old.read32(0x08) != 0);
 }

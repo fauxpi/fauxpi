@@ -253,7 +253,7 @@ pub const Bcm2835 = struct {
         self.pm = .{};
         self.asb = .{};
         self.rpivid_asb = .{};
-        self.rng = .{};
+        self.rng = .{ .rng200 = self.rng.rng200 };
         self.thermal = .{};
         self.gpio = .{};
         // (Where what the UARTs send goes is the host's, kept)
@@ -1178,6 +1178,7 @@ pub const Bcm2835 = struct {
     pub fn setSoc(self: *Bcm2835, kind: SocKind) void {
         self.soc = kind;
         self.hvs.gen5 = kind == .bcm2711;
+        self.rng.rng200 = kind == .bcm2711;
     }
 
     /// Updates all interrupt lines on `IntController` from peripheral states.
