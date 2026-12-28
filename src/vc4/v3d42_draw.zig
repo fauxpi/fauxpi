@@ -560,6 +560,78 @@ pub const RasterOptions = struct {
 
 /// Draws one triangle into a tile, running the fragment shader over the pixels it covers.
 ///
+/// The eight-bit specifier a shader attaches to its tile-buffer writes. Bits 7 and 6 say what
+/// kind of thing the words are, 5 to 3 which render target (counted backwards, so 7 is target
+/// zero), bit 2 whether the shader runs per sample or per pixel, and the bottom two bits how many
+/// channels there are -- which is read differently for each type, the half-float form having
+/// only two sizes to choose between.
+const TlbConf = struct {
+    const type_mask: u8 = 3 << 6;
+    const type_f32: u8 = 0 << 6;
+    const type_i32: u8 = 1 << 6;
+    const type_depth_or_stencil: u8 = 2 << 6;
+    const type_f16: u8 = 3 << 6;
+    const per_pixel: u8 = 1 << 2;
+    const f16_swap_hi_lo: u8 = 1 << 1;
+    const f16_four_channels: u8 = 1 << 0;
+};
+
+/// Turns what a shader wrote to the tile buffer into the pixel the target holds.
+///
+/// A colour leaves a shader as floats and reaches memory as four bytes, and the step between is
+/// the tile buffer's, not the shader's. For an eight-bit target a shader packs its four channels
+/// into two words of half floats -- which is the whole reason `vfpack` exists -- and says so in
+/// the specifier; for a float target it writes a word a channel. Either way the channels are
+/// clamped into range and scaled here, because the target holds bytes and a shader may write any
+/// number it likes.
+///
+/// What is refused rather than guessed: an integer target, a depth or stencil write, the
+/// per-sample form, and the unswapped half-float order. Mesa emits none of them for an ordinary
+/// colour, so none has ever been seen, and a channel order guessed wrong is a picture whose
+/// red and blue have traded places.
+fn tlbPixel(r: *const sim.Result) sim.Error!sim.Vec {
+    const conf = r.tlb_conf;
+    if (r.tlb_len == 0) return error.Unimplemented;
+    if (conf & TlbConf.per_pixel == 0) return error.Unimplemented;
+
+    var channels: [4]sim.Vec = @splat(@as(sim.Vec, @splat(0)));
+    var count: usize = 0;
+    switch (conf & TlbConf.type_mask) {
+        TlbConf.type_f16 => {
+            if (conf & TlbConf.f16_swap_hi_lo == 0) return error.Unimplemented;
+            count = if (conf & TlbConf.f16_four_channels != 0) 4 else 2;
+            if (r.tlb_len * 2 < count) return error.Unimplemented;
+            for (0..count) |c| {
+                const word = r.tlb[c / 2];
+                for (0..lanes) |i| {
+                    const half: u16 = @truncate(if (c % 2 == 0) word[i] else word[i] >> 16);
+                    channels[c][i] = @bitCast(@as(f32, @floatCast(@as(f16, @bitCast(half)))));
+                }
+            }
+        },
+        TlbConf.type_f32 => {
+            count = @as(usize, conf & 3) + 1;
+            if (r.tlb_len < count) return error.Unimplemented;
+            for (0..count) |c| channels[c] = r.tlb[c];
+        },
+        else => return error.Unimplemented,
+    }
+
+    // A channel the shader did not write is zero, except alpha, which is one: a shader writing
+    // three channels means an opaque colour, not an invisible one.
+    var out: sim.Vec = @splat(0);
+    for (0..lanes) |i| {
+        var px: u32 = 0;
+        for (0..4) |c| {
+            const v: f32 = if (c < count) @bitCast(channels[c][i]) else if (c == 3) 1.0 else 0.0;
+            const scaled = std.math.clamp(v, 0.0, 1.0) * 255.0 + 0.5;
+            px |= @as(u32, @intFromFloat(scaled)) << @intCast(c * 8);
+        }
+        out[i] = px;
+    }
+    return out;
+}
+
 /// The fragment shader runs sixteen pixels at a time, a lane apiece, as the hardware does -- not
 /// a pixel at a time. Each lane gets its own interpolated varyings and its own W, and the shader
 /// writes a colour per lane to the tile buffer, which is read back here and put where the lanes
@@ -701,8 +773,13 @@ const Batch = struct {
             .memory = self.memory,
         };
         const result = try sim.run(program, &env);
-        if (result.tlb_color) |color| {
+        if (result.tlb_len > 0) {
+            const color = try tlbPixel(&result);
             for (0..self.count) |lane| {
+                // A lane the write's condition kept out leaves its pixel as it was, which is
+                // what a discarded fragment needs: painting it black would be worse than not
+                // drawing it at all.
+                if (result.tlb_mask >> @intCast(lane) & 1 == 0) continue;
                 const i = self.py[lane] * self.tile.width + self.px[lane];
                 self.tile.color[i] = color[lane];
                 self.tile.depth[i] = self.z[lane];
@@ -720,17 +797,46 @@ fn laneMask(count: usize) sim.Vec {
 
 /// A fragment shader that paints every pixel the colour in its first uniform, which is the
 /// smallest shader that draws anything.
-fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
-    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
-    buf[1] = qpu.encode(.{
-        .op_add = .nop,
-        .op_mul = .mov,
-        .mul_a = .{ .mux = .a },
-        .raddr_a = 10,
-        .mul_waddr = qpu.W.tlb,
-        .mul_magic = true,
+/// The four channels of a packed colour, as a shader's uniforms carry them: floats from zero to
+/// one, red first. A shader deals in channels, not in bytes -- the packing is the tile buffer's
+/// job -- so a test that wants a particular pixel asks for it this way round.
+fn colorUniforms(pixel: u32) [4]u32 {
+    var out: [4]u32 = undefined;
+    for (&out, 0..) |*w, i| {
+        const byte: u8 = @truncate(pixel >> @intCast(i * 8));
+        w.* = @bitCast(@as(f32, @floatFromInt(byte)) / 255.0);
+    }
+    return out;
+}
+
+/// Writes a half float pair to the tile buffer from two registers, which is how a colour reaches
+/// an eight-bit target: two of these and the pixel is written.
+fn packToTlb(a_reg: u6, b_reg: u6) qpu.Inst {
+    return qpu.encode(.{
+        .op_add = .vfpack,
+        .add_a = .{ .mux = .a },
+        .raddr_a = a_reg,
+        .add_b = .{ .mux = .b },
+        .raddr_b = b_reg,
+        .add_waddr = qpu.W.tlb,
+        .add_magic = true,
+        .op_mul = .nop,
     }).?;
-    return buf[0..2];
+}
+
+fn loadUniform(reg: u6) qpu.Inst {
+    return qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = reg, .sig_magic = false, .op_mul = .nop }).?;
+}
+
+/// A fragment shader that writes one colour, the way a real one does: its four channels come in
+/// as uniforms and leave as two words of half floats. It says nothing about what those words
+/// mean, because the specifier the hardware starts with already says it -- four channels of half
+/// float to render target zero -- which is why Mesa leaves the configuration out too.
+fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
+    for (0..4) |i| buf[i] = loadUniform(@intCast(10 + i));
+    buf[4] = packToTlb(10, 11);
+    buf[5] = packToTlb(12, 13);
+    return buf[0..6];
 }
 
 /// A fragment shader that interpolates one varying and writes it as the pixel: read the varying,
@@ -752,11 +858,22 @@ fn varyingShader(buf: []qpu.Inst) []const qpu.Inst {
         .op_add = .fadd,
         .add_a = .{ .mux = .r1 },
         .add_b = .{ .mux = .r5 },
-        .add_waddr = qpu.W.tlb,
-        .add_magic = true,
+        .add_waddr = 20,
+        .add_magic = false,
         .op_mul = .nop,
     }).?;
-    return buf[0..3];
+    // The interpolated value in all four channels, so the pixel is a grey of it.
+    buf[3] = packToTlb(20, 20);
+    buf[4] = packToTlb(20, 20);
+    return buf[0..5];
+}
+
+/// The channel a pixel holds, back as the float a shader wrote. A colour is bytes by the time it
+/// reaches a tile, so a test reading one back gets a byte's worth of what it asked for -- which
+/// is plenty to tell a right answer from a wrong one.
+fn channelOf(pixel: u32, c: u2) f32 {
+    const byte: u8 = @truncate(pixel >> @as(u5, c) * 8);
+    return @as(f32, @floatFromInt(byte)) / 255.0;
 }
 
 test "a triangle fills the pixels it covers and no others" {
@@ -764,7 +881,7 @@ test "a triangle fills the pixels it covers and no others" {
     // the tile buffer holds what it wrote. A pixel outside keeps what the clear put there.
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
-    const unifs = [_]u32{0xff00_ff00};
+    const unifs = colorUniforms(0xff00_ff00);
 
     var tile: Tile = .{};
     tile.clear(0xff00_0000, 1.0);
@@ -788,7 +905,7 @@ test "a triangle larger than one batch is drawn whole" {
     // and a bite of at most fifteen pixels, which on a 64-pixel tile is easy to miss.
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
-    const unifs = [_]u32{0xffff_ffff};
+    const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
     tile.clear(0, 1.0);
 
@@ -832,7 +949,7 @@ test "a varying is interpolated against W, not across the screen" {
     var flat_tile: Tile = .{};
     flat_tile.clear(0, 1.0);
     try rasterizeTriangle(fs, &.{}, null, &flat_tile, v0, v1, v2, .{});
-    const flat: f32 = @bitCast(flat_tile.at(8, 8));
+    const flat = channelOf(flat_tile.at(8, 8), 0);
 
     // Now put the far corners four times as far away. Perspective-correct interpolation leans
     // the value towards the near vertex, where linear interpolation would not move at all.
@@ -841,7 +958,7 @@ test "a varying is interpolated against W, not across the screen" {
     var deep_tile: Tile = .{};
     deep_tile.clear(0, 1.0);
     try rasterizeTriangle(fs, &.{}, null, &deep_tile, v0, v1, v2, .{});
-    const deep: f32 = @bitCast(deep_tile.at(8, 8));
+    const deep = channelOf(deep_tile.at(8, 8), 0);
 
     try testing.expect(flat > 0.25 and flat < 1.0);
     try testing.expect(deep > 0.25 and deep < 1.0);
@@ -852,8 +969,8 @@ test "a varying is interpolated against W, not across the screen" {
 
     // At the first vertex itself the varying is exactly its value there, whatever the depths:
     // that is the constant term the shader adds, so it cannot drift
-    try testing.expectApproxEqAbs(@as(f32, 0.25), @as(f32, @bitCast(deep_tile.at(0, 0))), 0.05);
-    try testing.expectApproxEqAbs(@as(f32, 0.25), @as(f32, @bitCast(flat_tile.at(0, 0))), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), channelOf(deep_tile.at(0, 0), 0), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), channelOf(flat_tile.at(0, 0), 0), 0.05);
 }
 
 test "a fragment behind what is already drawn is thrown away" {
@@ -862,8 +979,8 @@ test "a fragment behind what is already drawn is thrown away" {
     var tile: Tile = .{};
     tile.clear(0, 1.0);
 
-    const near = [_]u32{0xff00_0000};
-    const far = [_]u32{0xff00_00ff};
+    const near = colorUniforms(0xff00_0000);
+    const far = colorUniforms(0xff00_00ff);
     const a: ShadedVertex = .{ .xy = pack(0, 0), .z = 0.2 };
     const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
     const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
@@ -890,7 +1007,7 @@ test "a fragment behind what is already drawn is thrown away" {
 test "a triangle facing away is culled only when the frame asks" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
-    const unifs = [_]u32{0xffff_ffff};
+    const unifs = colorUniforms(0xffff_ffff);
 
     const v0: ShadedVertex = .{ .xy = pack(0, 0) };
     const v1: ShadedVertex = .{ .xy = pack(30, 0) };
@@ -920,7 +1037,7 @@ test "a triangle is drawn where it is, not where the tile is" {
     // tile's top left, which on a frame of tiles looks like a grid of copies.
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
-    const unifs = [_]u32{0xffff_ffff};
+    const unifs = colorUniforms(0xffff_ffff);
 
     var tile: Tile = .{ .origin_x = 64, .origin_y = 64 };
     tile.clear(0, 1.0);
@@ -934,4 +1051,147 @@ test "a triangle is drawn where it is, not where the tile is" {
     elsewhere.clear(0, 1.0);
     try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .xy = pack(0, 0) }, .{ .xy = pack(30, 0) }, .{ .xy = pack(0, 30) }, .{});
     for (elsewhere.color) |c| try testing.expectEqual(@as(u32, 0), c);
+}
+
+/// A result as if a shader had written these words under this specifier, for testing the
+/// conversion without assembling a shader to produce each case.
+fn wroteToTlb(conf: u8, words: []const u32) sim.Result {
+    var r: sim.Result = .{ .tlb_conf = conf, .tlb_mask = 0xffff };
+    for (words, 0..) |w, i| {
+        r.tlb[i] = @splat(w);
+        r.tlb_len = @intCast(i + 1);
+    }
+    return r;
+}
+
+fn halfPair(lo: f32, hi: f32) u32 {
+    const l: u16 = @bitCast(@as(f16, @floatCast(lo)));
+    const h: u16 = @bitCast(@as(f16, @floatCast(hi)));
+    return @as(u32, l) | @as(u32, h) << 16;
+}
+
+test "four channels of half float become the pixel they describe" {
+    // The specifier the hardware starts with: four channels of half float to render target zero,
+    // the earlier channel in the low half of each word. Red ends up in the low byte of the
+    // pixel, which is where the target keeps it.
+    const words = [_]u32{ halfPair(1.0, 0.0), halfPair(0.0, 1.0) };
+    const px = (try tlbPixel(&wroteToTlb(0xff, &words)))[0];
+    try testing.expectEqual(@as(u32, 0xff00_00ff), px);
+
+    // A channel between the ends is scaled into the byte, not truncated to one end or the other.
+    const half = [_]u32{ halfPair(0.5, 0.25), halfPair(0.0, 1.0) };
+    const mid = (try tlbPixel(&wroteToTlb(0xff, &half)))[0];
+    try testing.expectEqual(@as(u32, 128), mid & 0xff);
+    try testing.expectEqual(@as(u32, 64), (mid >> 8) & 0xff);
+
+    // And one outside them is clamped rather than wrapping: a shader may write any number, and a
+    // brightness of two is white, not black.
+    const over = [_]u32{ halfPair(2.0, -1.0), halfPair(0.0, 1.0) };
+    const clamped = (try tlbPixel(&wroteToTlb(0xff, &over)))[0];
+    try testing.expectEqual(@as(u32, 0xff), clamped & 0xff);
+    try testing.expectEqual(@as(u32, 0), (clamped >> 8) & 0xff);
+}
+
+test "a two-channel write leaves blue dark and alpha opaque" {
+    // A shader writing fewer channels than the target has means the rest are absent, not black
+    // all the way through: an absent alpha is one, or every such pixel would be invisible.
+    const words = [_]u32{halfPair(1.0, 0.5)};
+    const px = (try tlbPixel(&wroteToTlb(0xff & ~@as(u8, 1), &words)))[0];
+    try testing.expectEqual(@as(u32, 0xff), px & 0xff);
+    try testing.expectEqual(@as(u32, 128), (px >> 8) & 0xff);
+    try testing.expectEqual(@as(u32, 0), (px >> 16) & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), px >> 24);
+}
+
+test "a float colour is a word a channel, as many as the specifier says" {
+    // The other form a colour comes in: one 32-bit float per channel, and the bottom two bits of
+    // the specifier count them rather than choosing between two sizes.
+    const conf: u8 = 0x38 | 0x04 | 3; // float, render target zero, per pixel, four channels
+    const words = [_]u32{ @bitCast(@as(f32, 1.0)), @bitCast(@as(f32, 0.0)), @bitCast(@as(f32, 0.5)), @bitCast(@as(f32, 1.0)) };
+    const px = (try tlbPixel(&wroteToTlb(conf, &words)))[0];
+    try testing.expectEqual(@as(u32, 0xff), px & 0xff);
+    try testing.expectEqual(@as(u32, 128), (px >> 16) & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), px >> 24);
+
+    // Too few words for what it claimed is refused, not padded with whatever was there.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(conf, words[0..2])));
+}
+
+test "the colour forms this does not convert are refused, not guessed" {
+    const words = [_]u32{ 0, 0 };
+    // An integer target, whose channels are not floats at all.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (1 << 6), &words)));
+    // A depth or stencil write, which is not a colour.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (2 << 6), &words)));
+    // The unswapped half-float order: Mesa never emits it, so which channel is in which half
+    // has never been seen, and guessing trades red for blue.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 2), &words)));
+    // And the per-sample form, which runs the shader once a sample and has no tile to go to here.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 4), &words)));
+}
+
+/// A fragment shader that writes its colour only in the first lane of each batch, by comparing
+/// the lane index against zero and conditioning both halves of the write on the result. This is
+/// the shape a discarded fragment has: the shader runs for every lane and only some of them draw.
+fn discardingShader(buf: []qpu.Inst) []const qpu.Inst {
+    for (0..4) |i| buf[i] = loadUniform(@intCast(10 + i));
+    buf[4] = qpu.encode(.{ .op_add = .eidx, .add_waddr = qpu.W.r0, .add_magic = true, .op_mul = .nop }).?;
+    buf[5] = qpu.encode(.{
+        .op_add = .sub,
+        .add_a = .{ .mux = .r0 },
+        .add_b = .{ .mux = .b },
+        .raddr_b = 0, // the small immediate zero
+        .sig = .{ .small_imm_b = true },
+        .add_waddr = qpu.W.nop,
+        .add_magic = true,
+        .flags = .{ .apf = .pushz },
+        .op_mul = .nop,
+    }).?;
+    for (0..2) |i| {
+        buf[6 + i] = qpu.encode(.{
+            .op_add = .vfpack,
+            .add_a = .{ .mux = .a },
+            .raddr_a = @intCast(10 + i * 2),
+            .add_b = .{ .mux = .b },
+            .raddr_b = @intCast(11 + i * 2),
+            .add_waddr = qpu.W.tlb,
+            .add_magic = true,
+            .flags = .{ .ac = .ifa },
+            .op_mul = .nop,
+        }).?;
+    }
+    return buf[0..8];
+}
+
+test "a fragment whose write was conditioned out keeps the pixel it had" {
+    // What a discarded fragment needs. The shader runs for all sixteen lanes, the colour is
+    // worked out for all sixteen, and only the lanes the condition kept let it reach a pixel.
+    // A model that painted the rest would fill a discarded fragment with the colour it would
+    // have had, which is the opposite of discarding it.
+    var buf: [12]qpu.Inst = undefined;
+    const fs = discardingShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    const clear: u32 = 0x0000_00ff;
+
+    var tile: Tile = .{};
+    tile.clear(clear, 1.0);
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
+
+    var painted: usize = 0;
+    var kept: usize = 0;
+    for (0..24) |y| {
+        for (0..24) |x| {
+            const px = tile.at(@intCast(x), @intCast(y));
+            if (px == 0xffff_ffff) painted += 1 else if (px == clear) kept += 1;
+        }
+    }
+    // The triangle covers something over two hundred pixels and one lane in every sixteen drew,
+    // so the answer is a dotted triangle of a dozen or so -- not a filled one. That gap is the
+    // whole test: a model that ignored which lanes wrote would paint every covered pixel, and
+    // every count below would still be positive.
+    try testing.expect(painted > 5);
+    try testing.expect(painted < 60);
+    // Nothing is a third colour: a lane that did not draw kept the clear exactly, rather than
+    // taking some part of what the shader worked out.
+    try testing.expectEqual(@as(usize, 24 * 24), painted + kept);
 }

@@ -68,6 +68,8 @@ pub const Error = error{
     /// The texture unit was told to look something up before it was told what, which on real
     /// hardware samples whatever the last job left in the configuration registers.
     TmuNotConfigured,
+    /// It wrote more words of colour than any specifier can describe.
+    TooManyTlbWords,
     /// It wrote more to the VPM than `max_vpm_out` holds.
     VpmOverflow,
 };
@@ -114,8 +116,19 @@ pub const Env = struct {
 pub const Result = struct {
     vpm_out: [max_vpm_out]Vec = undefined,
     vpm_out_len: usize = 0,
-    /// What the shader wrote to the tile buffer, if it wrote anything.
-    tlb_color: ?Vec = null,
+    /// What the shader wrote to the tile buffer, word by word as it wrote them. A colour is
+    /// rarely one word: a shader writing to an 8-bit target packs its four channels into two
+    /// words of half floats, which is what `vfpack` is for.
+    tlb: [4]Vec = @splat(@as(Vec, @splat(0))),
+    tlb_len: u8 = 0,
+    /// The eight-bit specifier saying what those words mean -- their type, how many channels,
+    /// and which render target. The hardware keeps a register of four of these, preloaded with
+    /// 0xffffffff, and shifts one off the bottom per write; 0xff is an ordinary four-channel
+    /// half-float write to render target zero, so that is what a shader gets if it says nothing.
+    tlb_conf: u8 = 0xff,
+    /// Which lanes actually wrote. A condition on the write keeps a lane's pixel as it was
+    /// rather than painting it, which is what a discarded fragment needs.
+    tlb_mask: u16 = 0,
     uniforms_read: usize = 0,
     varyings_read: usize = 0,
     vpm_words_read: usize = 0,
@@ -173,6 +186,10 @@ const State = struct {
     sfu_pending: ?Vec = null,
 
     tmu: Tmu = .{},
+    /// How far into the uniform stream the shader has read. It lives here rather than in `run`
+    /// because a tile-buffer write with configuration spends one, and that happens inside the
+    /// write rather than at a signal.
+    uniform_idx: usize = 0,
 
     env: *const Env,
     out: *Result,
@@ -631,11 +648,24 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
         },
         qpu.W.nop => {},
         // The tile buffer: this is a shader drawing a pixel, and the last thing a fragment
-        // shader does. `tlbu` carries a configuration word first, which this model ignores
-        // because it has only one render target to write to.
+        // shader does. The `u` is for uniform -- that form takes the next uniform as the
+        // specifier register for the writes that follow, which is how a shader says what its
+        // words mean. A model that treated the two alike would leave the stream one uniform
+        // short of where the shader thinks it is, and every `ldunif` after it would read its
+        // neighbour's value.
         qpu.W.tlb, qpu.W.tlbu => {
-            const old = s.out.tlb_color orelse s.env.tlb_color_in;
-            s.out.tlb_color = mergeLanes(old, v, mask);
+            if (waddr == qpu.W.tlbu) {
+                if (s.uniform_idx >= s.env.uniforms.len) return error.OutOfUniforms;
+                s.out.tlb_conf = @truncate(s.env.uniforms[s.uniform_idx]);
+                s.uniform_idx += 1;
+                s.out.uniforms_read += 1;
+            }
+            if (s.out.tlb_len >= s.out.tlb.len) return error.TooManyTlbWords;
+            s.out.tlb[s.out.tlb_len] = v;
+            s.out.tlb_len += 1;
+            // Every word of one colour is written under the same condition, so the lanes that
+            // wrote are the lanes the first word wrote.
+            s.out.tlb_mask = if (s.out.tlb_len == 1) mask else s.out.tlb_mask & mask;
         },
         // The VPM, which is how a vertex shader hands its result on. A write goes to the next
         // word of the stream rather than to an address, the stream having been set up before.
@@ -686,7 +716,6 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
         s.rf[2] = env.frag_z;
     }
     var pc: usize = 0;
-    var uniform_idx: usize = 0;
     var varying_idx: usize = 0;
     var vpm_idx: usize = 0;
     // A branch takes effect after the two instructions that follow it, the pipeline having
@@ -721,9 +750,9 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                 // The loads come first: an instruction that loads also computes, and what it
                 // loaded is readable by the instruction after, not by this one.
                 if (a.sig.ldunif or a.sig.ldunifrf) {
-                    if (uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
-                    const v = splat(env.uniforms[uniform_idx]);
-                    uniform_idx += 1;
+                    if (s.uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
+                    const v = splat(env.uniforms[s.uniform_idx]);
+                    s.uniform_idx += 1;
                     out.uniforms_read += 1;
                     if (a.sig.ldunifrf) {
                         try writeResult(&s, a.sig_addr, a.sig_magic, v, 0xffff);
@@ -756,11 +785,11 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                 // A configuration word comes from the uniform stream, not from a register: the
                 // signal spends the instruction's own uniform on the unit.
                 if (a.sig.wrtmuc) {
-                    if (uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
+                    if (s.uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
                     if (s.tmu.cfg_len >= s.tmu.cfg.len) return error.Unimplemented;
-                    s.tmu.cfg[s.tmu.cfg_len] = env.uniforms[uniform_idx];
+                    s.tmu.cfg[s.tmu.cfg_len] = env.uniforms[s.uniform_idx];
                     s.tmu.cfg_len += 1;
-                    uniform_idx += 1;
+                    s.uniform_idx += 1;
                     out.uniforms_read += 1;
                 }
                 if (a.sig.ldtmu) {
@@ -928,9 +957,14 @@ test "a fragment shader interpolates its varyings and writes a pixel" {
     const r = try run(&code, &e);
     try testing.expectEqual(@as(usize, 1), r.varyings_read);
     // 0.25 * 2.0 + 0.5
-    try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[0]));
+    try testing.expectEqual(@as(usize, 1), r.tlb_len);
+    try testing.expectEqual(@as(f32, 1.0), f(r.tlb[0][0]));
     // Every lane got it, a varying being interpolated for all sixteen at once
-    for (0..lanes) |i| try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[i]));
+    for (0..lanes) |i| try testing.expectEqual(@as(f32, 1.0), f(r.tlb[0][i]));
+    // And with nothing said about what the word means, it is the specifier the hardware's own
+    // register was preloaded with.
+    try testing.expectEqual(@as(u8, 0xff), r.tlb_conf);
+    try testing.expectEqual(@as(u16, 0xffff), r.tlb_mask);
 }
 
 test "a vertex shader hands its result to the VPM in the order it wrote it" {
@@ -1159,7 +1193,7 @@ test "the coordinate written to T is the one the lookup uses" {
 
     const r = try run(&code, &e);
     // Green: red zero in the low half, green one in the high half -- the row T named.
-    try testing.expectEqual(@as(u32, 0x3c00_0000), r.tlb_color.?[0]);
+    try testing.expectEqual(@as(u32, 0x3c00_0000), r.tlb[0][0]);
 }
 
 test "a thirty-two bit lookup gives a channel a word" {
@@ -1184,7 +1218,7 @@ test "a thirty-two bit lookup gives a channel a word" {
     });
 
     const r = try run(&code, &e);
-    try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[0]));
+    try testing.expectEqual(@as(f32, 1.0), f(r.tlb[0][0]));
 }
 
 test "the unit refuses what it has not been told, and what it cannot read" {
@@ -1400,4 +1434,62 @@ test "a thirty-two bit float replicated into both halves is narrowed first" {
 
     const r = try run(&code, &e);
     try testing.expectEqual(h16(2.0) | h16(3.0) << 16, r.vpmOut()[0][0]);
+}
+
+test "a tile-buffer write with configuration spends a uniform on it" {
+    // The `u` form takes its specifier from the uniform stream, so the stream moves on by one.
+    // A model that treated `tlbu` as `tlb` would leave every later `ldunif` reading its
+    // neighbour's value -- a shader whose colours and coordinates are all one place out.
+    var e: Env = .{ .uniforms = &.{ 0x1111_1111, 0x3f, 0x2222_2222 } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        // The colour word goes to the configured form, which takes 0x3f as the specifier.
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlbu, .mul_magic = true },
+        // And the uniform after it is the third, not the second.
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u8, 0x3f), r.tlb_conf);
+    try testing.expectEqual(@as(u32, 0x1111_1111), r.tlb[0][0]);
+    try testing.expectEqual(@as(u32, 0x2222_2222), r.vpmOut()[0][0]);
+    // Three uniforms: the two the shader asked for and the one the write took.
+    try testing.expectEqual(@as(usize, 3), r.uniforms_read);
+}
+
+test "a conditional colour write records which lanes drew" {
+    // A fragment that fails its test writes nothing, and the pixel keeps what it had. Recording
+    // the colour without the lanes would paint the rest of them whatever the register held,
+    // which for a discarded fragment is a black pixel where there should be none.
+    var e: Env = .{ .uniforms = &.{ 1, 7 } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        // Lane zero alone passes: compare the lane index against one.
+        .{ .op_add = .eidx, .add_waddr = qpu.W.r0, .add_magic = true, .op_mul = .nop },
+        .{
+            .op_add = .sub,
+            .add_a = .{ .mux = .r0 },
+            .add_b = .{ .mux = .b },
+            .raddr_b = 0, // the small immediate zero
+            .sig = .{ .small_imm_b = true },
+            .add_waddr = qpu.W.nop,
+            .add_magic = true,
+            .flags = .{ .apf = .pushz },
+            .op_mul = .nop,
+        },
+        .{
+            .op_add = .nop,
+            .op_mul = .mov,
+            .mul_a = .{ .mux = .a },
+            .raddr_a = 1,
+            .mul_waddr = qpu.W.tlb,
+            .mul_magic = true,
+            .flags = .{ .mc = .ifa },
+        },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u8, 1), r.tlb_len);
+    try testing.expectEqual(@as(u16, 1), r.tlb_mask);
 }

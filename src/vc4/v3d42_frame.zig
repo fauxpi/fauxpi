@@ -370,29 +370,60 @@ fn passThroughVertexShader(buf: []qpu.Inst) []const qpu.Inst {
     return buf[0..3];
 }
 
-fn flatFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
-    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
-    buf[1] = qpu.encode(.{
+fn loadUniform(reg: u6) qpu.Inst {
+    return qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = reg, .sig_magic = false, .op_mul = .nop }).?;
+}
+
+/// Moves a register to the tile buffer, which for a word that is already a pair of half floats
+/// is the whole of writing half a colour.
+fn moveToTlb(from: qpu.Mux) qpu.Inst {
+    return qpu.encode(.{
         .op_add = .nop,
         .op_mul = .mov,
-        .mul_a = .{ .mux = .a },
-        .raddr_a = 10,
+        .mul_a = .{ .mux = from },
         .mul_waddr = qpu.W.tlb,
         .mul_magic = true,
     }).?;
-    return buf[0..2];
 }
 
-/// A fragment shader that samples a texture and writes the texel to the tile buffer: the uniform
-/// stream's coordinate, then the unit's two configuration words, then the retiring write and one
-/// `ldtmu` to collect the answer.
+/// A fragment shader that writes one colour: four channels in as uniforms, two words of half
+/// floats out, which is the shape every eight-bit colour write has.
+fn flatFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
+    for (0..4) |i| buf[i] = loadUniform(@intCast(10 + i));
+    for (0..2) |i| {
+        buf[4 + i] = qpu.encode(.{
+            .op_add = .vfpack,
+            .add_a = .{ .mux = .a },
+            .raddr_a = @intCast(10 + i * 2),
+            .add_b = .{ .mux = .b },
+            .raddr_b = @intCast(11 + i * 2),
+            .add_waddr = qpu.W.tlb,
+            .add_magic = true,
+            .op_mul = .nop,
+        }).?;
+    }
+    return buf[0..6];
+}
+
+/// The four channels of a packed colour as a shader's uniforms carry them.
+fn colorUniforms(pixel: u32) [4]u32 {
+    var out: [4]u32 = undefined;
+    for (&out, 0..) |*w, i| {
+        const byte: u8 = @truncate(pixel >> @intCast(i * 8));
+        w.* = @bitCast(@as(f32, @floatFromInt(byte)) / 255.0);
+    }
+    return out;
+}
+
+/// A fragment shader that samples a texture and draws the texel.
 ///
-/// The texture is read as R32F, whose channel comes back as the word that was in memory, so what
-/// reaches the tile is the texel's own bits. A shader converting four channels into a packed
-/// colour would need the 16-bit packing instructions this model does not run yet, and this is
-/// about whether a texel reaches a pixel at all.
+/// There is nothing between the two but a move, and that is not a shortcut: the texture unit
+/// returns four channels as two words of half floats, the earlier channel in the low half, and
+/// two words of half floats in that order is exactly what the tile buffer takes for an eight-bit
+/// target. The hardware's two ends were built to meet, so a textured pixel really is a sample,
+/// two `ldtmu`s and two moves.
 fn texturedFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
-    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
+    buf[0] = loadUniform(10);
     buf[1] = qpu.encode(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop }).?;
     buf[2] = qpu.encode(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop }).?;
     buf[3] = qpu.encode(.{
@@ -404,14 +435,10 @@ fn texturedFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
         .mul_magic = true,
     }).?;
     buf[4] = qpu.encode(.{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop }).?;
-    buf[5] = qpu.encode(.{
-        .op_add = .nop,
-        .op_mul = .mov,
-        .mul_a = .{ .mux = .r0 },
-        .mul_waddr = qpu.W.tlb,
-        .mul_magic = true,
-    }).?;
-    return buf[0..6];
+    buf[5] = qpu.encode(.{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r1, .sig_magic = true, .op_mul = .nop }).?;
+    buf[6] = moveToTlb(.r0);
+    buf[7] = moveToTlb(.r1);
+    return buf[0..8];
 }
 
 /// Gives a scene a 4 by 4 R32F texture and the fragment shader that samples it, in place of the
@@ -420,7 +447,7 @@ fn addTexture(s: Scene, texel: u32) void {
     s.recordBits(Scene.tex_state, 0, 32, Scene.tex_image);
     s.recordBits(Scene.tex_state, 58, 14, 4); // four across
     s.recordBits(Scene.tex_state, 72, 14, 4); // and four down
-    s.recordBits(Scene.tex_state, 100, 7, @backingInt(texture.DataFormat.r32f));
+    s.recordBits(Scene.tex_state, 100, 7, @backingInt(texture.DataFormat.rgba8));
     s.recordBits(Scene.tex_state, 108, 3, @backingInt(texture.Swizzle.red));
     s.recordBits(Scene.tex_state, 111, 3, @backingInt(texture.Swizzle.green));
     s.recordBits(Scene.tex_state, 114, 3, @backingInt(texture.Swizzle.blue));
@@ -431,14 +458,15 @@ fn addTexture(s: Scene, texel: u32) void {
     s.recordBits(Scene.tex_sampler, 51, 3, @backingInt(texture.WrapMode.clamp));
     s.put32(Scene.tex_image, texel);
 
-    // The coordinate lands in the first texel; the two configuration words carry one word back,
-    // in the wide type, in the spare low bits of the records' own addresses.
+    // The coordinate lands in the first texel; the two configuration words ask for two words
+    // back, two channels apiece, which is the form the tile buffer takes and so needs nothing
+    // done to it. Both are carried in the spare low bits of the records' own addresses.
     s.put32(Scene.fs_unif + 0, @bitCast(@as(f32, 0.1)));
-    s.put32(Scene.fs_unif + 4, Scene.tex_state | 1);
-    s.put32(Scene.fs_unif + 8, Scene.tex_sampler | 1);
+    s.put32(Scene.fs_unif + 4, Scene.tex_state | 2);
+    s.put32(Scene.fs_unif + 8, Scene.tex_sampler);
 
-    var buf: [16]qpu.Inst = undefined;
-    s.program(Scene.fs, texturedFragmentShader(&buf));
+    var tex_buf: [16]qpu.Inst = undefined;
+    s.program(Scene.fs, texturedFragmentShader(&tex_buf));
 }
 
 fn pack16(x: i32, y: i32) u32 {
@@ -474,7 +502,7 @@ fn buildScene(ram: []u8, colour: u32, verts: [3][2]i32) Scene {
     s.program(Scene.vs, passThroughVertexShader(&buf));
     s.program(Scene.cs, passThroughVertexShader(&buf));
     s.program(Scene.fs, flatFragmentShader(&buf));
-    s.put32(Scene.fs_unif, colour);
+    for (colorUniforms(colour), 0..) |w, i| s.put32(Scene.fs_unif + @as(u32, @intCast(i)) * 4, w);
 
     // The bin list: the frame's size, the shader record, and one draw of three vertices
     var p = Scene.bcl;
