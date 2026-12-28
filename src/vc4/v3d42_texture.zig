@@ -371,11 +371,23 @@ pub fn texelAt(m: *mmu.Mmu, tex: TextureState, x: u32, y: u32) Error!Texel {
     return decodeTexel(tex.format, raw[0..cpp]) orelse error.UnsupportedTexture;
 }
 
-/// Samples a texture at normalised coordinates, nearest texel, level zero -- which is every
-/// lookup a shader can ask for here. A filtered or mipmapped one is refused rather than answered
-/// with the nearest texel and a straight face: a blurred edge that should be sharp is a thing
-/// somebody would spend a day looking for.
-pub fn sample(m: *mmu.Mmu, tex: TextureState, samp: SamplerState, s: f32, t: f32) Error!Texel {
+/// Samples a texture, nearest texel, level zero -- which is every lookup a shader can ask for
+/// here. A filtered or mipmapped one is refused rather than answered with the nearest texel and
+/// a straight face: a blurred edge that should be sharp is a thing somebody would spend a day
+/// looking for.
+///
+/// `unnormalized` says the coordinates are already in texels, which is how a texelFetch arrives
+/// and what the flag in the lookup's own parameter asks for. Normalised is the usual case: the
+/// coordinate is scaled by the image's size first, so the same shader reads the same picture
+/// whatever size the texture turned out to be.
+pub fn sample(
+    m: *mmu.Mmu,
+    tex: TextureState,
+    samp: SamplerState,
+    s: f32,
+    t: f32,
+    unnormalized: bool,
+) Error!Texel {
     if (!samp.mag_nearest or !samp.min_nearest) return error.UnsupportedTexture;
     if (tex.max_level != tex.base_level) return error.UnsupportedTexture;
     if (tex.extended or tex.srgb) return error.UnsupportedTexture;
@@ -389,8 +401,8 @@ pub fn sample(m: *mmu.Mmu, tex: TextureState, samp: SamplerState, s: f32, t: f32
     // A coordinate that is not a number cannot be brought into the image at all; the hardware
     // reads somewhere, but nothing says where, so this reads the first texel rather than
     // pretending to know.
-    const fx = @floor(cs * @as(f32, @floatFromInt(tex.width)));
-    const fy = @floor(ct * @as(f32, @floatFromInt(tex.height)));
+    const fx = if (unnormalized) @floor(cs) else @floor(cs * @as(f32, @floatFromInt(tex.width)));
+    const fy = if (unnormalized) @floor(ct) else @floor(ct * @as(f32, @floatFromInt(tex.height)));
     const ix = texture.wrapCoord(fx, tex.width, samp.wrap_s);
     const iy = texture.wrapCoord(fy, tex.height, samp.wrap_t);
     const raw: Texel = if (ix != null and iy != null)
@@ -639,12 +651,12 @@ test "a sample takes the nearest texel and the swizzle the record asked for" {
         .swizzle = .{ .alpha, .alpha, .alpha, .one },
     };
     const samp: SamplerState = .{};
-    const t = try sample(&m, tex, samp, 0.1, 0.1);
+    const t = try sample(&m, tex, samp, 0.1, 0.1, false);
     try testing.expectEqual(@as(f32, 1.0), t[0]);
     try testing.expectEqual(@as(f32, 1.0), t[1]);
     try testing.expectEqual(@as(f32, 1.0), t[3]);
     // And a coordinate in the next texel along reads a texel that was never written
-    try testing.expectEqual(@as(f32, 0.0), (try sample(&m, tex, samp, 0.3, 0.1))[0]);
+    try testing.expectEqual(@as(f32, 0.0), (try sample(&m, tex, samp, 0.3, 0.1, false))[0]);
 }
 
 test "a filtered or mipmapped lookup is refused, not answered with the nearest texel" {
@@ -653,10 +665,10 @@ test "a filtered or mipmapped lookup is refused, not answered with the nearest t
     @memset(ram, 0);
     var m: mmu.Mmu = .{ .ram = ram };
     const tex: TextureState = .{ .base = 0x100, .width = 4, .height = 4, .format = .rgba8 };
-    try testing.expectError(error.UnsupportedTexture, sample(&m, tex, .{ .mag_nearest = false }, 0, 0));
+    try testing.expectError(error.UnsupportedTexture, sample(&m, tex, .{ .mag_nearest = false }, 0, 0, false));
     var mipped = tex;
     mipped.max_level = 3;
-    try testing.expectError(error.UnsupportedTexture, sample(&m, mipped, .{}, 0, 0));
+    try testing.expectError(error.UnsupportedTexture, sample(&m, mipped, .{}, 0, 0, false));
 }
 
 test "a coordinate outside a bordered texture takes the border colour" {
@@ -670,7 +682,7 @@ test "a coordinate outside a bordered texture takes the border colour" {
         .wrap_t = .border,
         .border = .{ @bitCast(@as(f32, 0.5)), 0, 0, @bitCast(@as(f32, 1.0)) },
     };
-    const t = try sample(&m, tex, samp, 1.5, 0.5);
+    const t = try sample(&m, tex, samp, 1.5, 0.5, false);
     try testing.expectEqual(@as(f32, 0.5), t[0]);
     try testing.expectEqual(@as(f32, 1.0), t[3]);
 }

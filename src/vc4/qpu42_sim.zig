@@ -21,13 +21,17 @@
 //! **What is not here.** The operations a shader compiler actually emits are executed; the rest
 //! of the instruction set decodes (see `qpu42.zig`) and then stops with `error.Unimplemented`
 //! rather than computing something plausible. Left out: the 16-bit vector operations (`vfmul`,
-//! `vfmin`, `vfmax`, `vfpack`), the flag-stack manipulations beyond pushing and testing, the
-//! texture unit, barriers and semaphores, and the quad-derivative instructions `fdx` and `fdy`.
-//! A shader that uses one says so rather than drawing something wrong.
+//! `vfmin`, `vfmax`, `vfpack`), the flag-stack manipulations beyond pushing and testing,
+//! barriers and semaphores, and the quad-derivative instructions `fdx` and `fdy`. A shader that
+//! uses one says so rather than drawing something wrong. The texture unit is here, but only the
+//! lookups `v3d42_texture.zig` can answer: an unfiltered sample of one level, of a format it
+//! reads.
 
 const std = @import("std");
 const qpu = @import("qpu42.zig");
 const sim = @import("qpu_sim.zig");
+const mmu = @import("v3d42_mmu.zig");
+const tex = @import("v3d42_texture.zig");
 
 pub const lanes = sim.lanes;
 pub const Vec = sim.Vec;
@@ -55,6 +59,15 @@ pub const Error = error{
     OutOfUniforms,
     OutOfVaryings,
     OutOfVpm,
+    /// It read the texture unit's answer without having asked a question, or asked for more
+    /// words of one than the configuration said would come back.
+    OutOfTextureData,
+    /// It sampled a texture while the unit had no memory to read: a shader run on its own, with
+    /// no page table behind it, cannot do the one thing that reaches outside itself.
+    NoTextureMemory,
+    /// The texture unit was told to look something up before it was told what, which on real
+    /// hardware samples whatever the last job left in the configuration registers.
+    TmuNotConfigured,
     /// It wrote more to the VPM than `max_vpm_out` holds.
     VpmOverflow,
 };
@@ -88,6 +101,11 @@ pub const Env = struct {
     tlb_color_in: Vec = splat(0),
     /// Which samples each lane covers, as `msf` reports it.
     ms_mask: Vec = splat(0xf),
+    /// The core's own address space, which the texture unit reads the texture and sampler
+    /// records and the texels themselves out of. A texture lookup is the one thing a shader does
+    /// that reaches past its registers and the streams it was handed, so a shader run without
+    /// this fails on the lookup rather than sampling whatever lies at address zero.
+    memory: ?*mmu.Mmu = null,
     /// Where the program sits, for a branch that names an absolute target.
     code_addr: u32 = 0,
     max_steps: usize = 1 << 20,
@@ -101,6 +119,9 @@ pub const Result = struct {
     uniforms_read: usize = 0,
     varyings_read: usize = 0,
     vpm_words_read: usize = 0,
+    /// How many texture lookups the unit answered, and how many words of them the shader read.
+    texture_lookups: usize = 0,
+    texture_words_read: usize = 0,
     instructions: usize = 0,
 
     pub fn vpmOut(self: *const Result) []const Vec {
@@ -116,6 +137,27 @@ fn u(v: f32) u32 {
     return @bitCast(v);
 }
 
+/// The texture unit as a shader drives it.
+///
+/// The order is the chip's, and it is not the order a reader expects. A `wrtmuc` signal pushes
+/// the instruction's own uniform into the configuration queue, parameter 0 first; a write to
+/// `tmut` or `tmur` only latches a coordinate; and the lookup itself happens on the write to
+/// `tmus` or one of its variants, which is why that write is called retiring. A model that
+/// sampled on the first write it saw would sample before it had been told what to sample, and a
+/// shader whose coordinates arrive after its S would sample the wrong texel without complaint.
+const Tmu = struct {
+    /// Parameters 0, 1 and 2, in the order `wrtmuc` pushed them.
+    cfg: [3]u32 = @splat(0),
+    cfg_len: u8 = 0,
+    /// The coordinates latched since the last lookup. S arrives with the retiring write itself.
+    t: Vec = splat(0),
+    r: Vec = splat(0),
+    /// What the last lookup left for `ldtmu`, and how much of it has been taken.
+    out: [4]Vec = @splat(@as(Vec, @splat(0))),
+    out_len: u8 = 0,
+    out_read: u8 = 0,
+};
+
 /// The machine's state for one run.
 const State = struct {
     /// The sixty-four registers, each sixteen lanes wide.
@@ -129,6 +171,8 @@ const State = struct {
     flag_b: u16 = 0,
     /// What the special-function unit was asked for, which arrives in r4 one instruction later.
     sfu_pending: ?Vec = null,
+
+    tmu: Tmu = .{},
 
     env: *const Env,
     out: *Result,
@@ -421,6 +465,59 @@ fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
 
 /// Writes a slot's result where the instruction said, which is either the register file or one
 /// of the things the magic address space reaches.
+/// Answers a texture lookup, on the write that retires it. `coord_s` is that write's own value,
+/// which is the S coordinate: the chip takes the last coordinate and the question together.
+fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
+    const memory = s.env.memory orelse return error.NoTextureMemory;
+    // A cube lookup picks a face from three coordinates and an explicit-LOD one reads a level
+    // this does not build, so neither is answered with level zero and a straight face.
+    if (waddr == qpu.W.tmuscm or waddr == qpu.W.tmuslod) return error.Unimplemented;
+    if (s.tmu.cfg_len < 2) return error.TmuNotConfigured;
+    const p0 = s.tmu.cfg[0];
+    const p1 = s.tmu.cfg[1];
+    // Both records are aligned, so the low bits of their addresses were free and the chip put
+    // flags in them: how many words come back, and whether a word is a channel or two.
+    const words: u8 = @truncate(p0 & 0xf);
+    const wide = p1 & 1 != 0;
+    // Two different things are easy to confuse here. A `tmusf` is a texelFetch: its coordinates
+    // are *integers*, counted in texels, because that is what the shader language hands it. The
+    // unnormalized bit in parameter 1 says the coordinates are floats that are *not* scaled by
+    // the image's size, which is what a rectangle texture wants. Either way the coordinate ends
+    // up in texels, but a model reading a texelFetch's integer as a float gets 1.4e-45 for one
+    // and samples row zero for every row -- a texture squashed into its own top row.
+    const fetch = waddr == qpu.W.tmusf;
+    const unnormalized = fetch or p1 & 2 != 0;
+    const state = tex.readTextureState(memory, p0 & ~@as(u32, 0xf));
+    const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
+    if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
+
+    for (0..lanes) |i| {
+        const cs = if (fetch) @as(f32, @floatFromInt(coord_s[i])) else f(coord_s[i]);
+        const ct = if (fetch) @as(f32, @floatFromInt(s.tmu.t[i])) else f(s.tmu.t[i]);
+        const texel = tex.sample(memory, state, sampler, cs, ct, unnormalized) catch
+            return error.Unimplemented;
+        if (wide) {
+            // One channel a word, as a float: what a shader asked for when it set the output
+            // type, and what an integer or 32-bit float texture has to come back as.
+            for (0..words) |w| s.tmu.out[w][i] = u(texel[w]);
+        } else {
+            // Two channels a word, the earlier one in the low half -- the unit's own packing,
+            // and the reason a four-channel lookup costs two `ldtmu`s and not four.
+            for (0..words) |w| {
+                const lo: u16 = @bitCast(@as(f16, @floatCast(texel[w * 2])));
+                const hi: u16 = @bitCast(@as(f16, @floatCast(texel[w * 2 + 1])));
+                s.tmu.out[w][i] = @as(u32, lo) | @as(u32, hi) << 16;
+            }
+        }
+    }
+    s.tmu.out_len = words;
+    s.tmu.out_read = 0;
+    // The queue is spent: the next lookup is configured afresh, which is why a shader sampling
+    // twice writes the configuration twice.
+    s.tmu.cfg_len = 0;
+    s.out.texture_lookups += 1;
+}
+
 fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void {
     if (!magic) {
         s.rf[waddr] = mergeLanes(s.rf[waddr], v, mask);
@@ -462,6 +559,11 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
             }
             s.sfu_pending = r;
         },
+        // The texture unit. T and R are only latched; S retires the lookup, and so do the
+        // variants of it that say what kind of lookup this is.
+        qpu.W.tmut => s.tmu.t = mergeLanes(s.tmu.t, v, mask),
+        qpu.W.tmur => s.tmu.r = mergeLanes(s.tmu.r, v, mask),
+        qpu.W.tmus, qpu.W.tmusf, qpu.W.tmuslod, qpu.W.tmuscm => try tmuLookup(s, waddr, v),
         // Every lane of r5 takes the same value, which is what a shader wants when it is
         // broadcasting a constant rather than a per-lane one.
         qpu.W.r5rep => s.acc[5] = splat(v[0]),
@@ -549,7 +651,23 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     vpm_idx += 1;
                     out.vpm_words_read += 1;
                 }
-                if (a.sig.ldtmu or a.sig.ldunifa or a.sig.ldunifarf or a.sig.ucb or a.sig.rotate) {
+                // A configuration word comes from the uniform stream, not from a register: the
+                // signal spends the instruction's own uniform on the unit.
+                if (a.sig.wrtmuc) {
+                    if (uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
+                    if (s.tmu.cfg_len >= s.tmu.cfg.len) return error.Unimplemented;
+                    s.tmu.cfg[s.tmu.cfg_len] = env.uniforms[uniform_idx];
+                    s.tmu.cfg_len += 1;
+                    uniform_idx += 1;
+                    out.uniforms_read += 1;
+                }
+                if (a.sig.ldtmu) {
+                    if (s.tmu.out_read >= s.tmu.out_len) return error.OutOfTextureData;
+                    try writeResult(&s, a.sig_addr, a.sig_magic, s.tmu.out[s.tmu.out_read], 0xffff);
+                    s.tmu.out_read += 1;
+                    out.texture_words_read += 1;
+                }
+                if (a.sig.ldunifa or a.sig.ldunifarf or a.sig.ucb or a.sig.rotate) {
                     return error.Unimplemented;
                 }
 
@@ -825,4 +943,206 @@ test "a shader that asks for more of a stream than it was given stops" {
         .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
     });
     try testing.expectError(error.OutOfUniforms, run(&code, &e));
+}
+
+/// Lays a field into a record at the bit offset the chip's own table gives it, so that a test
+/// states the layout rather than restating what the reader believes.
+fn putBits(buf: []u8, start: u16, width: u16, value: u64) void {
+    for (0..width) |i| {
+        if (value >> @intCast(i) & 1 == 0) continue;
+        const at = start + i;
+        buf[at / 8] |= @as(u8, 1) << @intCast(at % 8);
+    }
+}
+
+/// A 4 by 4 RGBA8 texture at 0x2000, its state record at 0x1000 and a nearest, clamping sampler
+/// at 0x1100. Returns the memory; the caller points an `Env` at it.
+const TexScene = struct {
+    ram: [0x3000]u8 = @splat(0),
+
+    const state_addr: u32 = 0x1000;
+    const sampler_addr: u32 = 0x1100;
+    const base: u32 = 0x2000;
+
+    fn init() TexScene {
+        var s: TexScene = .{};
+        putBits(&s.ram, state_addr * 8 + 0, 32, base);
+        putBits(&s.ram, state_addr * 8 + 58, 14, 4); // width
+        putBits(&s.ram, state_addr * 8 + 72, 14, 4); // height
+        putBits(&s.ram, state_addr * 8 + 100, 7, 4); // RGBA8
+        putBits(&s.ram, state_addr * 8 + 108, 3, 2); // red into red
+        putBits(&s.ram, state_addr * 8 + 111, 3, 3);
+        putBits(&s.ram, state_addr * 8 + 114, 3, 4);
+        putBits(&s.ram, state_addr * 8 + 117, 3, 5);
+        // Nearest in all three, and clamped in S and T so a coordinate at an edge stays there.
+        putBits(&s.ram, sampler_addr * 8 + 0, 3, 7);
+        putBits(&s.ram, sampler_addr * 8 + 48, 3, 1);
+        putBits(&s.ram, sampler_addr * 8 + 51, 3, 1);
+        return s;
+    }
+
+    /// Writes one RGBA8 texel where this texture's own arrangement puts it. A 4-wide level is a
+    /// line of microtiles, so (0,0) is at the base and (0,1) sixteen bytes on.
+    fn texel(s: *TexScene, x: u32, y: u32, rgba: u32) void {
+        const off = tex.pixelOffset(.linear_tile, 4, 4, 16, x, y);
+        std.mem.writeInt(u32, s.ram[base + off ..][0..4], rgba, .little);
+    }
+
+    fn memory(s: *TexScene) mmu.Mmu {
+        return .{ .ram = &s.ram };
+    }
+};
+
+test "a shader configures the texture unit, samples, and reads the words back" {
+    // The whole order the chip imposes, in one program: two configuration words from the uniform
+    // stream, then a coordinate write that retires the lookup, then two `ldtmu`s to collect it.
+    // A model that sampled on the first write, or read the configuration from registers, would
+    // run this program and get nothing like this answer.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0xff00_00ff); // red, opaque
+    var m = scene.memory();
+    const p0 = TexScene.state_addr | 2; // two words come back
+    const p1 = TexScene.sampler_addr; // channels packed two to a word
+    var e: Env = .{ .uniforms = &.{ u(0.1), p0, p1 }, .memory = &m };
+    const code = prog(9, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+        // Each `ldtmu` takes the next word of the answer, not the same one twice.
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r1, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r1 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 1), r.texture_lookups);
+    try testing.expectEqual(@as(usize, 2), r.texture_words_read);
+    // Red and green in the first word, as half floats, the earlier channel in the low half: 1.0
+    // and 0.0. Blue and alpha in the second, which is 0.0 and 1.0.
+    try testing.expectEqual(@as(usize, 2), r.vpmOut().len);
+    try testing.expectEqual(@as(u32, 0x0000_3c00), r.vpmOut()[0][0]);
+    try testing.expectEqual(@as(u32, 0x3c00_0000), r.vpmOut()[1][0]);
+    // Every lane sampled, the coordinate having been broadcast to all sixteen.
+    for (0..lanes) |i| try testing.expectEqual(@as(u32, 0x0000_3c00), r.vpmOut()[0][i]);
+}
+
+test "the coordinate written to T is the one the lookup uses" {
+    // T is latched by its own write and S arrives with the question, so a model that dropped the
+    // latch would sample row zero whatever a shader asked for -- a texture squashed into its own
+    // top row, which looks like a coordinate bug anywhere but here.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0x0000_00ff); // red at the top
+    scene.texel(0, 1, 0x0000_ff00); // green one row down
+    var m = scene.memory();
+    // A texelFetch: its coordinates are texels, so row one is written as one.
+    var e: Env = .{
+        .uniforms = &.{ 0, 1, TexScene.state_addr | 2, TexScene.sampler_addr },
+        .memory = &m,
+    };
+    const code = prog(8, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tmut, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmusf, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    // Green: red zero in the low half, green one in the high half -- the row T named.
+    try testing.expectEqual(@as(u32, 0x3c00_0000), r.tlb_color.?[0]);
+}
+
+test "a thirty-two bit lookup gives a channel a word" {
+    // The output type is a bit in the spare low bits of the sampler address, and it changes how
+    // many words a lookup costs as well as what is in them. A model that packed them either way
+    // would hand an integer texture's words to a shader expecting floats.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0x0000_00ff);
+    var m = scene.memory();
+    var e: Env = .{
+        .uniforms = &.{ u(0.1), TexScene.state_addr | 4, TexScene.sampler_addr | 1 },
+        .memory = &m,
+    };
+    const code = prog(7, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+        .{ .op_mul = .nop },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(f32, 1.0), f(r.tlb_color.?[0]));
+}
+
+test "the unit refuses what it has not been told, and what it cannot read" {
+    var scene = TexScene.init();
+    var m = scene.memory();
+
+    // A lookup with nothing in the configuration queue: on real hardware this samples whatever
+    // the last job left behind, which is the sort of thing that works until it does not.
+    {
+        var e: Env = .{ .memory = &m };
+        const code = prog(2, .{
+            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.TmuNotConfigured, run(&code, &e));
+    }
+
+    // Reading an answer to a question nobody asked.
+    {
+        var e: Env = .{ .memory = &m };
+        const code = prog(2, .{
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.OutOfTextureData, run(&code, &e));
+    }
+
+    // Sampling with no memory behind the unit at all.
+    {
+        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr } };
+        const code = prog(4, .{
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.NoTextureMemory, run(&code, &e));
+    }
+
+    // A second lookup on the first one's configuration: the queue is a FIFO the retiring write
+    // consumes, which is why a shader that samples twice configures the unit twice.
+    {
+        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
+        const code = prog(5, .{
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.TmuNotConfigured, run(&code, &e));
+    }
+
+    // And a cube lookup, which picks a face this model does not build.
+    {
+        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
+        const code = prog(4, .{
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmuscm, .mul_magic = true },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.Unimplemented, run(&code, &e));
+    }
 }
