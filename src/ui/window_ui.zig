@@ -1380,8 +1380,9 @@ const DisplayArea = struct {
         }
         if (!st.display_active) {
             // A panel with no picture is dark; a monitor says why
-            if (st.shownDisplay() == .dsi) return c.fillRect(dr, Color.rgb(0x000000));
-            return paintNoSignal(&c, dr, st.hdmi_connected);
+            const out = st.shownDisplay();
+            if (out == .dsi) return c.fillRect(dr, Color.rgb(0x000000));
+            return paintNoSignal(&c, dr, st.pluggedIn(out), displayLabel(st.board_model, out));
         }
         const r = sh.display_rect;
         if (sh.screen().image) |*img| {
@@ -1556,12 +1557,7 @@ fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.T
     for (tabs, 0..) |tab, i| {
         if (shown != null and std.meta.eql(shown.?, tab)) selected = i;
         labels[i] = switch (tab) {
-            .display => |o| switch (o) {
-                // A board with two sockets numbers them; one is just HDMI
-                .hdmi => if (sh.status.board_model.hdmiPorts() > 1) "HDMI0" else "HDMI",
-                .hdmi1 => "HDMI1",
-                .dsi => "DSI",
-            },
+            .display => |o| displayLabel(sh.status.board_model, o),
             .pins => "GPIO",
             .port => |port| all_labels[@backingInt(port)],
             .cpu => "CPU",
@@ -1585,6 +1581,17 @@ fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.T
         .row = cx.make(kete.Padding{ .padding = .{ .left = 16, .right = 16, .top = 8, .bottom = 4 }, .child = cx.make(kete.Align{ .alignment = .center_left, .height_factor = 1, .child = pills }) }),
         .shown = shown,
         .count = tabs.len,
+    };
+}
+
+/// What an output is called: a board with two HDMI sockets tells them apart, and one with a
+/// single socket just calls it HDMI. Its tab's pill and its monitor's own badge both say this,
+/// so a picture cannot be labelled one thing and sit under another.
+fn displayLabel(model: BoardModel, output: board_state.DisplayOutput) []const u8 {
+    return switch (output) {
+        .hdmi => if (model.hdmiPorts() > 1) "HDMI0" else "HDMI",
+        .hdmi1 => "HDMI1",
+        .dsi => "DSI",
     };
 }
 
@@ -1715,9 +1722,9 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
     }
 }
 
-/// What a monitor shows with no picture: its message box, saying whether
-/// the cable is in.
-fn paintNoSignal(c: *Canvas, dr: Rect, hdmi_connected: bool) void {
+/// What a monitor shows with no picture: its message box, naming the socket it is on (`label`)
+/// and saying whether the cable is in.
+fn paintNoSignal(c: *Canvas, dr: Rect, hdmi_connected: bool, label: []const u8) void {
     if (dr.w <= 0 or dr.h <= 0) return;
     c.fillRect(dr, Color.rgb(0x0b0d11));
 
@@ -1735,7 +1742,7 @@ fn paintNoSignal(c: *Canvas, dr: Rect, hdmi_connected: bool) void {
     const badge_rect: Rect = .{ .x = @round(osd_x + (osd_w - badge_w) * 0.5), .y = osd_y + 16.0, .w = badge_w, .h = badge_h };
     c.fillRoundedRect(badge_rect, .all(6.0), Color.rgb(0x252a36));
     c.strokeRoundedRect(badge_rect, .all(6.0), 1.0, Color.rgb(0x414858));
-    const badge_label = "HDMI";
+    const badge_label = label;
     const badge_style: canvas_mod.Style = .{ .font = c.font, .size = 12.0 };
     _ = c.drawText(
         12.0,
@@ -3449,6 +3456,10 @@ test "a Pi 4's two HDMI sockets plug in one at a time" {
     try testing.expect(!tw.status.hdmi_connected);
     try testing.expect(tw.status.hdmi1_connected);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI1", "GPIO" }), tabLabels(tw, &buf));
+
+    // With the first socket's tab gone, the second's is what is shown: what a picture is labelled
+    // has to be the socket it came out of, and there is no being on a tab that is not there
+    try testing.expectEqual(Shell.Tab{ .display = .hdmi1 }, tw.shell.shownTab().?);
 
     // Nothing is behind the second one yet, so its tab shows no picture
     tw.shell.showAvailable(0);

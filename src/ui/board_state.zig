@@ -148,12 +148,25 @@ pub const SystemStatus = struct {
         return self.dsi_connected and self.board_model.hasDisplayConnector();
     }
 
-    /// The display the window shows: the one connected, or the one chosen if both are.
+    /// The display the window shows: the one chosen, while its own cable is in, and otherwise
+    /// whichever other one is. A socket whose cable is out has no tab to be on, so what is shown
+    /// has to be one that has.
     pub fn shownDisplay(self: *const SystemStatus) DisplayOutput {
-        if (self.shown_display == .hdmi1 and self.hdmi1PluggedIn()) return .hdmi1;
-        if (!self.dsiPluggedIn()) return .hdmi;
-        if (!self.hdmi_connected) return .dsi;
-        return if (self.shown_display == .hdmi1) .hdmi else self.shown_display;
+        if (self.pluggedIn(self.shown_display)) return self.shown_display;
+        if (self.hdmi_connected) return .hdmi;
+        if (self.hdmi1PluggedIn()) return .hdmi1;
+        if (self.dsiPluggedIn()) return .dsi;
+        // Nothing at all is in: HDMI is the one a board always has, and it says its cable is out.
+        return .hdmi;
+    }
+
+    /// Whether `output`'s cable is in, into a socket the board has for it.
+    pub fn pluggedIn(self: *const SystemStatus, output: DisplayOutput) bool {
+        return switch (output) {
+            .hdmi => self.hdmi_connected,
+            .hdmi1 => self.hdmi1PluggedIn(),
+            .dsi => self.dsiPluggedIn(),
+        };
     }
 
     /// Whether a second HDMI cable is in, on a board with a second socket to put it in.
@@ -169,11 +182,7 @@ pub const SystemStatus = struct {
 
     /// Whether the shown display is plugged in.
     pub fn shownDisplayConnected(self: *const SystemStatus) bool {
-        return switch (self.shownDisplay()) {
-            .hdmi => self.hdmi_connected,
-            .hdmi1 => self.hdmi1PluggedIn(),
-            .dsi => true,
-        };
+        return self.pluggedIn(self.shownDisplay());
     }
 };
 
