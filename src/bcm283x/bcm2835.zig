@@ -3773,3 +3773,31 @@ test "a Pi 4's VideoCore doorbell reaches the GIC, so VCHIQ hears an answer" {
     soc.updateIrqsBank0();
     try std.testing.expect(!soc.hasPendingIrqForCore(0));
 }
+
+test "Bcm2835 PCI configuration space takes a write narrower than a word" {
+    const ram = try std.heap.page_allocator.alloc(u8, Bcm2835.BUS_RAM_SIZE);
+    defer std.heap.page_allocator.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setSoc(.bcm2711);
+    soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
+
+    // The bridge's bus numbers: primary 0, secondary 1, subordinate 1, as Linux first writes them.
+    const bus_numbers = pcie_mod.Pcie.BASE_ADDR + 0x18;
+    soc.write32(bus_numbers, 0x0001_0100);
+
+    // Linux then writes the subordinate bus on its own, a byte at a time, once it knows where the
+    // bus ends. Taken as a whole word that would wipe the secondary bus, and every access to the
+    // device behind the bridge would read back as nothing at all.
+    soc.write8(bus_numbers + 2, 1);
+    try std.testing.expectEqual(@as(u32, 0x0001_0100), soc.read32(bus_numbers));
+
+    // A halfword lands in its own half, which is how a command register is written.
+    soc.write16(bus_numbers + 2, 0x0002);
+    try std.testing.expectEqual(@as(u32, 0x0002_0100), soc.read32(bus_numbers));
+
+    // The chip's own registers around that space are words, as every other peripheral's are.
+    const sw_init = pcie_mod.Pcie.BASE_ADDR + 0x9210;
+    soc.write32(sw_init, 3);
+    soc.write8(sw_init, 0);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(sw_init));
+}

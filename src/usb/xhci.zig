@@ -1005,6 +1005,13 @@ test "the capability registers describe a controller a driver can use" {
 
     // Halted and not yet ready, which is what the driver resets from.
     try std.testing.expect(xhci.read32(Xhci.CAPLENGTH + Xhci.OP_USBSTS, 0) & Xhci.STS_HCH != 0);
+    // And ready: a driver waits for that bit to drop before it touches anything else.
+    try std.testing.expect(xhci.read32(Xhci.CAPLENGTH + Xhci.OP_USBSTS, 0) & Xhci.STS_CNR == 0);
+
+    // The frame counter follows the board's clock, a microframe every 125 us.
+    try std.testing.expectEqual(@as(u32, 0), xhci.read32(Xhci.RTSOFF, 0));
+    try std.testing.expectEqual(@as(u32, 8), xhci.read32(Xhci.RTSOFF, 1_000));
+    try std.testing.expectEqual(@as(u32, 0x3fff), xhci.read32(Xhci.RTSOFF, 0x3fff * 125));
 }
 
 test "the extended capabilities split the ports between USB 2 and USB 3" {
@@ -1348,6 +1355,8 @@ test "an interrupt endpoint waits for a key and reports it when one is pressed" 
     const in_ep = TestHarness.IN_CONTEXT + Xhci.CONTEXT_SIZE * (1 + dci);
     h.put32(TestHarness.IN_CONTEXT, 0); // drop nothing
     h.put32(TestHarness.IN_CONTEXT + 4, 1 << dci);
+    // Polled every eighth microframe, which is every millisecond.
+    h.put32(in_ep, 3 << 16);
     h.put32(in_ep + 4, (Xhci.EP_TYPE_INTERRUPT_IN << 3) | (8 << 16));
     h.put32(in_ep + 8, TestHarness.INT_RING | 1);
     h.command(
@@ -1361,8 +1370,10 @@ test "an interrupt endpoint waits for a key and reports it when one is pressed" 
         Xhci.SLOT_STATE_CONFIGURED,
         h.get32(TestHarness.DEV_CONTEXT + 12) >> 27,
     );
+    // Running, and still polled as often as it asked: the driver reads that interval back and
+    // puts it in every transfer it queues, so the controller must not write over it.
     try std.testing.expectEqual(
-        @as(u32, 1),
+        (3 << 16) | @as(u32, Xhci.EP_STATE_RUNNING),
         h.get32(TestHarness.DEV_CONTEXT + Xhci.CONTEXT_SIZE * dci),
     );
 
