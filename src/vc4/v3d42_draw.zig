@@ -19,6 +19,7 @@ const std = @import("std");
 const qpu = @import("qpu42.zig");
 const sim = @import("qpu42_sim.zig");
 const record = @import("v3d42_shader.zig");
+const mmu = @import("v3d42_mmu.zig");
 
 pub const lanes = sim.lanes;
 
@@ -99,8 +100,8 @@ fn screenPositionOffset(stage: Stage) usize {
 /// either way, so a shader reading the wrong number of words reads the next attribute's data as
 /// its own.
 pub fn loadVpm(
-    ram: []const u8,
-    shader_record_phys: u32,
+    m: *mmu.Mmu,
+    shader_record_addr: u32,
     attribute_count: u5,
     stage: Stage,
     first_vertex: u32,
@@ -109,7 +110,7 @@ pub fn loadVpm(
 ) usize {
     var words: usize = 0;
     for (0..attribute_count) |i| {
-        const a = record.readAttribute(ram, shader_record_phys, @intCast(i));
+        const a = record.readAttribute(m, shader_record_addr, @intCast(i));
         const reads = switch (stage) {
             .coordinate => a.values_read_by_coordinate_shader,
             .vertex => a.values_read_by_vertex_shader,
@@ -118,7 +119,7 @@ pub fn loadVpm(
             if (words >= out.len) return words;
             var v: sim.Vec = @splat(0);
             for (0..@min(count, lanes)) |lane| {
-                v[lane] = record.attributeComponent(ram, a, first_vertex + @as(u32, @intCast(lane)), @intCast(c));
+                v[lane] = record.attributeComponent(m, a, first_vertex + @as(u32, @intCast(lane)), @intCast(c));
             }
             out[words] = v;
             words += 1;
@@ -130,27 +131,28 @@ pub fn loadVpm(
 /// Runs one stage's shader over a batch of at most sixteen vertices and reads back what it
 /// wrote. `out` takes one entry a vertex.
 pub fn shadeBatch(
-    ram: []const u8,
+    m: *mmu.Mmu,
     rec: record.ShaderRecord,
     attribute_count: u5,
-    shader_record_phys: u32,
+    shader_record_addr: u32,
     stage: Stage,
     first_vertex: u32,
     count: usize,
     program_buf: []qpu.Inst,
     vpm_buf: []sim.Vec,
+    uniform_buf: []u32,
     out: []ShadedVertex,
 ) Error!void {
     const addr = switch (stage) {
         .coordinate => rec.coordinate,
         .vertex => rec.vertex,
     };
-    const program = record.readProgram(ram, addr.code, program_buf) orelse return error.ShaderTooLong;
+    const program = record.readProgram(m, addr.code, program_buf) orelse return error.ShaderTooLong;
 
-    const vpm_words = loadVpm(ram, shader_record_phys, attribute_count, stage, first_vertex, count, vpm_buf);
+    const vpm_words = loadVpm(m, shader_record_addr, attribute_count, stage, first_vertex, count, vpm_buf);
 
     var env: sim.Env = .{
-        .uniforms = uniformsAt(ram, addr.uniforms),
+        .uniforms = readUniforms(m, addr.uniforms, uniform_buf),
         .vpm_in = vpm_buf[0..vpm_words],
         .code_addr = addr.code,
     };
@@ -174,10 +176,15 @@ pub fn shadeBatch(
     }
 }
 
-fn uniformsAt(ram: []const u8, phys: u32) []align(1) const u32 {
-    if (phys >= ram.len) return &.{};
-    const aligned = (ram.len - phys) / 4 * 4;
-    return std.mem.bytesAsSlice(u32, ram[phys..][0..aligned]);
+/// Copies a shader's uniform stream into `buf`. The stream is read out rather than pointed at
+/// because the core reads it through the MMU, where one word and the next need not be next to
+/// each other in memory; and it is read whole rather than a word at a time because the simulator
+/// takes a slice, knowing nothing of page tables. A shader cannot read more uniforms than it has
+/// instructions, each `ldunif` taking one, so a buffer as long as the longest program allowed is
+/// as much as any shader can ask for.
+fn readUniforms(m: *mmu.Mmu, addr: u32, buf: []u32) []const u32 {
+    for (buf, 0..) |*w, i| w.* = m.read32(addr +% @as(u32, @intCast(i * 4)));
+    return buf;
 }
 
 /// The edge function of a triangle at a point: positive on one side and negative on the other,
@@ -231,36 +238,42 @@ const testing = std.testing;
 const Scene = struct {
     ram: [4096]u8 = @splat(0),
 
-    const rec_phys: u32 = 0x100;
-    const cs_phys: u32 = 0x400;
-    const vs_phys: u32 = 0x600;
-    const attr_phys: u32 = 0x800;
-    const unif_phys: u32 = 0xa00;
+    const rec_addr: u32 = 0x100;
+    const cs_addr: u32 = 0x400;
+    const vs_addr: u32 = 0x600;
+    const attr_addr: u32 = 0x800;
+    const unif_addr: u32 = 0xa00;
 
-    fn put32(self: *Scene, phys: u32, v: u32) void {
-        std.mem.writeInt(u32, self.ram[phys..][0..4], v, .little);
+    /// The scene as the core sees it, with the MMU off: an address this file writes is the
+    /// address a reader gets back.
+    fn mem(self: *Scene) mmu.Mmu {
+        return .{ .ram = &self.ram };
     }
 
-    fn program(self: *Scene, phys: u32, code: []const qpu.Inst) void {
-        for (code, 0..) |inst, i| std.mem.writeInt(u64, self.ram[phys + i * 8 ..][0..8], inst, .little);
+    fn put32(self: *Scene, at: u32, v: u32) void {
+        std.mem.writeInt(u32, self.ram[at..][0..4], v, .little);
+    }
+
+    fn program(self: *Scene, at: u32, code: []const qpu.Inst) void {
+        for (code, 0..) |inst, i| std.mem.writeInt(u64, self.ram[at + i * 8 ..][0..8], inst, .little);
         const tail = [_]qpu.Inst{ qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?, qpu.nop(), qpu.nop() };
         for (tail, 0..) |inst, i| {
-            std.mem.writeInt(u64, self.ram[phys + (code.len + i) * 8 ..][0..8], inst, .little);
+            std.mem.writeInt(u64, self.ram[at + (code.len + i) * 8 ..][0..8], inst, .little);
         }
     }
 
     /// A record with both geometry shaders and one attribute of `components` floats, of which
     /// the coordinate shader reads `cs_reads` and the vertex shader reads `vs_reads`.
     fn record1(self: *Scene, components: u2, cs_reads: u4, vs_reads: u4) void {
-        self.put32(rec_phys + 20, vs_phys);
-        self.put32(rec_phys + 24, unif_phys);
-        self.put32(rec_phys + 28, cs_phys);
-        self.put32(rec_phys + 32, unif_phys);
-        self.put32(rec_phys + record.record_size + 0, attr_phys);
-        self.put32(rec_phys + record.record_size + 4, @as(u32, components) |
+        self.put32(rec_addr + 20, vs_addr);
+        self.put32(rec_addr + 24, unif_addr);
+        self.put32(rec_addr + 28, cs_addr);
+        self.put32(rec_addr + 32, unif_addr);
+        self.put32(rec_addr + record.record_size + 0, attr_addr);
+        self.put32(rec_addr + record.record_size + 4, @as(u32, components) |
             (@as(u32, @backingInt(record.AttributeType.float)) << 2) |
             (@as(u32, cs_reads) << 8) | (@as(u32, vs_reads) << 12));
-        self.put32(rec_phys + record.record_size + 8, (@as(u32, components) + 1) * 4);
+        self.put32(rec_addr + record.record_size + 8, (@as(u32, components) + 1) * 4);
     }
 };
 
@@ -282,26 +295,27 @@ test "the two shaders read different amounts of the same attribute" {
     // packed tight to that. A coordinate shader given the vertex shader's count reads the next
     // attribute's data as its own position -- a wrong triangle, with nothing to say so.
     var s: Scene = .{};
+    var m = s.mem();
     s.record1(3, 2, 4); // four components; the coordinate shader reads two, the vertex shader four
     for (0..lanes) |lane| {
         for (0..4) |c| {
-            s.put32(Scene.attr_phys + @as(u32, @intCast(lane)) * 16 + @as(u32, @intCast(c)) * 4, @bitCast(@as(f32, @floatFromInt(lane * 10 + c))));
+            s.put32(Scene.attr_addr + @as(u32, @intCast(lane)) * 16 + @as(u32, @intCast(c)) * 4, @bitCast(@as(f32, @floatFromInt(lane * 10 + c))));
         }
     }
 
     var vpm: [32]sim.Vec = undefined;
-    const cs_words = loadVpm(&s.ram, Scene.rec_phys, 1, .coordinate, 0, lanes, &vpm);
+    const cs_words = loadVpm(&m, Scene.rec_addr, 1, .coordinate, 0, lanes, &vpm);
     try testing.expectEqual(@as(usize, 2), cs_words);
     try testing.expectEqual(@as(f32, 0.0), @as(f32, @bitCast(vpm[0][0])));
     try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(vpm[1][0])));
     try testing.expectEqual(@as(f32, 10.0), @as(f32, @bitCast(vpm[0][1])));
 
-    const vs_words = loadVpm(&s.ram, Scene.rec_phys, 1, .vertex, 0, lanes, &vpm);
+    const vs_words = loadVpm(&m, Scene.rec_addr, 1, .vertex, 0, lanes, &vpm);
     try testing.expectEqual(@as(usize, 4), vs_words);
     try testing.expectEqual(@as(f32, 3.0), @as(f32, @bitCast(vpm[3][0])));
 
     // And a draw that starts part way along the array reads from there
-    _ = loadVpm(&s.ram, Scene.rec_phys, 1, .vertex, 2, 4, &vpm);
+    _ = loadVpm(&m, Scene.rec_addr, 1, .vertex, 2, 4, &vpm);
     try testing.expectEqual(@as(f32, 20.0), @as(f32, @bitCast(vpm[0][0])));
 }
 
@@ -314,14 +328,15 @@ test "a coordinate shader writes four more words than a vertex shader" {
     try testing.expectEqual(@as(usize, 3), fixedOutputWords(.vertex));
 
     var s: Scene = .{};
+    var m = s.mem();
     s.record1(1, 2, 2);
     var code: [16]qpu.Inst = undefined;
-    s.program(Scene.vs_phys, passThrough(3, &code));
-    s.program(Scene.cs_phys, passThrough(7, &code));
+    s.program(Scene.vs_addr, passThrough(3, &code));
+    s.program(Scene.cs_addr, passThrough(7, &code));
     // Seven words of VPM for the coordinate shader to pass through, the last three of which are
     // the screen position it is read for
     for (0..7) |w| {
-        s.put32(Scene.attr_phys + @as(u32, @intCast(w)) * 4, 0);
+        s.put32(Scene.attr_addr + @as(u32, @intCast(w)) * 4, 0);
     }
 
     var vpm: [32]sim.Vec = @splat(@as(sim.Vec, @splat(0)));
@@ -331,9 +346,9 @@ test "a coordinate shader writes four more words than a vertex shader" {
 
     // Run the coordinate shader on that VPM directly, so the position really is read from word
     // four and not from word zero
-    const rec = record.readRecord(&s.ram, Scene.rec_phys);
+    const rec = record.readRecord(&m, Scene.rec_addr);
     var buf: [16]qpu.Inst = undefined;
-    const program = record.readProgram(&s.ram, rec.coordinate.code, &buf).?;
+    const program = record.readProgram(&m, rec.coordinate.code, &buf).?;
     var env: sim.Env = .{ .vpm_in = vpm[0..7] };
     const result = try sim.run(program, &env);
     try testing.expectEqual(@as(usize, 7), result.vpm_out_len);
@@ -346,10 +361,11 @@ test "a shaded vertex's position is read from where its stage writes it" {
     // vertex takes its position from the middle of the words before it -- a triangle somewhere
     // else entirely, drawn without complaint.
     var s: Scene = .{};
+    var m = s.mem();
     s.record1(0, 1, 1);
-    s.put32(Scene.unif_phys + 0, 0x0140_00a0); // X = 10, Y = 20 in sixteenths
-    s.put32(Scene.unif_phys + 4, @bitCast(@as(f32, 0.5)));
-    s.put32(Scene.unif_phys + 8, @bitCast(@as(f32, 0.25)));
+    s.put32(Scene.unif_addr + 0, 0x0140_00a0); // X = 10, Y = 20 in sixteenths
+    s.put32(Scene.unif_addr + 4, @bitCast(@as(f32, 0.5)));
+    s.put32(Scene.unif_addr + 8, @bitCast(@as(f32, 0.25)));
 
     // Four words of filler, then the three the stage is read for
     var code: [32]qpu.Inst = undefined;
@@ -378,13 +394,14 @@ test "a shaded vertex's position is read from where its stage writes it" {
         }).?;
         n += 2;
     }
-    s.program(Scene.cs_phys, code[0..n]);
+    s.program(Scene.cs_addr, code[0..n]);
 
-    const rec = record.readRecord(&s.ram, Scene.rec_phys);
+    const rec = record.readRecord(&m, Scene.rec_addr);
     var buf: [32]qpu.Inst = undefined;
     var vpm: [32]sim.Vec = undefined;
+    var unifs: [16]u32 = undefined;
     var out: [lanes]ShadedVertex = undefined;
-    try shadeBatch(&s.ram, rec, 1, Scene.rec_phys, .coordinate, 0, 3, &buf, &vpm, &out);
+    try shadeBatch(&m, rec, 1, Scene.rec_addr, .coordinate, 0, 3, &buf, &vpm, &unifs, &out);
     try testing.expectEqual(@as(f32, 10.0), out[0].x());
     try testing.expectEqual(@as(f32, 20.0), out[0].y());
     try testing.expectEqual(@as(f32, 0.5), out[0].z);
@@ -411,15 +428,17 @@ test "a shader that writes too little is not read as a vertex" {
     // read as a vertex shader writes to the tile buffer and nothing to the VPM, and a model that
     // read a position out of an empty VPM would rasterise a triangle at the origin.
     var s: Scene = .{};
+    var m = s.mem();
     s.record1(1, 2, 2);
     var code: [16]qpu.Inst = undefined;
-    s.program(Scene.vs_phys, passThrough(1, &code)); // one word, where three are needed
+    s.program(Scene.vs_addr, passThrough(1, &code)); // one word, where three are needed
 
-    const rec = record.readRecord(&s.ram, Scene.rec_phys);
+    const rec = record.readRecord(&m, Scene.rec_addr);
     var buf: [16]qpu.Inst = undefined;
     var vpm: [32]sim.Vec = undefined;
+    var unifs: [16]u32 = undefined;
     var out: [lanes]ShadedVertex = undefined;
-    try testing.expectError(error.ShaderWroteTooLittle, shadeBatch(&s.ram, rec, 1, Scene.rec_phys, .vertex, 0, 3, &buf, &vpm, &out));
+    try testing.expectError(error.ShaderWroteTooLittle, shadeBatch(&m, rec, 1, Scene.rec_addr, .vertex, 0, 3, &buf, &vpm, &unifs, &out));
 }
 
 test "a triangle goes in the list of every tile its box reaches" {

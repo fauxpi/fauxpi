@@ -22,6 +22,7 @@ const sim = @import("qpu42_sim.zig");
 const cl = @import("v3d42_cl.zig");
 const record = @import("v3d42_shader.zig");
 const draw_mod = @import("v3d42_draw.zig");
+const mmu = @import("v3d42_mmu.zig");
 
 pub const Tile = draw_mod.Tile;
 pub const tile_size = draw_mod.tile_size;
@@ -31,9 +32,11 @@ pub const tile_size = draw_mod.tile_size;
 /// can report rather than a silently short frame.
 pub const max_draws = 64;
 
-/// The most instructions a shader may have, and the most words of VPM a stage may read or write.
+/// The most instructions a shader may have, the most words of VPM a stage may read or write, and
+/// the most uniforms a shader may be given -- one an instruction being as many as it can read.
 const max_program = 512;
 const max_vpm = 64;
+const max_uniforms = max_program;
 
 /// One draw as the bin list described it: a primitive mode, a run of vertices, and the shader
 /// record those vertices are to be shaded by.
@@ -69,10 +72,10 @@ pub const Error = cl.Error || draw_mod.Error || error{
 /// The bin list carries no pixels: its job is to say how big the frame is, point at the shader
 /// records, and name the draws. A `gl_shader_state` packet sets the record that the draws after
 /// it use, so the order matters -- a draw takes the record most recently named, not the first.
-pub fn runBin(ram: []const u8, start: u32, end: u32) Error!BinResult {
+pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var out: BinResult = .{};
-    if (start >= ram.len or end > ram.len or end < start) return out;
-    var w = cl.Walker.init(ram[start..end]);
+    if (end < start) return out;
+    var w = cl.Walker.init(m, start, end);
     var current_record: u32 = 0;
     var current_attributes: u5 = 0;
 
@@ -121,9 +124,9 @@ const RenderState = struct {
 /// Returns how many tiles were drawn, which is what tells a caller the render list did something:
 /// a list that visits no tiles leaves a frame untouched, and a frame that comes out black is
 /// otherwise indistinguishable from one that was cleared to black on purpose.
-pub fn runRender(ram: []u8, start: u32, end: u32, bin: *const BinResult) Error!usize {
-    if (start >= ram.len or end > ram.len or end < start) return 0;
-    var w = cl.Walker.init(ram[start..end]);
+pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error!usize {
+    if (end < start) return 0;
+    var w = cl.Walker.init(m, start, end);
     var state: RenderState = .{ .width = bin.width, .height = bin.height };
     var tile: Tile = .{};
     var tiles_drawn: usize = 0;
@@ -146,10 +149,10 @@ pub fn runRender(ram: []u8, start: u32, end: u32, bin: *const BinResult) Error!u
             state.store_format = s.memory_format;
             // A store with no address is how a frame throws a tile away, which a depth buffer
             // nobody reads back is stored as.
-            if (tile_valid and s.address != 0) storeTile(ram, &tile, &state);
+            if (tile_valid and s.address != 0) storeTile(m, &tile, &state);
         },
         .tile_coordinates => |t| {
-            try beginTile(ram, &tile, &state, bin, t.column, t.row);
+            try beginTile(m, &tile, &state, bin, t.column, t.row);
             tile_valid = true;
             tiles_drawn += 1;
         },
@@ -163,10 +166,10 @@ pub fn runRender(ram: []u8, start: u32, end: u32, bin: *const BinResult) Error!u
                     const col = @as(u32, s.column) * supertile_tiles + @as(u32, @intCast(dx));
                     const row = @as(u32, s.row) * supertile_tiles + @as(u32, @intCast(dy));
                     if (col >= across or row >= down) continue;
-                    try beginTile(ram, &tile, &state, bin, @intCast(col), @intCast(row));
+                    try beginTile(m, &tile, &state, bin, @intCast(col), @intCast(row));
                     tile_valid = true;
                     tiles_drawn += 1;
-                    if (state.store_address != 0) storeTile(ram, &tile, &state);
+                    if (state.store_address != 0) storeTile(m, &tile, &state);
                 }
             }
         },
@@ -196,7 +199,7 @@ pub fn tilesDown(height: u32) u32 {
 
 /// Clears a tile and draws into it every primitive whose box reaches it.
 fn beginTile(
-    ram: []const u8,
+    m: *mmu.Mmu,
     tile: *Tile,
     state: *const RenderState,
     bin: *const BinResult,
@@ -211,13 +214,15 @@ fn beginTile(
         .origin_y = @as(u32, row) * tile_size,
     };
     tile.clear(state.clear_color, state.clear_z);
-    try drawInto(ram, tile, bin, state);
+    try drawInto(m, tile, bin, state);
 }
 
-fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
+fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
     var program_buf: [max_program]qpu.Inst = undefined;
     var fs_buf: [max_program]qpu.Inst = undefined;
     var vpm_buf: [max_vpm]sim.Vec = undefined;
+    var unif_buf: [max_uniforms]u32 = undefined;
+    var fs_unif_buf: [max_uniforms]u32 = undefined;
     var shaded: [draw_mod.lanes]draw_mod.ShadedVertex = undefined;
 
     const across = tilesAcross(state.width);
@@ -226,9 +231,9 @@ fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const R
     const row = tile.origin_y / tile_size;
 
     for (bin.list()) |d| {
-        const rec = record.readRecord(ram, d.shader_record);
-        const fs = record.readProgram(ram, rec.fragment.code, &fs_buf) orelse continue;
-        const fs_uniforms = uniformsAt(ram, rec.fragment.uniforms);
+        const rec = record.readRecord(m, d.shader_record);
+        const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse continue;
+        const fs_uniforms = readUniforms(m, rec.fragment.uniforms, &fs_unif_buf);
 
         // Three vertices at a time. A batch of sixteen shades five whole triangles and part of a
         // sixth, so the batches are cut to triangles here rather than carried across: the pixels
@@ -237,7 +242,7 @@ fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const R
         var base: u32 = 0;
         while (base + 3 <= d.length) : (base += 3) {
             draw_mod.shadeBatch(
-                ram,
+                m,
                 rec,
                 d.attribute_count,
                 d.shader_record,
@@ -246,6 +251,7 @@ fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const R
                 3,
                 &program_buf,
                 &vpm_buf,
+                &unif_buf,
                 &shaded,
             ) catch continue;
 
@@ -256,15 +262,18 @@ fn drawInto(ram: []const u8, tile: *Tile, bin: *const BinResult, state: *const R
     }
 }
 
-fn uniformsAt(ram: []const u8, phys: u32) []align(1) const u32 {
-    if (phys >= ram.len) return &.{};
-    return std.mem.bytesAsSlice(u32, ram[phys..][0 .. (ram.len - phys) / 4 * 4]);
+/// Copies a fragment shader's uniform stream out of the core's memory, for the same reason
+/// `v3d42_draw.zig` copies a geometry shader's: the stream is read through the MMU and the
+/// simulator takes a slice.
+fn readUniforms(m: *mmu.Mmu, addr: u32, buf: []u32) []const u32 {
+    for (buf, 0..) |*w, i| w.* = m.read32(addr +% @as(u32, @intCast(i * 4)));
+    return buf;
 }
 
 /// Writes a finished tile where the store packet said. Only raster is written: the chip's own
 /// UIF tilings are what it prefers, but a Pi 4's display scans out raster, so that is what a
 /// driver asks for when the frame is to be shown.
-fn storeTile(ram: []u8, tile: *const Tile, state: *const RenderState) void {
+fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
     if (state.store_format != .raster or state.store_stride == 0) return;
     for (0..tile.height) |y| {
         const fy = tile.origin_y + y;
@@ -272,9 +281,8 @@ fn storeTile(ram: []u8, tile: *const Tile, state: *const RenderState) void {
         for (0..tile.width) |x| {
             const fx = tile.origin_x + x;
             if (fx >= state.width) break;
-            const dst = state.store_address + fy * state.store_stride + fx * 4;
-            if (dst + 4 > ram.len) continue;
-            std.mem.writeInt(u32, ram[dst..][0..4], tile.color[y * tile.width + x], .little);
+            const dst = state.store_address +% @as(u32, @intCast(fy * state.store_stride + fx * 4));
+            m.write32(dst, tile.color[y * tile.width + x]);
         }
     }
 }
@@ -450,8 +458,9 @@ test "a bin list says how big a frame is and what it holds" {
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     _ = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
     try testing.expectEqual(@as(u32, 128), bin.width);
     try testing.expectEqual(@as(u32, 128), bin.height);
     try testing.expectEqual(@as(usize, 1), bin.draw_count);
@@ -470,6 +479,7 @@ test "a draw takes the shader record most recently named" {
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
 
     const second_record: u32 = 0x1200;
     var p = Scene.bcl;
@@ -490,7 +500,7 @@ test "a draw takes the shader record most recently named" {
     p = s.op(p, .vertex_array_prims);
     _ = s.op(p, .halt);
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
     try testing.expectEqual(@as(usize, 2), bin.draw_count);
     try testing.expectEqual(Scene.rec, bin.draws[0].shader_record);
     try testing.expectEqual(second_record, bin.draws[1].shader_record);
@@ -506,10 +516,11 @@ test "a frame comes out of memory as pixels" {
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     const s = buildScene(ram, 0xff00_ff00, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
     const rcl_end = buildRenderList(s, 2, 2, 0xff00_0000);
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
-    const tiles = try runRender(ram, Scene.rcl, rcl_end, &bin);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    const tiles = try runRender(&m, Scene.rcl, rcl_end, &bin);
     try testing.expectEqual(@as(usize, 4), tiles);
 
     const stride: u32 = 2 * tile_size * 4;
@@ -538,10 +549,11 @@ test "a triangle spanning two tiles is drawn in both" {
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 30 }, .{ 110, 30 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
     const rcl_end = buildRenderList(s, 2, 2, 0);
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
-    _ = try runRender(ram, Scene.rcl, rcl_end, &bin);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
 
     const at = struct {
         fn f(r: []const u8, x: u32, y: u32) u32 {
@@ -554,6 +566,93 @@ test "a triangle spanning two tiles is drawn in both" {
     try testing.expectEqual(@as(u32, 0xffff_ffff), at(ram, 66, 32));
 }
 
+test "a frame drawn through the page table comes out the same, wherever its pages are" {
+    // This is what the MMU is for. A guest's buffers are shmem pages, scattered and in no
+    // particular order, and every address in the lists it builds is in the core's own space and
+    // not on the bus. So the same scene is built flat and drawn, then copied page by page into a
+    // memory that puts each of its pages somewhere else -- in the opposite order, so that not one
+    // of them keeps its own address -- and drawn again from the very same addresses. It has to
+    // come out pixel for pixel as it did flat. A model that read a list's addresses as physical
+    // passes the flat run and draws nothing recognisable here.
+    const flat_ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(flat_ram);
+    @memset(flat_ram, 0);
+    const s = buildScene(flat_ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    const rcl_end = buildRenderList(s, 2, 2, 0);
+
+    // The scene as built, before anything is drawn into it: what gets scattered is the guest's
+    // own memory, not the answer the flat run worked out.
+    const before = try testing.allocator.dupe(u8, flat_ram);
+    defer testing.allocator.free(before);
+
+    var flat: mmu.Mmu = .{ .ram = flat_ram };
+    const flat_bin = try runBin(&flat, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&flat, Scene.rcl, rcl_end, &flat_bin);
+    try testing.expect(flat.fault == null);
+
+    const pages: u32 = 0x20000 / mmu.page_size;
+    const ram = try testing.allocator.alloc(u8, 0x42000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    // The table above the scene, and the scene's pages after it, reversed.
+    const pt_page: u32 = 0x20;
+    const first: u32 = pt_page + 1;
+    for (0..pages) |i| {
+        const phys_page = first + (pages - 1 - @as(u32, @intCast(i)));
+        const pte = phys_page | mmu.PTE_VALID | mmu.PTE_WRITEABLE;
+        const entry_at = (pt_page << mmu.page_shift) + i * 4;
+        std.mem.writeInt(u32, ram[entry_at..][0..4], pte, .little);
+        @memcpy(
+            ram[phys_page << mmu.page_shift ..][0..mmu.page_size],
+            before[i * mmu.page_size ..][0..mmu.page_size],
+        );
+    }
+
+    var m: mmu.Mmu = .{ .ram = ram, .pt_page = pt_page, .enabled = true };
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    try testing.expect(m.fault == null);
+
+    // The bin list found the same frame and the same draw through the table as it did flat.
+    try testing.expectEqual(flat_bin.width, bin.width);
+    try testing.expectEqual(flat_bin.draw_count, bin.draw_count);
+
+    // And every pixel of it agrees, read back through the table as the guest would read it.
+    const stride = 2 * tile_size * 4;
+    var y: u32 = 0;
+    var drawn: usize = 0;
+    while (y < 128) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 128) : (x += 1) {
+            const at = Scene.target + y * stride + x * 4;
+            const want = std.mem.readInt(u32, flat_ram[at..][0..4], .little);
+            if (want == 0xffff_ffff) drawn += 1;
+            try testing.expectEqual(want, m.read32(at));
+        }
+    }
+    // And the frame really had a triangle in it, so that two blank frames cannot agree their way
+    // to a pass.
+    try testing.expect(drawn > 1000);
+}
+
+test "a list the page table does not reach is a fault, not a wrong frame" {
+    // A guest that submits an address it never mapped gets nothing drawn and the MMU's own
+    // fault, which is what the driver is waiting to be told. Reading on regardless would draw
+    // from whatever lay at the same offset and say nothing was wrong.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    _ = s;
+
+    // A table with nothing in it at all.
+    var m: mmu.Mmu = .{ .ram = ram, .pt_page = 0x1f, .enabled = true };
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 0), bin.draw_count);
+    try testing.expectEqual(mmu.Fault.pte_invalid, m.fault.?);
+    try testing.expectEqual(Scene.bcl, m.fault_addr);
+}
+
 test "a render list that asks for a tile outside its frame is stopped" {
     // The two lists have to agree about the frame's size. If they do not, a renderer that went
     // ahead would write past the end of the buffer the store packet named.
@@ -561,6 +660,7 @@ test "a render list that asks for a tile outside its frame is stopped" {
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
 
     var p = Scene.rcl;
     s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
@@ -571,8 +671,8 @@ test "a render list that asks for a tile outside its frame is stopped" {
     p = s.op(p, .tile_coordinates);
     const end = s.op(p, .end_of_rendering);
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
-    try testing.expectError(error.TileOutsideFrame, runRender(ram, Scene.rcl, end, &bin));
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectError(error.TileOutsideFrame, runRender(&m, Scene.rcl, end, &bin));
 }
 
 test "a store with no address throws the tile away rather than writing to zero" {
@@ -582,6 +682,7 @@ test "a store with no address throws the tile away rather than writing to zero" 
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    var m: mmu.Mmu = .{ .ram = ram };
 
     var p = Scene.rcl;
     s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
@@ -599,8 +700,8 @@ test "a store with no address throws the tile away rather than writing to zero" 
     p = s.op(p, .store_tile_buffer_general);
     const end = s.op(p, .end_of_rendering);
 
-    const bin = try runBin(ram, Scene.bcl, Scene.bcl + 0x400);
-    _ = try runRender(ram, Scene.rcl, end, &bin);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, end, &bin);
 
     // The bottom of memory is untouched, the control lists excepted
     for (ram[0..0x1000]) |b| try testing.expectEqual(@as(u8, 0), b);

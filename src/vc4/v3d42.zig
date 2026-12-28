@@ -13,15 +13,19 @@
 //! control registers, control list engine, caches, performance counters and errors. A BCM2711 has
 //! one core, and the kernel's driver warns if the hub claims more.
 //!
-//! What is modelled here is enough for the kernel's `v3d` driver to probe: it tells the driver
-//! which core this is, answers the MMU and cache flushes it waits on, and takes its interrupt
-//! configuration. Nothing executes. A control list, a TFU conversion or a compute dispatch is
-//! taken and stored, but no work is done and no done interrupt is raised, so a job the kernel
-//! submits runs out its timeout and the driver resets the core -- which is at least a loud
-//! failure rather than a quiet wrong picture.
+//! What is modelled here tells the driver which core this is, answers the MMU and cache flushes it
+//! waits on, takes its interrupt configuration, and runs the frames it is given: writing a control
+//! list thread's queued end address walks that list through the MMU and draws it (`v3d42_frame.zig`
+//! and the files under it), and the thread raises its done interrupt. The other two engines the
+//! driver schedules on are taken and finished but do nothing: a TFU conversion lays no texture out
+//! and a compute dispatch runs no shader, each merely raising the interrupt that says it is over.
+//! A job that was never completed at all would cost the guest the scheduler's half-second timeout
+//! and a core reset on every frame, which says far less about what went wrong than a frame that
+//! comes out short does.
 
 const std = @import("std");
 const frame = @import("v3d42_frame.zig");
+const mmu = @import("v3d42_mmu.zig");
 
 pub const V3d42 = struct {
     /// The hub, where `bcm2711.dtsi` puts it. The two blocks are one window to FauxPi because
@@ -159,6 +163,10 @@ pub const V3d42 = struct {
     pub const MMU_CTL_CAP_EXCEEDED: u32 = 1 << 27;
     const MMU_CTL_FAULTS: u32 = MMU_CTL_WRITE_VIOLATION | MMU_CTL_PT_INVALID | MMU_CTL_CAP_EXCEEDED;
 
+    /// Which AXI client a fault came from, as `MMU_VIO_ID` reports it and as the driver's table
+    /// reads it: 0x80 to 0x88 is the CLE, the control list executor, whose reads are a frame's.
+    pub const AXI_ID_CLE: u32 = 0x80;
+
     /// `MMU_SHOOT_DOWN`: asking for a page to be shot down, and the bit that says it is happening.
     pub const MMU_SHOOT_DOWN_SHOOT: u32 = 1 << 28;
     pub const MMU_SHOOT_DOWN_SHOOTING: u32 = 1 << 29;
@@ -248,6 +256,10 @@ pub const V3d42 = struct {
         return &self.words[(offset & (SIZE - 1)) / 4];
     }
 
+    fn wordConst(self: *const V3d42, offset: u32) *const u32 {
+        return &self.words[(offset & (SIZE - 1)) / 4];
+    }
+
     /// Runs one of the two control-list threads over the list its queue registers describe, which
     /// is what writing the queued end address does on real hardware: the thread reads from the
     /// queued start address to that end and raises its done interrupt. Thread 0 is the binner,
@@ -259,6 +271,37 @@ pub const V3d42 = struct {
     /// and writes it where the store packet says. A guest's own control lists, its own shaders
     /// and its own vertex data come out as pixels in its own buffer.
     ///
+    /// The core's view of memory for a job: physical memory, and the page table the driver put
+    /// under it. Every address in a control list is in the core's own space, so a job is run
+    /// through this and not against memory directly -- see `v3d42_mmu.zig` for why that is not
+    /// the same thing.
+    fn memory(self: *const V3d42, ram: []u8) mmu.Mmu {
+        return .{
+            .ram = ram,
+            .pt_page = self.wordConst(MMU_PT_PA_BASE).*,
+            .enabled = self.wordConst(MMU_CTL).* & MMU_CTL_ENABLE != 0,
+        };
+    }
+
+    /// Hands a job's first translation fault to the driver, which is the only way it learns of
+    /// one: the fault bit in `MMU_CTL`, the address in `MMU_VIO_ADDR`, the AXI client that asked
+    /// in `MMU_VIO_ID`, and the hub interrupt that makes it look. The client named is the CLE,
+    /// the control list executor, because that is what a frame's own reads go through; a real
+    /// fault could come from any of eight clients and the driver prints whichever it is told.
+    fn reportMmuFault(self: *V3d42, m: *const mmu.Mmu) void {
+        const why = m.fault orelse return;
+        self.word(MMU_CTL).* |= switch (why) {
+            .pte_invalid => MMU_CTL_PT_INVALID,
+            .write_violation => MMU_CTL_WRITE_VIOLATION,
+        };
+        self.word(MMU_VIO_ADDR).* = m.fault_addr;
+        self.word(MMU_VIO_ID).* = AXI_ID_CLE;
+        self.word(HUB_INT_STS).* |= switch (why) {
+            .pte_invalid => HUB_INT_MMU_PTI,
+            .write_violation => HUB_INT_MMU_WRV,
+        };
+    }
+
     /// A list that cannot be read stops at the packet that could not be read, and the thread
     /// still finishes: the hardware would not hang either, and a job that never completed would
     /// cost the guest the scheduler's half-second timeout and a core reset on every frame, which
@@ -268,13 +311,15 @@ pub const V3d42 = struct {
         const ca: u32 = if (thread == 0) CLE_CT0CA else CLE_CT1CA;
         const qba: u32 = if (thread == 0) CLE_CT0QBA else CLE_CT1QBA;
         const start = self.word(CORE0 + qba).*;
+        var m = self.memory(ram);
         if (thread == 0) {
             // The bin list says how big the frame is and what it holds. Keeping that is the
             // binner's whole output as far as the render thread is concerned.
-            self.bin = frame.runBin(ram, start, end) catch .{};
+            self.bin = frame.runBin(&m, start, end) catch .{};
         } else {
-            _ = frame.runRender(ram, start, end, &self.bin) catch {};
+            _ = frame.runRender(&m, start, end, &self.bin) catch {};
         }
+        self.reportMmuFault(&m);
         self.word(CORE0 + ea).* = end;
         // How far the thread read, which the driver's timeout handler watches to tell a job that
         // is making slow progress from one that has hung. A list run to its end stopped there.
@@ -668,4 +713,59 @@ test "submitting a frame's two lists puts pixels in the guest's own memory" {
     try std.testing.expectEqual(clear, std.mem.readInt(u32, ram[target + 63 * 256 + 63 * 4 ..][0..4], .little));
     // Past the tile's last row, untouched
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[target + 64 * 256 ..][0..4], .little));
+}
+
+test "a job whose list the page table does not reach tells the driver so" {
+    // The driver programs the table and then hears nothing more about it until something goes
+    // wrong, so a fault has to arrive as the driver's own interrupt handler expects it: the bit
+    // in `MMU_CTL`, the address in `MMU_VIO_ADDR`, the client that asked in `MMU_VIO_ID`, and the
+    // hub interrupt that makes it look at any of them. A core that quietly drew from whatever lay
+    // at the same physical offset would leave the guest with a wrong picture and no fault at all.
+    const ram = &frame_ram;
+    @memset(ram, 0);
+
+    var v: V3d42 = .{};
+    v.init();
+    // The table is at page 1 and empty, so nothing in the core's space is mapped anywhere.
+    v.write32(V3d42.MMU_PT_PA_BASE, 1, ram);
+    v.write32(V3d42.MMU_CTL, V3d42.MMU_CTL_ENABLE, ram);
+
+    const bcl: u32 = 0x4000;
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QBA, bcl, ram);
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QEA, bcl + 0x40, ram);
+
+    // The job still finishes, because one that did not would cost the guest the scheduler's
+    // half-second timeout and a core reset on top of the fault.
+    try std.testing.expect(v.read32(V3d42.CORE0 + V3d42.CTL_INT_STS) & V3d42.INT_FLDONE != 0);
+    try std.testing.expectEqual(@as(usize, 0), v.bin.draw_count);
+
+    try std.testing.expect(v.read32(V3d42.MMU_CTL) & V3d42.MMU_CTL_PT_INVALID != 0);
+    try std.testing.expectEqual(bcl, v.read32(V3d42.MMU_VIO_ADDR));
+    try std.testing.expectEqual(V3d42.AXI_ID_CLE, v.read32(V3d42.MMU_VIO_ID));
+    try std.testing.expect(v.read32(V3d42.HUB_INT_STS) & V3d42.HUB_INT_MMU_PTI != 0);
+}
+
+test "with the MMU off a list is read where it says, as it was before the driver set the table up" {
+    // The core comes out of reset with the MMU disabled and the driver submits nothing until it
+    // has enabled it, but the two blocks of registers are read and written before then; a model
+    // that translated regardless would have no way to be driven at all.
+    const ram = &frame_ram;
+    @memset(ram, 0);
+
+    var v: V3d42 = .{};
+    v.init();
+    // A table that maps nothing, which must not be consulted while the MMU is off.
+    v.write32(V3d42.MMU_PT_PA_BASE, 1, ram);
+
+    const bcl: u32 = 0x100;
+    // A Tile Binning Mode Cfg naming a 64 by 64 frame, then a halt.
+    ram[bcl] = 120;
+    std.mem.writeInt(u32, ram[bcl + 1 + 4 ..][0..4], 63, .little);
+    std.mem.writeInt(u16, ram[bcl + 1 + 6 ..][0..2], 63, .little);
+    ram[bcl + 9] = 0;
+
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QBA, bcl, ram);
+    v.write32(V3d42.CORE0 + V3d42.CLE_CT0QEA, bcl + 0x40, ram);
+    try std.testing.expectEqual(@as(u32, 64), v.bin.width);
+    try std.testing.expect(v.read32(V3d42.MMU_CTL) & V3d42.MMU_CTL_PT_INVALID == 0);
 }

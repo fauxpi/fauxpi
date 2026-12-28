@@ -24,6 +24,7 @@
 //! `src/vc4/v3d_cl.zig`.
 
 const std = @import("std");
+const mmu = @import("v3d42_mmu.zig");
 
 /// Every packet V3D 4.2 defines that a driver building a frame actually emits. The numbers are
 /// the opcode bytes, and the gaps are real: the chip's opcode space is not dense.
@@ -84,6 +85,11 @@ pub const Packet = enum(u8) {
     tile_list_initial_block_size = 126,
     _,
 };
+
+/// The longest a packet gets, opcode byte included: the thirteen bytes a Tile Rendering Mode Cfg
+/// or a Clip Window takes. A walker copies a packet out of memory into a buffer this size, so a
+/// table below that grew a longer packet without this growing with it would truncate it.
+pub const max_packet_length = 13;
 
 /// How many bytes a packet occupies, opcode byte included. Returns null for an opcode V3D 4.2
 /// does not define, which has to stop the walk: with no length there is no next packet, and
@@ -216,34 +222,43 @@ pub const Error = error{
 
 /// Steps through a control list a packet at a time.
 pub const Walker = struct {
-    data: []const u8,
-    pos: usize = 0,
+    /// The core's view of memory, because a list is read through the MMU like everything else a
+    /// frame touches: the addresses in it are the core's, and two of its pages need not be next
+    /// to each other in memory, so it cannot be sliced out once and walked.
+    m: *mmu.Mmu,
+    /// Where the cursor is and where the list ends, both in the core's address space.
+    pos: u32,
+    end: u32,
     /// Set once a Halt is read: a list ends at its halt, not at its last byte, because a driver
     /// may leave room after it for a list it has not written yet.
     halted: bool = false,
 
-    pub fn init(data: []const u8) Walker {
-        return .{ .data = data };
+    pub fn init(m: *mmu.Mmu, start: u32, end: u32) Walker {
+        return .{ .m = m, .pos = start, .end = end };
     }
 
     /// The opcode of the packet at the cursor, without moving it.
-    pub fn peek(self: *const Walker) ?u8 {
-        if (self.halted or self.pos >= self.data.len) return null;
-        return self.data[self.pos];
+    pub fn peek(self: *Walker) ?u8 {
+        if (self.halted or self.pos >= self.end) return null;
+        return self.m.read8(self.pos);
     }
 
     /// Reads the next packet and moves on. Returns null at the end of the list or at its halt.
     pub fn next(self: *Walker) Error!?Decoded {
         const code = self.peek() orelse return null;
         const len = packetLength(code) orelse return error.UnknownPacket;
-        if (self.pos + len > self.data.len) return error.Truncated;
-        const body = self.data[self.pos + 1 ..][0 .. len - 1];
+        if (self.pos + len > self.end) return error.Truncated;
+        // A packet's payload is twelve bytes at the most, so it is copied out whole rather than
+        // read field by field: the decoder below wants the bytes together, and gathering them
+        // here is the one place that has to know they may not be together in memory.
+        var body: [max_packet_length - 1]u8 = @splat(0);
+        self.m.readBytes(self.pos + 1, body[0 .. len - 1]);
         self.pos += len;
         if (code == @backingInt(Packet.halt)) {
             self.halted = true;
             return .{ .other = .halt };
         }
-        return try decodePacket(code, body);
+        return try decodePacket(code, body[0 .. len - 1]);
     }
 };
 
@@ -417,8 +432,12 @@ const Builder = struct {
         }
     }
 
-    fn list(self: *const Builder) []const u8 {
-        return self.buf[0..self.len];
+    /// A walk of what has been built, with the MMU off: a test's own offsets into the buffer are
+    /// the addresses the walk reads. What a page table does with an address is
+    /// `v3d42_mmu.zig`'s business and not this file's.
+    fn walk(self: *Builder, m: *mmu.Mmu) Walker {
+        m.* = .{ .ram = &self.buf };
+        return Walker.init(m, 0, @intCast(self.len));
     }
 };
 
@@ -438,7 +457,8 @@ test "a packet's length is what moves the cursor to the next one" {
         n += 1;
     }
 
-    var w = Walker.init(b.list());
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
     var seen: usize = 0;
     while (try w.next()) |_| {
         try testing.expect(seen < n);
@@ -463,7 +483,8 @@ test "one opcode is six packets, told apart by four bits at the bottom" {
     b.field(0, 4, @backingInt(RenderModeCfg.clear_colors_part1));
     b.field(8, 32, 0xff00_3366); // the clear colour's low thirty-two bits
 
-    var w = Walker.init(b.list());
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
     const common = (try w.next()).?.render_common;
     try testing.expectEqual(@as(u32, 1920), common.width_in_pixels);
     try testing.expectEqual(@as(u32, 1080), common.height_in_pixels);
@@ -486,7 +507,8 @@ test "a store is not a load, though a VideoCore IV used that opcode for one" {
     b.field(28, 20, 0x8_7654);
     b.field(64, 32, 0x3e00_0000);
 
-    var w = Walker.init(b.list());
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
     const d = (try w.next()).?;
     try testing.expect(d == .store_tile_buffer_general);
     try testing.expectEqual(@as(u32, 0x3e00_0000), d.store_tile_buffer_general.address);
@@ -497,15 +519,17 @@ test "a store is not a load, though a VideoCore IV used that opcode for one" {
 test "an opcode the chip does not define stops the walk" {
     // There is no way past an unknown packet: without its length there is no next packet, and a
     // guess turns everything after it into whatever the guess made of it. Better to stop.
-    const bad = [_]u8{ 1, 2, 1 }; // a NOP, then opcode 2, which V3D 4.2 does not define
-    var w = Walker.init(&bad);
+    var bad = [_]u8{ 1, 2, 1 }; // a NOP, then opcode 2, which V3D 4.2 does not define
+    var m: mmu.Mmu = .{ .ram = &bad };
+    var w = Walker.init(&m, 0, bad.len);
     try testing.expect((try w.next()).? == .other);
     try testing.expectError(error.UnknownPacket, w.next());
 }
 
 test "a packet whose payload runs off the end is not read" {
-    const cut = [_]u8{ 107, 0, 0, 0 }; // a clip window wants nine bytes and has four
-    var w = Walker.init(&cut);
+    var cut = [_]u8{ 107, 0, 0, 0 }; // a clip window wants nine bytes and has four
+    var m: mmu.Mmu = .{ .ram = &cut };
+    var w = Walker.init(&m, 0, cut.len);
     try testing.expectError(error.Truncated, w.next());
 }
 
@@ -520,7 +544,8 @@ test "a list ends at its halt, not at its last byte" {
     b.op(.clip_window);
     b.field(0, 64, 0xffff_ffff_ffff_ffff);
 
-    var w = Walker.init(b.list());
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
     try testing.expect((try w.next()).? == .other);
     try testing.expect((try w.next()).?.other == .halt);
     try testing.expectEqual(@as(?Decoded, null), try w.next());
@@ -556,7 +581,8 @@ test "the packets a frame is made of read back as what was written" {
     b.field(0, 12, 2);
     b.field(12, 12, 3);
 
-    var w = Walker.init(b.list());
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
     const bin = (try w.next()).?.tile_binning_mode_cfg;
     try testing.expectEqual(@as(u32, 640), bin.width_in_pixels);
     try testing.expectEqual(@as(u32, 480), bin.height_in_pixels);

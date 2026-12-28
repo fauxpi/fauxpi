@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const qpu = @import("qpu42.zig");
+const mmu = @import("v3d42_mmu.zig");
 
 /// How long the record is. A driver allocates attribute records straight after it, so this is
 /// also where the first of those begins.
@@ -88,22 +89,12 @@ pub const AttributeType = enum(u3) {
     _,
 };
 
-fn u32At(ram: []const u8, phys: u32) u32 {
-    if (phys + 4 > ram.len) return 0;
-    return std.mem.readInt(u32, ram[phys..][0..4], .little);
-}
-
-fn u16At(ram: []const u8, phys: u32) u16 {
-    if (phys + 2 > ram.len) return 0;
-    return std.mem.readInt(u16, ram[phys..][0..2], .little);
-}
-
-fn shaderAddrAt(ram: []const u8, code_word: u32, uniforms_word: u32) ShaderAddr {
-    const w = u32At(ram, code_word);
+fn shaderAddrAt(m: *mmu.Mmu, code_word: u32, uniforms_word: u32) ShaderAddr {
+    const w = m.read32(code_word);
     return .{
         // The address is the word with its three flag bits taken off, the code being aligned.
         .code = w & ~@as(u32, 7),
-        .uniforms = u32At(ram, uniforms_word),
+        .uniforms = m.read32(uniforms_word),
         .four_way_threadable = w & 1 != 0,
         .start_in_final_thread_section = w & 2 != 0,
         .propagate_nans = w & 4 != 0,
@@ -111,27 +102,27 @@ fn shaderAddrAt(ram: []const u8, code_word: u32, uniforms_word: u32) ShaderAddr 
 }
 
 /// Reads the shader record a GL Shader State packet pointed at.
-pub fn readRecord(ram: []const u8, phys: u32) ShaderRecord {
-    const flags = u32At(ram, phys);
+pub fn readRecord(m: *mmu.Mmu, addr: u32) ShaderRecord {
+    const flags = m.read32(addr);
     return .{
         .point_size_in_shaded_vertex_data = flags & (1 << 0) != 0,
         .enable_clipping = flags & (1 << 1) != 0,
         .fragment_shader_does_z_writes = flags & (1 << 8) != 0,
         .turn_off_early_z = flags & (1 << 9) != 0,
         .number_of_varyings = @truncate(flags >> 24),
-        .default_attribute_values = u32At(ram, phys + 8),
-        .fragment = shaderAddrAt(ram, phys + 12, phys + 16),
-        .vertex = shaderAddrAt(ram, phys + 20, phys + 24),
-        .coordinate = shaderAddrAt(ram, phys + 28, phys + 32),
+        .default_attribute_values = m.read32(addr + 8),
+        .fragment = shaderAddrAt(m, addr + 12, addr + 16),
+        .vertex = shaderAddrAt(m, addr + 20, addr + 24),
+        .coordinate = shaderAddrAt(m, addr + 28, addr + 32),
     };
 }
 
 /// Reads the attribute record `index` of a draw, the records following the shader record.
-pub fn readAttribute(ram: []const u8, record_phys: u32, index: u5) AttributeRecord {
-    const p = record_phys + record_size + @as(u32, index) * attribute_record_size;
-    const w = u32At(ram, p + 4);
+pub fn readAttribute(m: *mmu.Mmu, record_addr: u32, index: u5) AttributeRecord {
+    const p = record_addr + record_size + @as(u32, index) * attribute_record_size;
+    const w = m.read32(p + 4);
     return .{
-        .address = u32At(ram, p),
+        .address = m.read32(p),
         .vec_size = @truncate(w & 3),
         .kind = @fromBackingInt(@intCast(@as(u3, @truncate((w >> 2) & 7)))),
         .signed = w & (1 << 5) != 0,
@@ -139,9 +130,9 @@ pub fn readAttribute(ram: []const u8, record_phys: u32, index: u5) AttributeReco
         .read_as_int = w & (1 << 7) != 0,
         .values_read_by_coordinate_shader = @truncate((w >> 8) & 0xf),
         .values_read_by_vertex_shader = @truncate((w >> 12) & 0xf),
-        .instance_divisor = u16At(ram, p + 6),
-        .stride = u32At(ram, p + 8),
-        .maximum_index = u32At(ram, p + 12),
+        .instance_divisor = m.read16(p + 6),
+        .stride = m.read32(p + 8),
+        .maximum_index = m.read32(p + 12),
     };
 }
 
@@ -164,10 +155,10 @@ pub fn componentSize(k: AttributeType) u32 {
 /// Reads one component of one vertex of an attribute array, as a float in the register the
 /// shader will see. The chip converts on the way into the VPM, so a shader reading a byte
 /// attribute sees a float and never knows how it was stored.
-pub fn attributeComponent(ram: []const u8, a: AttributeRecord, vertex: u32, component: u3) u32 {
+pub fn attributeComponent(m: *mmu.Mmu, a: AttributeRecord, vertex: u32, component: u3) u32 {
     const size = componentSize(a.kind);
     const p = a.address +% vertex *% a.stride +% @as(u32, component) *% size;
-    const raw = u32At(ram, p);
+    const raw = m.read32(p);
     return switch (a.kind) {
         .float => raw,
         .half_float => @bitCast(@as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(raw))))))),
@@ -210,43 +201,43 @@ fn byteOrShort(a: AttributeRecord, raw: u32, comptime bits: u5) u32 {
     return @bitCast(v / scale);
 }
 
-/// How long the shader program at `phys` is, in instructions.
+/// How long the shader program at `addr` is, in instructions.
 ///
 /// The record does not say, so the end has to be recognised: a V3D 4.2 shader finishes with a
 /// thread switch and the two delay slots the switch takes to arrive, and a compiler fills those
 /// with nothing. Stop at the thread switch itself and the writes in its delay slots are lost --
 /// which for a fragment shader is the pixel.
-pub fn programLength(ram: []const u8, phys: u32, limit: usize) usize {
-    if (phys >= ram.len) return 0;
-    const available = @min(limit, (ram.len - phys) / 8);
+pub fn programLength(m: *mmu.Mmu, addr: u32, limit: usize) usize {
     var i: usize = 0;
-    while (i < available) : (i += 1) {
-        const word = std.mem.readInt(u64, ram[phys + i * 8 ..][0..8], .little);
+    while (i < limit) : (i += 1) {
+        const word = m.read64(addr +% @as(u32, @intCast(i * 8)));
+        // Unmapped memory reads as zero, and zero is not an instruction, so a program that runs
+        // off the end of what the table maps ends here rather than reading on into nothing.
         const d = qpu.decode(word) orelse return i;
         if (d != .alu or !d.alu.sig.thrsw) continue;
         // A thread switch in the middle of a shader yields to the other thread and carries
         // work; the one that ends a shader is followed by two instructions that do nothing.
-        if (i + 2 >= available) return available;
-        if (isIdle(ram, phys, i + 1) and isIdle(ram, phys, i + 2)) return i + 3;
+        if (i + 2 >= limit) return limit;
+        if (isIdle(m, addr, i + 1) and isIdle(m, addr, i + 2)) return i + 3;
     }
-    return available;
+    return limit;
 }
 
-fn isIdle(ram: []const u8, phys: u32, index: usize) bool {
-    const word = std.mem.readInt(u64, ram[phys + index * 8 ..][0..8], .little);
+fn isIdle(m: *mmu.Mmu, addr: u32, index: usize) bool {
+    const word = m.read64(addr +% @as(u32, @intCast(index * 8)));
     const d = qpu.decode(word) orelse return false;
     if (d != .alu) return false;
     const a = d.alu;
     return a.op_add == .nop and a.op_mul == .nop and std.meta.eql(a.sig, qpu.Sig{});
 }
 
-/// Reads the program at `phys` into `out`, returning the part of it that is the program; null if
+/// Reads the program at `addr` into `out`, returning the part of it that is the program; null if
 /// `out` is too small for it.
-pub fn readProgram(ram: []const u8, phys: u32, out: []qpu.Inst) ?[]const qpu.Inst {
-    const len = programLength(ram, phys, out.len + 1);
+pub fn readProgram(m: *mmu.Mmu, addr: u32, out: []qpu.Inst) ?[]const qpu.Inst {
+    const len = programLength(m, addr, out.len + 1);
     if (len > out.len) return null;
     for (out[0..len], 0..) |*inst, i| {
-        inst.* = std.mem.readInt(u64, ram[phys + i * 8 ..][0..8], .little);
+        inst.* = m.read64(addr +% @as(u32, @intCast(i * 8)));
     }
     return out[0..len];
 }
@@ -255,8 +246,14 @@ pub fn readProgram(ram: []const u8, phys: u32, out: []qpu.Inst) ?[]const qpu.Ins
 
 const testing = std.testing;
 
-fn put32(ram: []u8, phys: u32, v: u32) void {
-    std.mem.writeInt(u32, ram[phys..][0..4], v, .little);
+fn put32(ram: []u8, at: u32, v: u32) void {
+    std.mem.writeInt(u32, ram[at..][0..4], v, .little);
+}
+
+/// A view of memory with the MMU off, where an address a record carries is the address the test
+/// wrote it at. What the table does with one is `v3d42_mmu.zig`'s business, not these tests'.
+fn flat(ram: []u8) mmu.Mmu {
+    return .{ .ram = ram };
 }
 
 test "a record names three shaders, not two" {
@@ -265,6 +262,7 @@ test "a record names three shaders, not two" {
     // the coordinate shader's belongs gives a frame the right positions and no colours, which
     // is a far quieter failure than a crash.
     var ram: [256]u8 = @splat(0);
+    var m = flat(&ram);
     put32(&ram, 0, 0x0100_0002); // 1 varying... no: the count is the top byte
     put32(&ram, 0, (3 << 24) | (1 << 1)); // three varyings, clipping on
     put32(&ram, 8, 0x0000_2000); // default attribute values
@@ -275,7 +273,7 @@ test "a record names three shaders, not two" {
     put32(&ram, 28, 0x0000_3400 | 2); // coordinate code, final thread section
     put32(&ram, 32, 0x0000_3500);
 
-    const r = readRecord(&ram, 0);
+    const r = readRecord(&m, 0);
     try testing.expectEqual(@as(u8, 3), r.number_of_varyings);
     try testing.expect(r.enable_clipping);
     try testing.expectEqual(@as(u32, 0x3000), r.fragment.code);
@@ -294,6 +292,7 @@ test "an attribute says separately what each shader reads of it" {
     // the vertex shader alone. The two counts are what pack the VPM, and swapping them hands a
     // coordinate shader a colour and a vertex shader nothing.
     var ram: [256]u8 = @splat(0);
+    var m = flat(&ram);
     put32(&ram, record_size + 0, 0x0000_8000);
     put32(&ram, record_size + 4, 3 | // four components
         (@as(u32, @backingInt(AttributeType.float)) << 2) |
@@ -302,7 +301,7 @@ test "an attribute says separately what each shader reads of it" {
     put32(&ram, record_size + 8, 16); // the stride
     put32(&ram, record_size + 12, 99);
 
-    const a = readAttribute(&ram, 0, 0);
+    const a = readAttribute(&m, 0, 0);
     try testing.expectEqual(@as(u32, 0x8000), a.address);
     try testing.expectEqual(@as(u3, 4), componentCount(a));
     try testing.expectEqual(AttributeType.float, a.kind);
@@ -316,6 +315,7 @@ test "a vertex is read at its stride, and converted on the way in" {
     // The chip converts an attribute into a float as it loads it, so a shader reading a colour
     // stored as a normalised byte sees a number between zero and one and never knows.
     var ram: [512]u8 = @splat(0);
+    var m = flat(&ram);
     put32(&ram, record_size + 0, 128); // the array
     put32(&ram, record_size + 4, 1 | (@as(u32, @backingInt(AttributeType.float)) << 2));
     put32(&ram, record_size + 8, 8); // two floats a vertex
@@ -324,10 +324,10 @@ test "a vertex is read at its stride, and converted on the way in" {
     put32(&ram, 128 + 8, @bitCast(@as(f32, 3.0))); // the second vertex
     put32(&ram, 128 + 12, @bitCast(@as(f32, 4.0)));
 
-    const a = readAttribute(&ram, 0, 0);
-    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(attributeComponent(&ram, a, 0, 0))));
-    try testing.expectEqual(@as(f32, 2.0), @as(f32, @bitCast(attributeComponent(&ram, a, 0, 1))));
-    try testing.expectEqual(@as(f32, 3.0), @as(f32, @bitCast(attributeComponent(&ram, a, 1, 0))));
+    const a = readAttribute(&m, 0, 0);
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(attributeComponent(&m, a, 0, 0))));
+    try testing.expectEqual(@as(f32, 2.0), @as(f32, @bitCast(attributeComponent(&m, a, 0, 1))));
+    try testing.expectEqual(@as(f32, 3.0), @as(f32, @bitCast(attributeComponent(&m, a, 1, 0))));
 
     // The same array read as normalised bytes: 255 becomes 1.0, not 255.0
     var b = a;
@@ -337,12 +337,12 @@ test "a vertex is read at its stride, and converted on the way in" {
     ram[200] = 255;
     ram[201] = 128;
     b.address = 200;
-    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(attributeComponent(&ram, b, 0, 0))));
-    try testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), @as(f32, @bitCast(attributeComponent(&ram, b, 1, 0))), 1e-6);
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(attributeComponent(&m, b, 0, 0))));
+    try testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), @as(f32, @bitCast(attributeComponent(&m, b, 1, 0))), 1e-6);
 
     // And read as an integer instead, which a shader asks for when it wants the bits
     b.read_as_int = true;
-    try testing.expectEqual(@as(u32, 255), attributeComponent(&ram, b, 0, 0));
+    try testing.expectEqual(@as(u32, 255), attributeComponent(&m, b, 0, 0));
 }
 
 test "a shader ends at its thread switch's delay slots, not at the switch" {
@@ -350,6 +350,7 @@ test "a shader ends at its thread switch's delay slots, not at the switch" {
     // Stopping at the thread switch itself drops the two instructions after it -- and a
     // compiler puts the shader's last writes there as often as not.
     var ram: [512]u8 = @splat(0);
+    var m = flat(&ram);
     const code = [_]qpu.Inst{
         qpu.encode(.{ .op_add = .eidx, .add_waddr = qpu.W.r0, .add_magic = true, .op_mul = .nop }).?,
         qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?,
@@ -360,10 +361,10 @@ test "a shader ends at its thread switch's delay slots, not at the switch" {
     };
     for (code, 0..) |inst, i| std.mem.writeInt(u64, ram[64 + i * 8 ..][0..8], inst, .little);
 
-    try testing.expectEqual(@as(usize, 4), programLength(&ram, 64, 64));
+    try testing.expectEqual(@as(usize, 4), programLength(&m, 64, 64));
 
     var buf: [8]qpu.Inst = undefined;
-    const read = readProgram(&ram, 64, &buf).?;
+    const read = readProgram(&m, 64, &buf).?;
     try testing.expectEqual(@as(usize, 4), read.len);
     try testing.expectEqual(code[3], read[3]);
 }
@@ -373,6 +374,7 @@ test "a thread switch in the middle of a shader is not its end" {
     // texture unit. That switch carries work after it, and a model that took it for the end
     // would run half a shader and write half a pixel.
     var ram: [512]u8 = @splat(0);
+    var m = flat(&ram);
     const code = [_]qpu.Inst{
         qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?,
         qpu.encode(.{ .op_add = .eidx, .add_waddr = qpu.W.r0, .add_magic = true, .op_mul = .nop }).?,
@@ -383,5 +385,5 @@ test "a thread switch in the middle of a shader is not its end" {
         qpu.nop(),
     };
     for (code, 0..) |inst, i| std.mem.writeInt(u64, ram[64 + i * 8 ..][0..8], inst, .little);
-    try testing.expectEqual(@as(usize, 7), programLength(&ram, 64, 64));
+    try testing.expectEqual(@as(usize, 7), programLength(&m, 64, 64));
 }
