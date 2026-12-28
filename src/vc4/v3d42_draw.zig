@@ -155,6 +155,9 @@ pub fn shadeBatch(
         .uniforms = readUniforms(m, addr.uniforms, uniform_buf),
         .vpm_in = vpm_buf[0..vpm_words],
         .code_addr = addr.code,
+        // A vertex shader may sample as readily as a fragment one, and reads through the same
+        // page table the rest of the job does.
+        .memory = m,
     };
     const result = try sim.run(program, &env);
 
@@ -565,6 +568,9 @@ pub const RasterOptions = struct {
 pub fn rasterizeTriangle(
     fs_program: []const qpu.Inst,
     fs_uniforms: []align(1) const u32,
+    /// What the fragment shader's texture unit reads through. Null where there is none, which a
+    /// shader that never samples does not notice and one that does stops on.
+    memory: ?*mmu.Mmu,
     tile: *Tile,
     v0: ShadedVertex,
     v1: ShadedVertex,
@@ -585,7 +591,7 @@ pub fn rasterizeTriangle(
     const y0: u32 = clampToTile(@min(v0.y(), @min(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
     const y1: u32 = clampToTile(@max(v0.y(), @max(v1.y(), v2.y())) - @as(f32, @floatFromInt(tile.origin_y)), tile.height);
 
-    var batch: Batch = .{ .tile = tile, .v = .{ v0, v1, v2 }, .sign = sign, .area = area, .opts = opts };
+    var batch: Batch = .{ .tile = tile, .v = .{ v0, v1, v2 }, .sign = sign, .area = area, .opts = opts, .memory = memory };
     var y = y0;
     while (y <= y1) : (y += 1) {
         var x = x0;
@@ -611,6 +617,8 @@ const Batch = struct {
     sign: f32,
     area: f32,
     opts: RasterOptions,
+
+    memory: ?*mmu.Mmu = null,
 
     count: usize = 0,
     px: [lanes]u32 = @splat(0),
@@ -690,6 +698,7 @@ const Batch = struct {
             // Only the lanes that were filled cover anything, which is what `msf` reports and
             // what keeps a shader from drawing with the leftovers of the batch before.
             .ms_mask = laneMask(self.count),
+            .memory = self.memory,
         };
         const result = try sim.run(program, &env);
         if (result.tlb_color) |color| {
@@ -761,7 +770,7 @@ test "a triangle fills the pixels it covers and no others" {
     tile.clear(0xff00_0000, 1.0);
 
     // A right triangle over the tile's top left corner
-    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
 
     // Inside, well clear of the hypotenuse
     try testing.expectEqual(@as(u32, 0xff00_ff00), tile.at(2, 2));
@@ -783,7 +792,7 @@ test "a triangle larger than one batch is drawn whole" {
     var tile: Tile = .{};
     tile.clear(0, 1.0);
 
-    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(63, 0) }, .{ .xy = pack(0, 63) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(63, 0) }, .{ .xy = pack(0, 63) }, .{});
 
     var drawn: usize = 0;
     for (0..tile.height) |y| {
@@ -799,7 +808,7 @@ test "a triangle larger than one batch is drawn whole" {
     // one a rasteriser forgets, because every other batch flushed itself by being full.
     var small: Tile = .{};
     small.clear(0, 1.0);
-    try rasterizeTriangle(fs, &unifs, &small, .{ .xy = pack(10, 10) }, .{ .xy = pack(14, 10) }, .{ .xy = pack(10, 14) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &small, .{ .xy = pack(10, 10) }, .{ .xy = pack(14, 10) }, .{ .xy = pack(10, 14) }, .{});
     try testing.expect(small.at(11, 11) != 0);
 }
 
@@ -822,7 +831,7 @@ test "a varying is interpolated against W, not across the screen" {
     // All at the same depth: the varying is a plain average of the weights
     var flat_tile: Tile = .{};
     flat_tile.clear(0, 1.0);
-    try rasterizeTriangle(fs, &.{}, &flat_tile, v0, v1, v2, .{});
+    try rasterizeTriangle(fs, &.{}, null, &flat_tile, v0, v1, v2, .{});
     const flat: f32 = @bitCast(flat_tile.at(8, 8));
 
     // Now put the far corners four times as far away. Perspective-correct interpolation leans
@@ -831,7 +840,7 @@ test "a varying is interpolated against W, not across the screen" {
     v2.recip_w = 0.25;
     var deep_tile: Tile = .{};
     deep_tile.clear(0, 1.0);
-    try rasterizeTriangle(fs, &.{}, &deep_tile, v0, v1, v2, .{});
+    try rasterizeTriangle(fs, &.{}, null, &deep_tile, v0, v1, v2, .{});
     const deep: f32 = @bitCast(deep_tile.at(8, 8));
 
     try testing.expect(flat > 0.25 and flat < 1.0);
@@ -859,7 +868,7 @@ test "a fragment behind what is already drawn is thrown away" {
     const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
     const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
 
-    try rasterizeTriangle(fs, &near, &tile, a, b, c, .{});
+    try rasterizeTriangle(fs, &near, null, &tile, a, b, c, .{});
     try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
 
     // The same triangle, farther away: thrown away
@@ -869,12 +878,12 @@ test "a fragment behind what is already drawn is thrown away" {
     d.z = 0.8;
     e.z = 0.8;
     f_.z = 0.8;
-    try rasterizeTriangle(fs, &far, &tile, d, e, f_, .{});
+    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{});
     try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
 
     // And with the test turned off it draws anyway, which is what a frame sorted back to front
     // relies on
-    try rasterizeTriangle(fs, &far, &tile, d, e, f_, .{ .depth_test = false });
+    try rasterizeTriangle(fs, &far, null, &tile, d, e, f_, .{ .depth_test = false });
     try testing.expectEqual(@as(u32, 0xff00_00ff), tile.at(4, 4));
 }
 
@@ -890,18 +899,18 @@ test "a triangle facing away is culled only when the frame asks" {
     // Wound the other way, so it faces away
     var tile: Tile = .{};
     tile.clear(0, 1.0);
-    try rasterizeTriangle(fs, &unifs, &tile, v0, v2, v1, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .cull_backfaces = true, .front_is_clockwise = true });
     try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
 
     // The same triangle wound the other way round is drawn
-    try rasterizeTriangle(fs, &unifs, &tile, v0, v1, v2, .{ .cull_backfaces = true, .front_is_clockwise = true });
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .cull_backfaces = true, .front_is_clockwise = true });
     try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(4, 4));
 
     // And with culling off, either winding draws -- the sign of the edge functions following the
     // winding rather than being fixed
     var both: Tile = .{};
     both.clear(0, 1.0);
-    try rasterizeTriangle(fs, &unifs, &both, v0, v2, v1, .{});
+    try rasterizeTriangle(fs, &unifs, null, &both, v0, v2, v1, .{});
     try testing.expectEqual(@as(u32, 0xffff_ffff), both.at(4, 4));
 }
 
@@ -916,13 +925,13 @@ test "a triangle is drawn where it is, not where the tile is" {
     var tile: Tile = .{ .origin_x = 64, .origin_y = 64 };
     tile.clear(0, 1.0);
     // A triangle entirely inside the second tile across and down
-    try rasterizeTriangle(fs, &unifs, &tile, .{ .xy = pack(70, 70) }, .{ .xy = pack(100, 70) }, .{ .xy = pack(70, 100) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(70, 70) }, .{ .xy = pack(100, 70) }, .{ .xy = pack(70, 100) }, .{});
     try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(10, 10));
     try testing.expectEqual(@as(u32, 0), tile.at(1, 1));
 
     // And a triangle in the first tile touches this one not at all
     var elsewhere: Tile = .{ .origin_x = 64, .origin_y = 64 };
     elsewhere.clear(0, 1.0);
-    try rasterizeTriangle(fs, &unifs, &elsewhere, .{ .xy = pack(0, 0) }, .{ .xy = pack(30, 0) }, .{ .xy = pack(0, 30) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .xy = pack(0, 0) }, .{ .xy = pack(30, 0) }, .{ .xy = pack(0, 30) }, .{});
     for (elsewhere.color) |c| try testing.expectEqual(@as(u32, 0), c);
 }

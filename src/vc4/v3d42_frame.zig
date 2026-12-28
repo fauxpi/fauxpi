@@ -23,6 +23,7 @@ const cl = @import("v3d42_cl.zig");
 const record = @import("v3d42_shader.zig");
 const draw_mod = @import("v3d42_draw.zig");
 const mmu = @import("v3d42_mmu.zig");
+const texture = @import("v3d42_texture.zig");
 
 pub const Tile = draw_mod.Tile;
 pub const tile_size = draw_mod.tile_size;
@@ -257,7 +258,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
 
             const span = draw_mod.tileSpan(shaded[0], shaded[1], shaded[2], tile_size, tile_size, across, down);
             if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
-            try draw_mod.rasterizeTriangle(fs, fs_uniforms, tile, shaded[0], shaded[1], shaded[2], .{});
+            try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, shaded[0], shaded[1], shaded[2], .{});
         }
     }
 }
@@ -307,6 +308,9 @@ const Scene = struct {
     const bcl: u32 = 0x3000;
     const rcl: u32 = 0x3400;
     const target: u32 = 0x8000;
+    const tex_state: u32 = 0x4000;
+    const tex_sampler: u32 = 0x4100;
+    const tex_image: u32 = 0x5000;
 
     fn put32(self: Scene, phys: u32, v: u32) void {
         std.mem.writeInt(u32, self.ram[phys..][0..4], v, .little);
@@ -331,6 +335,16 @@ const Scene = struct {
             if ((value >> @intCast(i)) & 1 == 0) continue;
             const at = bit + i;
             self.ram[phys + 1 + at / 8] |= @as(u8, 1) << @intCast(at % 8);
+        }
+    }
+
+    /// Sets a field of a record -- a texture's or a sampler's, not a packet's -- at the bit
+    /// offset the chip's own table gives it.
+    fn recordBits(self: Scene, phys: u32, bit: u16, width: u16, value: u64) void {
+        for (0..width) |i| {
+            if ((value >> @intCast(i)) & 1 == 0) continue;
+            const at = bit + i;
+            self.ram[phys + at / 8] |= @as(u8, 1) << @intCast(at % 8);
         }
     }
 
@@ -367,6 +381,64 @@ fn flatFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
         .mul_magic = true,
     }).?;
     return buf[0..2];
+}
+
+/// A fragment shader that samples a texture and writes the texel to the tile buffer: the uniform
+/// stream's coordinate, then the unit's two configuration words, then the retiring write and one
+/// `ldtmu` to collect the answer.
+///
+/// The texture is read as R32F, whose channel comes back as the word that was in memory, so what
+/// reaches the tile is the texel's own bits. A shader converting four channels into a packed
+/// colour would need the 16-bit packing instructions this model does not run yet, and this is
+/// about whether a texel reaches a pixel at all.
+fn texturedFragmentShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 10, .sig_magic = false, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop }).?;
+    buf[2] = qpu.encode(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop }).?;
+    buf[3] = qpu.encode(.{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .a },
+        .raddr_a = 10,
+        .mul_waddr = qpu.W.tmus,
+        .mul_magic = true,
+    }).?;
+    buf[4] = qpu.encode(.{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop }).?;
+    buf[5] = qpu.encode(.{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .r0 },
+        .mul_waddr = qpu.W.tlb,
+        .mul_magic = true,
+    }).?;
+    return buf[0..6];
+}
+
+/// Gives a scene a 4 by 4 R32F texture and the fragment shader that samples it, in place of the
+/// flat shader `buildScene` left behind.
+fn addTexture(s: Scene, texel: u32) void {
+    s.recordBits(Scene.tex_state, 0, 32, Scene.tex_image);
+    s.recordBits(Scene.tex_state, 58, 14, 4); // four across
+    s.recordBits(Scene.tex_state, 72, 14, 4); // and four down
+    s.recordBits(Scene.tex_state, 100, 7, @backingInt(texture.DataFormat.r32f));
+    s.recordBits(Scene.tex_state, 108, 3, @backingInt(texture.Swizzle.red));
+    s.recordBits(Scene.tex_state, 111, 3, @backingInt(texture.Swizzle.green));
+    s.recordBits(Scene.tex_state, 114, 3, @backingInt(texture.Swizzle.blue));
+    s.recordBits(Scene.tex_state, 117, 3, @backingInt(texture.Swizzle.alpha));
+    // Nearest in all three filters, and clamped, so the lookup has one answer and no opinion.
+    s.recordBits(Scene.tex_sampler, 0, 3, 7);
+    s.recordBits(Scene.tex_sampler, 48, 3, @backingInt(texture.WrapMode.clamp));
+    s.recordBits(Scene.tex_sampler, 51, 3, @backingInt(texture.WrapMode.clamp));
+    s.put32(Scene.tex_image, texel);
+
+    // The coordinate lands in the first texel; the two configuration words carry one word back,
+    // in the wide type, in the spare low bits of the records' own addresses.
+    s.put32(Scene.fs_unif + 0, @bitCast(@as(f32, 0.1)));
+    s.put32(Scene.fs_unif + 4, Scene.tex_state | 1);
+    s.put32(Scene.fs_unif + 8, Scene.tex_sampler | 1);
+
+    var buf: [16]qpu.Inst = undefined;
+    s.program(Scene.fs, texturedFragmentShader(&buf));
 }
 
 fn pack16(x: i32, y: i32) u32 {
@@ -705,4 +777,76 @@ test "a store with no address throws the tile away rather than writing to zero" 
 
     // The bottom of memory is untouched, the control lists excepted
     for (ram[0..0x1000]) |b| try testing.expectEqual(@as(u8, 0), b);
+}
+
+test "a textured triangle reaches the frame, through the page table like everything else" {
+    // The whole path at once: a bin list naming a shader record, a vertex shader placing a
+    // triangle, a fragment shader that configures the texture unit and samples it, and a tile
+    // store putting what it drew where the guest will look. And then the same scene again with
+    // every one of its pages somewhere else, because the texture, its two records and the texel
+    // itself are read through the page table exactly as the lists are -- a model that handed the
+    // unit raw memory would pass flat and read nothing here.
+    const texel: u32 = 0x1234_5678;
+    const clear: u32 = 0x0000_00ff;
+
+    const flat_ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(flat_ram);
+    @memset(flat_ram, 0);
+    const s = buildScene(flat_ram, 0, .{ .{ 10, 10 }, .{ 60, 10 }, .{ 10, 60 } });
+    addTexture(s, texel);
+    const rcl_end = buildRenderList(s, 2, 2, clear);
+
+    const before = try testing.allocator.dupe(u8, flat_ram);
+    defer testing.allocator.free(before);
+
+    var flat: mmu.Mmu = .{ .ram = flat_ram };
+    const flat_bin = try runBin(&flat, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&flat, Scene.rcl, rcl_end, &flat_bin);
+    try testing.expect(flat.fault == null);
+
+    // The same memory, page by page, in the opposite order, with a table above it.
+    const pages: u32 = 0x20000 / mmu.page_size;
+    const ram = try testing.allocator.alloc(u8, 0x42000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const pt_page: u32 = 0x20;
+    const first: u32 = pt_page + 1;
+    for (0..pages) |i| {
+        const phys_page = first + (pages - 1 - @as(u32, @intCast(i)));
+        const pte = phys_page | mmu.PTE_VALID | mmu.PTE_WRITEABLE;
+        const entry_at = (pt_page << mmu.page_shift) + i * 4;
+        std.mem.writeInt(u32, ram[entry_at..][0..4], pte, .little);
+        @memcpy(
+            ram[phys_page << mmu.page_shift ..][0..mmu.page_size],
+            before[i * mmu.page_size ..][0..mmu.page_size],
+        );
+    }
+
+    var m: mmu.Mmu = .{ .ram = ram, .pt_page = pt_page, .enabled = true };
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    try testing.expect(m.fault == null);
+    try testing.expectEqual(flat_bin.draw_count, bin.draw_count);
+
+    const stride = 2 * tile_size * 4;
+    var y: u32 = 0;
+    var textured: usize = 0;
+    var cleared: usize = 0;
+    while (y < 128) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 128) : (x += 1) {
+            const at = Scene.target + y * stride + x * 4;
+            const want = std.mem.readInt(u32, flat_ram[at..][0..4], .little);
+            // Each pixel is either the texel the shader sampled or the colour the tile was
+            // cleared to, and nothing else: a lookup that answered with something of its own
+            // would show up here as a third value.
+            if (want == texel) textured += 1 else if (want == clear) cleared += 1;
+            try testing.expectEqual(want, m.read32(at));
+        }
+    }
+    try testing.expectEqual(@as(usize, 128 * 128), textured + cleared);
+    // The triangle really covered pixels, so a frame of nothing but clear cannot pass, and it
+    // did not cover all of them, so neither can a shader that ran everywhere.
+    try testing.expect(textured > 1000);
+    try testing.expect(cleared > 1000);
 }
