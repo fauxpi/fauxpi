@@ -262,13 +262,44 @@ pub const Rng = struct {
     }
 };
 
+/// BCM2711 AVS monitor (`brcm,bcm2711-avs-monitor`) at `0xfd5d2000`, on the SCB bus with GENET and
+/// the PCI Express controller rather than among the peripherals. It watches the chip's voltage and
+/// frequency as well, none of which is modelled; the temperature it reports is `Thermal`'s, so a
+/// board has one temperature however it is asked for it.
+pub const AvsMonitor = struct {
+    pub const BASE_ADDR: u32 = 0xfd5d_2000;
+    /// As the Pi 4's own device tree asks for it.
+    pub const SIZE: u32 = 0xf00;
+    /// `AVS_RO_TEMP_STATUS`: the only register of it Linux reads.
+    pub const RO_TEMP_STATUS: u32 = 0x200;
+};
+
 /// BCM2835 Thermal Sensor (`brcm,bcm2835-thermal`) at `0x20212000` (size `0x08`).
 pub const Thermal = struct {
     pub const BASE_ADDR: u32 = 0x20212000;
     pub const SIZE: u32 = 0x08;
 
+    /// The thermal zone's coefficients from `bcm2711.dtsi`, for `avsRoTempStatus`.
+    const AVS_SLOPE_MC: i32 = -487;
+    const AVS_OFFSET_MC: i32 = 410_040;
+    /// Both of the bits that say the reading is good. Linux takes either, and a real one sets both.
+    const AVS_VALID: u32 = (1 << 16) | (1 << 10);
+
     ctl: u32 = 0,
     temperature_mc: i32 = 42_000,
+
+    /// How a BCM2711 is asked for the same temperature: the AVS monitor's `AVS_RO_TEMP_STATUS`,
+    /// a ten-bit code with two bits above it that say the reading can be believed. Linux answers
+    /// every read with an error while neither is set, and the thermal zone gives up and disables
+    /// itself -- so a register read as nothing costs a Pi 4 its temperature altogether.
+    ///
+    /// The code runs the other way from the BCM2835's. `bcm2711.dtsi` gives the zone the
+    /// coefficients `<(-487) 410040>` and Linux works the temperature out as `slope * code +
+    /// offset`, so the code is how far below that offset the chip is, in 487ths of a degree.
+    pub fn avsRoTempStatus(self: *const Thermal) u32 {
+        const code = std.math.clamp(@divTrunc(AVS_OFFSET_MC - self.temperature_mc, -AVS_SLOPE_MC), 0, 1023);
+        return AVS_VALID | @as(u32, @intCast(code));
+    }
 
     pub fn read32(self: *const Thermal, offset: u32) u32 {
         return switch (offset) {

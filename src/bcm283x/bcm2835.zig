@@ -99,6 +99,12 @@ pub const Bcm2835 = struct {
         pub fn hasPcie(self: SocKind) bool {
             return self == .bcm2711;
         }
+
+        /// Whether the chip reports its temperature through the AVS monitor. A BCM2711 does; the
+        /// earlier chips have a thermal sensor of their own among the peripherals instead.
+        pub fn hasAvsMonitor(self: SocKind) bool {
+            return self == .bcm2711;
+        }
     };
 
     pub const TIMER_BASE: u32 = 0x20003000;
@@ -1515,6 +1521,7 @@ pub const Bcm2835 = struct {
             (addr -% local_intc_mod.LocalIntc.BASE_ADDR < local_intc_mod.LocalIntc.SIZE) or
             (self.soc.hasGic() and isGicAddr(addr)) or
             (self.soc.hasGenet() and isGenetAddr(addr)) or
+            (self.soc.hasAvsMonitor() and isAvsAddr(addr)) or
             (self.soc.hasPcie() and (isPcieAddr(addr) or self.isXhciAddr(addr)));
     }
 
@@ -1529,6 +1536,12 @@ pub const Bcm2835 = struct {
     /// it where it is and the dispatch has to pick it out the way it does the GIC's.
     inline fn isGenetAddr(addr: u32) bool {
         return addr -% genet_mod.Genet.BASE_ADDR < genet_mod.Genet.SIZE;
+    }
+
+    /// Whether `addr` is the AVS monitor's window, on the same SCB bus as GENET and picked out
+    /// the same way.
+    inline fn isAvsAddr(addr: u32) bool {
+        return addr -% pm_mod.AvsMonitor.BASE_ADDR < pm_mod.AvsMonitor.SIZE;
     }
 
     /// Whether `addr` is the PCIe controller's own window, which is on the same SCB bus as GENET
@@ -1859,6 +1872,10 @@ pub const Bcm2835 = struct {
         if (self.soc.hasGenet() and isGenetAddr(addr)) {
             return self.genet.read32(addr - genet_mod.Genet.BASE_ADDR);
         }
+        if (self.soc.hasAvsMonitor() and isAvsAddr(addr)) {
+            const off = addr - pm_mod.AvsMonitor.BASE_ADDR;
+            return if (off == pm_mod.AvsMonitor.RO_TEMP_STATUS) self.thermal.avsRoTempStatus() else 0;
+        }
         if (self.soc.hasPcie()) {
             if (isPcieAddr(addr)) return self.pcie.read32(addr - pcie_mod.Pcie.BASE_ADDR);
             if (self.xhci_window) |w| {
@@ -2077,6 +2094,9 @@ pub const Bcm2835 = struct {
             self.gic.write32(self.mmio_core, dist, addr - base, val);
             return;
         }
+        // Nothing the AVS monitor is told changes what it reports: what FauxPi models of it is
+        // the temperature, and that is the board's, not something a guest sets.
+        if (self.soc.hasAvsMonitor() and isAvsAddr(addr)) return;
         if (self.soc.hasGenet() and isGenetAddr(addr)) {
             self.genet.write32(addr - genet_mod.Genet.BASE_ADDR, val, self.vc_ram);
             // The write may have sent a frame, or cleared what the chip was reporting
@@ -3805,4 +3825,37 @@ test "Bcm2835 PCI configuration space takes a write narrower than a word" {
     soc.write32(sw_init, 3);
     soc.write8(sw_init, 0);
     try std.testing.expectEqual(@as(u32, 0), soc.read32(sw_init));
+}
+
+test "Bcm2835 reports a Pi 4's temperature through the AVS monitor" {
+    const ram = try std.heap.page_allocator.alloc(u8, Bcm2835.BUS_RAM_SIZE);
+    defer std.heap.page_allocator.free(ram);
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setSoc(.bcm2711);
+    soc.setBoardRam(1024 * 1024 * 1024, 64 * 1024 * 1024);
+
+    const status = soc.read32(pm_mod.AvsMonitor.BASE_ADDR + pm_mod.AvsMonitor.RO_TEMP_STATUS);
+
+    // Linux reads this one register, through a syscon, and answers every read with an error while
+    // neither of these bits is set. The thermal zone then disables itself for the rest of the run.
+    try std.testing.expect(status & ((1 << 16) | (1 << 10)) != 0);
+
+    // The temperature it works out of the code, with the coefficients the Pi 4's own device tree
+    // gives the zone. It has to be the board's own, the same one its earlier chips report.
+    const temp_mc = -487 * @as(i32, @intCast(status & 0x3ff)) + 410_040;
+    try std.testing.expect(@abs(temp_mc - 42_000) <= 500);
+
+    // Nothing a guest writes at the monitor changes what it says: the temperature is the board's.
+    const at = pm_mod.AvsMonitor.BASE_ADDR + pm_mod.AvsMonitor.RO_TEMP_STATUS;
+    soc.write32(at, 0x1234_5678);
+    try std.testing.expectEqual(status, soc.read32(at));
+
+    // And it is a BCM2711's way of asking. An earlier board has a thermal sensor among its
+    // peripherals instead and nothing of it out here on the SCB bus, so for one the address is
+    // only memory, and what is written there is what comes back.
+    var zero = Bcm2835.init(ram, 1280, 720);
+    zero.setSoc(.bcm2835);
+    zero.setBoardRam(512 * 1024 * 1024, 64 * 1024 * 1024);
+    zero.write32(at, 0x1234_5678);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), zero.read32(at));
 }
