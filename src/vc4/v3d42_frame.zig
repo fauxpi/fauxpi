@@ -67,6 +67,10 @@ pub const Draw = struct {
     cfg: cl.CfgBits = cl.CfgBits.default,
     /// Which of a multisampled pixel's samples this draw writes, from Sample State.
     sample_mask: u4 = 0xf,
+    /// The stencil test each facing was given, or null where the master switch in Cfg Bits is
+    /// off or no packet has set that facing.
+    stencil_front: ?cl.StencilCfg = null,
+    stencil_back: ?cl.StencilCfg = null,
 };
 
 /// An indexed draw's buffer, as the two packets that describe it leave it: where the indices
@@ -238,6 +242,10 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_cfg: cl.CfgBits = cl.CfgBits.default;
     // Every sample written, until a Sample State packet narrows it.
     var current_sample_mask: u4 = 0xf;
+    // No stencil test for either facing, until a packet gives one. A driver whose facings agree
+    // sends one packet that claims both, so each is set from whichever packet claimed it.
+    var current_stencil_front: ?cl.StencilCfg = null;
+    var current_stencil_back: ?cl.StencilCfg = null;
 
     while (try w.next()) |packet| switch (packet) {
         .tile_binning_mode_cfg => |cfg| {
@@ -258,6 +266,10 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
         .cfg_bits => |c| current_cfg = c,
         .sample_state => |ss| current_sample_mask = ss.mask,
+        .stencil_cfg => |st| {
+            if (st.front) current_stencil_front = st;
+            if (st.back) current_stencil_back = st;
+        },
         .point_size => |ps| current_point_size = ps.size,
         .line_width => |lw| current_line_width = lw.width,
         .vertex_array_prims => |d| {
@@ -277,6 +289,10 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .line_width = current_line_width,
                 .cfg = current_cfg,
                 .sample_mask = current_sample_mask,
+                // The master switch in Cfg Bits decides whether the packets count at all, the
+                // same way blending needs both its switch and its mask.
+                .stencil_front = if (current_cfg.stencil) current_stencil_front else null,
+                .stencil_back = if (current_cfg.stencil) current_stencil_back else null,
             };
             out.draw_count += 1;
         },
@@ -309,6 +325,10 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .line_width = current_line_width,
                 .cfg = current_cfg,
                 .sample_mask = current_sample_mask,
+                // The master switch in Cfg Bits decides whether the packets count at all, the
+                // same way blending needs both its switch and its mask.
+                .stencil_front = if (current_cfg.stencil) current_stencil_front else null,
+                .stencil_back = if (current_cfg.stencil) current_stencil_back else null,
             };
             out.draw_count += 1;
         },
@@ -324,8 +344,13 @@ const RenderState = struct {
     height: u32 = 0,
     clear_color: u32 = 0,
     clear_z: f32 = 1.0,
+    clear_stencil: u8 = 0,
     store_address: u32 = 0,
     store_stride: u32 = 0,
+    /// Which buffer the last store named: a render target, or 9 for Z, 10 for stencil and 11 for
+    /// both. Only a render target is written out, so a frame that stores its depth gets nothing
+    /// rather than its colour at the depth buffer's address.
+    store_buffer: u4 = 0,
     store_format: cl.MemoryFormat = .raster,
     /// Whether the tile buffer holds four samples a pixel. It decides the size of a tile as well
     /// as its depth, the buffer being the same memory either way.
@@ -372,10 +397,14 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         .render_clear_colors => |c| {
             if (c.which == .clear_colors_part1) state.clear_color = @truncate(c.value);
         },
-        .render_zs_clear => |c| state.clear_z = c.z,
+        .render_zs_clear => |c| {
+            state.clear_z = c.z;
+            state.clear_stencil = c.stencil;
+        },
         .store_tile_buffer_general => |s| {
             state.store_address = s.address;
             state.store_stride = s.height_in_ub_or_stride;
+            state.store_buffer = s.buffer_to_store;
             state.store_format = s.memory_format;
             state.decimate = s.decimate_mode;
             // A store with no address is how a frame throws a tile away, which a depth buffer
@@ -407,7 +436,7 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         .other => |p| switch (p) {
             // Clearing is also what beginning a tile does, a tile being drawn from nothing every
             // time; this is for a list that clears before it names a tile.
-            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z),
+            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z, state.clear_stencil),
             .end_of_rendering => break,
             else => {},
         },
@@ -448,7 +477,7 @@ fn beginTile(
         .height = extent,
         .samples = sampleCount(state),
     };
-    tile.clear(state.clear_color, state.clear_z);
+    tile.clear(state.clear_color, state.clear_z, state.clear_stencil);
     try drawInto(m, tile, bin, state);
 }
 
@@ -518,6 +547,8 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                     // which is what a blit into a multisampled buffer wants.
                     .oversample = d.cfg.oversample != 0,
                     .sample_mask = d.sample_mask,
+                    .stencil_front = d.stencil_front,
+                    .stencil_back = d.stencil_back,
                 });
             }
         }
@@ -537,6 +568,10 @@ fn readUniforms(m: *mmu.Mmu, addr: u32, buf: []u32) []const u32 {
 /// driver asks for when the frame is to be shown.
 fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
     if (state.store_format != .raster or state.store_stride == 0) return;
+    // Buffer 8 is None, 9 and above are Z and stencil, which this model does not write out: a
+    // frame storing its depth gets nothing at that address rather than its colour, which would
+    // land in the middle of whatever the driver meant to read back.
+    if (state.store_buffer >= 8) return;
     for (0..tile.height) |y| {
         const fy = tile.origin_y + y;
         if (fy >= state.height) break;
@@ -1810,14 +1845,25 @@ test "a draw is recorded with the point size and line width in force when it was
 }
 
 /// Writes a Cfg Bits packet at `p` and returns where the next packet goes.
+/// Writes every field of a Cfg Bits packet, not only the ones a test happens to look at: a
+/// helper that quietly dropped a field would make a test of that field pass whatever the model
+/// did with it.
 fn cfgBits(s: Scene, p: u32, c: cl.CfgBits) u32 {
     s.field(p, 0, 1, @intFromBool(c.forward_facing));
     s.field(p, 1, 1, @intFromBool(c.reverse_facing));
     s.field(p, 2, 1, @intFromBool(c.clockwise));
+    s.field(p, 3, 1, @intFromBool(c.depth_offset));
+    s.field(p, 4, 2, @backingInt(c.line_rasterization));
     s.field(p, 6, 2, c.oversample);
+    s.field(p, 11, 1, @intFromBool(c.wireframe));
     s.field(p, 12, 3, @backingInt(c.depth_test_function));
     s.field(p, 15, 1, @intFromBool(c.z_updates));
+    s.field(p, 16, 1, @intFromBool(c.early_z));
+    s.field(p, 17, 1, @intFromBool(c.early_z_updates));
+    s.field(p, 18, 1, @intFromBool(c.stencil));
     s.field(p, 19, 1, @intFromBool(c.blend));
+    s.field(p, 20, 1, @intFromBool(c.point_fill));
+    s.field(p, 21, 1, @intFromBool(c.provoking_vertex));
     return s.op(p, .cfg_bits);
 }
 
@@ -2252,4 +2298,214 @@ test "a draw is recorded with the sample mask in force when it was" {
     _ = s.op(p, .halt);
     const plain = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
     try testing.expectEqual(@as(u4, 0xf), plain.draws[0].sample_mask);
+}
+
+/// Writes a Stencil Cfg packet into a bin list and returns where the next packet goes.
+fn stencilCfg(s: Scene, p: u32, st: cl.StencilCfg) u32 {
+    s.field(p, 0, 8, st.ref);
+    s.field(p, 8, 8, st.test_mask);
+    s.field(p, 16, 3, @backingInt(st.test_function));
+    s.field(p, 19, 3, @backingInt(st.test_fail_op));
+    s.field(p, 22, 3, @backingInt(st.depth_fail_op));
+    s.field(p, 25, 3, @backingInt(st.pass_op));
+    s.field(p, 28, 1, @intFromBool(st.front));
+    s.field(p, 29, 1, @intFromBool(st.back));
+    s.field(p, 32, 8, st.write_mask);
+    return s.op(p, .stencil_cfg);
+}
+
+fn plainStencil() cl.StencilCfg {
+    return .{
+        .ref = 0,
+        .test_mask = 0xff,
+        .test_function = .always,
+        .test_fail_op = .keep,
+        .depth_fail_op = .keep,
+        .pass_op = .keep,
+        .front = true,
+        .back = true,
+        .write_mask = 0xff,
+    };
+}
+
+test "a draw is recorded with the stencil configuration each facing was given" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.stencil = true;
+
+    var front = plainStencil();
+    front.back = false;
+    front.ref = 0x11;
+    front.pass_op = .incr;
+    var back = plainStencil();
+    back.front = false;
+    back.ref = 0x22;
+    back.pass_op = .decr;
+
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, c);
+    p = stencilCfg(s, p, front);
+    p = stencilCfg(s, p, back);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    const d = bin.draws[0];
+    // Each packet claimed one facing, so neither overwrote the other.
+    try testing.expectEqual(@as(u8, 0x11), d.stencil_front.?.ref);
+    try testing.expectEqual(cl.StencilOp.incr, d.stencil_front.?.pass_op);
+    try testing.expectEqual(@as(u8, 0x22), d.stencil_back.?.ref);
+    try testing.expectEqual(cl.StencilOp.decr, d.stencil_back.?.pass_op);
+}
+
+test "one stencil packet claiming both facings sets both" {
+    // Which is what a driver sends when the two agree -- a model that took such a packet as
+    // front-only would leave every back-facing triangle untested.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.stencil = true;
+    var both = plainStencil();
+    both.ref = 0x5a;
+
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, c);
+    p = stencilCfg(s, p, both);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(u8, 0x5a), bin.draws[0].stencil_front.?.ref);
+    try testing.expectEqual(@as(u8, 0x5a), bin.draws[0].stencil_back.?.ref);
+}
+
+test "the stencil needs its master switch as well as its packet" {
+    // Cfg Bits holds the switch and packet 80 holds the detail, the same way blending needs both
+    // its switch and its mask: a frame that leaves state behind from an earlier one would
+    // otherwise find itself masked by it.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 10, 10 }, .{ 50, 10 }, .{ 10, 50 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, cl.CfgBits.default); // stencil off
+    p = stencilCfg(s, p, plainStencil());
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expect(bin.draws[0].stencil_front == null);
+    try testing.expect(bin.draws[0].stencil_back == null);
+}
+
+test "a shape drawn into the stencil masks the draw that follows it" {
+    // What the stencil is for, end to end: the first draw writes the buffer and no colour, the
+    // second draws only where the first one went.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 30, 4 }, .{ 4, 30 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var c = cl.CfgBits.default;
+    c.stencil = true;
+    // Neither pass writes depth, which is how the technique is drawn: were the marking pass to
+    // leave its depth behind, the pass that reads the mark would fail the depth test instead.
+    c.z_updates = false;
+
+    // Mark the triangle's pixels with a one, writing no colour at all.
+    var mark = plainStencil();
+    mark.ref = 1;
+    mark.pass_op = .replace;
+
+    var p = binListHead(s, 1, 1);
+    p = cfgBits(s, p, c);
+    p = stencilCfg(s, p, mark);
+    s.field(p, 0, 4, 0b1111); // every channel masked off
+    p = s.op(p, .color_write_masks);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+
+    // Then paint the whole tile, but only where the mark is.
+    var masked = plainStencil();
+    masked.ref = 1;
+    masked.test_function = .equal;
+    masked.write_mask = 0;
+    p = stencilCfg(s, p, masked);
+    s.field(p, 0, 4, 0); // every channel written again
+    p = s.op(p, .color_write_masks);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3); // the same three vertices, which is the whole marked area
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = buildRenderList(s, 1, 1, clear);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    try testing.expectEqual(@as(usize, 2), bin.draw_count);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    // Inside the marked triangle the second draw painted; outside it, nothing did -- not the
+    // first draw, whose colour was masked off, and not the second, whose stencil test failed.
+    try testing.expectEqual(colour, pixelAt(ram, 8, 8, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 50, 50, 1));
+}
+
+test "a store of the depth buffer does not put the colour at its address" {
+    // Buffer 9 and up are Z and stencil, which this model does not write out. Writing the colour
+    // there instead would land a tile of pixels in the middle of a depth buffer the driver means
+    // to read back, which is worse than writing nothing.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 4, 4 }, .{ 30, 4 }, .{ 4, 30 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    // A render list whose one store names Z rather than a render target.
+    @memset(ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    var r = Scene.rcl;
+    s.field(r, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(r, 4, 4, 1);
+    s.field(r, 8, 16, tile_size);
+    s.field(r, 24, 16, tile_size);
+    r = s.op(r, .tile_rendering_mode_cfg);
+    s.field(r, 0, 12, 0);
+    s.field(r, 12, 12, 0);
+    r = s.op(r, .tile_coordinates);
+    s.field(r, 0, 4, 9); // Z
+    s.field(r, 4, 3, @backingInt(cl.MemoryFormat.raster));
+    s.field(r, 28, 20, tile_size * 4);
+    s.field(r, 64, 32, Scene.target);
+    r = s.op(r, .store_tile_buffer_general);
+    const rcl_end = s.op(r, .end_of_rendering);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    // Nothing at all where a colour store would have put the triangle.
+    try testing.expectEqual(@as(u32, 0), pixelAt(ram, 8, 8, 1));
 }

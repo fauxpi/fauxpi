@@ -58,6 +58,7 @@ pub const Packet = enum(u8) {
     gl_shader_state = 64,
     vcm_cache_size = 71,
     transform_feedback_specs = 74,
+    stencil_cfg = 80,
     blend_enables = 83,
     blend_cfg = 84,
     blend_constant_color = 86,
@@ -101,6 +102,7 @@ pub fn packetLength(code: u8) ?u8 {
         23 => 3,
         96, 124 => 4,
         15, 16, 17, 54, 64, 84, 87, 91, 92, 104, 105, 123 => 5,
+        80 => 6,
         20, 44, 86, 107, 108, 109, 110, 111, 120, 121, 122 => 9,
         32, 36 => 10,
         29, 30 => 13,
@@ -280,6 +282,81 @@ pub const LineRasterization = enum(u2) {
 ///
 /// Every field of it is one draw's business, so like the blending packets it belongs to the draw
 /// recorded under it rather than to the list.
+/// What a stencil test does to the value it found. The chip's own order (Mesa's `v3d_packet.xml`),
+/// which is not the order a GL application names them in.
+pub const StencilOp = enum(u3) {
+    zero = 0,
+    keep = 1,
+    replace = 2,
+    incr = 3,
+    decr = 4,
+    invert = 5,
+    incwrap = 6,
+    decwrap = 7,
+};
+
+/// Everything the stencil test does for one facing: packet 80, which a driver sends once when the
+/// two facings agree and twice when they do not.
+pub const StencilCfg = struct {
+    /// What the buffer's value is compared against, masked by `test_mask`, and what `replace`
+    /// writes.
+    ref: u8,
+    /// Which bits of the reference and of the buffer the comparison looks at.
+    test_mask: u8,
+    test_function: CompareFunc,
+    /// What to do when the stencil test fails, when it passes but the depth test fails, and when
+    /// both pass. Three separate operations is what makes a shadow volume countable in one pass.
+    test_fail_op: StencilOp,
+    depth_fail_op: StencilOp,
+    pass_op: StencilOp,
+    /// Which facings this packet configures. A driver whose two facings agree sends one packet
+    /// with both set, so a model that took the first as front-only would leave back faces
+    /// untested.
+    front: bool,
+    back: bool,
+    /// Which bits of the buffer an operation may change.
+    write_mask: u8,
+
+    /// What the stencil does to a value it found, before the write mask narrows it.
+    pub fn apply(self: StencilCfg, op: StencilOp, old: u8) u8 {
+        return switch (op) {
+            .zero => 0,
+            .keep => old,
+            .replace => self.ref,
+            // Saturating, where the wrapping pair below are not: a depth-fail counter that
+            // saturates cannot be undone, and one that wraps can, which is the difference
+            // between the two shadow-volume methods.
+            .incr => if (old == 0xff) 0xff else old + 1,
+            .decr => if (old == 0) 0 else old - 1,
+            .invert => ~old,
+            .incwrap => old +% 1,
+            .decwrap => old -% 1,
+        };
+    }
+
+    /// The value to store: the operation's result, but only in the bits the write mask allows.
+    pub fn write(self: StencilCfg, op: StencilOp, old: u8) u8 {
+        return (old & ~self.write_mask) | (self.apply(op, old) & self.write_mask);
+    }
+
+    /// Whether the value found passes the test. Both sides are masked, so a test against bits
+    /// the mask hides always compares equal.
+    pub fn passes(self: StencilCfg, old: u8) bool {
+        const a = self.ref & self.test_mask;
+        const b = old & self.test_mask;
+        return switch (self.test_function) {
+            .never => false,
+            .less => a < b,
+            .equal => a == b,
+            .lequal => a <= b,
+            .greater => a > b,
+            .notequal => a != b,
+            .gequal => a >= b,
+            .always => true,
+        };
+    }
+};
+
 pub const CfgBits = struct {
     /// Whether a primitive facing the front is drawn, and whether one facing away is. Both off
     /// is how a driver discards the rasteriser's output altogether. A point or a line is always
@@ -426,6 +503,7 @@ pub const Decoded = union(enum) {
     /// travel with it are not read: they scale a fragment's alpha for a smoothed line, which
     /// this model does not draw, and a field nobody reads is worse than one that is not there.
     sample_state: struct { mask: u4 },
+    stencil_cfg: StencilCfg,
     cfg_bits: CfgBits,
     /// How wide a point is drawn, in pixels, for the draws that follow -- unless the shader
     /// record says each vertex carries its own size, in which case this is not consulted.
@@ -632,6 +710,17 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
         },
         .color_write_masks => return .{ .color_write_masks = .{ .mask = @truncate(bits(body, 0, 32)) } },
         .sample_state => return .{ .sample_state = .{ .mask = @truncate(bits(body, 0, 4)) } },
+        .stencil_cfg => return .{ .stencil_cfg = .{
+            .ref = @truncate(bits(body, 0, 8)),
+            .test_mask = @truncate(bits(body, 8, 8)),
+            .test_function = @fromBackingInt(@as(u3, @truncate(bits(body, 16, 3)))),
+            .test_fail_op = @fromBackingInt(@as(u3, @truncate(bits(body, 19, 3)))),
+            .depth_fail_op = @fromBackingInt(@as(u3, @truncate(bits(body, 22, 3)))),
+            .pass_op = @fromBackingInt(@as(u3, @truncate(bits(body, 25, 3)))),
+            .front = bits(body, 28, 1) != 0,
+            .back = bits(body, 29, 1) != 0,
+            .write_mask = @truncate(bits(body, 32, 8)),
+        } },
         .cfg_bits => return .{ .cfg_bits = .{
             .forward_facing = bits(body, 0, 1) != 0,
             .reverse_facing = bits(body, 1, 1) != 0,
