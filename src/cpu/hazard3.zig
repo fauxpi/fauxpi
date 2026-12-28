@@ -87,6 +87,23 @@ const pmp_a_napot: u8 = 3;
 const pmp_l: u8 = 1 << 7;
 /// An address counts four bytes at a time, and holds thirty-four bits' worth.
 const pmp_addr_mask: u32 = 0x3fff_ffff;
+/// The triggers the RP2350 has, each of which watches for one instruction's address.
+pub const num_triggers = 4;
+/// `tdata1`'s fields. Its type says what the trigger watches for, and is fixed: an
+/// address, matched whole, which only an instruction being executed can trip.
+const tdata1_type_lsb = 28;
+const tdata1_type_match: u32 = 2;
+const tdata1_dmode: u32 = 1 << 27;
+const tdata1_hit: u32 = 1 << 20;
+const tdata1_action: u32 = 0xf << 12;
+const tdata1_m: u32 = 1 << 6;
+const tdata1_u: u32 = 1 << 3;
+const tdata1_execute: u32 = 1 << 2;
+/// What a program may put in it: whether the trigger is on at each level, what trips it,
+/// and whether it has been tripped. A debugger is the only thing that could ask for any
+/// of the rest, and there is none here.
+const tdata1_mask: u32 = tdata1_hit | tdata1_m | tdata1_u | tdata1_execute;
+
 /// The smallest region is thirty-two bytes, which is three of an address's low bits.
 const pmp_granule = 3;
 
@@ -125,6 +142,13 @@ pub fn Hazard3(comptime Bus: type) type {
         pmpcfg: [num_pmp]u8 = @splat(0),
         pmpaddr: [num_pmp]u32 = @splat(0),
         pmpcfgm: u32 = 0,
+        /// The triggers: what each watches for, and the address it watches.
+        tdata1: [num_triggers]u32 = @splat(0),
+        tdata2: [num_triggers]u32 = @splat(0),
+        tselect: u32 = 0,
+        /// Which triggers are armed, so that a core with none need not look at them.
+        triggers_armed: u32 = 0,
+
         /// Which regions are on, so that a core with none need not look at them at all.
         pmp_active: u8 = 0,
         mcycle_stopped: u64 = 0,
@@ -418,6 +442,12 @@ pub fn Hazard3(comptime Bus: type) type {
                 return;
             }
             const pc = self.pc;
+            if (self.triggerFires(pc)) {
+                self.markTrigger(pc);
+                _ = self.trap(Cause.breakpoint, pc) catch {};
+                self.tick(1);
+                return;
+            }
             if (!self.pmpAllows(pc, 2, pmp_x, self.priv)) {
                 _ = self.trap(Cause.insn_fault, pc) catch {};
                 self.tick(1);
@@ -1287,6 +1317,9 @@ pub fn Hazard3(comptime Bus: type) type {
                 0xbe5 => self.meicontext,
                 0xbf0 => self.msleep,
                 0x320 => self.mcountinhibit,
+                0x7a0 => self.tselect,
+                0x7a1 => (tdata1_type_match << tdata1_type_lsb) | self.tdata1[self.triggerAt()],
+                0x7a2 => self.tdata2[self.triggerAt()],
                 0x3a0, 0x3a1, 0x3a2, 0x3a3 => self.pmpcfgRead(@truncate(num - 0x3a0)),
                 0x3b0...0x3bf => self.pmpaddrRead(@truncate(num - 0x3b0)),
                 0xbd0 => self.pmpcfgm,
@@ -1295,7 +1328,6 @@ pub fn Hazard3(comptime Bus: type) type {
                 // a trigger for a debugger to set
                 0x306 => self.mcounteren,
                 0x303, 0x30a, 0x310, 0x31a => 0,
-                0x7a0, 0x7a1, 0x7a2 => 0,
                 0x323...0x33f => 0, // mhpmevent3-31
                 0xb03...0xb1f, 0xb83...0xb9f => 0, // mhpmcounter3-31
                 0xc03...0xc1f, 0xc83...0xc9f => 0, // and as a program reads them
@@ -1313,6 +1345,47 @@ pub fn Hazard3(comptime Bus: type) type {
         fn minstretRead(self: *const Self) u64 {
             if (self.mcountinhibit & countinhibit_ir != 0) return self.minstret_stopped;
             return self.instret +% self.minstret_offset;
+        }
+
+        /// Notes on each trigger that watched for this address that it has been tripped.
+        fn markTrigger(self: *Self, pc: u32) void {
+            const here: u32 = if (self.priv == .machine) tdata1_m else tdata1_u;
+            for (&self.tdata1, self.tdata2, 0..) |*cfg, at, n| {
+                if (self.triggers_armed & (@as(u32, 1) << @intCast(n)) == 0) continue;
+                if (cfg.* & here != 0 and at == pc) cfg.* |= tdata1_hit;
+            }
+        }
+
+        /// The trigger `tselect` is pointing at.
+        fn triggerAt(self: *const Self) u2 {
+            return @truncate(self.tselect);
+        }
+
+        fn writeTdata1(self: *Self, v: u32) void {
+            const n = self.triggerAt();
+            // Only a debugger can write one it has claimed, and only a debugger can claim
+            // one: the action a program may ask for is a breakpoint it handles itself
+            if (self.tdata1[n] & tdata1_dmode != 0) return;
+            if (v & tdata1_action != 0) return;
+            self.tdata1[n] = v & tdata1_mask;
+            const bit = @as(u32, 1) << n;
+            if (self.tdata1[n] & tdata1_execute != 0 and self.tdata1[n] & (tdata1_m | tdata1_u) != 0)
+                self.triggers_armed |= bit
+            else
+                self.triggers_armed &= ~bit;
+        }
+
+        /// Whether a trigger is watching for this instruction, which stops the core before
+        /// it runs: the program's own handler is left to make what it will of it.
+        fn triggerFires(self: *const Self, pc: u32) bool {
+            if (self.triggers_armed == 0) return false;
+            const here: u32 = if (self.priv == .machine) tdata1_m else tdata1_u;
+            for (self.tdata1, self.tdata2, 0..) |cfg, at, n| {
+                if (self.triggers_armed & (@as(u32, 1) << @intCast(n)) == 0) continue;
+                if (cfg & here == 0 or at != pc) continue;
+                return true;
+            }
+            return false;
         }
 
         /// Whether the core will let user mode read a counter, one bit of `mcounteren` each.
@@ -1411,13 +1484,17 @@ pub fn Hazard3(comptime Bus: type) type {
                 },
                 0xb80, 0xb82 => {},
                 0x320 => self.writeCountInhibit(v),
+                0x7a0 => self.tselect = v & (num_triggers - 1),
+                0x7a1 => self.writeTdata1(v),
+                0x7a2 => if (self.tdata1[self.triggerAt()] & tdata1_dmode == 0) {
+                    self.tdata2[self.triggerAt()] = v;
+                },
                 0x3a0, 0x3a1, 0x3a2, 0x3a3 => self.pmpcfgWrite(@truncate(num - 0x3a0), v),
                 0x3b0...0x3bf => self.pmpaddrWrite(@truncate(num - 0x3b0), v),
                 0xbd0 => self.pmpcfgm = v & ((1 << num_pmp) - 1),
                 // Nothing to put in the ones the core keeps empty
                 0x306 => self.mcounteren = v & 7,
                 0x303, 0x30a, 0x310, 0x31a => {},
-                0x7a0, 0x7a1, 0x7a2 => {},
                 0x323...0x33f => {},
                 0xb03...0xb1f, 0xb83...0xb9f => {},
                 0xbe5 => self.meicontext = v,
@@ -2233,7 +2310,7 @@ test "the counters a RISC-V program cannot have read as zero rather than trappin
         a.csrrs(1, 0xb03, 0), //       mhpmcounter3
         a.csrrs(2, 0x323, 0), //       mhpmevent3
         a.csrrs(3, 0x310, 0), //       mstatush
-        a.csrrs(4, 0x7a1, 0), //       tdata1: no trigger for a debugger to set
+        a.csrrs(4, 0x30a, 0), //       menvcfg
         a.ebreak(),
     }, 0..) |insn, n| std.mem.writeInt(u32, bus.mem[0x100 + n * 4 ..][0..4], insn, .little);
     core.reset(&bus, start);
