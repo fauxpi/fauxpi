@@ -57,6 +57,16 @@ echo "<2>$report blame=$blame" > /dev/kmsg
 systemctl poweroff
 """
 
+# Added by --trace: makes systemd say what it is doing on the kernel log, which both consoles
+# print. Without it a boot that never reaches the login prompt says nothing at all about where it
+# got to -- systemd's own status messages go to /dev/console, which on a Raspberry Pi OS image is
+# the framebuffer, the last `console=` the kernel was given.
+TRACE_CONF = """[Manager]
+LogTarget=kmsg
+LogLevel=info
+ShowStatus=yes
+"""
+
 PROBE_SERVICE = """[Unit]
 Description=FauxPi boot benchmark probe
 
@@ -168,7 +178,7 @@ def enable_serial_console(raw_image):
     fail("config.txt not found in the boot partition")
 
 
-def install_probe(raw_image, work_dir):
+def install_probe(raw_image, work_dir, trace=False):
     offset, length = find_root_partition(raw_image)
     rootfs = os.path.join(work_dir, "rootfs.ext4")
     copy_range(raw_image, rootfs, offset, length)
@@ -178,6 +188,13 @@ def install_probe(raw_image, work_dir):
         f.write(PROBE_SCRIPT)
     with open(service, "w") as f:
         f.write(PROBE_SERVICE)
+    if trace:
+        conf = os.path.join(work_dir, "trace.conf")
+        with open(conf, "w") as f:
+            f.write(TRACE_CONF)
+        debugfs(rootfs, "mkdir /etc/systemd/system.conf.d")
+        debugfs(rootfs, "write %s /etc/systemd/system.conf.d/fauxpi-trace.conf" % conf)
+        os.unlink(conf)
     debugfs(rootfs, "write %s /usr/local/sbin/fauxpi-bench-probe" % script)
     debugfs(rootfs, "write %s /etc/systemd/system/fauxpi-bench-probe.service" % service)
     debugfs(
@@ -288,6 +305,7 @@ def prepare(args, cache_dir):
         "mtime": os.path.getmtime(args.image),
         "model": args.model,
         "card_size": args.card_size,
+        "trace": args.trace,
     }
     if not args.rebuild and os.path.exists(warm) and os.path.exists(stamp):
         with open(stamp) as f:
@@ -305,7 +323,7 @@ def prepare(args, cache_dir):
     else:
         shutil.copyfile(args.image, raw)
     enable_serial_console(raw)
-    install_probe(raw, cache_dir)
+    install_probe(raw, cache_dir, trace=args.trace)
     staging = os.path.join(cache_dir, "staging.qcow2")
     subprocess.run(["qemu-img", "convert", "-O", "qcow2", "-f", "raw", raw, staging], check=True)
     os.unlink(raw)
@@ -333,6 +351,7 @@ def main():
     p.add_argument("--card-size", default="4G", help="SD card size (default: 4G)")
     p.add_argument("--timeout", type=float, default=900, help="seconds to allow per boot (default: 900)")
     p.add_argument("--rebuild", action="store_true", help="prepare the image again instead of using the cached one")
+    p.add_argument("--trace", action="store_true", help="make the guest's systemd log every unit it starts to the console, for a boot that does not reach the login prompt")
     p.add_argument("--json", help="also write the results to this JSON file")
     argv = sys.argv[1:]
     fauxpi_args = []

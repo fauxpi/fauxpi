@@ -637,11 +637,25 @@ fn usbInput(p: Params, r: *Result) void {
 fn openSdCard() i32 {
     var tries: usize = 0;
     while (true) : (tries += 1) {
-        const rc = linux.open("/dev/mmcblk0", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        const rc = linux.open("/dev/mmcblk0", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         if (linux.errno(rc) == .SUCCESS) return @intCast(rc);
         if (tries == 1000) fail("no /dev/mmcblk0: {s}", .{@tagName(linux.errno(rc))});
         const ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
         _ = linux.nanosleep(&ts, null);
+    }
+}
+
+fn pread(fd: i32, buf: []u8, at: u64, what: []const u8) void {
+    const rc = linux.pread(fd, buf.ptr, buf.len, @intCast(at));
+    if (linux.errno(rc) != .SUCCESS or rc != buf.len) {
+        fail("{s} at {d}: {s} ({d})", .{ what, at, @tagName(linux.errno(rc)), rc });
+    }
+}
+
+fn pwrite(fd: i32, buf: []const u8, at: u64, what: []const u8) void {
+    const rc = linux.pwrite(fd, buf.ptr, buf.len, @intCast(at));
+    if (linux.errno(rc) != .SUCCESS or rc != buf.len) {
+        fail("{s} at {d}: {s} ({d})", .{ what, at, @tagName(linux.errno(rc)), rc });
     }
 }
 
@@ -694,9 +708,27 @@ fn sdCard(p: Params, r: *Result) void {
         fail("no signature on the partition: {x:0>2} {x:0>2}", .{ first[0], first[1] });
     }
     if (sum == 0) fail("the card gave back {d} bytes of nothing", .{read_total});
+
+    // And writing, which is the half of it a read cannot speak for: a controller that moves the
+    // data itself moves it both ways. A run of the card is kept, written over, read back and put
+    // back as it was, so the card the board booted from is left as it was found.
+    const spot = at + 1024 * 1024;
+    var kept: [8 * 1024]u8 = undefined;
+    var sent: [8 * 1024]u8 = undefined;
+    pread(fd, &kept, spot, "keeping what is there");
+    for (&sent, 0..) |*b, i| b.* = @truncate(i *% 7 +% 13);
+    pwrite(fd, &sent, spot, "writing over it");
+    var back: [8 * 1024]u8 = undefined;
+    pread(fd, &back, spot, "reading it back");
+    if (!std.mem.eql(u8, &sent, &back)) fail("the card gave back something else than was written", .{});
+    pwrite(fd, &kept, spot, "putting it back");
+    pread(fd, &back, spot, "checking it is back");
+    if (!std.mem.eql(u8, &kept, &back)) fail("the card was not put back as it was found", .{});
+
     r.add("bytes", read_total);
     r.add("checksum", sum);
     r.add("partition_sectors", sectors);
+    r.add("written", sent.len);
 }
 
 fn syscalls(p: Params, r: *Result) void {
