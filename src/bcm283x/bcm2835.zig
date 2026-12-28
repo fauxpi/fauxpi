@@ -260,7 +260,7 @@ pub const Bcm2835 = struct {
         self.asb = .{};
         self.rpivid_asb = .{};
         self.rng = .{ .rng200 = self.rng.rng200 };
-        self.thermal = .{};
+        self.thermal = .{ .offset_mc = self.thermal.offset_mc };
         self.gpio = .{};
         // (Where what the UARTs send goes is the host's, kept)
         self.uart0 = .{ .stdout_enabled = self.uart0.stdout_enabled, .console = .{ .enabled = self.uart0.console.enabled } };
@@ -1185,6 +1185,7 @@ pub const Bcm2835 = struct {
         self.soc = kind;
         self.hvs.gen5 = kind == .bcm2711;
         self.rng.rng200 = kind == .bcm2711;
+        self.thermal.offset_mc = if (kind == .bcm2835) 407_000 else 412_000;
     }
 
     /// Updates all interrupt lines on `IntController` from peripheral states.
@@ -3858,4 +3859,26 @@ test "Bcm2835 reports a Pi 4's temperature through the AVS monitor" {
     zero.setBoardRam(512 * 1024 * 1024, 64 * 1024 * 1024);
     zero.write32(at, 0x1234_5678);
     try std.testing.expectEqual(@as(u32, 0x1234_5678), zero.read32(at));
+}
+
+test "Bcm2835 reports a temperature its own chip's coefficients read back" {
+    const ram = try std.heap.page_allocator.alloc(u8, Bcm2835.BUS_RAM_SIZE);
+    defer std.heap.page_allocator.free(ram);
+
+    // Each chip's thermal zone reads the sensor's code against the offset its own device tree
+    // gives: `<(-538) 407000>` for a BCM2835 and `<(-538) 412000>` for a BCM2837. The code has to
+    // be worked out against the same one, or the board is reported five degrees out.
+    for ([_]struct { kind: Bcm2835.SocKind, offset: i32 }{
+        .{ .kind = .bcm2835, .offset = 407_000 },
+        .{ .kind = .bcm2837, .offset = 412_000 },
+    }) |chip| {
+        var soc = Bcm2835.init(ram, 1280, 720);
+        soc.setSoc(chip.kind);
+        soc.setBoardRam(512 * 1024 * 1024, 64 * 1024 * 1024);
+
+        const status = soc.read32(pm_mod.Thermal.BASE_ADDR + 0x04);
+        try std.testing.expect(status & (1 << 10) != 0);
+        const temp_mc = chip.offset - 538 * @as(i32, @intCast(status & 0x3ff));
+        try std.testing.expect(@abs(temp_mc - 42_000) <= 538);
+    }
 }

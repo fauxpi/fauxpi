@@ -285,8 +285,16 @@ pub const Thermal = struct {
     /// Both of the bits that say the reading is good. Linux takes either, and a real one sets both.
     const AVS_VALID: u32 = (1 << 16) | (1 << 10);
 
+    /// How far down from its own offset a chip's code is counted, in millidegrees. Every chip
+    /// here shares the slope.
+    const SLOPE_MC: i32 = 538;
+
     ctl: u32 = 0,
     temperature_mc: i32 = 42_000,
+    /// The offset its own thermal zone reads the code against, which is not the same on every
+    /// chip: a BCM2835's device tree gives `<(-538) 407000>` and a BCM2837's `<(-538) 412000>`.
+    /// A code worked out against the wrong one is read back five degrees out.
+    offset_mc: i32 = 407_000,
 
     /// How a BCM2711 is asked for the same temperature: the AVS monitor's `AVS_RO_TEMP_STATUS`,
     /// a ten-bit code with two bits above it that say the reading can be believed. Linux answers
@@ -305,8 +313,8 @@ pub const Thermal = struct {
         return switch (offset) {
             0x00 => self.ctl,
             0x04 => blk: {
-                // Linux bcm2835_thermal formula: T(m°C) = 407000 - 538 * raw_adc
-                const adc: u32 = @intCast(std.math.clamp(@divTrunc(407_000 - self.temperature_mc, 538), 0, 1023));
+                // Linux bcm2835_thermal formula: T(m°C) = offset - 538 * raw_adc
+                const adc: u32 = @intCast(std.math.clamp(@divTrunc(self.offset_mc - self.temperature_mc, SLOPE_MC), 0, 1023));
                 break :blk (1 << 10) | adc; // TS_TSENSSTAT_VALID | raw ADC
             },
             else => 0,
