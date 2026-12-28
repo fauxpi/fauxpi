@@ -433,6 +433,42 @@ pub const Tree = struct {
         // 3. With the KMS display driver (`dtoverlay=vc4-kms-v3d`), the framebuffer the firmware set up,
         // for an early console (simplefb / simpledrm) until the driver takes the display over
         if (kms_framebuffer) try self.setSimpleFramebuffer(arm_ram_size + 0x10_0000, framebuffer_size[0], framebuffer_size[1]);
+
+        // 4. A Pi 4's PCI Express window, moved into the 32 bits of physical address FauxPi's bus
+        // has (see `narrowPcieWindow`).
+        try self.narrowPcieWindow();
+    }
+
+    /// Where a Pi 4's PCI Express window is in ARM physical addresses. Its own device tree asks
+    /// for `0x6_00000000`, 24 GiB up, which is past what FauxPi's 32-bit bus can address at all:
+    /// every physical address here is a `u32`, so a guest told to look there reaches nothing. The
+    /// window is moved to `0xc0000000` instead, which is clear of the board's SDRAM below and of
+    /// every peripheral above, and leaves the PCI addresses behind it where they were.
+    ///
+    /// A 32-bit guest needs this whatever FauxPi does, since the window is out of its reach too.
+    const PCIE_WINDOW_BASE: u32 = 0xc000_0000;
+    const PCIE_WINDOW_SIZE: u32 = 0x1000_0000;
+
+    /// Rewrites the `ranges` of a Pi 4's PCIe node so the window it names is one this bus can
+    /// reach. Boards with no such node are left alone.
+    fn narrowPcieWindow(self: *Tree) !void {
+        const node = self.findNode("/scb/pcie@7d500000") orelse self.findNode("pcie0") orelse return;
+        const ranges = node.getProp("ranges") orelse return;
+        // Three cells of PCI address, two of CPU address, two of size: seven to an entry, and a
+        // Pi 4's tree has the one. Anything else is left as it is rather than guessed at.
+        if (ranges.len != 7 * 4) return;
+        const pci_hi = std.mem.readInt(u32, ranges[0..4], .big);
+        const pci_mid = std.mem.readInt(u32, ranges[4..8], .big);
+        const pci_lo = std.mem.readInt(u32, ranges[8..12], .big);
+        try node.setCellsProp(self.allocator, "ranges", &.{
+            pci_hi,
+            pci_mid,
+            pci_lo,
+            0,
+            PCIE_WINDOW_BASE,
+            0,
+            PCIE_WINDOW_SIZE,
+        });
     }
 
     // Device-tree overlays (`dtoverlay=` / `dtparam=`), following the Raspberry Pi `dtoverlay`
@@ -1204,4 +1240,31 @@ test "overlay fixups, parameters and merge" {
     // Lookup default and escapes
     try std.testing.expect(try base.applyParam(&ov, "chip", "other"));
     try std.testing.expectEqualStrings("nxp,pcf85063", rtc.getStringProp("compatible").?);
+}
+
+test "a Pi 4's PCIe window is moved into the bus's reach" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = try Tree.initEmpty(alloc);
+    const pcie = try tree.findOrCreateNode("/scb/pcie@7d500000");
+    // What `bcm2711-rpi-4-b.dtb` asks for: PCI memory at 0xc0000000, reached at 0x6_00000000.
+    try pcie.setCellsProp(alloc, "ranges", &.{ 0x200_0000, 0, 0xc000_0000, 0x6, 0, 0, 0x4000_0000 });
+
+    try tree.narrowPcieWindow();
+
+    const ranges = pcie.getProp("ranges").?;
+    try std.testing.expectEqual(@as(usize, 7 * 4), ranges.len);
+    // The PCI addresses are untouched: it is where the CPU reaches them that moves.
+    try std.testing.expectEqual(@as(u32, 0x200_0000), std.mem.readInt(u32, ranges[0..4], .big));
+    try std.testing.expectEqual(@as(u32, 0xc000_0000), std.mem.readInt(u32, ranges[8..12], .big));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ranges[12..16], .big));
+    try std.testing.expectEqual(Tree.PCIE_WINDOW_BASE, std.mem.readInt(u32, ranges[16..20], .big));
+    try std.testing.expectEqual(Tree.PCIE_WINDOW_SIZE, std.mem.readInt(u32, ranges[24..28], .big));
+
+    // A board with no such node is left alone, which is every Pi before the 4.
+    var older = try Tree.initEmpty(alloc);
+    try older.narrowPcieWindow();
+    try std.testing.expect(older.findNode("/scb/pcie@7d500000") == null);
 }

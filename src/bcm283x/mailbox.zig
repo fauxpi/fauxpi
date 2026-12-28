@@ -512,6 +512,14 @@ pub const Mailbox = struct {
                     writeU32(ram, payload, 0, buf_size, 0);
                     resp_len = 4;
                 },
+                0x00030058 => { // Notify XHCI reset (reload the VL805's firmware)
+                    // On a real Pi 4 this is how Linux asks VideoCore to put firmware into the
+                    // USB controller after a PCI reset, the blob living in the VideoCore OS. It
+                    // carries the device's PCI address, which is fixed on that board. FauxPi's
+                    // controller is already itself and needs nothing loaded, so this only has to
+                    // succeed: a driver told otherwise gives up before it probes the chip.
+                    resp_len = 4;
+                },
                 0x00040001 => { // Allocate framebuffer
                     self.fb_allocated = true;
                     self.fb_pitch = 0;
