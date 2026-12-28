@@ -101,6 +101,7 @@ pub const linux = [_]Test{
     .{ .name = "kms_v3d_stress", .about = "vc4 stress: a 260,000-triangle mesh 4 times a frame, 4000 draws each with its own record, a 2048x2048 multisampled frame" },
     .{ .name = "kms_planes", .about = "KMS/HVS features: overlay planes in every pixel format, linear, T-tiled and SAND128; scaled, reflected, rotated, alpha, blend modes; all overlays at once" },
     .{ .name = "linux_sd_card", .about = "the card the board booted from, read through its own controller: the first sector, the partition the firmware read, and a run of it several blocks at a time" },
+    .{ .name = "linux_temperature", .about = "the temperature the board reports, through whichever of the two sensors its own chip has" },
 };
 
 /// What a Pi 4 runs of that suite. A Pi 4's graphics are a VideoCore VI: a different 3D core
@@ -118,5 +119,6 @@ pub const linux64 = [_]Test{
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },
     .{ .name = "linux_network", .about = "Ethernet round trips (UDP to the virtual network's gateway), over GENET, the Ethernet in a Pi 4's own chip" },
     .{ .name = "linux_sd_card", .about = "the card the board booted from, read through its own controller: the first sector, the partition the firmware read, and a run of it several blocks at a time" },
+    .{ .name = "linux_temperature", .about = "the temperature the board reports, through the AVS monitor, which is where a Pi 4's sensor is" },
     .{ .name = "linux_usb_input", .about = "a key press read from a USB keyboard, over the PCI Express link and the xHCI behind it; needs a board whose USB is there" },
 };

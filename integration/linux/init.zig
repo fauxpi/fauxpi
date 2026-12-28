@@ -79,6 +79,9 @@ pub fn main() noreturn {
     // /dev is devtmpfs (the console was opened from the initramfs's own /dev/console).
     _ = linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     _ = linux.mount("proc", "/proc", "proc", 0, 0);
+    // What a driver says about itself is in sysfs, and nothing else here reaches it: a test that
+    // reads a device's own reading of something reads it there.
+    _ = linux.mount("sysfs", "/sys", "sysfs", 0, 0);
 
     const cfg = readConfig();
     const name = std.mem.sliceTo(&cfg.test_name, 0);
@@ -167,6 +170,7 @@ const tests = [_]Test{
     .{ .name = "kms_v3d_stress", .run = features.stress },
     .{ .name = "kms_planes", .run = features.planes },
     .{ .name = "linux_sd_card", .run = sdCard },
+    .{ .name = "linux_temperature", .run = temperature },
     // What only a Pi 4 runs, after them
     .{ .name = "linux_boot64", .run = bootOnly },
     .{ .name = "linux_v3d", .run = v3dCard },
@@ -643,6 +647,44 @@ fn openSdCard() i32 {
         const ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
         _ = linux.nanosleep(&ts, null);
     }
+}
+
+/// The temperature the board reports. Two sensors do that, depending on the board: a BCM2835's
+/// own, among its peripherals, and a BCM2711's, which is a corner of the AVS monitor out on the
+/// SCB bus. Linux puts either behind the same thermal zone, and while a sensor says its reading
+/// cannot be believed it answers every read with an error and then disables the zone for good.
+fn temperature(_: Params, r: *Result) void {
+    var path: [48:0]u8 = @splat(0);
+    var fd: i32 = -1;
+    var zone: u64 = 0;
+    while (zone < 4) : (zone += 1) {
+        _ = std.fmt.bufPrint(&path, "/sys/class/thermal/thermal_zone{d}/temp", .{zone}) catch unreachable;
+        const rc = linux.open(&path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) == .SUCCESS) {
+            fd = @intCast(rc);
+            break;
+        }
+    }
+    if (fd < 0) fail("no thermal zone: the kernel found no sensor on this board", .{});
+    defer _ = linux.close(fd);
+
+    // The read is where a sensor that cannot be believed shows up: the driver answers it with an
+    // error rather than a number.
+    var buf: [32]u8 = undefined;
+    const got = linux.read(fd, &buf, buf.len);
+    if (linux.errno(got) != .SUCCESS or got == 0) {
+        fail("thermal_zone{d}: {s}", .{ zone, @tagName(linux.errno(got)) });
+    }
+    const text = std.mem.trim(u8, buf[0..@intCast(got)], " \n");
+    const milli = std.fmt.parseInt(i32, text, 10) catch fail("thermal_zone{d} said '{s}'", .{ zone, text });
+
+    // The temperature FauxPi gives a board, within what the sensor's own resolution loses. It is
+    // held this close on purpose: the code a sensor reports is read back against coefficients its
+    // own chip's device tree gives, and a code worked out against another chip's lands several
+    // degrees out -- which a range wide enough for a real room would let through.
+    if (@abs(milli - 42_000) > 1_000) fail("the board says it is {d} millidegrees", .{milli});
+    r.add("zone", zone);
+    r.add("millidegrees", @intCast(milli));
 }
 
 fn pread(fd: i32, buf: []u8, at: u64, what: []const u8) void {

@@ -249,8 +249,8 @@ fn linuxConfigTxt(arena: std.mem.Allocator, board: Board, kernel: Kernel) ![]con
 const linux_repo = "https://github.com/raspberrypi/linux.git";
 const linux_commit = "a4985478de14b3a83c8e04fed68377c1bdae735d";
 
-/// An initramfs (cpio, newc) of `init`, with /dev/console (its output, before devtmpfs), /dev and
-/// /proc.
+/// An initramfs (cpio, newc) of `init`, with /dev/console (its output, before devtmpfs), and the
+/// three directories it mounts on: /dev, /proc and /sys.
 fn initramfs(arena: std.mem.Allocator, init: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -258,6 +258,7 @@ fn initramfs(arena: std.mem.Allocator, init: []const u8) ![]const u8 {
     const entries = [_]Entry{
         .{ .name = "dev", .mode = 0o040755 },
         .{ .name = "proc", .mode = 0o040755 },
+        .{ .name = "sys", .mode = 0o040755 },
         .{ .name = "dev/console", .mode = 0o020600, .rdev = .{ 5, 1 } },
         .{ .name = "init", .mode = 0o100755, .data = init },
         .{ .name = "TRAILER!!!", .mode = 0 },
