@@ -77,12 +77,18 @@ pub const Hvs = struct {
         const enabled = (self.chan_ctrl[ch] & SCALER_DISPCTRLX_ENABLE) != 0;
         const mode: u32 = if (enabled) SCALER_DISPSTATX_MODE_RUN else 0;
         const fc: u32 = self.frame_count;
+        // Each channel's count of frames scanned out, which the driver reads to know a frame it
+        // was waiting on has gone by. A BCM2711 moved all three fields up, and the driver reads
+        // whichever pair its generation says: reported in the older places, a BCM2711's kernel
+        // reads a number that never reaches what it waits for, and the display list it meant to
+        // free stays allocated until there is no room to compose the next frame.
         const frcnt_bits: u32 = switch (ch) {
+            // FRCNT0 and FRCNT1 are both in DISPSTAT1: [25:20] and [19:14] on a BCM2711,
+            // [23:18] and [17:12] before it. (DISPSTAT0 carries none of them.)
             0 => 0,
-            // VC4_GEN_4 stores FRCNT0 in DISPSTAT1[23:18] and FRCNT1 in DISPSTAT1[17:12]
-            1 => (fc << 18) | (fc << 12),
-            // VC4_GEN_4 stores FRCNT2 in DISPSTAT2[17:12]
-            2 => (fc << 12),
+            1 => if (self.gen5) (fc << 20) | (fc << 14) else (fc << 18) | (fc << 12),
+            // And FRCNT2 is in DISPSTAT2, [19:14] against [17:12]
+            2 => if (self.gen5) (fc << 14) else (fc << 12),
             else => 0,
         };
         return mode | SCALER_DISPSTATX_EMPTY | frcnt_bits;
@@ -1184,6 +1190,31 @@ test "HVS EOF interrupt and per-channel frame counters for DLIST reclamation" {
     // Clearing SCALER_DISPSTAT_IRQMASK(0..2) (0x3f3f3f00) clears both EOF(1) and summary IRQDISP(1)
     hvs.write32(0x0004, 0x3f3f3f00);
     try std.testing.expect(!hvs.irqPending());
+}
+
+test "a VideoCore VI counts its frames in the fields that chip moved them to" {
+    // The same counters as the test above, in the places a BCM2711 keeps them: FRCNT0 and FRCNT1
+    // in DISPSTAT1 at [25:20] and [19:14], FRCNT2 in DISPSTAT2 at [19:14]. Reported where the
+    // older chip had them, the driver waiting on a frame never sees it arrive, and the display
+    // list it meant to free is held until there is no room to compose another.
+    var hvs = Hvs{ .gen5 = true };
+    hvs.write32(0x0050, Hvs.SCALER_DISPCTRLX_ENABLE);
+    hvs.write32(0x0060, Hvs.SCALER_DISPCTRLX_ENABLE);
+    for (0..3) |_| hvs.notifyVblank();
+
+    const dispstat1 = hvs.read32(0x0058);
+    try std.testing.expectEqual(@as(u32, 3), (dispstat1 >> 20) & 0x3f);
+    try std.testing.expectEqual(@as(u32, 3), (dispstat1 >> 14) & 0x3f);
+    try std.testing.expectEqual(@as(u32, 3), (hvs.read32(0x0068) >> 14) & 0x3f);
+
+    // And a VideoCore IV's stay where they were, the two chips not sharing a layout
+    var older = Hvs{};
+    older.write32(0x0050, Hvs.SCALER_DISPCTRLX_ENABLE);
+    older.write32(0x0060, Hvs.SCALER_DISPCTRLX_ENABLE);
+    for (0..3) |_| older.notifyVblank();
+    try std.testing.expectEqual(@as(u32, 3), (older.read32(0x0058) >> 18) & 0x3f);
+    try std.testing.expectEqual(@as(u32, 3), (older.read32(0x0058) >> 12) & 0x3f);
+    try std.testing.expectEqual(@as(u32, 3), (older.read32(0x0068) >> 12) & 0x3f);
 }
 
 test "HVS Linear RGB565 SIMD scanline and offset T-tiled ARGB8888 overlay compositing" {
