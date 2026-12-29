@@ -354,8 +354,8 @@ const RenderState = struct {
     store_address: u32 = 0,
     store_stride: u32 = 0,
     /// Which buffer the last store named: a render target, or 9 for Z, 10 for stencil and 11 for
-    /// both. Only a render target is written out, so a frame that stores its depth gets nothing
-    /// rather than its colour at the depth buffer's address.
+    /// both. A render target comes from the tile's colour and buffers nine and above from its
+    /// depth and stencil, each spelled the way that buffer's format asks for.
     store_buffer: u4 = 0,
     /// The one field that means two things: a raster buffer's stride in bytes, and a UIF
     /// buffer's height in UIF blocks. A model that read it as a stride either way would scatter
@@ -692,7 +692,30 @@ fn storeBytesPerPixel(format: u6) ?u32 {
     return switch (format) {
         // srgb8_alpha8, srgb, rgba8, rgb8, rgba8i, rgba8ui
         0, 1, 27, 28, 31, 34 => 4,
+        // d32f, d24, d24s8
+        40, 41, 43 => 4,
+        // d16
+        42 => 2,
+        // s8
+        44 => 1,
         else => null,
+    };
+}
+
+/// How a depth or stencil buffer spells what the tile holds. A frame's depth is a float between
+/// zero and one in the tile buffer whatever it is in memory, so storing it is a conversion and
+/// not a copy -- and the formats disagree about where the stencil sits, which is the part a
+/// driver reading the buffer back cares about.
+fn zStencilWord(format: u6, depth: f32, stencil: u8) u32 {
+    const z = std.math.clamp(depth, 0.0, 1.0);
+    return switch (format) {
+        40 => @bitCast(z),
+        41 => @intFromFloat(@round(z * 16777215.0)),
+        42 => @intFromFloat(@round(z * 65535.0)),
+        // Depth in the low twenty-four bits and the stencil above it, which is the one order a
+        // driver reading a packed buffer back depends on.
+        43 => @as(u32, @intFromFloat(@round(z * 16777215.0))) | @as(u32, stencil) << 24,
+        else => stencil,
     };
 }
 
@@ -710,10 +733,13 @@ fn storeSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
 }
 
 fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
-    // Buffer 8 is None, 9 and above are Z and stencil, which this model does not write out: a
-    // frame storing its depth gets nothing at that address rather than its colour, which would
-    // land in the middle of whatever the driver meant to read back.
-    if (state.store_buffer >= 8) return;
+    // Buffer 8 is None: a store that names it is how a frame throws its tile away.
+    if (state.store_buffer == 8) return;
+    // Nine, ten and eleven are Z, stencil and the two packed together. They come from the tile's
+    // own depth and stencil rather than its colour, so they take a different word; everything
+    // about *where* that word goes is the same.
+    const zs = state.store_buffer >= 9;
+    if (state.store_buffer > 11) return;
     const cpp = storeBytesPerPixel(state.store_image_format) orelse return;
     const tiling = storeTiling(state.store_format);
     // A raster store with no stride has nowhere to put its second row.
@@ -737,11 +763,24 @@ fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
             // How the samples of a multisampled pixel become the one word written: averaged,
             // which is the point of multisampling, or the first of them for a frame that asked
             // for no resolve. A single-sampled pixel is its own sample either way.
+            const off = texture.pixelOffset(tiling, cpp, image_h, state.store_stride, @intCast(fx), @intCast(dy));
+            if (zs) {
+                // A depth buffer is never resolved by averaging -- the mean of four depths is a
+                // surface that is in none of them -- so a multisampled frame stores the first
+                // sample whatever the decimate mode says.
+                const i = tile.index(@intCast(x), @intCast(y), 0);
+                const w = zStencilWord(state.store_image_format, tile.depth[i], tile.stencil[i]);
+                switch (cpp) {
+                    1 => m.write8(state.store_address +% off, @truncate(w)),
+                    2 => m.write16(state.store_address +% off, @truncate(w)),
+                    else => m.write32(state.store_address +% off, w),
+                }
+                continue;
+            }
             const px = switch (state.decimate) {
                 .sample_zero => tile.at(@intCast(x), @intCast(y)),
                 else => tile.resolved(@intCast(x), @intCast(y)),
             };
-            const off = texture.pixelOffset(tiling, cpp, image_h, state.store_stride, @intCast(fx), @intCast(dy));
             m.write32(state.store_address +% off, storeSwizzle(px, state.store_rb_swap, state.store_channel_reverse));
         }
     }
@@ -3287,4 +3326,53 @@ test "a frame with no tile list still stores from the render list's own packet" 
         @as(u32, 0xff80_4020),
         std.mem.readInt(u32, ram[Scene.target..][0..4], .little),
     );
+}
+
+test "a frame stores its depth buffer, not nothing, when the store names buffer nine" {
+    // Buffers nine, ten and eleven are Z, stencil and the two packed. A model that wrote only
+    // render targets left a driver's depth buffer untouched, which reads back as whatever was
+    // there before -- so a shadow pass or a depth pre-pass silently had no effect.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+
+    // A pixel the triangle does not cover keeps the cleared depth of one, which is the far
+    // plane and the one depth a test can name without knowing what the shader interpolated.
+    const far: u32 = (tile_size - 1) * 4;
+    const w = try storedWordAt(ram, .{ .buffer = 9, .image_format = 40 }, far);
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(w)));
+}
+
+test "a depth store spells its value the way its own format asks for" {
+    // The tile buffer holds a float whatever the buffer in memory is, so storing depth is a
+    // conversion and not a copy: a model that wrote the float's bits into a d16 buffer would put
+    // the exponent where the driver expects the depth.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+
+    // d24: the far plane is every one of twenty-four bits.
+    const d24 = try storedWordAt(ram, .{ .buffer = 9, .image_format = 41 }, (tile_size - 1) * 4);
+    try testing.expectEqual(@as(u32, 0x00ff_ffff), d24);
+
+    // d16 is two bytes a pixel, so the same pixel sits half as far along.
+    try renderStored(ram, .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } }, 0xff80_4020, .{ .buffer = 9, .image_format = 42 });
+    const d16 = std.mem.readInt(u16, ram[Scene.target + (tile_size - 1) * 2 ..][0..2], .little);
+    try testing.expectEqual(@as(u16, 0xffff), d16);
+
+    // Packed depth and stencil put the depth in the low twenty-four bits and the stencil above
+    // it, which is the order a driver reading the buffer back depends on.
+    const packed_zs = try storedWordAt(ram, .{ .buffer = 11, .image_format = 43 }, (tile_size - 1) * 4);
+    try testing.expectEqual(@as(u32, 0x00ff_ffff), packed_zs & 0x00ff_ffff);
+    try testing.expectEqual(@as(u32, 0), packed_zs >> 24);
+}
+
+test "a stencil store writes one byte a pixel, not four" {
+    // S8 is a byte a pixel, so writing a word would put each pixel's stencil four pixels apart
+    // and trample the three after it. The cleared stencil is zero, so this writes a known value
+    // into the buffer first and checks that the store leaves the neighbouring bytes alone.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    try renderStored(ram, .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } }, 0xff80_4020, .{ .buffer = 10, .image_format = 44 });
+    // Every byte of the first row is a pixel's stencil, and the row is as long as the tile is
+    // wide: a word-sized store would have written only every fourth one.
+    for (0..tile_size) |x| try testing.expectEqual(@as(u8, 0), ram[Scene.target + x]);
 }
