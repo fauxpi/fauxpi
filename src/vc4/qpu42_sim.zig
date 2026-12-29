@@ -26,18 +26,15 @@
 //!
 //! **What is not here.** The operations a shader compiler actually emits are executed; the rest
 //! of the instruction set decodes (see `qpu42.zig`) and then stops with `error.Unimplemented`
-//! rather than computing something plausible. Left out: the 16-bit vector operations (`vfmul`,
-//! `vfmin`, `vfmax`, `vfpack`), lane rotation, branching with a link, barriers and semaphores,
-//! the second thread, and the quad-derivative instructions `fdx` and `fdy`. A shader that uses
-//! one says so rather than drawing something wrong. The texture unit is here, but only the
-//! lookups `v3d42_texture.zig` can answer: an unfiltered sample of one level, of a format it
-//! reads.
+//! rather than computing something plausible. Left out: lane rotation, branching with a link,
+//! barriers and semaphores, and the second thread. A shader that uses one says so rather than
+//! drawing something wrong. The texture unit is here, but only the lookups `v3d42_texture.zig`
+//! can answer.
 //!
-//! `fdx` and `fdy` are not a gap in this file. They read the pixel next door, which means the
-//! sixteen lanes have to be four quads of four neighbouring pixels, helper invocations included.
-//! A fragment batch here is filled with covered pixels in the order the rasteriser found them,
-//! so lane 1 is not lane 0's right-hand neighbour and an uncovered pixel is not in the batch at
-//! all. Running them would need `v3d42_draw.zig` to shade in quads, not a new case here.
+//! `fdx` and `fdy` work only because `v3d42_draw.zig` shades in quads: they read the pixel next
+//! door, so the sixteen lanes are four quads of four neighbouring pixels, helper invocations
+//! included. Lane 0 and 1 are side by side and lane 2 is below lane 0. A fragment batch filled
+//! in the order a rasteriser happened to find pixels would make them read a stranger.
 
 const std = @import("std");
 const qpu = @import("qpu42.zig");
@@ -565,6 +562,18 @@ fn runAdd(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!struct { Vec, u16 } {
         },
         .fround => for (0..lanes) |i| {
             out[i] = u(@round(f(va[i])));
+        },
+        // How fast a value changes across a pixel, which a shader needs to pick a mipmap level
+        // or to shade an edge. There is no arithmetic for it: the answer is simply what the
+        // pixel next door worked out, so the sixteen lanes have to be four quads of four
+        // neighbouring pixels. Lane 0 and 1 are side by side and lane 2 is below lane 0, so a
+        // lane's neighbour across is its number with bit zero flipped and its neighbour down is
+        // bit one flipped -- and the difference is taken in the same direction for both lanes of
+        // a pair, which is why the result is the same in each.
+        .fdx, .fdy => for (0..lanes) |i| {
+            const bit: usize = if (a.op_add == .fdx) 1 else 2;
+            const lo = i & ~bit;
+            out[i] = u(f(va[lo | bit]) - f(va[lo]));
         },
         .ftrunc => for (0..lanes) |i| {
             out[i] = u(@trunc(f(va[i])));
@@ -1279,15 +1288,15 @@ test "an operation this model does not run says so" {
     // What matters is that the rest stops rather than computing something plausible: a wrong
     // pixel is far harder to find than a refusal.
     var e: Env = .{};
-    // `fdx` compares a pixel with its neighbour in the quad, which needs the quad: a model with
-    // sixteen independent lanes has nowhere to read the neighbour from.
+    // Lane rotation moves a value from one lane to another, which no operation in this model
+    // does: every one of them works a lane at a time.
     const code = prog(1, .{.{
-        .op_add = .fdx,
-        .add_a = .{ .mux = .r0 },
-        .add_b = .{ .mux = .r1 },
-        .add_waddr = qpu.W.r2,
-        .add_magic = true,
-        .op_mul = .nop,
+        .sig = .{ .rotate = true },
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .r0 },
+        .mul_waddr = qpu.W.r2,
+        .mul_magic = true,
     }});
     try testing.expectError(error.Unimplemented, run(&code, &e));
 
@@ -2301,4 +2310,56 @@ test "a vector load brings back as many words as its kind names, and no more" {
         });
         try testing.expectError(error.OutOfTextureData, run(&code, &e));
     }
+}
+
+test "a quad derivative is the difference between neighbouring pixels, not zero" {
+    // `fdx` and `fdy` read the pixel next door, which is why the rasteriser shades in quads.
+    // Lane 0 and 1 are side by side and lane 2 is below lane 0, so a lane's neighbour across is
+    // its number with bit zero flipped and its neighbour down is bit one flipped. A model that
+    // answered zero -- the difference of a lane with itself -- would give every surface the
+    // sharpest mipmap level and no edge any slope at all.
+    const derivative = struct {
+        fn of(op: qpu.AddOp) !Result {
+            // `eidx` gives each lane its own number, which is the simplest ramp across a quad:
+            // one step from lane to lane across and two from row to row.
+            const code = prog(3, .{
+                .{
+                    .op_add = .eidx,
+                    .add_waddr = qpu.W.r1,
+                    .add_magic = true,
+                    .op_mul = .nop,
+                },
+                .{
+                    .op_add = .itof,
+                    .add_a = .{ .mux = .r1 },
+                    .add_waddr = qpu.W.r0,
+                    .add_magic = true,
+                    .op_mul = .nop,
+                },
+                .{
+                    .op_add = op,
+                    .add_a = .{ .mux = .r0 },
+                    .add_b = .{ .mux = .r0 },
+                    .add_waddr = qpu.W.vpm,
+                    .add_magic = true,
+                    .op_mul = .nop,
+                },
+            });
+            var env: Env = .{};
+            return run(&code, &env);
+        }
+    }.of;
+
+    // Across is one lane away. Both lanes of a pair report the same difference: the chip gives a
+    // quad one derivative, not one per lane.
+    const rx = try derivative(.fdx);
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(rx.vpm_out[0][0])));
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(rx.vpm_out[0][1])));
+    // Down is two lanes away, so the same ramp gives twice the step -- which is what tells the
+    // two instructions apart at all.
+    const ry = try derivative(.fdy);
+    try testing.expectEqual(@as(f32, 2.0), @as(f32, @bitCast(ry.vpm_out[0][0])));
+    try testing.expectEqual(@as(f32, 2.0), @as(f32, @bitCast(ry.vpm_out[0][2])));
+    // And the second quad answers from its own four lanes, not from the first quad's.
+    try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(rx.vpm_out[0][5])));
 }

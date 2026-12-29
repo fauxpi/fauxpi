@@ -1034,13 +1034,17 @@ pub fn rasterizeTriangle(
             edgeIncludesItsOwn(sign, v0.x(), v0.y(), v1.x(), v1.y()),
         },
     };
-    var y = y0;
-    while (y <= y1) : (y += 1) {
-        var x = x0;
-        while (x <= x1) : (x += 1) {
-            if (batch.cover(x, y)) {
-                if (batch.count == lanes) try batch.flush(fs_program, fs_uniforms);
-            }
+    // In quads of two by two, aligned to even coordinates, because a fragment shader can ask
+    // what the pixel next door interpolated -- that is what `fdx` and `fdy` are, and what a
+    // texture lookup needs to pick a mipmap level. A quad with any covered pixel goes to the
+    // shader whole: the uncovered ones are *helper* invocations, which run and interpolate so
+    // that their neighbours have something to difference against, and write nothing.
+    var qy = y0 & ~@as(u32, 1);
+    while (qy <= y1) : (qy += 2) {
+        var qx = x0 & ~@as(u32, 1);
+        while (qx <= x1) : (qx += 2) {
+            if (batch.count + 4 > lanes) try batch.flush(fs_program, fs_uniforms);
+            batch.coverQuad(qx, qy);
         }
     }
     try batch.flush(fs_program, fs_uniforms);
@@ -1113,9 +1117,45 @@ const Batch = struct {
         return b[0] * self.v[0].z + b[1] * self.v[1].z + b[2] * self.v[2].z;
     }
 
-    /// Adds a pixel to the batch if the triangle covers any of its samples and they pass the
-    /// depth test. Returns whether it was added.
-    fn cover(self: *Batch, x: u32, y: u32) bool {
+    /// Adds a two-by-two quad of pixels, if the triangle covers any of them. All four go in,
+    /// in the order a shader differences them: lane 0 and 1 side by side, lane 2 below lane 0.
+    /// `fdx` is then the difference between a lane and the one whose number differs in bit zero,
+    /// and `fdy` between it and the one differing in bit one.
+    ///
+    /// A pixel the triangle misses is still shaded, as a helper: it interpolates and runs but
+    /// writes nothing, which is how the covered pixel beside it has a neighbour to ask. Nothing
+    /// is added at all when the quad is entirely outside, since then there is nothing to help.
+    fn coverQuad(self: *Batch, qx: u32, qy: u32) void {
+        const base = self.count;
+        var any = false;
+        for (0..4) |i| {
+            const x = qx + @as(u32, @intCast(i & 1));
+            const y = qy + @as(u32, @intCast(i >> 1));
+            // Off the tile entirely -- which happens only where a tile's own width or height is
+            // odd: the lane is filled from the quad's origin, which is inside, but purely as a
+            // helper. Testing it for coverage again would apply the origin's stencil operations
+            // a second time, and leaving the lane unwritten would have it difference against
+            // whatever the batch before it left there.
+            const in_tile = x < self.tile.width and y < self.tile.height;
+            if (in_tile) {
+                if (self.cover(x, y, false)) any = true;
+            } else {
+                _ = self.cover(qx, qy, true);
+            }
+        }
+        // Every lane of an untouched quad is a helper, and a quad of nothing but helpers has no
+        // reason to run: roll the batch back rather than spending a shader pass on it.
+        if (!any) self.count = base;
+    }
+
+    /// Adds a pixel to the batch. Returns whether the triangle covers any of its samples and
+    /// they pass the depth and stencil tests -- a pixel that fails is still added, as a helper
+    /// with nothing covered, so that the quad it belongs to stays whole.
+    ///
+    /// `as_helper` adds it as a helper without testing it at all, for a lane that stands in for
+    /// a pixel outside the tile: the tests have side effects on the stencil buffer, and a pixel
+    /// already in the quad must not have them applied twice.
+    fn cover(self: *Batch, x: u32, y: u32, as_helper: bool) bool {
         const fx = @as(f32, @floatFromInt(self.tile.origin_x + x));
         const fy = @as(f32, @floatFromInt(self.tile.origin_y + y));
 
@@ -1125,7 +1165,7 @@ const Batch = struct {
         // written by a blit.
         var mask: u4 = 0;
         var zs: [ms_samples]f32 = @splat(0);
-        for (0..@min(self.tile.samples, ms_samples)) |s| {
+        for (0..if (as_helper) 0 else @min(self.tile.samples, ms_samples)) |s| {
             // The sample mask applies only to a multisampled frame, which is what GL says and
             // what the chip does: a single-sampled draw is not turned off by it.
             if (self.tile.samples > 1 and self.opts.sample_mask >> @intCast(s) & 1 == 0) continue;
@@ -1151,8 +1191,6 @@ const Batch = struct {
             zs[s] = z;
             mask |= @as(u4, 1) << @intCast(s);
         }
-        if (mask == 0) return false;
-
         // The varyings are interpolated at the pixel's centre whichever samples were covered,
         // which is what the chip does: a fragment shader runs once a pixel, not once a sample.
         // For a pixel the triangle covers only partly, the centre may lie outside it, and the
@@ -1197,7 +1235,7 @@ const Batch = struct {
         }
 
         self.count += 1;
-        return true;
+        return mask != 0;
     }
 
     /// Runs the fragment shader over the pixels gathered so far and writes what it drew.
@@ -1214,7 +1252,7 @@ const Batch = struct {
             .frag_z = self.frag_z,
             // Only the lanes that were filled cover anything, which is what `msf` reports and
             // what keeps a shader from drawing with the leftovers of the batch before.
-            .ms_mask = laneMask(self.count),
+            .ms_mask = self.coverageMask(),
             .memory = self.memory,
         };
         const result = try sim.run(program, &env);
@@ -1241,13 +1279,18 @@ const Batch = struct {
         }
         self.count = 0;
     }
-};
 
-fn laneMask(count: usize) sim.Vec {
-    var m: sim.Vec = @splat(0);
-    for (0..@min(count, lanes)) |i| m[i] = 0xf;
-    return m;
-}
+    /// What `msf` reports: the samples each lane covers. A helper lane covers nothing, which is
+    /// how a shader tells one from a real fragment -- and is what keeps a helper from drawing
+    /// with a `msf`-guarded write.
+    fn coverageMask(self: *const Batch) sim.Vec {
+        var m: sim.Vec = @splat(0);
+        for (0..@min(self.count, lanes)) |i| {
+            m[i] = if (self.tile.samples > 1) self.cover_mask[i] else (if (self.cover_mask[i] != 0) 0xf else 0);
+        }
+        return m;
+    }
+};
 
 /// A fragment shader that paints every pixel the colour in its first uniform, which is the
 /// smallest shader that draws anything.
