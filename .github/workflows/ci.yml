@@ -132,6 +132,12 @@ jobs:
   macos:
     name: Build macOS app
     needs: [format, test] # nothing reaches the store unless these pass
+    # Release tags only. A public repository's macOS runners are the lowest-priority pool, and a
+    # third of the time GitHub hands this job no runner at all: it sits fifteen minutes, runs
+    # nothing, and marks the push red. On every push that bought nothing -- the build has never
+    # failed on a runner it got -- so it is kept for what only it can do, which is to make and sign
+    # a release, where losing the runner costs a re-run rather than a false alarm.
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
