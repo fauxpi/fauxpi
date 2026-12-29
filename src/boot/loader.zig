@@ -117,7 +117,10 @@ pub const BootConfig = struct {
                 else if (std.mem.eql(u8, sec, "pi3+"))
                     (board_model == .pi_3_a_plus or board_model == .pi_3_b_plus)
                 else if (std.mem.eql(u8, sec, "pi4"))
-                    (board_model == .pi_4_b)
+                    // A 400 reads what is under `[pi4]` as well as what is under its own
+                    (board_model == .pi_4_b or board_model == .pi_400)
+                else if (std.mem.eql(u8, sec, "pi400"))
+                    (board_model == .pi_400)
                 else
                     false;
                 continue;
@@ -269,6 +272,7 @@ pub fn dtbCandidatesForModel(board_model: BoardModel) []const []const u8 {
         .pi_1_a_plus, .pi_1_b_plus => &.{"bcm2708-rpi-b-plus.dtb"},
         .pi_3_a_plus, .pi_3_b_plus => &.{"bcm2710-rpi-3-b-plus.dtb"},
         .pi_4_b => &.{"bcm2711-rpi-4-b.dtb"},
+        .pi_400 => &.{"bcm2711-rpi-400.dtb"},
         .pi_zero_2_w => &.{"bcm2710-rpi-zero-2-w.dtb"},
         .pico, .pico_w, .pico_2, .pico_2_w => &.{}, // boot from their flash
     };
@@ -990,6 +994,7 @@ fn expectedBoot(board: BoardModel) ?struct { kernel: []const u8, dtb: []const u8
         .pi_3_b_plus => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-3-b-plus.dtb" },
         // A 4 B's 32-bit kernel is the LPAE one
         .pi_4_b => .{ .kernel = "kernel7l.img", .dtb = "bcm2711-rpi-4-b.dtb" },
+        .pi_400 => .{ .kernel = "kernel7l.img", .dtb = "bcm2711-rpi-400.dtb" },
         .pi_zero_2_w => .{ .kernel = "kernel7.img", .dtb = "bcm2710-rpi-zero-2-w.dtb" },
         .pico, .pico_w, .pico_2, .pico_2_w => null, // boot from their flash
     };
@@ -1059,7 +1064,7 @@ fn expectEveryBoardBoots(
         try std.testing.expect(std.mem.indexOf(u8, chosen.getStringProp("bootargs").?, "rdinit=/os/init") != null);
         booted += 1;
     }
-    try std.testing.expectEqual(@as(usize, 8), booted);
+    try std.testing.expectEqual(@as(usize, 9), booted);
 }
 
 test "every Raspberry Pi board boots from a card with Raspberry Pi's boot files" {
@@ -1088,9 +1093,11 @@ test "every Raspberry Pi board boots Dazzle's card, from its OS slot" {
         \\camera_auto_detect=1
         \\
     ;
-    // Its `[pi4]` section names a kernel of its own for a 4 B, in place of the LPAE default
+    // Its `[pi4]` section names a kernel of its own for a 4 B, in place of the LPAE default --
+    // and for a 400, which reads that section as well as its own.
     try expectEveryBoardBoots(a, try testCard(a, config_txt, "slot-a/"), true, &.{
         .{ .board = .pi_4_b, .kernel = "kernel7.img" },
+        .{ .board = .pi_400, .kernel = "kernel7.img" },
     });
 }
 

@@ -78,6 +78,9 @@ pub const InteractiveTarget = enum {
 pub const HubLayout = struct {
     pub const sd_ext_left_mm: f32 = 21.5;
     pub const bottom_ext_mm: f32 = 18.0; // extends 18mm below board.height
+    /// How far a cable runs past the top edge, on a board whose sockets are along it: a 400's,
+    /// which has every one of them on the edge its header is on.
+    pub const back_ext_mm: f32 = 18.0;
     pub const right_ext_mm: f32 = 19.0; // extends 19mm past board.width on B boards
 
     pub const hub_rect: board.Rect = .{ .x = 73.0, .y = 14.0, .w = 50.0, .h = 16.0 };
@@ -152,8 +155,10 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
     var has_gpio = false;
     var has_right = false;
     var has_bottom = false;
+    var has_back = false;
     for (drawing.parts) |p| {
         if (p.faces == .bottom) has_bottom = true;
+        if (p.faces == .top) has_back = true;
     }
     for (drawing.parts) |p| switch (p.kind) {
         .micro_sd => has_sd = true,
@@ -167,7 +172,9 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
     // Room for the Touch Display's ribbon (by the SD card), the devices on the GPIO header (above
     // it) and the plugs on the right
     const x0 = if (has_sd) @min(r.x, -HubLayout.sd_ext_left_mm) else r.x - 2.0;
-    const y0 = if (has_gpio) @min(r.y, HubLayout.devices_min_y) else r.y - 2.0;
+    var y0 = if (has_gpio) @min(r.y, HubLayout.devices_min_y) else r.y - 2.0;
+    // And for the cables of the sockets along that edge, where a board has them there
+    if (has_back) y0 = @min(y0, -HubLayout.back_ext_mm);
     const x1 = if (hl.has_external_hub)
         @max(r.x + r.w, hl.hub_rect.x + hl.hub_rect.w + 1.0)
     else if (has_right)
@@ -233,6 +240,32 @@ pub const Hit = struct {
 };
 
 /// The interactive connector or peripheral at `pt` (in board millimetres), with where it is.
+/// How far a socket's plug and its cable reach, which is what can be pressed to plug it in or
+/// pull it out: the socket itself, and the run of cable out past the edge it faces. A board with
+/// its sockets along the back edge has them run up out of it rather than down or across.
+fn cableReach(p: *const board.Part, hl: HubLayout.BoardHubLayout) board.Rect {
+    return switch (p.faces orelse .bottom) {
+        .top => .{
+            .x = p.rect.x,
+            .y = -HubLayout.back_ext_mm,
+            .w = p.rect.w,
+            .h = p.rect.y + p.rect.h + HubLayout.back_ext_mm,
+        },
+        .right => .{
+            .x = p.rect.x,
+            .y = p.rect.y,
+            .w = hl.right_cable_max_x - p.rect.x,
+            .h = p.rect.h,
+        },
+        .left, .bottom => .{
+            .x = p.rect.x,
+            .y = p.rect.y,
+            .w = p.rect.w,
+            .h = hl.bottom_cable_max_y - p.rect.y,
+        },
+    };
+}
+
 pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
     const hl = HubLayout.forBoard(drawing);
 
@@ -285,36 +318,16 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
         switch (p.kind) {
             .display => if (rectContainsMm(p.rect, pt)) return .{ .target = .dsi, .rect = p.rect },
             .mini_hdmi, .micro_hdmi, .hdmi => {
-                const hdmi_hit: board.Rect = .{
-                    .x = p.rect.x,
-                    .y = p.rect.y,
-                    .w = p.rect.w,
-                    .h = hl.bottom_cable_max_y - p.rect.y,
-                };
+                const hdmi_hit = cableReach(&p, hl);
                 if (rectContainsMm(hdmi_hit, pt)) return .{ .target = if (p.index == 1) .hdmi1 else .hdmi, .rect = hdmi_hit };
             },
             .power => {
-                // Its cable runs off the right, or the bottom
-                const pwr_hit: board.Rect = if (p.faces == .right) .{
-                    .x = p.rect.x,
-                    .y = p.rect.y,
-                    .w = hl.right_cable_max_x - p.rect.x,
-                    .h = p.rect.h,
-                } else .{
-                    .x = p.rect.x,
-                    .y = p.rect.y,
-                    .w = p.rect.w,
-                    .h = hl.bottom_cable_max_y - p.rect.y,
-                };
+                // Its cable runs off the right, the back, or the bottom
+                const pwr_hit = cableReach(&p, hl);
                 if (rectContainsMm(pwr_hit, pt)) return .{ .target = .power, .rect = pwr_hit };
             },
             .audio => {
-                const audio_hit: board.Rect = .{
-                    .x = p.rect.x,
-                    .y = p.rect.y,
-                    .w = p.rect.w,
-                    .h = hl.bottom_cable_max_y - p.rect.y,
-                };
+                const audio_hit = cableReach(&p, hl);
                 if (rectContainsMm(audio_hit, pt)) return .{ .target = .audio, .rect = audio_hit };
             },
             .usb_otg => {
@@ -335,18 +348,22 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
                         .h = p.rect.h,
                     };
                     if (rectContainsMm(usb_hit, pt)) return .{ .target = .usb_hub, .rect = usb_hit };
+                } else {
+                    // Sockets of its own, one a keyboard goes in and the next a mouse
+                    const idx = usb_double_idx;
+                    usb_double_idx += 1;
+                    if (idx > 1) continue;
+                    const usb_hit = cableReach(&p, hl);
+                    if (rectContainsMm(usb_hit, pt)) {
+                        return .{ .target = if (idx == 0) .usb_keyboard else .usb_mouse, .rect = usb_hit };
+                    }
                 }
             },
             .usb_double => {
                 const idx = usb_double_idx;
                 usb_double_idx += 1;
                 if (!hl.has_external_hub) {
-                    const usb_hit: board.Rect = .{
-                        .x = p.rect.x,
-                        .y = p.rect.y,
-                        .w = hl.right_cable_max_x - p.rect.x,
-                        .h = p.rect.h,
-                    };
+                    const usb_hit = cableReach(&p, hl);
                     if (rectContainsMm(usb_hit, pt)) {
                         return .{ .target = if (idx == 0) .usb_keyboard else .usb_mouse, .rect = usb_hit };
                     }
@@ -354,12 +371,7 @@ pub fn hitAt(drawing: *const board.Board, pt: [2]f32) ?Hit {
             },
             .ethernet => {
                 if (!hl.has_external_hub) {
-                    const eth_hit: board.Rect = .{
-                        .x = p.rect.x,
-                        .y = p.rect.y,
-                        .w = hl.right_cable_max_x - p.rect.x,
-                        .h = p.rect.h,
-                    };
+                    const eth_hit = cableReach(&p, hl);
                     if (rectContainsMm(eth_hit, pt)) return .{ .target = .ethernet, .rect = eth_hit };
                 }
             },
@@ -468,6 +480,28 @@ test "a Pico's pins are named as its pinout names them" {
     }
 }
 
+test "a 400's sockets are all on its back edge, and are plugged in from above it" {
+    const b = &board.pi400;
+    // Each is pressed where its cable runs, which on this board is up out of the back edge rather
+    // than down past the bottom or across to the right.
+    const above: f32 = -6;
+    try std.testing.expectEqual(InteractiveTarget.ethernet, hitAt(b, .{ 54.3, above }).?.target);
+    try std.testing.expectEqual(InteractiveTarget.usb_keyboard, hitAt(b, .{ 73.4, above }).?.target);
+    try std.testing.expectEqual(InteractiveTarget.usb_mouse, hitAt(b, .{ 90.9, above }).?.target);
+    try std.testing.expectEqual(InteractiveTarget.power, hitAt(b, .{ 125.5, above }).?.target);
+    // HDMI0 is the socket by the power, as it is on a 4 B
+    try std.testing.expectEqual(InteractiveTarget.hdmi, hitAt(b, .{ 140.6, above }).?.target);
+    try std.testing.expectEqual(InteractiveTarget.hdmi1, hitAt(b, .{ 154.0, above }).?.target);
+    // The third socket has nothing to go in it, and the keys are not something to press
+    try std.testing.expect(hitAt(b, .{ 108.4, above }) == null);
+    try std.testing.expect(hitAt(b, .{ 142.9, 63.4 }) == null);
+    // Nothing of it hangs off the bottom or the right, so the drawing leaves room above instead
+    for (b.parts) |p| try std.testing.expect(p.faces == null or p.faces == .top);
+    const bounds = boardBoundsWithPeripherals(b);
+    try std.testing.expect(bounds.y <= -HubLayout.back_ext_mm);
+    try std.testing.expect(bounds.y + bounds.h <= b.height + 2.0);
+}
+
 test "every board's processor is named, though it does nothing pressed" {
     for (board.BoardModel.all) |model| {
         const b = model.drawing();
@@ -479,7 +513,9 @@ test "every board's processor is named, though it does nothing pressed" {
             try std.testing.expect(hitAt(b, .{ p.rect.x + p.rect.w / 2, p.rect.y + p.rect.h / 2 }) == null);
             found = true;
         }
-        try std.testing.expect(found);
+        // Every board shows its processor but the 400, which is not a board at all here: it is
+        // the case its board is inside, and nothing of the chip shows from above.
+        try std.testing.expectEqual(model != .pi_400, found);
     }
 }
 
@@ -573,10 +609,12 @@ pub fn paintBoardAt(
 
     const max_y = tr.y + hl.bottom_cable_max_y * s;
     const max_x = tr.x + hl.right_cable_max_x * s;
+    // Where a cable off the back edge runs to, on a board whose sockets are along it
+    const back_y = tr.y - HubLayout.back_ext_mm * s;
 
     // 1. The micro-SD card in its slot, if there is one, faint (it is behind the ribbon)
     if (status.sd_connected) for (b.parts) |part| {
-        if (part.kind == .micro_sd) drawSdCard(c, map(tr, part.rect), s, ink.withAlpha(0.45), t.surface);
+        if (part.kind == .micro_sd) drawSdCard(c, map(tr, part.rect), part.faces orelse .left, s, ink.withAlpha(0.45), t.surface);
     };
 
     // 2. The Touch Display's ribbon cable, over the SD card where they cross
@@ -620,37 +658,29 @@ pub fn paintBoardAt(
     } else {
         var direct_usb_idx: usize = 0;
         for (b.parts) |part| {
-            if (part.kind == .usb_double) {
+            // Stacked pairs on the right, or single sockets along the back, as a 400 has
+            if (part.kind == .usb_double or (part.kind == .usb and part.faces == .top)) {
                 const idx = direct_usb_idx;
                 direct_usb_idx += 1;
+                // A keyboard goes in the first, a mouse in the next; past those a socket is left
+                // empty, there being nothing else here to put in one.
+                if (idx > 1) continue;
                 const is_kbd = (idx == 0);
                 const hovered = (look.hovered == if (is_kbd) InteractiveTarget.usb_keyboard else InteractiveTarget.usb_mouse);
-                drawRightPlugAndCable(
-                    c,
-                    map(tr, part.rect),
-                    max_x,
-                    s,
-                    if (hovered) t.primary else ink,
-                    t.primary,
-                    t.surface,
-                    if (is_kbd) .keyboard else .mouse,
-                    if (is_kbd) status.usb_keyboard_connected else status.usb_mouse_connected,
-                    hovered,
-                );
+                const icon: Icon = if (is_kbd) .keyboard else .mouse;
+                const connected = if (is_kbd) status.usb_keyboard_connected else status.usb_mouse_connected;
+                if (part.faces == .top) {
+                    drawTopPlugAndCable(c, map(tr, part.rect), back_y, s, if (hovered) t.primary else ink, t.primary, t.surface, icon, connected, hovered);
+                } else {
+                    drawRightPlugAndCable(c, map(tr, part.rect), max_x, s, if (hovered) t.primary else ink, t.primary, t.surface, icon, connected, hovered);
+                }
             } else if (part.kind == .ethernet) {
                 const hovered = (look.hovered == .ethernet);
-                drawRightPlugAndCable(
-                    c,
-                    map(tr, part.rect),
-                    max_x,
-                    s,
-                    if (hovered) t.primary else ink,
-                    t.primary,
-                    t.surface,
-                    .lan,
-                    status.ethernet_connected,
-                    hovered,
-                );
+                if (part.faces == .top) {
+                    drawTopPlugAndCable(c, map(tr, part.rect), back_y, s, if (hovered) t.primary else ink, t.primary, t.surface, .lan, status.ethernet_connected, hovered);
+                } else {
+                    drawRightPlugAndCable(c, map(tr, part.rect), max_x, s, if (hovered) t.primary else ink, t.primary, t.surface, .lan, status.ethernet_connected, hovered);
+                }
             }
         }
     }
@@ -681,6 +711,10 @@ pub fn paintBoardAt(
                 status.hdmi1PluggedIn()
             else
                 status.hdmi_connected;
+            if (part.faces == .top) {
+                drawTopPlugAndCable(c, map(tr, part.rect), back_y, s, if (hovered) t.primary else ink, t.primary, t.surface, icon, connected, hovered);
+                continue;
+            }
             drawBottomCable(
                 c,
                 &part,
@@ -795,6 +829,34 @@ pub fn drawPart(c: *Canvas, part: *const board.Part, r: Rect, s: f32, ink: Color
             else
                 .{ .x = r.x + r.w * 0.35, .y = r.y + 1.2 * s, .w = r.w * 0.3, .h = r.h - 2.4 * s };
             c.fillRect(slot, ink);
+        },
+        .keys => {
+            // The keys, in the six rows a 400 has: a short function row, a deeper one for the
+            // space bar, and four of a size between. Where each row sits and how deep it is are
+            // measured off the product brief's top view; across a row the keys are spread evenly
+            // rather than each measured, so a wide one reads as its neighbours' width.
+            const rows = [6][2]f32{
+                .{ 0.000, 0.080 },
+                .{ 0.115, 0.144 },
+                .{ 0.293, 0.145 },
+                .{ 0.472, 0.145 },
+                .{ 0.650, 0.143 },
+                .{ 0.828, 0.172 },
+            };
+            const counts = [6]usize{ 14, 14, 13, 13, 12, 9 };
+            for (rows, counts) |row, n| {
+                const pitch = r.w / @as(f32, @floatFromInt(n));
+                const gap = @max(line_w, 0.16 * pitch);
+                for (0..n) |i| {
+                    const key: Rect = .{
+                        .x = r.x + pitch * @as(f32, @floatFromInt(i)),
+                        .y = r.y + r.h * row[0],
+                        .w = pitch - gap,
+                        .h = r.h * row[1],
+                    };
+                    strokeRoundedRectPx(c, key, .all(@max(1.0, 0.5 * s)), line_w, ink);
+                }
+            }
         },
         .castellated => {
             // Half holes along the board's edge, each in a pad
@@ -1051,12 +1113,29 @@ fn drawRibbonLayer(
 /// pulled out to its left.
 /// Draws the micro-SD card seated in its left-facing slot (`slot_r`), in `ink`: its tab
 /// sticking out, with its fingernail lip, and its outline inside the slot.
-fn drawSdCard(c: *Canvas, slot_r: Rect, s: f32, ink: Color, surface_bg: Color) void {
+fn drawSdCard(c: *Canvas, slot_r: Rect, e: board.Edge, s: f32, ink: Color, surface_bg: Color) void {
+    // The card stands out of the slot, the way the slot faces: out of a board's left edge, or up
+    // out of the back edge, which is where a 400's is.
+    const protrude = 4.2 * s;
+    if (e == .top) {
+        const cx = slot_r.x + slot_r.w * 0.5;
+        const card_w = slot_r.w * 0.80;
+        const card_x = cx - card_w * 0.5;
+        const tab_rect: Rect = .{ .x = card_x, .y = slot_r.y - protrude, .w = card_w, .h = protrude + 0.2 * s };
+        const radii: Radii = .{ .tl = 0.8 * s, .tr = 0.8 * s, .bl = 0, .br = 0 };
+        c.fillRoundedRect(tab_rect, radii, surface_bg);
+        c.fillRoundedRect(tab_rect, radii, ink.withAlpha(0.10));
+        strokeRoundedRectPx(c, tab_rect, radii, heavy_w, ink);
+        const lip_w = card_w * 0.62;
+        c.fillRect(.{ .x = cx - lip_w * 0.5, .y = tab_rect.y + 1.2 * s, .w = lip_w, .h = line_w }, ink);
+        const inner_rect: Rect = .{ .x = card_x + 0.6 * s, .y = slot_r.y + 0.4 * s, .w = card_w - 1.2 * s, .h = slot_r.h - 2.0 * s };
+        strokeRoundedRectPx(c, inner_rect, .{ .tl = 0, .tr = 0, .bl = 0.5 * s, .br = 0.5 * s }, line_w, ink);
+        return;
+    }
     const cy = slot_r.y + slot_r.h * 0.5;
     const card_h = slot_r.h * 0.80;
     const card_y = cy - card_h * 0.5;
-    const protrude_w = 4.2 * s;
-    const tab_rect: Rect = .{ .x = slot_r.x - protrude_w, .y = card_y, .w = protrude_w + 0.2 * s, .h = card_h };
+    const tab_rect: Rect = .{ .x = slot_r.x - protrude, .y = card_y, .w = protrude + 0.2 * s, .h = card_h };
     const radii: Radii = .{ .tl = 0.8 * s, .bl = 0.8 * s, .tr = 0, .br = 0 };
     c.fillRoundedRect(tab_rect, radii, surface_bg);
     c.fillRoundedRect(tab_rect, radii, ink.withAlpha(0.10));

@@ -239,7 +239,8 @@ fn printUsage(sandboxed: bool) void {
     );
     host_posix.writeStdout(
         \\  --power             Start with the 5V power supply connected
-        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), 4b, pico-2
+        \\  --model <model>     Board to emulate: zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+ (default), 4b,
+        \\                      400, pico-2
         \\  --hdmi-size <WxH>   HDMI output size in pixels (default: 1280x720; in the window,
         \\                      overriding the board settings)
         \\  --touch-display     Plug the Touch Display into the display (DSI) connector
@@ -368,10 +369,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 opts.board_model = .pi_3_b_plus;
             } else if (std.mem.eql(u8, m, "4b") or std.mem.eql(u8, m, "pi_4_b")) {
                 opts.board_model = .pi_4_b;
+            } else if (std.mem.eql(u8, m, "400") or std.mem.eql(u8, m, "pi_400")) {
+                opts.board_model = .pi_400;
             } else if (std.mem.eql(u8, m, "pico-2") or std.mem.eql(u8, m, "pico_2")) {
                 opts.board_model = .pico_2;
             } else {
-                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+, 4b or pico-2)\n", .{m});
+                std.debug.print("Unknown model: {s} (expected zero, zero-w, zero-2-w, 1a+, 1b+, 3a+, 3b+, 4b, 400 or pico-2)\n", .{m});
                 return 1;
             }
         } else if (std.mem.eql(u8, arg, "--touch-display")) {

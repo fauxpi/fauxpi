@@ -54,6 +54,8 @@ pub const Kind = enum {
     flash,
     /// A debug port (SWD): its pads, in a row (`Part.pins`).
     debug,
+    /// A keyboard's keys (the 400's), as the rows they are in.
+    keys,
 };
 
 pub const Part = struct {
@@ -225,6 +227,46 @@ pub const pi4_b: Board = .{
     },
 };
 
+// --- The 400 (286 × 122): a 4 B in a keyboard ------------------------------------
+//
+// Not a bare board, the whole computer: drawn from above with the keys towards the viewer and
+// every socket along the back edge, which is the edge its GPIO header is on too.
+//
+// Raspberry Pi publishes no mechanical drawing of a 400 -- the one its datasheets had is gone --
+// and the only figure given for it is "286 mm x 122 mm x 23 mm (maximum)". What is here is
+// measured off the two drawings in its product brief and scaled to that width. The keys come from
+// its top view, which is drawn to scale: that view's own proportions come out at 2.341 against
+// the 2.344 those dimensions give. The sockets come from its view of the back edge, mirrored,
+// that one being drawn from behind. The back edge's drawing is not dimensioned, so the sockets
+// are where it puts them rather than where a drawing would: its Ethernet socket measures 13.9
+// across where a real one is nearer 16.
+
+pub const pi400: Board = .{
+    .width = 286,
+    .height = 122,
+    .corner = 6,
+    // A keyboard, with nothing to screw it to
+    .holes = &.{},
+    .parts = &[_]Part{
+        // Along the back, left to right as it sits in front of you, each standing 0.3 proud of the
+        // edge as the other boards' do. What is drawn is the opening in the case, not the socket
+        // behind it: an Ethernet or USB socket is longer than the 11.7 the keys start at, and on a
+        // 400 it does lie under them.
+        facing(at(.ethernet, 54.3, 4.7, 13.9, 10.0), .top),
+        facing(at(.usb, 73.4, 4.2, 14.2, 9.0), .top),
+        facing(at(.usb, 90.9, 4.2, 14.2, 9.0), .top),
+        facing(at(.usb, 108.4, 4.2, 14.2, 9.0), .top),
+        facing(at(.power, 125.5, 1.9, 9.3, 4.4), .top),
+        // HDMI0 is the socket by the power, as it is on a 4 B
+        facing(at(.micro_hdmi, 140.6, 2.4, 8.3, 5.4), .top),
+        nth(facing(at(.micro_hdmi, 154.0, 2.4, 8.3, 5.4), .top), 1),
+        facing(at(.micro_sd, 167.7, 5.2, 12.3, 11), .top),
+        // The header lies flat, poking out of the case rather than standing on a board
+        header(.gpio, 206.5, 2.54, 20),
+        at(.keys, 142.95, 63.45, 271.8, 103.5),
+    },
+};
+
 // --- The A+ layout (65 × 56): the 1 A+ and 3 A+ ---------------------------------
 
 fn aPlus(comptime extra: []const Part) [10 + extra.len]Part {
@@ -360,6 +402,7 @@ pub const BoardModel = enum {
     pi_3_a_plus,
     pi_3_b_plus,
     pi_4_b,
+    pi_400,
     pi_zero,
     pi_zero_w,
     pi_zero_2_w,
@@ -374,6 +417,7 @@ pub const BoardModel = enum {
         .pi_3_a_plus,
         .pi_3_b_plus,
         .pi_4_b,
+        .pi_400,
         .pi_zero,
         .pi_zero_w,
         .pi_zero_2_w,
@@ -404,6 +448,7 @@ pub const BoardModel = enum {
             .pi_3_a_plus => "Raspberry Pi 3 Model A+",
             .pi_3_b_plus => "Raspberry Pi 3 Model B+",
             .pi_4_b => "Raspberry Pi 4 Model B",
+            .pi_400 => "Raspberry Pi 400",
             .pi_zero => "Raspberry Pi Zero",
             .pi_zero_w => "Raspberry Pi Zero W",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W",
@@ -421,6 +466,7 @@ pub const BoardModel = enum {
             .pi_3_a_plus => "Raspberry Pi 3 Model A Plus Rev 1.0",
             .pi_3_b_plus => "Raspberry Pi 3 Model B Plus Rev 1.3",
             .pi_4_b => "Raspberry Pi 4 Model B Rev 1.1",
+            .pi_400 => "Raspberry Pi 400 Rev 1.0",
             .pi_zero => "Raspberry Pi Zero Rev 1.3",
             .pi_zero_w => "Raspberry Pi Zero W Rev 1.1",
             .pi_zero_2_w => "Raspberry Pi Zero 2 W Rev 1.0",
@@ -439,6 +485,9 @@ pub const BoardModel = enum {
             .pi_3_b_plus => 0x00a020d3,
             // Type 0x11 (4 B), processor 3 (BCM2711), memory field 2 (1 GiB), revision 1.1
             .pi_4_b => 0x00a03111,
+            // Type 0x13 (400), processor 3 (BCM2711), memory field 4 (4 GiB), revision 1.0. The
+            // only code there is for a 400: unlike a 4 B, it was never sold with less.
+            .pi_400 => 0x00c03130,
             .pi_zero => 0x00900093,
             .pi_zero_w => 0x009000c1,
             .pi_zero_2_w => 0x00902120,
@@ -446,9 +495,14 @@ pub const BoardModel = enum {
         };
     }
 
-    /// SDRAM size, as the board revision code's memory-size field says (256 MiB << n).
+    /// SDRAM size: what the board revision code's memory-size field says (256 MiB << n), and no
+    /// more than FauxPi's own bus memory can stand in for. A 400 is a 4 GiB board and that memory
+    /// is a gibibyte, so this is where the two part company: the board says of itself what a real
+    /// one says, and is given what there is. Handing the firmware the larger figure would have it
+    /// tell the kernel about memory that is not there.
     pub fn ramBytes(self: BoardModel) u32 {
-        return @as(u32, 256 * 1024 * 1024) << @intCast((self.boardRevision() >> 20) & 7);
+        const said: u64 = @as(u64, 256 * 1024 * 1024) << @intCast((self.boardRevision() >> 20) & 7);
+        return @intCast(@min(said, @import("../bcm283x/bcm2835.zig").Bcm2835.BUS_RAM_SIZE));
     }
 
     /// The firmware's default clocks (`arm_freq`, `core_freq`, ... and their `_min`), in MHz.
@@ -486,6 +540,16 @@ pub const BoardModel = enum {
                 .isp = .mhz(250, 400),
                 .sdram = .mhz(400, 500),
             },
+            // A 400 is a 4 B clocked higher: the same chip, with a keyboard's worth of metal
+            // around it to take the heat away.
+            .pi_400 => .{
+                .arm = .mhz(600, 1800),
+                .core = .mhz(200, 500),
+                .v3d = .mhz(270, 500),
+                .h264 = .mhz(270, 500),
+                .isp = .mhz(270, 500),
+                .sdram = .mhz(3200, 3200),
+            },
             // A 4 B idles its cores at 600 MHz and runs them at 1500, with LPDDR4 at 3200
             .pi_4_b => .{
                 .arm = .mhz(600, 1500),
@@ -501,14 +565,15 @@ pub const BoardModel = enum {
     pub fn hasWireless(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pico, .pico_2 => false,
-            .pi_3_a_plus, .pi_3_b_plus, .pi_4_b, .pi_zero_w, .pi_zero_2_w, .pico_w, .pico_2_w => true,
+            .pi_3_a_plus, .pi_3_b_plus, .pi_4_b, .pi_400, .pi_zero_w, .pi_zero_2_w, .pico_w, .pico_2_w => true,
         };
     }
 
     pub fn hasHeadphoneJack(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => true,
-            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
+            // A 400 has no jack at all: it is the one Raspberry Pi computer with no analogue out.
+            .pi_400, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
         };
     }
 
@@ -516,7 +581,7 @@ pub const BoardModel = enum {
         return switch (self) {
             .pi_1_b_plus => .lan9514,
             .pi_3_b_plus => .lan7515,
-            .pi_1_a_plus, .pi_3_a_plus, .pi_4_b, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => .external,
+            .pi_1_a_plus, .pi_3_a_plus, .pi_4_b, .pi_400, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => .external,
         };
     }
 
@@ -529,7 +594,7 @@ pub const BoardModel = enum {
     /// every other Pi has the one, which is just HDMI.
     pub fn hdmiPorts(self: BoardModel) u8 {
         return switch (self) {
-            .pi_4_b => 2,
+            .pi_4_b, .pi_400 => 2,
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_zero, .pi_zero_w, .pi_zero_2_w => 1,
             .pico, .pico_w, .pico_2, .pico_2_w => 0,
         };
@@ -538,7 +603,8 @@ pub const BoardModel = enum {
     pub fn hasDisplayConnector(self: BoardModel) bool {
         return switch (self) {
             .pi_1_a_plus, .pi_1_b_plus, .pi_3_a_plus, .pi_3_b_plus, .pi_4_b => true,
-            .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
+            // A 400 has neither the camera's connector nor the display's.
+            .pi_400, .pi_zero, .pi_zero_w, .pi_zero_2_w, .pico, .pico_w, .pico_2, .pico_2_w => false,
         };
     }
 
@@ -546,7 +612,7 @@ pub const BoardModel = enum {
     /// cores there are and what collects the peripherals' interrupts.
     pub fn soc(self: BoardModel) @import("../bcm283x/bcm2835.zig").Bcm2835.SocKind {
         return switch (self) {
-            .pi_4_b => .bcm2711,
+            .pi_4_b, .pi_400 => .bcm2711,
             .pi_3_a_plus, .pi_3_b_plus, .pi_zero_2_w => .bcm2837,
             .pi_1_a_plus, .pi_1_b_plus, .pi_zero, .pi_zero_w, .pico, .pico_w, .pico_2, .pico_2_w => .bcm2835,
         };
@@ -569,6 +635,7 @@ pub const BoardModel = enum {
             .pi_3_a_plus => "pi_3_a_plus",
             .pi_3_b_plus => "pi_3_b_plus",
             .pi_4_b => "pi_4_b",
+            .pi_400 => "pi_400",
             .pi_zero => "pi_zero",
             .pi_zero_w => "pi_zero_w",
             .pi_zero_2_w => "pi_zero_2_w",
@@ -595,6 +662,7 @@ pub fn forModel(bm: BoardModel) *const Board {
         .pi_3_a_plus => &pi3_a_plus,
         .pi_3_b_plus => &pi3_b_plus,
         .pi_4_b => &pi4_b,
+        .pi_400 => &pi400,
         .pi_zero => &pi_zero,
         .pi_zero_w => &pi_zero_w,
         .pi_zero_2_w => &pi_zero_2_w,
@@ -606,6 +674,22 @@ pub fn forModel(bm: BoardModel) *const Board {
 }
 
 const testing = std.testing;
+
+test "a 400 is a 4 GiB board, and is given the memory there is" {
+    const m = BoardModel.pi_400;
+    // The only revision code a 400 has: it was never sold with less than 4 GiB, so unlike a 4 B
+    // there is no smaller one of its own to use.
+    try std.testing.expectEqual(@as(u32, 0x00c03130), m.boardRevision());
+    try std.testing.expectEqual(@as(u32, 4), (m.boardRevision() >> 20) & 7);
+    // What it is given is what FauxPi has to give, which is where it and a real one part company
+    try std.testing.expectEqual(@as(u32, 1024 * 1024 * 1024), m.ramBytes());
+    // And its chip is a 4 B's, with two HDMI sockets and none of the connectors it dropped
+    try std.testing.expectEqual(BoardModel.pi_4_b.soc(), m.soc());
+    try std.testing.expectEqual(@as(u8, 2), m.hdmiPorts());
+    try std.testing.expect(!m.hasDisplayConnector());
+    try std.testing.expect(!m.hasHeadphoneJack());
+    try std.testing.expect(m.isArmv8());
+}
 
 test "boards by their model" {
     try testing.expect(forModel(.pi_3_b_plus) == &pi3_b_plus);
