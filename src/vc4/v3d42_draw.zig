@@ -1119,6 +1119,16 @@ const Batch = struct {
 
     /// Adds a two-by-two quad of pixels, if the triangle covers any of them. All four go in,
     /// in the order a shader differences them: lane 0 and 1 side by side, lane 2 below lane 0.
+    ///
+    /// Three things here no test holds down, because none of them changes what this model draws:
+    /// aligning the quads to even coordinates, rolling back a quad of nothing but helpers, and
+    /// reporting a helper's coverage to `msf`. A helper writes nothing either way, so output is
+    /// the same whichever pixels are grouped together, and a shader cannot see another lane's
+    /// coverage without the lane rotation this model does not run. They are right because the
+    /// chip does them -- the alignment matters for a shader differencing something that is not
+    /// linear across the quad, and the rollback is work saved -- but a test would need either
+    /// cross-lane operations or a count of shader passes to tell the difference. Anyone changing
+    /// them should know that the suite will not notice.
     /// `fdx` is then the difference between a lane and the one whose number differs in bit zero,
     /// and `fdy` between it and the one differing in bit one.
     ///
