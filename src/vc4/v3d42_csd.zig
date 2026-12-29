@@ -529,15 +529,17 @@ test "a dispatch whose last batch is part empty leaves the dead lanes alone" {
 
 test "a shader this model cannot run stops the dispatch rather than failing every batch" {
     var job: Job = .{};
-    // A general access with no words queued and an atomic operation: refused, as it should be.
+    // Lane rotation, which this model refuses: the chip has the signal, but how it says *how far*
+    // to rotate is not written down anywhere available, and a rotation by a guessed amount would
+    // shuffle a shader's data without saying it had.
     job.program(&prog(5, .{
         toRf(0),
         toRf(1),
+        .{ .sig = .{ .rotate = true }, .op_mul = .nop },
         toUnit(1, qpu.W.tmud),
-        toUnit(0, qpu.W.tmuau),
-        .{ .op_mul = .nop },
+        toUnit(0, qpu.W.tmua),
     }));
-    job.uniforms(&.{ Job.out_addr, 1, 0xffff_ff07 });
+    job.uniforms(&.{ Job.out_addr, 1 });
     var m = job.memory();
     const r = dispatch(&m, readConfig(configWords(.{ 16, 1, 1 }, 1, 4)));
     try testing.expectEqual(@as(?u32, 0), r.failed_at);

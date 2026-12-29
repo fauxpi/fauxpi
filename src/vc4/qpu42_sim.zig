@@ -29,7 +29,16 @@
 //! rather than computing something plausible. Left out: lane rotation, branching with a link,
 //! barriers and semaphores, and the second thread. A shader that uses one says so rather than
 //! drawing something wrong. The texture unit is here, but only the lookups `v3d42_texture.zig`
-//! can answer.
+//! can answer, and of the things its third configuration word can ask for only the automatic
+//! level of detail being switched off; a gather, a `textureGrad` or a level query is refused.
+//!
+//! Lane rotation is left out for a different reason from the rest. The chip has the signal and
+//! this model decodes it, but how the instruction says *how far* to rotate is written down
+//! nowhere available: Mesa carries the flag and never emits one, the add-slot rotate operations
+//! belong to a later chip, and the kernel has no shader compiler in it. The VideoCore IV's
+//! simulator does rotate -- `qpu_sim.zig` has the arithmetic, by r5 or by a small immediate --
+//! so the shape of the answer is probably the same here. Probably is not enough to shuffle a
+//! shader's lanes on, and a wrong rotation is silent, so this one waits for the encoding.
 //!
 //! `fdx` and `fdy` work only because `v3d42_draw.zig` shades in quads: they read the pixel next
 //! door, so the sixteen lanes are four quads of four neighbouring pixels, helper invocations
@@ -752,12 +761,40 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
     if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
 
+    // The third configuration word, where a shader asks for the lookups that are not a plain
+    // sample. It is optional -- two words are a complete configuration -- so a lookup that sent
+    // only two must not have the third read, or a stale zero would be taken for a gather or an
+    // atomic. Everything it can ask for beyond switching the automatic level off is refused
+    // here rather than ignored: a gather read as an ordinary sample comes back with one texel
+    // blended where the shader wanted four, which is a wrong picture and no complaint.
+    var disable_autolod = false;
+    if (s.tmu.cfg_len >= 3) {
+        const p2 = s.tmu.cfg[2];
+        // Fifteen is Regular. The others are the image atomics, which arrive by this path as
+        // well as through a general access, and which this model does not run on an image.
+        if (@as(u4, @truncate(p2 >> 20)) != 15) return error.Unimplemented;
+        // A gather wants the four texels the coordinate falls between, one channel of each,
+        // rather than the blend of them; `textureGather` is the shader's name for it.
+        if (p2 & (1 << 7) != 0) return error.Unimplemented;
+        // Coefficient mode is `textureGrad`: the shader worked the rate of change out itself and
+        // sends it along, instead of letting the unit difference the quad.
+        if (p2 & (1 << 4) != 0) return error.Unimplemented;
+        // A level-of-detail query answers with the level the unit would have read, and reads
+        // nothing. The arithmetic for it is here, but the result goes back a different way.
+        if (p2 & (1 << 24) != 0) return error.Unimplemented;
+        // Which sample of a multisampled texture, and the texel offsets a `textureOffset`
+        // carries. Both change which texel is read, so neither can be passed over.
+        if (p2 >> 2 & 3 != 0) return error.Unimplemented;
+        if (p2 >> 8 & 0xfff != 0) return error.Unimplemented;
+        disable_autolod = p2 & (1 << 1) != 0;
+    }
+
     // The level of detail for a lookup that did not name one. The rate a coordinate changes at
     // across the quad is what picks the level, and only this unit can see it: the lookup is
     // issued for all sixteen lanes at once, and `v3d42_draw.zig` arranges them as four quads of
     // neighbouring pixels. This is also what helper lanes are for -- a pixel outside the triangle
     // is shaded and thrown away so that the lanes beside it have a coordinate to difference.
-    const auto: ?Vec = if (explicit) null else autoLod(state, .{
+    const auto: ?Vec = if (explicit or disable_autolod) null else autoLod(state, .{
         .coord_s = coord_s,
         .t = s.tmu.t,
         .r = s.tmu.r,
@@ -846,9 +883,12 @@ fn lookupShape(t: LookupType) struct { words: u8, bytes: u8 } {
 /// masked out touches no memory, which is the whole point of the mask here.
 fn tmuGeneral(s: *State, cfg: u32, addr: Vec, mask: u16) Error!void {
     const memory = s.env.memory orelse return error.NoTextureMemory;
-    // Fifteen is Regular. The others are the atomics and the cache operations, which a shader
-    // reaching for them wants a read-modify-write this does not do: better it stops.
-    if (@as(u4, @truncate(cfg >> 3)) != 15) return error.Unimplemented;
+    // Fifteen is Regular, a plain load or store. The rest are the atomics and the cache
+    // operations: which of the two depends on whether the shader pushed data, since the field
+    // names a pair -- "write ADD, read prefetch" is an atomic add when there is something to add
+    // and a prefetch when there is not.
+    const op: u4 = @truncate(cfg >> 3);
+    if (op != 15) return tmuAtomic(s, memory, op, addr, mask);
     const shape = lookupShape(@fromBackingInt(@intCast(@as(u3, @truncate(cfg)))));
 
     if (s.tmu.data_len > 0) {
@@ -903,6 +943,73 @@ fn tmuGeneral(s: *State, cfg: u32, addr: Vec, mask: u16) Error!void {
     s.tmu.out_len = @intCast(shape.words);
     s.tmu.out_read = 0;
     s.out.memory_loads += 1;
+}
+
+/// A read-modify-write in memory, which is how a shader counts something that every other lane
+/// is also counting. The unit does the whole of it where the data lives, so two lanes naming one
+/// address cannot both read the same old value and write back over each other -- the reason an
+/// atomic exists rather than a load, an add and a store.
+///
+/// Every one of them answers with the value that was there *before*: that is what GLSL's
+/// `atomicAdd` and friends return. Mesa leans on it, turning an add of one into the increment
+/// operation and an add of minus one into the decrement, with no adjustment afterwards -- so a
+/// model answering with the new value would make every such shader read one too many.
+///
+/// The operations come in pairs, a write one and a read one, and which applies depends on
+/// whether the shader pushed a data word. The read halves of the first five are cache
+/// operations -- prefetch, clear, flush -- which a model with no cache has nothing to do about,
+/// but they produce no result either, and a shader waiting on an `ldtmu` that never arrives is a
+/// worse failure than a refusal.
+fn tmuAtomic(s: *State, memory: *mmu.Mmu, op: u4, addr: Vec, mask: u16) Error!void {
+    const wrote = s.tmu.data_len > 0;
+    // The read halves that touch the cache and nothing else. There is no cache here, so there is
+    // nothing to prefetch, clear or flush, and nothing comes back.
+    if (!wrote and op <= 4) {
+        s.tmu.data_len = 0;
+        return;
+    }
+    // Unsigned max, signed min and signed max have no read half at all: the chip is being asked
+    // for something it cannot do, which a compiler would not emit.
+    if (!wrote and (op >= 5 and op <= 7)) return error.BadInstruction;
+    // A compare-and-exchange takes two words, the value to compare against and the one to put
+    // there. The rest take one.
+    const want: usize = if (op == 3) 2 else 1;
+    if (wrote and s.tmu.data_len < want) return error.Unimplemented;
+
+    for (0..lanes) |i| {
+        if (mask >> @intCast(i) & 1 == 0) {
+            s.tmu.out[0][i] = 0;
+            continue;
+        }
+        const at = addr[i];
+        const old = memory.read32(at);
+        const d = if (wrote) s.tmu.data[0][i] else 0;
+        const new: u32 = switch (op) {
+            0 => old +% d,
+            1 => old -% d,
+            2 => d,
+            // Compare and exchange: the second word goes in only where the first matched what
+            // was already there. Either way the answer is what was there.
+            3 => if (old == s.tmu.data[0][i]) s.tmu.data[1][i] else old,
+            4 => @min(old, d),
+            5 => @max(old, d),
+            6 => @bitCast(@min(@as(i32, @bitCast(old)), @as(i32, @bitCast(d)))),
+            7 => @bitCast(@max(@as(i32, @bitCast(old)), @as(i32, @bitCast(d)))),
+            // The three that mean one thing with data and another without: AND or a step up,
+            // OR or a step down, XOR or every bit turned over.
+            8 => if (wrote) old & d else old +% 1,
+            9 => if (wrote) old | d else old -% 1,
+            10 => if (wrote) old ^ d else ~old,
+            else => return error.Unimplemented,
+        };
+        memory.write32(at, new);
+        s.tmu.out[0][i] = old;
+    }
+    s.tmu.data_len = 0;
+    s.tmu.out_len = 1;
+    s.tmu.out_read = 0;
+    s.out.memory_stores += 1;
+    return;
 }
 
 fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void {
@@ -2201,6 +2308,129 @@ test "a shader reads memory back through the texture unit" {
     try testing.expectEqual(@as(usize, 1), r.memory_stores);
 }
 
+test "an atomic reads, changes and writes back in one go, answering with the old value" {
+    // What a shader counting something every other lane is also counting depends on. The answer
+    // is the value that was there *before*: Mesa turns an add of one into the increment
+    // operation and an add of minus one into the decrement without adjusting the result
+    // afterwards, so a model answering with the new value would make every such shader read one
+    // too many.
+    //
+    // The operation is bits three to six of the access's configuration word, which a `tmuau`
+    // takes from the uniform stream. Fifteen is a plain access; these are the rest.
+    const atomic = struct {
+        fn run32(op: u4, start: u32, data: u32, with_data: bool, reads: bool) !struct { mem: u32, got: Vec } {
+            var scene: PlainScene = .{};
+            std.mem.writeInt(u32, scene.ram[PlainScene.at..][0..4], start, .little);
+            var m = scene.memory();
+            // A thirty-two bit access, per-pixel, with the operation in place of Regular.
+            const cfg: u32 = 0xffff_ff00 | @as(u32, op) << 3 | 7;
+            if (with_data) {
+                var e: Env = .{ .uniforms = &.{ PlainScene.at, data, cfg }, .memory = &m };
+                const code = prog(6, .{
+                    toRf(0),
+                    toRf(1),
+                    toUnit(1, qpu.W.tmud),
+                    toUnit(0, qpu.W.tmuau),
+                    .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+                    .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+                });
+                const r = try run(&code, &e);
+                return .{ .mem = scene.word(0), .got = r.vpm_out[0] };
+            }
+            var e: Env = .{ .uniforms = &.{ PlainScene.at, cfg }, .memory = &m };
+            // A cache operation hands nothing back, so a program for one must not wait on an
+            // `ldtmu`: there would be nothing to end the wait, which is the point of the last
+            // case below.
+            if (!reads) {
+                const quiet = prog(3, .{
+                    toRf(0),
+                    toUnit(0, qpu.W.tmuau),
+                    .{ .op_mul = .nop },
+                });
+                _ = try run(&quiet, &e);
+                return .{ .mem = scene.word(0), .got = @splat(0) };
+            }
+            const code = prog(5, .{
+                toRf(0),
+                toUnit(0, qpu.W.tmuau),
+                .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+                .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+                .{ .op_mul = .nop },
+            });
+            const r = try run(&code, &e);
+            return .{ .mem = scene.word(0), .got = r.vpm_out[0] };
+        }
+    }.run32;
+
+    // Every lane names the same address here, so the operation happens sixteen times over, one
+    // lane after another -- which is the guarantee an atomic exists to give. Each lane is handed
+    // what was there when its own turn came, so lane one's answer is lane zero's work: a model
+    // that read once, computed sixteen times and wrote once would give every lane the same old
+    // value and leave a single step's worth behind in memory.
+    {
+        const a = try atomic(0, 100, 5, true, true);
+        try testing.expectEqual(@as(u32, 100 + 16 * 5), a.mem);
+        try testing.expectEqual(@as(u32, 100), a.got[0]);
+        try testing.expectEqual(@as(u32, 105), a.got[1]);
+    }
+    {
+        const a = try atomic(1, 1000, 5, true, true);
+        try testing.expectEqual(@as(u32, 1000 - 16 * 5), a.mem);
+        try testing.expectEqual(@as(u32, 1000), a.got[0]);
+        try testing.expectEqual(@as(u32, 995), a.got[1]);
+    }
+    // Exchange puts the data there outright, so every lane after the first finds it already.
+    {
+        const a = try atomic(2, 100, 7, true, true);
+        try testing.expectEqual(@as(u32, 7), a.mem);
+        try testing.expectEqual(@as(u32, 100), a.got[0]);
+        try testing.expectEqual(@as(u32, 7), a.got[1]);
+    }
+    // The unsigned and signed limits are four operations, not two, and reading a signed value as
+    // unsigned is the mistake they exist to catch: minus one is the largest number there is
+    // unsigned and almost the smallest signed. Each settles after the first lane.
+    {
+        try testing.expectEqual(@as(u32, 1), (try atomic(4, 0xffff_ffff, 1, true, true)).mem);
+        try testing.expectEqual(@as(u32, 0xffff_ffff), (try atomic(5, 0xffff_ffff, 1, true, true)).mem);
+        try testing.expectEqual(@as(u32, 0xffff_ffff), (try atomic(6, 0xffff_ffff, 1, true, true)).mem);
+        try testing.expectEqual(@as(u32, 1), (try atomic(7, 0xffff_ffff, 1, true, true)).mem);
+    }
+    // And with data, the bitwise three. AND and OR settle after one lane; XOR does not, so its
+    // sixteen turns land back where they started -- which is why the lane-by-lane answers are
+    // what this checks and not just the word left in memory.
+    {
+        try testing.expectEqual(@as(u32, 0b1000), (try atomic(8, 0b1100, 0b1010, true, true)).mem);
+        try testing.expectEqual(@as(u32, 0b1110), (try atomic(9, 0b1100, 0b1010, true, true)).mem);
+        const x = try atomic(10, 0b1100, 0b1010, true, true);
+        try testing.expectEqual(@as(u32, 0b1100), x.got[0]);
+        try testing.expectEqual(@as(u32, 0b0110), x.got[1]);
+        try testing.expectEqual(@as(u32, 0b1100), x.mem);
+    }
+    // The same three without data mean something else entirely: a step up, a step down, and
+    // every bit turned over. This is the half a model is most likely to miss, the operation's
+    // number saying "and", "or" and "xor" -- and the half Mesa reaches for most, since an
+    // increment is how a shader counts and it needs no data word at all.
+    {
+        const inc = try atomic(8, 41, 0, false, true);
+        try testing.expectEqual(@as(u32, 41 + 16), inc.mem);
+        try testing.expectEqual(@as(u32, 41), inc.got[0]);
+        try testing.expectEqual(@as(u32, 42), inc.got[1]);
+        const dec = try atomic(9, 41, 0, false, true);
+        try testing.expectEqual(@as(u32, 41 - 16), dec.mem);
+        try testing.expectEqual(@as(u32, 41), dec.got[0]);
+        const not = try atomic(10, 0, 0, false, true);
+        try testing.expectEqual(@as(u32, 0), not.got[0]);
+        try testing.expectEqual(@as(u32, 0xffff_ffff), not.got[1]);
+    }
+    // The read halves of the first five are cache operations. There is no cache here, so they
+    // change nothing -- but they must not be taken for their write halves either, which with no
+    // data would add a zero and hand back a result the shader is not waiting for.
+    {
+        const prefetch = try atomic(0, 77, 0, false, false);
+        try testing.expectEqual(@as(u32, 77), prefetch.mem);
+    }
+}
+
 test "a lane the condition masked out touches no memory" {
     // Which is the whole point of the mask here: a shader whose lanes are not all live must not
     // have the dead ones writing to whatever address their register happened to hold.
@@ -2287,23 +2517,26 @@ test "the configuration says how many words move and how wide each of them is" {
     }
 }
 
-test "the unit refuses an atomic rather than doing a plain access instead" {
-    // Fifteen is Regular; the rest are read-modify-writes this does not do. A shader reaching
-    // for one and getting a plain store would lose every increment but the last, which looks
-    // like a race in the guest's own code rather than a gap in the model.
-    var scene: PlainScene = .{};
-    var m = scene.memory();
-    // Operation zero: write-add, read-prefetch.
-    var e: Env = .{ .uniforms = &.{ PlainScene.at, 1, 0xffff_ff07 }, .memory = &m };
-    const code = prog(5, .{
-        toRf(0),
-        toRf(1),
-        toUnit(1, qpu.W.tmud),
-        toUnit(0, qpu.W.tmuau),
-        .{ .op_mul = .nop },
-    });
-    try testing.expectError(error.Unimplemented, run(&code, &e));
-    try testing.expectEqual(@as(u32, 0), scene.word(0));
+test "an operation the field cannot mean is refused, not taken for a plain access" {
+    // Eleven to fourteen name nothing: the chip defines zero to ten and fifteen. Reading one of
+    // them as Regular would turn a shader's read-modify-write into a plain store and lose every
+    // increment but the last, which looks like a race in the guest's own code rather than a gap
+    // in the model -- so an operation with no meaning stops instead.
+    for ([_]u4{ 11, 12, 13, 14 }) |op| {
+        var scene: PlainScene = .{};
+        var m = scene.memory();
+        const cfg: u32 = 0xffff_ff00 | @as(u32, op) << 3 | 7;
+        var e: Env = .{ .uniforms = &.{ PlainScene.at, 1, cfg }, .memory = &m };
+        const code = prog(5, .{
+            toRf(0),
+            toRf(1),
+            toUnit(1, qpu.W.tmud),
+            toUnit(0, qpu.W.tmuau),
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.Unimplemented, run(&code, &e));
+        try testing.expectEqual(@as(u32, 0), scene.word(0));
+    }
 }
 
 test "a general access with no memory behind the unit is refused" {
