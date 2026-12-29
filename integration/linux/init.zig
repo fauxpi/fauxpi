@@ -184,6 +184,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_qpu", .run = v3d42Qpu },
     .{ .name = "v3d42_tmu", .run = v3d42Tmu },
     .{ .name = "v3d42_fixed", .run = v3d42Fixed },
+    .{ .name = "v3d42_frame", .run = v3d42Frame },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -480,6 +481,14 @@ const Frame = struct {
 const wide_triangle = [3][2]i32{ .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 } };
 
 /// Checks one answer and says, when it is wrong, what the instruction was meant to do.
+/// Checks one pixel of the stored frame, naming what it was meant to be.
+fn expectPixel(f: *const Frame, x: u32, y: u32, want: u32, what: []const u8) void {
+    const got = f.pixel(x, y);
+    if (got != want) {
+        fail("{s} at {d},{d} is 0x{x:0>8}, where 0x{x:0>8} was asked for", .{ what, x, y, got, want });
+    }
+}
+
 fn expectWord(f: *const Frame, slot: u32, want: u32, what: []const u8) void {
     const got = f.answer(slot);
     if (got != want) fail("{s}: the shader wrote 0x{x:0>8}, where 0x{x:0>8} was asked for", .{ what, got, want });
@@ -821,6 +830,79 @@ fn v3d42Fixed(p: Params, r: *Result) void {
     f.submit(scene42.buildWith(f.buf, f.base, &strip, color, clear, .{ .prim = 5 }));
     if (f.pixel(100, 100) != color) fail("the strip's second triangle was not drawn", .{});
     r.add("prims", 3);
+}
+
+/// The clip window and multisampling, the two things a frame says about the whole of itself
+/// rather than about one draw.
+///
+/// The window was read by the control-list reader and then dropped on the floor: a driver's
+/// scissor did nothing at all, and the frame it got back was simply wrong. Multisampling halves
+/// a tile each way, so a frame asking for it takes four times as many tiles, and the store folds
+/// the four samples of a pixel back into the one word it writes.
+fn v3d42Frame(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const color: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    // The window covers the triangle's own top-left corner and nothing else, so a pixel the
+    // triangle covers outside it says whether the window was obeyed. 20,20 is inside both; 60,20
+    // is inside the triangle and outside the window.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, color, clear, .{
+        .clip = .{ 0, 0, 40, 40 },
+    }));
+    expectPixel(&f, 20, 20, color, "a pixel the window holds");
+    expectPixel(&f, 60, 20, clear, "a pixel the triangle covers and the window does not");
+    expectPixel(&f, 20, 60, clear, "a pixel below the window");
+    r.add("clipped", 1);
+
+    // A window over the whole frame draws what no window at all draws: the same frame, so that
+    // the window being obeyed is not confused with the window throwing everything away.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, color, clear, .{
+        .clip = .{ 0, 0, scene42.width, scene42.height },
+    }));
+    expectPixel(&f, 20, 20, color, "a pixel inside a window over the whole frame");
+    expectPixel(&f, 60, 20, color, "a pixel the triangle covers, with the window over everything");
+    r.add("unclipped", 1);
+
+    // Multisampled, the same triangle still covers its middle and still misses what it misses.
+    // What it gains is edges: a pixel the edge passes through holds some of its samples and not
+    // others, so the store folds it into a colour that is neither the triangle's nor the clear.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, color, clear, .{
+        .multisample = true,
+        // The rasteriser has to be told to spread the samples as well: the two configurations
+        // above only say the buffer holds four of them.
+        .cfg = .{ .oversample = 1 },
+    }));
+    expectPixel(&f, 20, 20, color, "a multisampled pixel well inside the triangle");
+    expectPixel(&f, 100, 100, clear, "a multisampled pixel well outside it");
+
+    // Along the long edge, which runs corner to corner, pixels have to be part covered: some of
+    // their four samples fall inside the triangle and some outside, and the store averages them
+    // into a colour that is neither the triangle's nor the clear. A frame that ignored the extra
+    // samples would have none of those, every pixel being wholly one or the other.
+    //
+    // A blend is looked for across the whole frame rather than along a line of its own working
+    // out, so that the test is about the samples and not about which side of the edge a
+    // particular pixel centre falls.
+    var blended: u32 = 0;
+    for (0..scene42.height) |y| {
+        for (0..scene42.width) |x| {
+            const px = f.pixel(@intCast(x), @intCast(y));
+            if (px != color and px != clear) blended += 1;
+        }
+    }
+    // The edge runs about 110 pixels corner to corner, so a working resolve blends dozens.
+    if (blended < 20) {
+        fail("only {d} pixels of the frame were part covered: the four samples of a pixel are not being spread", .{blended});
+    }
+
+    r.add("edge_px", blended);
 }
 
 /// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the

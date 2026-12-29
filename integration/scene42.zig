@@ -25,6 +25,9 @@ const record = fmt.shader;
 
 /// A tile is sixty-four pixels square on this core, and a frame is laid out in whole tiles.
 pub const tile_size: u32 = 64;
+/// How wide and tall a tile is when the frame is multisampled: half as much each way, because
+/// the chip has one tile buffer and four samples of a 64-by-64 tile would not fit in it.
+pub const ms_tile_size: u32 = 32;
 pub const across: u32 = 2;
 pub const down: u32 = 2;
 pub const width: u32 = across * tile_size;
@@ -359,6 +362,11 @@ pub const Cfg = struct {
     /// The master switch for blending, likewise: a `blend_cfg` without this does nothing.
     blend: bool = false,
     point_fill: bool = false,
+    /// How many samples the rasteriser spreads across a pixel: nought for one at its centre, one
+    /// for four. A multisampled frame needs this as well as the two configurations that say it
+    /// is multisampled -- without it the four samples all sit at the centre and stand or fall
+    /// together, which gives back the hard edges the samples were meant to soften.
+    oversample: u2 = 0,
 };
 
 /// What a `blend_cfg` packet says. Zero and one are the first two factors, and add is the first
@@ -407,6 +415,14 @@ pub const Options = struct {
     stencil: ?Stencil = null,
     point_size: ?f32 = null,
     line_width: ?f32 = null,
+    /// The rectangle the frame may write, as x, y, width and height in pixels. A draw outside it
+    /// is thrown away, which is what a scissor is.
+    clip: ?[4]u32 = null,
+    /// Whether every pixel holds four samples. It changes three things at once, all of which the
+    /// core needs to agree about: the binning configuration says so, the rendering configuration
+    /// says so, and the store is told to turn the four samples back into one pixel. The tiles
+    /// are half as wide and half as tall as well, so the frame takes four times as many of them.
+    multisample: bool = false,
 };
 
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
@@ -459,6 +475,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     b.field(p, 0, 32, base + tile_alloc);
     b.field(p, 32, 16, width - 1); // stored one less than it is
     b.field(p, 48, 16, height - 1);
+    if (opts.multisample) b.field(p, 14, 1, 1);
     p = b.op(p, .tile_binning_mode_cfg);
     b.field(p, 0, 5, 1); // one attribute array
     b.field(p, 5, 27, (base + rec) >> 5);
@@ -473,6 +490,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         if (c.stencil) b.field(p, 18, 1, 1);
         if (c.blend) b.field(p, 19, 1, 1);
         if (c.point_fill) b.field(p, 20, 1, 1);
+        if (c.oversample != 0) b.field(p, 6, 2, c.oversample);
         p = b.op(p, .cfg_bits);
     }
     if (opts.blend) |bl| {
@@ -505,6 +523,13 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         b.field(p, 32, 8, st.write_mask);
         p = b.op(p, .stencil_cfg);
     }
+    if (opts.clip) |window| {
+        b.field(p, 0, 16, window[0]);
+        b.field(p, 16, 16, window[1]);
+        b.field(p, 32, 16, window[2]);
+        b.field(p, 48, 16, window[3]);
+        p = b.op(p, .clip_window);
+    }
     if (opts.point_size) |size| {
         b.field(p, 0, 32, @as(u32, @bitCast(size)));
         p = b.op(p, .point_size);
@@ -526,20 +551,26 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     b.field(p, 4, 4, 1);
     b.field(p, 8, 16, width);
     b.field(p, 24, 16, height);
+    if (opts.multisample) b.field(p, 42, 1, 1);
     p = b.op(p, .tile_rendering_mode_cfg);
 
     b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
     b.field(p, 8, 32, clear);
     p = b.op(p, .tile_rendering_mode_cfg);
 
-    for (0..down) |row| {
-        for (0..across) |col| {
+    const rows = if (opts.multisample) height / ms_tile_size else down;
+    const cols = if (opts.multisample) width / ms_tile_size else across;
+    for (0..rows) |row| {
+        for (0..cols) |col| {
             b.field(p, 0, 12, @intCast(col));
             b.field(p, 12, 12, @intCast(row));
             p = b.op(p, .tile_coordinates);
 
             b.field(p, 0, 4, 0); // colour buffer zero
             b.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+            // Four samples a pixel are folded back into one on the way out, which is what a
+            // frame that multisampled only to smooth its edges asks for.
+            if (opts.multisample) b.field(p, 10, 2, @backingInt(cl.DecimateMode.four_x));
             b.field(p, 28, 20, width * 4); // the stride, in bytes a row
             b.field(p, 64, 32, base + target);
             p = b.op(p, .store_tile_buffer_general);
