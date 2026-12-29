@@ -57,11 +57,15 @@ jobs:
       matrix:
         include:
           # A test or two a board, enough to say the boot works: a board that runs both widths
-          # (3b+, 4b) runs them at both, which is most of what these jobs are for. The Zero draws
-          # as well, that being the cheapest kernel to build. Two boards read their card, there
-          # being two controllers that reach one: a Zero's SDHOST and a Pi 4's EMMC2. Three read
-          # their temperature: the two sensors, and the chip whose zone reads the older one's
+          # (3b+, 4b, 400) runs them at both, which is most of what these jobs are for. The Zero
+          # draws as well, that being the cheapest kernel to build. Two boards read their card,
+          # there being two controllers that reach one: a Zero's SDHOST and a Pi 4's EMMC2. Three
+          # read their temperature: the two sensors, and the chip whose zone reads the older one's
           # code against an offset of its own.
+          #
+          # A 400 is a 4 B's chip and a 4 B's kernels, so what is its own is the device tree the
+          # firmware picks for it and the `config.txt` section it reads: a short row is enough to
+          # say those still land it in Linux with its card and its Ethernet.
           - board: zero
             slug: zero
             tests: linux_boot linux_syscalls kms_fill linux_sd_card linux_temperature
@@ -74,6 +78,9 @@ jobs:
           - board: 4b
             slug: 4b
             tests: linux_boot64 linux_network linux_usb_input linux_sd_card linux_temperature linux_v3d linux_v3d_submit linux_v3d_draw
+          - board: "400"
+            slug: 400
+            tests: linux_boot64 linux_network linux_sd_card
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

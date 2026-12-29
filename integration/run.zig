@@ -21,15 +21,17 @@ const usage =
     \\  --linux           The Linux tests: a minimal Raspberry Pi kernel for the Pi Zero (built
     \\                    once, into ~/.cache/fauxpi-integration, with arm-linux-gnueabihf-gcc),
     \\                    and init drawing through vc4 and KMS; naming one of them does too
-    \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+ or 4b. A
-    \\                    zero and a 1b+ share an ARMv6 kernel; a 3b+ and a 4b take a 32-bit ARMv7
-    \\                    one of their own, an ARMv6 image hanging on a Cortex-A53, and a 64-bit
-    \\                    one (aarch64-linux-gnu-gcc) with a 64-bit init. A 4b draws with a
-    \\                    VideoCore VI rather than a VideoCore IV, so it runs the tests written
-    \\                    for that core and its own drivers instead of the vc4 ones. Only a board
-    \\                    with an Ethernet socket (1b+, 3b+, 4b) can run the networking test
-    \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+ and a 4b run
-    \\                    both, and boot both by default, as Raspberry Pi OS ships them both ways.
+    \\  --board=<board>   Which board the Linux tests boot on: zero (default), 1b+, 3b+, 4b or 400.
+    \\                    A zero and a 1b+ share an ARMv6 kernel; a 3b+, a 4b and a 400 take a
+    \\                    32-bit ARMv7 one of their own, an ARMv6 image hanging on a Cortex-A53,
+    \\                    and a 64-bit one (aarch64-linux-gnu-gcc) with a 64-bit init. A 4b and a
+    \\                    400 draw with a VideoCore VI rather than a VideoCore IV, so they run the
+    \\                    tests written for that core and its own drivers instead of the vc4 ones.
+    \\                    A 400 is a 4 B in a keyboard, booting the same kernels behind a device
+    \\                    tree of its own. Only a board with an Ethernet socket (1b+, 3b+, 4b,
+    \\                    400) can run the networking test
+    \\  --bits=<width>    Boot 32, 64 or both, for a board that can run either: a 3b+, a 4b and a
+    \\                    400 run both, and boot both by default, as Raspberry Pi OS ships them so.
     \\                    A Zero's and a 1b+'s ARMv6 cores have no 64-bit mode at all
     \\  --linux-pi4       Short for --board=4b
     \\  --linux-src <dir> Build the kernel from this Raspberry Pi kernel tree, as it is (default:
@@ -120,6 +122,9 @@ const Board = enum {
     b_plus,
     three_b_plus,
     four_b,
+    /// A 400 is a 4 B in a keyboard: the same chip, booting the same kernels, differing here only
+    /// in the device tree the firmware loads for it.
+    four_hundred,
 
     /// The name on the command line, which is also what FauxPi's `--model` calls it.
     fn parse(name: []const u8) ?Board {
@@ -135,6 +140,7 @@ const Board = enum {
             .b_plus => "1b+",
             .three_b_plus => "3b+",
             .four_b => "4b",
+            .four_hundred => "400",
         };
     }
 
@@ -151,7 +157,7 @@ const Board = enum {
         return switch (self) {
             .zero, .b_plus => &.{.v6},
             .three_b_plus => &.{ .v7, .arm64 },
-            .four_b => &.{ .arm64, .v7 },
+            .four_b, .four_hundred => &.{ .arm64, .v7 },
         };
     }
 
@@ -166,13 +172,19 @@ const Board = enum {
     /// graphics are a VideoCore VI, a different core behind a different driver, whichever kernel
     /// that board boots.
     fn gpuModelled(self: Board) bool {
-        return self != .four_b;
+        return switch (self) {
+            .zero, .b_plus, .three_b_plus => true,
+            .four_b, .four_hundred => false,
+        };
     }
 
     /// Whether its USB sockets are behind a PCI Express link rather than on the SoC. Only a Pi 4's
     /// are: every earlier board reaches USB over its own DWC2, which needs none of those drivers.
     fn usbOverPcie(self: Board) bool {
-        return self == .four_b;
+        return switch (self) {
+            .zero, .b_plus, .three_b_plus => false,
+            .four_b, .four_hundred => true,
+        };
     }
 
     /// The display and 3D overlay its `config.txt` asks for, which is what turns those nodes on:
@@ -181,7 +193,7 @@ const Board = enum {
     fn overlay(self: Board) []const u8 {
         return switch (self) {
             .zero, .b_plus, .three_b_plus => "vc4-kms-v3d",
-            .four_b => "vc4-kms-v3d-pi4",
+            .four_b, .four_hundred => "vc4-kms-v3d-pi4",
         };
     }
 
@@ -190,7 +202,7 @@ const Board = enum {
         return switch (self) {
             .zero, .b_plus => null,
             .three_b_plus => 0x3f21_5040,
-            .four_b => 0xfe21_5040,
+            .four_b, .four_hundred => 0xfe21_5040,
         };
     }
 
@@ -201,6 +213,7 @@ const Board = enum {
             .b_plus => "broadcom/bcm2708-rpi-b-plus.dtb",
             .three_b_plus => "broadcom/bcm2710-rpi-3-b-plus.dtb",
             .four_b => "broadcom/bcm2711-rpi-4-b.dtb",
+            .four_hundred => "broadcom/bcm2711-rpi-400.dtb",
         };
     }
 };
@@ -213,7 +226,7 @@ const Board = enum {
 fn cmdlineTxt(arena: std.mem.Allocator, board: Board) ![]const u8 {
     const console = switch (board) {
         .zero, .b_plus => "ttyAMA0",
-        .three_b_plus, .four_b => "ttyS0",
+        .three_b_plus, .four_b, .four_hundred => "ttyS0",
     };
     // A board that consoles on the mini UART is given an early console as well, so that a boot
     // which never reaches the driver still says so rather than saying nothing at all.
@@ -450,6 +463,10 @@ const Options = struct {
     linux_src: ?[]const u8 = null,
     /// Which board the Linux tests boot on, and so which kernel and init they need.
     board: Board = .zero,
+    /// Whether the board was named, in which case a test's own board does not override it: a
+    /// test only a VideoCore VI board runs picks a 4 B when nothing says which board to use, and
+    /// that must not take a 400 asked for by name and boot a 4 B instead.
+    board_named: bool = false,
     /// The 64-bit init, for the one board whose kernel is 64-bit.
     init64: []const u8 = "",
     linux_config64: []const u8 = "",
@@ -516,9 +533,10 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.startsWith(u8, a, "--board=")) {
             const name = a["--board=".len..];
             o.board = Board.parse(name) orelse {
-                std.debug.print("no board named {s}: zero, 1b+, 3b+ or 4b\n", .{name});
+                std.debug.print("no board named {s}: zero, 1b+, 3b+, 4b or 400\n", .{name});
                 return 2;
             };
+            o.board_named = true;
             o.linux = true;
         } else if (std.mem.startsWith(u8, a, "--bits=")) {
             const b = a["--bits=".len..];
@@ -535,6 +553,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--linux-pi4")) {
             o.linux = true;
             o.board = .four_b;
+            o.board_named = true;
         } else if (std.mem.eql(u8, a, "--linux")) {
             o.linux = true;
         } else if (std.mem.eql(u8, a, "--linux-src")) {
@@ -547,7 +566,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (integration_tests.all) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("Linux on a VideoCore IV (--linux, or --board=zero/1b+/3b+):\n", .{});
             for (integration_tests.linux) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
-            std.debug.print("Linux on a VideoCore VI (--board=4b, either width):\n", .{});
+            std.debug.print("Linux on a VideoCore VI (--board=4b or 400, either width):\n", .{});
             for (integration_tests.linux64) |t| std.debug.print("  {s:<16} {s}\n", .{ t.name, t.about });
             std.debug.print("A board with no Ethernet socket cannot run {s}.\n", .{network_test});
             return 0;
@@ -584,7 +603,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             if (isTestIn(&integration_tests.linux64, a) and !isTestIn(&integration_tests.linux, a)) {
                 o.linux = true;
-                o.board = .four_b;
+                if (!o.board_named) o.board = .four_b;
             } else if (isTestIn(&integration_tests.linux, a)) {
                 o.linux = true;
             } else if (!isTestIn(&integration_tests.all, a)) {
