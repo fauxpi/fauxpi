@@ -678,6 +678,24 @@ fn sameSide(v0: ShadedVertex, v1: ShadedVertex, v2: ShadedVertex, px: f32, py: f
 /// A tile's buffers. The chip draws a frame a tile at a time into memory of its own and writes
 /// the result out when the tile is done, which is the whole reason a frame is binned first: a
 /// 64-by-64 tile of colour and depth fits in the chip, and a 1920-by-1080 frame does not.
+/// The rectangle of the frame a draw may write, from the Clip Window packet. It is a scissor:
+/// the clipping proper happens to whole primitives before this, and what reaches here is the
+/// promise that nothing outside the rectangle is touched whatever the primitive covered.
+pub const ClipWindow = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+
+    /// Whether a pixel of the frame is inside. A window is a rectangle of pixels, so every
+    /// sample of a pixel inside it is kept and every sample of one outside is dropped: the
+    /// window does not cut between the samples of a pixel.
+    pub fn holds(self: ClipWindow, x: u32, y: u32) bool {
+        return x >= self.x and y >= self.y and
+            x < self.x +| self.width and y < self.y +| self.height;
+    }
+};
+
 pub const Tile = struct {
     /// Where the tile sits in the frame, in pixels.
     origin_x: u32 = 0,
@@ -789,6 +807,11 @@ pub const RasterOptions = struct {
     /// Which samples this frame writes at all, from Sample State. A mask of nothing draws
     /// nothing, which is how a frame turns a draw off without removing it.
     sample_mask: u4 = 0xf,
+    /// The rectangle the draw may write, or null where the frame has sent no Clip Window packet
+    /// and the whole frame is fair game. A packet naming the whole frame and no packet at all
+    /// come to the same thing, but a frame that has never sent one is the state a core starts
+    /// in, which is not something this has to invent a rectangle for.
+    clip: ?ClipWindow = null,
     /// Where the fragment shader's own program sits in the core's address space. A branch that
     /// names an absolute target is naming an address there, so without this a shader that takes
     /// one goes nowhere: the vertex stages have always passed it, and this stage had not.
@@ -1179,7 +1202,14 @@ const Batch = struct {
         // written by a blit.
         var mask: u4 = 0;
         var zs: [ms_samples]f32 = @splat(0);
-        for (0..if (as_helper) 0 else @min(self.tile.samples, ms_samples)) |s| {
+        // A pixel the clip window excludes covers nothing, but it still joins the quad as a
+        // helper: its neighbours need it to work out how fast a coordinate is changing, and a
+        // helper writes nothing anyway, so dropping it outright would spoil their derivatives.
+        const clipped = if (self.opts.clip) |window|
+            !window.holds(self.tile.origin_x + x, self.tile.origin_y + y)
+        else
+            false;
+        for (0..if (as_helper or clipped) 0 else @min(self.tile.samples, ms_samples)) |s| {
             // The sample mask applies only to a multisampled frame, which is what GL says and
             // what the chip does: a single-sampled draw is not turned off by it.
             if (self.tile.samples > 1 and self.opts.sample_mask >> @intCast(s) & 1 == 0) continue;
@@ -2633,6 +2663,83 @@ test "a fragment shader is told where its own program sits, for a branch that na
         error.BadInstruction,
         rasterizeTriangle(code[0..5], &unifs, null, &other, .{ .xy = pack(0, 0) }, .{ .xy = pack(8, 0) }, .{ .xy = pack(0, 8) }, .{ .code_addr = at + 0x1000 }),
     );
+}
+
+test "a clip window keeps a draw inside its rectangle" {
+    // The window is a scissor: the triangle still covers what it covers, and the window decides
+    // which of that reaches the buffer. Before this was modelled the packet was read and then
+    // ignored, so a driver's scissor did nothing and the frame it got back was simply wrong.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
+    const v1: ShadedVertex = .{ .xy = pack(40, 0) };
+    const v2: ShadedVertex = .{ .xy = pack(0, 40) };
+
+    // A window over the top-left corner of what the triangle covers.
+    var clipped: Tile = .{};
+    clipped.clear(0, 1.0, 0);
+    try rasterizeTriangle(fs, &unifs, null, &clipped, v0, v1, v2, .{
+        .clip = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+    });
+    try testing.expectEqual(@as(u32, 0xffff_ffff), clipped.at(4, 4));
+    // Both of these the triangle covers and the window does not.
+    try testing.expectEqual(@as(u32, 0), clipped.at(20, 5));
+    try testing.expectEqual(@as(u32, 0), clipped.at(5, 20));
+
+    // A window naming the whole tile draws what no window at all draws, so that a window being
+    // obeyed is not confused with a window throwing the draw away.
+    var whole: Tile = .{};
+    whole.clear(0, 1.0, 0);
+    try rasterizeTriangle(fs, &unifs, null, &whole, v0, v1, v2, .{
+        .clip = .{ .x = 0, .y = 0, .width = tile_size, .height = tile_size },
+    });
+    var none: Tile = .{};
+    none.clear(0, 1.0, 0);
+    try rasterizeTriangle(fs, &unifs, null, &none, v0, v1, v2, .{});
+    try testing.expectEqualSlices(u32, &none.color, &whole.color);
+}
+
+test "a clip window is measured in the frame, not in the tile" {
+    // A tile away from the origin holds pixels whose numbers in the frame are its own plus the
+    // tile's. A window compared against the wrong pair clips the wrong part of the picture, and
+    // the mistake is invisible in the first tile, where the two agree.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+    const v0: ShadedVertex = .{ .xy = pack(70, 70) };
+    const v1: ShadedVertex = .{ .xy = pack(100, 70) };
+    const v2: ShadedVertex = .{ .xy = pack(70, 100) };
+
+    // The window covers the whole of the tile at 64,64, so a draw there is untouched by it.
+    var inside: Tile = .{ .origin_x = 64, .origin_y = 64 };
+    inside.clear(0, 1.0, 0);
+    try rasterizeTriangle(fs, &unifs, null, &inside, v0, v1, v2, .{
+        .clip = .{ .x = 64, .y = 64, .width = 64, .height = 64 },
+    });
+    try testing.expectEqual(@as(u32, 0xffff_ffff), inside.at(10, 10));
+
+    // The same window written as if the tile began at the frame's origin excludes all of it.
+    var outside: Tile = .{ .origin_x = 64, .origin_y = 64 };
+    outside.clear(0, 1.0, 0);
+    try rasterizeTriangle(fs, &unifs, null, &outside, v0, v1, v2, .{
+        .clip = .{ .x = 0, .y = 0, .width = 64, .height = 64 },
+    });
+    try testing.expectEqual(@as(u32, 0), outside.at(10, 10));
+}
+
+test "a clip window holds the pixels its edges name and no others" {
+    const window: ClipWindow = .{ .x = 10, .y = 20, .width = 4, .height = 2 };
+    try testing.expect(window.holds(10, 20));
+    try testing.expect(window.holds(13, 21));
+    try testing.expect(!window.holds(14, 21));
+    try testing.expect(!window.holds(13, 22));
+    try testing.expect(!window.holds(9, 20));
+    try testing.expect(!window.holds(10, 19));
+    // A window of nothing holds nothing, which is a frame that draws nothing rather than one
+    // that draws everywhere.
+    const empty: ClipWindow = .{};
+    try testing.expect(!empty.holds(0, 0));
 }
 
 test "a lane standing in for a pixel off the tile does not count that pixel twice" {

@@ -62,6 +62,10 @@ pub const Draw = struct {
     /// list ends with.
     blend: ?draw_mod.Blend = null,
     write_mask: u4 = 0,
+    /// The rectangle this draw may write, as the Clip Window packet stood when it was binned.
+    /// It travels with the draw rather than being read again at render time, because the frame
+    /// may have moved the window on between the two.
+    clip: ?draw_mod.ClipWindow = null,
     /// How wide this draw's points and lines are drawn, in pixels. Both are list state like the
     /// blending above, so a draw carries what was in force when it was recorded. A list that
     /// sets neither gets one pixel, which is what the chip resets them to.
@@ -242,6 +246,9 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_blend_cfg: ?cl.BlendCfg = null;
     var current_constant: [4]f32 = @splat(0);
     var current_write_mask: u4 = 0;
+    // No clip window until a packet sends one, which is not the same as a window of nothing: a
+    // frame that has sent none may write anywhere.
+    var current_clip: ?draw_mod.ClipWindow = null;
     var current_attributes: u5 = 0;
     var current_point_size: f32 = 1;
     var current_line_width: f32 = 1;
@@ -270,6 +277,12 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         },
         .blend_constant_color => |c| current_constant = c.rgba,
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
+        .clip_window => |window| current_clip = .{
+            .x = window.x,
+            .y = window.y,
+            .width = window.width,
+            .height = window.height,
+        },
         .cfg_bits => |c| current_cfg = c,
         .sample_state => |ss| current_sample_mask = ss.mask,
         .stencil_cfg => |st| {
@@ -291,6 +304,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .attribute_count = current_attributes,
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
+                .clip = current_clip,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
@@ -327,6 +341,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 },
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
+                .clip = current_clip,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
@@ -633,6 +648,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
                     .code_addr = rec.fragment.code,
+                    .clip = d.clip,
                     .blend = d.blend,
                     .write_mask = d.write_mask,
                     .depth_func = d.cfg.depth_test_function,
