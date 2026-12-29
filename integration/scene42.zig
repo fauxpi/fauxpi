@@ -83,11 +83,22 @@ pub const Builder = struct {
 
     /// Sets a field of the packet whose opcode is at `at`, at the bit offset and width the chip's
     /// own table gives it.
-    fn field(self: Builder, at: u32, bit: u16, bits: u16, value: u64) void {
-        for (0..bits) |i| {
+    fn field(self: Builder, at: u32, bit: u16, n: u16, value: u64) void {
+        for (0..n) |i| {
             if ((value >> @intCast(i)) & 1 == 0) continue;
             const b = bit + i;
             self.buf[at + 1 + b / 8] |= @as(u8, 1) << @intCast(b % 8);
+        }
+    }
+
+    /// Sets a run of bits of a record, which unlike a packet has no opcode in front of it. The
+    /// records the texture unit reads are described as one long row of bits, so a field is
+    /// written where that row says and not at a byte the writer chose.
+    pub fn bits(self: Builder, at: u32, bit: u16, n: u16, value: u64) void {
+        for (0..n) |i| {
+            if ((value >> @intCast(i)) & 1 == 0) continue;
+            const b = bit + i;
+            self.buf[at + b / 8] |= @as(u8, 1) << @intCast(b % 8);
         }
     }
 
@@ -215,6 +226,96 @@ pub fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
         }).?;
     }
     return buf[0..6];
+}
+
+/// How a texture is described to the unit. The offsets are the chip's own, from the table for
+/// the Texture Shader State record: a field written anywhere else is a field the model reads as
+/// something other than what this meant, which is the point of writing them out here rather than
+/// calling the model's own writer.
+pub const Texture = struct {
+    /// Where the texels are. The low six bits of the word are flags, so this has to be aligned
+    /// to sixty-four bytes -- which is also a microtile, and no coincidence.
+    base: u32,
+    width: u32,
+    height: u32,
+    depth: u32 = 0,
+    /// The format's own number, from the chip's list, where four is eight bits a channel across
+    /// four channels. The numbers do not run in any order a reader would guess -- nought is a
+    /// single eight-bit channel, not the four-channel one -- so a test that wants a particular
+    /// layout has to say which number it means rather than leaving the field clear.
+    format: u32 = 4,
+    /// Which channel of the texel each channel of the answer comes from: red, green, blue, alpha
+    /// in order, which is what a driver writes when the shader wants the texture as it is.
+    swizzle: [4]u32 = .{ 2, 3, 4, 5 },
+    base_level: u32 = 0,
+    max_level: u32 = 0,
+};
+
+pub fn textureRecord(b: Builder, at: u32, t: Texture) void {
+    b.bits(at, 0, 32, t.base);
+    b.bits(at, 58, 14, t.width);
+    b.bits(at, 72, 14, t.height);
+    b.bits(at, 86, 14, t.depth);
+    b.bits(at, 100, 7, t.format);
+    b.bits(at, 108, 3, t.swizzle[0]);
+    b.bits(at, 111, 3, t.swizzle[1]);
+    b.bits(at, 114, 3, t.swizzle[2]);
+    b.bits(at, 117, 3, t.swizzle[3]);
+    b.bits(at, 120, 4, t.max_level);
+    b.bits(at, 124, 4, t.base_level);
+}
+
+/// How a coordinate becomes a texel, which is the other record and a separate thing: the same
+/// picture read with a different sampler is a different answer.
+pub const Sampler = struct {
+    /// Set for the nearest texel, clear to blend the four the coordinate falls between. The
+    /// hardware keeps one bit for a lookup that is magnifying the picture and another for one
+    /// minifying it, since a driver may want them to differ.
+    mag_nearest: bool = true,
+    min_nearest: bool = true,
+    mip_nearest: bool = true,
+    /// 0 repeat, 1 clamp, 2 mirror, 3 the border colour, 4 mirror once.
+    wrap_s: u32 = 0,
+    wrap_t: u32 = 0,
+    border: [4]u32 = .{ 0, 0, 0, 0 },
+};
+
+pub fn samplerRecord(b: Builder, at: u32, s: Sampler) void {
+    var w0: u32 = 0;
+    if (s.mag_nearest) w0 |= 1 << 0;
+    if (s.min_nearest) w0 |= 1 << 1;
+    if (s.mip_nearest) w0 |= 1 << 2;
+    b.put32(at, w0);
+    b.put32(at + 4, (s.wrap_s << 16) | (s.wrap_t << 19));
+    for (s.border, 0..) |c, i| b.put32(at + 8 + @as(u32, @intCast(i)) * 4, c);
+}
+
+/// A fragment shader that reads one texel and stores the two words it comes back as. The unit
+/// answers a four-channel lookup in two words, two channels a word as half floats, which is why
+/// a test of it checks two words and not four.
+///
+/// The uniform stream it wants, in the order the instructions take it: the S coordinate, the T
+/// coordinate, the two configuration words, and then an address for each of the two answers.
+pub fn samplingShader(code: []qpu.Inst) []const qpu.Inst {
+    var sh: Shader = .{ .code = code };
+    sh.uniform(0); // S
+    sh.uniform(1); // T
+    // Two `wrtmuc` signals push the configuration from the stream: where the texture record is
+    // and how many words come back, then where the sampler record is.
+    sh.add(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop });
+    sh.add(.{ .sig = .{ .wrtmuc = true }, .op_mul = .nop });
+    // T is latched and S retires the lookup, so the order of these two is the hardware's and not
+    // a choice: writing S first asks for a lookup the shader has not finished describing.
+    sh.toUnit(qpu.W.tmut, 1);
+    sh.toUnit(qpu.W.tmus, 0);
+    // Each `ldtmu` takes the next word of the answer rather than the same one twice.
+    sh.add(.{ .sig = .{ .ldtmu = true }, .sig_addr = 5, .sig_magic = false, .op_mul = .nop });
+    sh.add(.{ .sig = .{ .ldtmu = true }, .sig_addr = 6, .sig_magic = false, .op_mul = .nop });
+    sh.uniform(2);
+    sh.store(2, 5);
+    sh.uniform(3);
+    sh.store(3, 6);
+    return sh.done();
 }
 
 /// A screen position as the hardware wants it: pixels in sixteenths, x and y packed into a word.

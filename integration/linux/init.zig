@@ -179,6 +179,7 @@ const tests = [_]Test{
     .{ .name = "linux_v3d_submit", .run = v3dSubmit },
     .{ .name = "linux_v3d_draw", .run = v3dDraw },
     .{ .name = "v3d42_qpu", .run = v3d42Qpu },
+    .{ .name = "v3d42_tmu", .run = v3d42Tmu },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -618,6 +619,103 @@ fn v3d42Qpu(p: Params, r: *Result) void {
         if (got == 0xf0f0_f0f0) fail("the atomic replaced the word instead of merging into it", .{});
         if (got == 0x0f0f_0f0f) fail("the atomic did nothing at all", .{});
         expectWord(&f, 0, 0xffff_ffff, "an atomic or, which keeps the bits that were already there");
+    }
+}
+
+/// The texture unit, read through the core rather than through this repository's own model of
+/// it. The texels, the two records and the shader are all written here, at the bit offsets the
+/// chip's own tables give them, so a field in the wrong place reads as something else and the
+/// answer does not match.
+///
+/// Every channel checked is nought or one, which are exactly representable as half floats: the
+/// unit answers two channels a word and a value that had to be rounded would make this a test of
+/// rounding rather than of which texel was read. The one exception is the blend, where a half is
+/// exact as well.
+fn v3d42Tmu(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+    var code: [32]scene42.qpu.Inst = undefined;
+
+    // Four texels along the top row of a four-wide picture, each a different pair of channels
+    // so that the answer says which one was read rather than only whether it was the expected
+    // one. A row is all this needs: within a microtile the texels of a row are side by side, so
+    // where the next row begins is a question about the layout, which `src/vc4` already asks.
+    //
+    // Every channel is nought or one, which are exact as half floats, and the unit answers two
+    // channels a word with the earlier one in the low half: a value that had to be rounded would
+    // make this a test of rounding rather than of which texel was read.
+    const texels = [4]u32{
+        0xff00_00ff, // red and alpha
+        0xff00_ff00, // green and alpha
+        0xff00_ffff, // red, green and alpha
+        0xffff_0000, // blue and alpha
+    };
+    const want_lo = [4]u32{ 0x0000_3c00, 0x3c00_0000, 0x3c00_3c00, 0x0000_0000 };
+    const want_hi = [4]u32{ 0x3c00_0000, 0x3c00_0000, 0x3c00_0000, 0x3c00_3c00 };
+
+    const Case = struct {
+        what: []const u8,
+        s: f32,
+        nearest: bool,
+        wrap: u32,
+        want0: u32,
+        want1: u32,
+    };
+    // Texel centres sit half a texel in, so in a four-wide picture texel zero's centre is an
+    // eighth of the way across and texel two's five eighths.
+    const cases = [_]Case{
+        .{ .what = "the nearest texel, which is the first", .s = 0.125, .nearest = true, .wrap = 0, .want0 = want_lo[0], .want1 = want_hi[0] },
+        .{ .what = "the nearest texel, two along", .s = 0.625, .nearest = true, .wrap = 0, .want0 = want_lo[2], .want1 = want_hi[2] },
+        // A quarter of the way across is exactly between the first two centres, so a blend of
+        // the two is half of each: a unit that took the nearest would answer one or nought.
+        .{ .what = "a blend of the two texels the coordinate falls between", .s = 0.25, .nearest = false, .wrap = 0, .want0 = 0x3800_3800, .want1 = 0x3c00_0000 },
+        // Outside the picture the wrap decides, and the two modes disagree about which texel
+        // that is: clamped it is the first, repeated it is the last.
+        .{ .what = "a coordinate off the left, clamped to the edge", .s = -0.125, .nearest = true, .wrap = 1, .want0 = want_lo[0], .want1 = want_hi[0] },
+        .{ .what = "a coordinate off the left, repeated round to the far side", .s = -0.125, .nearest = true, .wrap = 0, .want0 = want_lo[3], .want1 = want_hi[3] },
+    };
+
+    for (cases, 0..) |c, i| {
+        f.reset();
+        const b: scene42.Builder = .{ .buf = f.buf, .base = f.base };
+        for (texels, 0..) |texel, t| {
+            std.mem.writeInt(u32, f.buf[scene42.texels + @as(u32, @intCast(t)) * 4 ..][0..4], texel, .little);
+        }
+        scene42.textureRecord(b, scene42.tex_state, .{
+            .base = f.base + scene42.texels,
+            .width = 4,
+            .height = 4,
+        });
+        scene42.samplerRecord(b, scene42.sampler_state, .{
+            .mag_nearest = c.nearest,
+            .min_nearest = c.nearest,
+            .wrap_s = c.wrap,
+            .wrap_t = c.wrap,
+        });
+
+        // The low four bits of the first word say how many words come back; the second word's low
+        // bits are flags this test leaves alone, the coordinates being the usual normalised ones.
+        const p0 = (f.base + scene42.tex_state) | 2;
+        const p1 = f.base + scene42.sampler_state;
+        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = scene42.samplingShader(&code),
+            .fs_uniforms = &.{
+                @bitCast(c.s),
+                @bitCast(@as(f32, 0.125)), // the centre of the top row
+                p0,
+                p1,
+                f.answerAddr(0),
+                f.answerAddr(1),
+            },
+        }));
+
+        if (f.answer(0) != c.want0 or f.answer(1) != c.want1) {
+            fail("{s}: the unit answered 0x{x:0>8} 0x{x:0>8}, where 0x{x:0>8} 0x{x:0>8} was asked for", .{
+                c.what, f.answer(0), f.answer(1), c.want0, c.want1,
+            });
+        }
+        r.add("tmu_case", i);
     }
 }
 

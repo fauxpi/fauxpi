@@ -1455,6 +1455,30 @@ test "a lookup with no explicit level and a minifying filter is refused" {
     _ = try sample(&m, mipped, .{ .min_nearest = false }, 0, 0, false, 1.0);
 }
 
+test "a normalised coordinate reaches the texel its position across the picture names" {
+    // Four texels in the top row, read by a coordinate scaled from the picture's own width. A
+    // centre is half a texel in, so in a four-wide picture texel two's centre is five eighths of
+    // the way across -- and reading the texel before or after it is what a model gets wrong when
+    // it scales by the wrong width or rounds the wrong way.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    for (0..4) |i| {
+        // Red carries the texel's own number, so the answer says which one was read.
+        std.mem.writeInt(u32, ram[base + i * 4 ..][0..4], 0xff00_0000 | @as(u32, @intCast(i + 1)), .little);
+    }
+    const tex: TextureState = .{ .base = base, .width = 4, .height = 4, .format = .rgba8 };
+    const samp: SamplerState = .{};
+    for (0..4) |i| {
+        const centre = (@as(f32, @floatFromInt(i)) + 0.5) / 4.0;
+        const got = try sample(&m, tex, samp, centre, 0.125, false, null);
+        const n: u32 = @intFromFloat(@round(got[0] * 255.0));
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), n);
+    }
+}
+
 test "a linear filter blends the four texels the coordinate falls between" {
     // Four texels in a row, two of them bright. A coordinate halfway between a dark and a bright
     // one must come back halfway between the two: nearest would snap to one or the other, and a
