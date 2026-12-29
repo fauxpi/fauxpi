@@ -135,6 +135,10 @@ pub const Result = struct {
     /// How many texture lookups the unit answered, and how many words of them the shader read.
     texture_lookups: usize = 0,
     texture_words_read: usize = 0,
+    /// How many plain memory accesses the unit made, which is what says a compute shader did
+    /// anything at all.
+    memory_loads: usize = 0,
+    memory_stores: usize = 0,
     instructions: usize = 0,
 
     pub fn vpmOut(self: *const Result) []const Vec {
@@ -165,6 +169,11 @@ const Tmu = struct {
     /// The coordinates latched since the last lookup. S arrives with the retiring write itself.
     t: Vec = splat(0),
     r: Vec = splat(0),
+    /// Words a shader pushed to `tmud`, waiting for the address that retires them. A general
+    /// access with nothing here is a load and one with something here is a store: the unit is
+    /// told which by what it was given, not by a bit.
+    data: [4]Vec = @splat(@as(Vec, @splat(0))),
+    data_len: u8 = 0,
     /// What the last lookup left for `ldtmu`, and how much of it has been taken.
     out: [4]Vec = @splat(@as(Vec, @splat(0))),
     out_len: u8 = 0,
@@ -637,6 +646,104 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     s.out.texture_lookups += 1;
 }
 
+/// How a general access names what it is moving. All eight of these are sizes rather than
+/// formats: the unit moves words about, and what they mean is the shader's business.
+const LookupType = enum(u3) {
+    i8 = 0,
+    i16 = 1,
+    vec2 = 2,
+    vec3 = 3,
+    vec4 = 4,
+    u8 = 5,
+    u16 = 6,
+    u32 = 7,
+};
+
+/// How many words a general access of this kind moves, and how many bytes each of them is in
+/// memory. A vector is always of words; the narrow kinds are one value, narrower than a word.
+fn lookupShape(t: LookupType) struct { words: u8, bytes: u8 } {
+    return switch (t) {
+        .i8, .u8 => .{ .words = 1, .bytes = 1 },
+        .i16, .u16 => .{ .words = 1, .bytes = 2 },
+        .u32 => .{ .words = 1, .bytes = 4 },
+        .vec2 => .{ .words = 2, .bytes = 4 },
+        .vec3 => .{ .words = 3, .bytes = 4 },
+        .vec4 => .{ .words = 4, .bytes = 4 },
+    };
+}
+
+/// Moves memory for a general access through the texture unit, on the write that retires it.
+///
+/// This is not a texture lookup. The unit's second job is plain memory: a shader puts an address
+/// in `tmua` and either reads words back with `ldtmu` or, having pushed words to `tmud` first,
+/// writes them. It is how a buffer is read or written from a shader, and the only way a compute
+/// shader produces anything at all.
+///
+/// `cfg` is the configuration the address came with: a plain `tmua` carries all ones, which is
+/// exactly the defaults -- a regular, per-pixel, thirty-two bit access -- and `tmuau` takes a
+/// word from the uniform stream instead. Each lane has its own address, and a lane the condition
+/// masked out touches no memory, which is the whole point of the mask here.
+fn tmuGeneral(s: *State, cfg: u32, addr: Vec, mask: u16) Error!void {
+    const memory = s.env.memory orelse return error.NoTextureMemory;
+    // Fifteen is Regular. The others are the atomics and the cache operations, which a shader
+    // reaching for them wants a read-modify-write this does not do: better it stops.
+    if (@as(u4, @truncate(cfg >> 3)) != 15) return error.Unimplemented;
+    const shape = lookupShape(@fromBackingInt(@intCast(@as(u3, @truncate(cfg)))));
+
+    if (s.tmu.data_len > 0) {
+        // A store, of however many words the shader pushed -- not of however many the kind
+        // names, since the kind of a multi-word store is the count and of a narrow one the size.
+        const words = @min(s.tmu.data_len, shape.words);
+        for (0..lanes) |i| {
+            if (mask >> @intCast(i) & 1 == 0) continue;
+            for (0..words) |w| {
+                const at = addr[i] +% @as(u32, @intCast(w * shape.bytes));
+                const d = s.tmu.data[w][i];
+                switch (shape.bytes) {
+                    1 => memory.write8(at, @truncate(d)),
+                    2 => memory.write16(at, @truncate(d)),
+                    else => memory.write32(at, d),
+                }
+            }
+        }
+        s.tmu.data_len = 0;
+        s.out.memory_stores += 1;
+        return;
+    }
+
+    // A load. The narrow kinds come back in the low bits of a word, signed ones extended so that
+    // a negative byte read into a register is still negative.
+    for (0..shape.words) |w| {
+        for (0..lanes) |i| {
+            if (mask >> @intCast(i) & 1 == 0) {
+                s.tmu.out[w][i] = 0;
+                continue;
+            }
+            const at = addr[i] +% @as(u32, @intCast(w * shape.bytes));
+            s.tmu.out[w][i] = switch (shape.bytes) {
+                1 => blk: {
+                    const b = memory.read8(at);
+                    break :blk if (cfg & 7 == @backingInt(LookupType.i8))
+                        @bitCast(@as(i32, @as(i8, @bitCast(b))))
+                    else
+                        b;
+                },
+                2 => blk: {
+                    const h = memory.read16(at);
+                    break :blk if (cfg & 7 == @backingInt(LookupType.i16))
+                        @bitCast(@as(i32, @as(i16, @bitCast(h))))
+                    else
+                        h;
+                },
+                else => memory.read32(at),
+            };
+        }
+    }
+    s.tmu.out_len = @intCast(shape.words);
+    s.tmu.out_read = 0;
+    s.out.memory_loads += 1;
+}
+
 fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void {
     if (!magic) {
         s.rf[waddr] = mergeLanes(s.rf[waddr], v, mask);
@@ -696,6 +803,23 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
         qpu.W.tmut => s.tmu.t = mergeLanes(s.tmu.t, v, mask),
         qpu.W.tmur => s.tmu.r = mergeLanes(s.tmu.r, v, mask),
         qpu.W.tmus, qpu.W.tmusf, qpu.W.tmuslod, qpu.W.tmuscm => try tmuLookup(s, waddr, v),
+        // Plain memory, the unit's other job. D only queues a word; A retires the access, and
+        // the `u` form of it spends a uniform on the configuration first -- so a model that
+        // treated the two alike would leave the uniform stream one short and every `ldunif`
+        // after it reading its neighbour's value.
+        qpu.W.tmud => {
+            if (s.tmu.data_len >= s.tmu.data.len) return error.Unimplemented;
+            s.tmu.data[s.tmu.data_len] = mergeLanes(splat(0), v, mask);
+            s.tmu.data_len += 1;
+        },
+        qpu.W.tmua => try tmuGeneral(s, 0xffff_ffff, v, mask),
+        qpu.W.tmuau => {
+            if (s.uniform_idx >= s.env.uniforms.len) return error.OutOfUniforms;
+            const cfg = s.env.uniforms[s.uniform_idx];
+            s.uniform_idx += 1;
+            s.out.uniforms_read += 1;
+            try tmuGeneral(s, cfg, v, mask);
+        },
         // Every lane of r5 takes the same value, which is what a shader wants when it is
         // broadcasting a constant rather than a per-lane one.
         qpu.W.r5rep => s.acc[5] = splat(v[0]),
@@ -1492,4 +1616,303 @@ test "a conditional colour write records which lanes drew" {
     const r = try run(&code, &e);
     try testing.expectEqual(@as(u8, 1), r.tlb_len);
     try testing.expectEqual(@as(u16, 1), r.tlb_mask);
+}
+
+/// Plain memory for the general-access tests: no texture records in it, since a general access
+/// reads none. Everything they write goes at or after 0x400.
+const PlainScene = struct {
+    ram: [0x1000]u8 = @splat(0),
+
+    const at: u32 = 0x400;
+
+    fn memory(s: *PlainScene) mmu.Mmu {
+        return .{ .ram = &s.ram };
+    }
+
+    fn word(s: *const PlainScene, off: u32) u32 {
+        return std.mem.readInt(u32, s.ram[at + off ..][0..4], .little);
+    }
+};
+
+/// Moves a register-file word to one of the unit's write addresses. Most of these tests are a
+/// column of these, so saying it once keeps them readable.
+fn toUnit(rf: u6, waddr: u6) qpu.Alu {
+    return .{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .a },
+        .raddr_a = rf,
+        .mul_waddr = waddr,
+        .mul_magic = true,
+    };
+}
+
+/// Takes the next uniform into register-file word `rf`.
+fn toRf(rf: u6) qpu.Alu {
+    return .{ .sig = .{ .ldunifrf = true }, .sig_addr = rf, .sig_magic = false, .op_mul = .nop };
+}
+
+/// An address in rf0 and a value in rf1 from the uniform stream, then the one stored at the
+/// other. The data has to be queued before the address, since the address is what retires it.
+fn storeProgram() [5]qpu.Inst {
+    return prog(5, .{
+        toRf(0),
+        toRf(1),
+        toUnit(1, qpu.W.tmud),
+        toUnit(0, qpu.W.tmua),
+        .{ .op_mul = .nop },
+    });
+}
+
+test "a shader writes memory through the texture unit" {
+    // The unit's second job, and the only way a compute shader produces anything. A model that
+    // took `tmua` for a texture coordinate, or refused it, would run every compute shader to
+    // completion and leave memory exactly as it found it.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, 0xdead_beef }, .memory = &m };
+    const code = storeProgram();
+    const r = try run(&code, &e);
+
+    try testing.expectEqual(@as(u32, 0xdead_beef), scene.word(0));
+    try testing.expectEqual(@as(usize, 1), r.memory_stores);
+    try testing.expectEqual(@as(usize, 0), r.memory_loads);
+    // And nothing beyond the one word: a plain access is thirty-two bits, not a whole vector.
+    try testing.expectEqual(@as(u32, 0), scene.word(4));
+}
+
+test "a shader reads memory back through the texture unit" {
+    // No `tmud`, so the address alone is a load: what the unit was given is what tells it which
+    // of the two this is. The word read is stored again further on, which is the only way a test
+    // of this sees what the shader got.
+    var scene: PlainScene = .{};
+    std.mem.writeInt(u32, scene.ram[PlainScene.at..][0..4], 0x1234_5678, .little);
+    var m = scene.memory();
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, PlainScene.at + 16 }, .memory = &m };
+    const code = prog(7, .{
+        toRf(0),
+        toRf(1),
+        toUnit(0, qpu.W.tmua),
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        toUnit(2, qpu.W.tmud),
+        toUnit(1, qpu.W.tmua),
+        .{ .op_mul = .nop },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0x1234_5678), scene.word(16));
+    try testing.expectEqual(@as(usize, 1), r.memory_loads);
+    try testing.expectEqual(@as(usize, 1), r.memory_stores);
+}
+
+test "a lane the condition masked out touches no memory" {
+    // Which is the whole point of the mask here: a shader whose lanes are not all live must not
+    // have the dead ones writing to whatever address their register happened to hold.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, 0xdead_beef }, .memory = &m };
+    var code = storeProgram();
+    // The retiring write under a condition no lane satisfies, no flags having been pushed.
+    var retire = toUnit(0, qpu.W.tmua);
+    retire.flags.mc = .ifa;
+    code[3] = qpu.encode(retire).?;
+    _ = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0), scene.word(0));
+}
+
+test "the configuration says how many words move and how wide each of them is" {
+    // A vector of two: two words of four bytes, from the two the shader queued. `tmuau` is the
+    // form that takes a configuration, and it takes it from the uniform stream -- so a model
+    // treating it as a plain `tmua` would leave the stream one short and every `ldunif` after it
+    // reading its neighbour's value.
+    {
+        var scene: PlainScene = .{};
+        var m = scene.memory();
+        var e: Env = .{
+            // The address and the two values, and then the configuration, which `tmuau` takes
+            // from the stream where the shader's own loads have left it.
+            .uniforms = &.{ PlainScene.at, 0x1111_1111, 0x2222_2222, 0xffff_ff7a },
+            .memory = &m,
+        };
+        const code = prog(7, .{
+            toRf(0),
+            toRf(1),
+            toRf(2),
+            toUnit(1, qpu.W.tmud),
+            toUnit(2, qpu.W.tmud),
+            toUnit(0, qpu.W.tmuau),
+            .{ .op_mul = .nop },
+        });
+        _ = try run(&code, &e);
+        try testing.expectEqual(@as(u32, 0x1111_1111), scene.word(0));
+        try testing.expectEqual(@as(u32, 0x2222_2222), scene.word(4));
+    }
+
+    // A byte: one byte, not four. Writing a word would trample the three after it, which belong
+    // to whatever the shader put next to them.
+    {
+        var scene: PlainScene = .{};
+        std.mem.writeInt(u32, scene.ram[PlainScene.at..][0..4], 0xffff_ffff, .little);
+        var m = scene.memory();
+        var e: Env = .{ .uniforms = &.{ PlainScene.at, 0x42, 0xffff_ff7d }, .memory = &m };
+        const code = prog(5, .{
+            toRf(0),
+            toRf(1),
+            toUnit(1, qpu.W.tmud),
+            toUnit(0, qpu.W.tmuau),
+            .{ .op_mul = .nop },
+        });
+        _ = try run(&code, &e);
+        try testing.expectEqual(@as(u32, 0xffff_ff42), scene.word(0));
+    }
+
+    // And a byte read back signed, which a plain zero-extending read would get wrong by 256.
+    {
+        var scene: PlainScene = .{};
+        scene.ram[PlainScene.at] = 0xf0;
+        var m = scene.memory();
+        var e: Env = .{
+            .uniforms = &.{ PlainScene.at, PlainScene.at + 16, 0xffff_ff78 },
+            .memory = &m,
+        };
+        const code = prog(7, .{
+            toRf(0),
+            toRf(1),
+            toUnit(0, qpu.W.tmuau),
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+            toUnit(2, qpu.W.tmud),
+            // A plain `tmua` for the store, which is a regular thirty-two bit access and so
+            // writes the whole word a test can read back.
+            toUnit(1, qpu.W.tmua),
+            .{ .op_mul = .nop },
+        });
+        _ = try run(&code, &e);
+        try testing.expectEqual(@as(u32, 0xffff_fff0), scene.word(16));
+    }
+}
+
+test "the unit refuses an atomic rather than doing a plain access instead" {
+    // Fifteen is Regular; the rest are read-modify-writes this does not do. A shader reaching
+    // for one and getting a plain store would lose every increment but the last, which looks
+    // like a race in the guest's own code rather than a gap in the model.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    // Operation zero: write-add, read-prefetch.
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, 1, 0xffff_ff07 }, .memory = &m };
+    const code = prog(5, .{
+        toRf(0),
+        toRf(1),
+        toUnit(1, qpu.W.tmud),
+        toUnit(0, qpu.W.tmuau),
+        .{ .op_mul = .nop },
+    });
+    try testing.expectError(error.Unimplemented, run(&code, &e));
+    try testing.expectEqual(@as(u32, 0), scene.word(0));
+}
+
+test "a general access with no memory behind the unit is refused" {
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, 1 } };
+    const code = storeProgram();
+    try testing.expectError(error.NoTextureMemory, run(&code, &e));
+}
+
+test "a store spends the words it was queued, so the access after it is a load" {
+    // The queue is a FIFO the retiring write empties. A model that left the words in it would
+    // make every access after a store a store as well, writing the first one's data over
+    // whatever the shader meant to read.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    var e: Env = .{
+        .uniforms = &.{ PlainScene.at, 0xcafe_f00d, PlainScene.at + 32 },
+        .memory = &m,
+    };
+    const code = prog(10, .{
+        toRf(0), // where to store
+        toRf(1), // what to store
+        toRf(2), // where to copy it afterwards
+        toUnit(1, qpu.W.tmud),
+        toUnit(0, qpu.W.tmua),
+        // Nothing queued this time, so the same address is a load.
+        toUnit(0, qpu.W.tmua),
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop },
+        toUnit(3, qpu.W.tmud),
+        toUnit(2, qpu.W.tmua),
+        .{ .op_mul = .nop },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0xcafe_f00d), scene.word(0));
+    try testing.expectEqual(@as(u32, 0xcafe_f00d), scene.word(32));
+    try testing.expectEqual(@as(usize, 2), r.memory_stores);
+    try testing.expectEqual(@as(usize, 1), r.memory_loads);
+}
+
+test "tmuau spends a uniform on its configuration and tmua does not" {
+    // A model that treated the two alike would leave the stream one short, and every `ldunif`
+    // after a general access would read its neighbour's value -- a shader that works right up
+    // until the first time it touches memory.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    var e: Env = .{
+        // An address, a value, a configuration, and then the address of a second copy, which
+        // only lands where it should if the configuration came off the stream.
+        .uniforms = &.{ PlainScene.at, 0x42, 0xffff_ff7d, PlainScene.at + 64 },
+        .memory = &m,
+    };
+    const code = prog(8, .{
+        toRf(0),
+        toRf(1),
+        toUnit(1, qpu.W.tmud),
+        toUnit(0, qpu.W.tmuau),
+        toRf(2),
+        toUnit(1, qpu.W.tmud),
+        toUnit(2, qpu.W.tmua),
+        .{ .op_mul = .nop },
+    });
+    _ = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0x42), scene.word(64));
+}
+
+test "a vector load brings back as many words as its kind names, and no more" {
+    var scene: PlainScene = .{};
+    std.mem.writeInt(u32, scene.ram[PlainScene.at..][0..4], 0xaaaa_aaaa, .little);
+    std.mem.writeInt(u32, scene.ram[PlainScene.at + 4 ..][0..4], 0xbbbb_bbbb, .little);
+
+    // Two words in, two words out, in the order memory holds them.
+    {
+        var m = scene.memory();
+        var e: Env = .{
+            .uniforms = &.{ PlainScene.at, PlainScene.at + 32, 0xffff_ff7a, 0xffff_ff7a },
+            .memory = &m,
+        };
+        const code = prog(9, .{
+            toRf(0),
+            toRf(1),
+            toUnit(0, qpu.W.tmuau),
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop },
+            toUnit(2, qpu.W.tmud),
+            toUnit(3, qpu.W.tmud),
+            toUnit(1, qpu.W.tmuau),
+            .{ .op_mul = .nop },
+        });
+        _ = try run(&code, &e);
+        try testing.expectEqual(@as(u32, 0xaaaa_aaaa), scene.word(32));
+        try testing.expectEqual(@as(u32, 0xbbbb_bbbb), scene.word(36));
+    }
+
+    // And nothing beyond them: a third `ldtmu` has nothing to take. A kind read as one word
+    // wider would quietly hand the shader a third word, which is the one it did not ask for.
+    {
+        var m = scene.memory();
+        var e: Env = .{ .uniforms = &.{ PlainScene.at, 0xffff_ff7a }, .memory = &m };
+        const code = prog(7, .{
+            toRf(0),
+            toUnit(0, qpu.W.tmuau),
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop },
+            .{ .sig = .{ .ldtmu = true }, .sig_addr = 4, .sig_magic = false, .op_mul = .nop },
+            .{ .op_mul = .nop },
+            .{ .op_mul = .nop },
+        });
+        try testing.expectError(error.OutOfTextureData, run(&code, &e));
+    }
 }

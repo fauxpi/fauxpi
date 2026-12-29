@@ -116,6 +116,22 @@ pub const Mmu = struct {
         for (out, 0..) |*b, i| b.* = self.read8(va +% @as(u32, @intCast(i)));
     }
 
+    /// Writes a byte where `va` points, by the same rules as `write32`. A shader storing one
+    /// through the texture unit writes a byte and not a word: writing four would trample the
+    /// three bytes after it, which belong to someone else.
+    pub fn write8(self: *Mmu, va: u32, v: u8) void {
+        const word_at = va & ~@as(u32, 3);
+        const shift: u5 = @intCast((va & 3) * 8);
+        const old = self.read32(word_at);
+        self.write32(word_at, (old & ~(@as(u32, 0xff) << shift)) | (@as(u32, v) << shift));
+    }
+
+    /// The same for a half-word, which the chip only ever writes aligned.
+    pub fn write16(self: *Mmu, va: u32, v: u16) void {
+        self.write8(va, @truncate(v));
+        self.write8(va +% 1, @truncate(v >> 8));
+    }
+
     /// Writes a word where `va` points. A page the table marks read-only is a write violation,
     /// which is the fault the driver's own buffers should never cause: it maps them writeable.
     pub fn write32(self: *Mmu, va: u32, v: u32) void {
