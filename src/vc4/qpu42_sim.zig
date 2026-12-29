@@ -668,6 +668,60 @@ fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
 
 /// Writes a slot's result where the instruction said, which is either the register file or one
 /// of the things the magic address space reaches.
+/// The coordinates a lookup is reading at, as the lanes hold them.
+const LookupCoords = struct {
+    coord_s: Vec,
+    t: Vec,
+    r: Vec,
+    unnormalized: bool,
+    cube: bool,
+};
+
+/// Works out a level of detail for each lane from the rate its coordinate changes at, which is
+/// what the chip does when a lookup names no level. The rule is the one the GL specification
+/// writes down: scale the coordinate into texels, measure how far it moves for a step across and
+/// a step down, and take the logarithm of the longer of the two. A step of one texel a pixel is
+/// level zero; doubling the distance climbs a level, which is exactly the point -- a level whose
+/// texels are that much further apart is the one that samples the picture at the rate it is
+/// being drawn, so a minified texture stops shimmering.
+///
+/// Lanes are four quads of four: lane 0 and 1 side by side and lane 2 below lane 0, so a lane's
+/// neighbour across is its number with bit zero flipped and its neighbour down bit one. All four
+/// lanes of a quad get the same answer, because all four differenced the same pair.
+fn autoLod(state: tex.TextureState, c: LookupCoords) Vec {
+    var out: Vec = @splat(0);
+    var q: usize = 0;
+    while (q < lanes) : (q += 4) {
+        var qs: [4]f32 = undefined;
+        var qt: [4]f32 = undefined;
+        for (0..4) |j| {
+            const i = q + j;
+            const at = tex.texelCoord(state, .{
+                .s = f(c.coord_s[i]),
+                .t = f(c.t[i]),
+                .r = f(c.r[i]),
+                .unnormalized = c.unnormalized,
+                .cube = c.cube,
+            });
+            qs[j] = at.s;
+            qt[j] = at.t;
+        }
+        const dsdx = qs[1] - qs[0];
+        const dtdx = qt[1] - qt[0];
+        const dsdy = qs[2] - qs[0];
+        const dtdy = qt[2] - qt[0];
+        const across = @sqrt(dsdx * dsdx + dtdx * dtdx);
+        const down = @sqrt(dsdy * dsdy + dtdy * dtdy);
+        // A coordinate that does not move across the quad would give a logarithm of minus
+        // infinity. The level is the base one either way, so say so rather than passing an
+        // infinity down into arithmetic that has to round it.
+        const rho = @max(across, down);
+        const lod = if (rho > 0.0) std.math.log2(rho) else 0.0;
+        for (0..4) |j| out[q + j] = u(lod);
+    }
+    return out;
+}
+
 /// Answers a texture lookup, on the write that retires it. `coord_s` is that write's own value,
 /// which is the S coordinate: the chip takes the last coordinate and the question together.
 fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
@@ -698,11 +752,24 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
     if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
 
+    // The level of detail for a lookup that did not name one. The rate a coordinate changes at
+    // across the quad is what picks the level, and only this unit can see it: the lookup is
+    // issued for all sixteen lanes at once, and `v3d42_draw.zig` arranges them as four quads of
+    // neighbouring pixels. This is also what helper lanes are for -- a pixel outside the triangle
+    // is shaded and thrown away so that the lanes beside it have a coordinate to difference.
+    const auto: ?Vec = if (explicit) null else autoLod(state, .{
+        .coord_s = coord_s,
+        .t = s.tmu.t,
+        .r = s.tmu.r,
+        .unnormalized = unnormalized,
+        .cube = cube,
+    });
+
     for (0..lanes) |i| {
         const cs = if (fetch) @as(f32, @floatFromInt(coord_s[i])) else f(coord_s[i]);
         const ct = if (fetch) @as(f32, @floatFromInt(s.tmu.t[i])) else f(s.tmu.t[i]);
         const lod: ?f32 = if (!explicit)
-            null
+            if (auto) |v| f(v[i]) else null
         else if (fetch)
             @floatFromInt(s.tmu.l[i])
         else
@@ -947,8 +1014,10 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
     var pc: usize = 0;
     var varying_idx: usize = 0;
     var vpm_idx: usize = 0;
-    // A branch takes effect after the two instructions that follow it, the pipeline having
-    // already read them. A compiler fills those slots deliberately, so they are run.
+    // A branch takes effect after the three instructions that follow it, the pipeline having
+    // already read them. A compiler fills those slots deliberately, so they are run: Mesa's own
+    // validator calls an instruction within four of a branch a delay slot, and its scheduler
+    // asserts that the fall-through path resumes four instructions on.
     var branch_to: ?usize = null;
     var branch_delay: usize = 0;
 
@@ -963,7 +1032,26 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
         switch (d) {
             .branch => |b| {
                 if (b.ub) return error.Unimplemented;
-                const target = (pc + 1) * 8 + b.offset;
+                // How the target is arrived at. A relative branch counts from the instruction
+                // after the delay slots, which is the form a shader compiler emits for ordinary
+                // control flow; an absolute one carries the address outright. The other two take
+                // it from the link register or from the register file, and neither is modelled:
+                // a model that read them as relative would branch somewhere plausible-looking
+                // and run the wrong code rather than saying it could not.
+                const target = switch (b.bdi) {
+                    // An absolute branch names an address in the core's own space, not a place in
+                    // the program, so where the program was loaded is what turns one into the
+                    // other. A target below that is not in this program at all.
+                    0 => if (b.offset < env.code_addr)
+                        return error.BadInstruction
+                    else
+                        b.offset - env.code_addr,
+                    // Counted from the instruction after the delay slots, which is four on from
+                    // the branch and not one: a compiler works the offset out from there, so a
+                    // model measuring from the branch itself lands three instructions early.
+                    1 => (pc + 4) * 8 + b.offset,
+                    else => return error.Unimplemented,
+                };
                 if (target % 8 != 0) return error.BadInstruction;
                 if (condMask(switch (b.cond) {
                     .always => .none,
@@ -972,7 +1060,7 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     _ => .none,
                 }, &s) != 0) {
                     branch_to = target / 8;
-                    branch_delay = 2;
+                    branch_delay = 3;
                 }
             },
             .alu => |a| {
@@ -1092,12 +1180,10 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     s.flag_a = try updateMask(a.flags.muf, s.flag_a, r, 0);
                 }
 
-                // A thread switch ends the program here: the other thread's turn is not
-                // modelled, and a shader's last `thrsw` is how it says it has finished.
-                if (a.sig.thrsw and a.op_add == .nop and a.op_mul == .nop) {
-                    // Only the final pair of switches ends it; one in the middle is a yield,
-                    // which costs nothing when there is no other thread to yield to.
-                }
+                // A thread switch costs nothing here, there being no second thread to hand the
+                // slot to: a shader yields, finds itself the only one running, and carries on.
+                // The program ends by running out of instructions instead, which comes to the
+                // same thing for the `thrsw` pair a shader finishes with.
             },
         }
 
@@ -2328,6 +2414,116 @@ test "a vector load brings back as many words as its kind names, and no more" {
     }
 }
 
+test "a branch lands four instructions on, after three delay slots have run" {
+    // Where a relative branch counts from is not a detail: Mesa works the offset out as the
+    // target minus the branch's own slot plus four, and its validator calls anything within
+    // four of a branch a delay slot. So the three instructions after a branch run, and a zero
+    // offset lands on the fourth. A model counting from the branch itself would jump three
+    // instructions early -- into the middle of the block it was told to skip, which is how a
+    // loop runs its body one time too many or an `if` executes the branch it should not.
+    //
+    // Each instruction writes the lane index to the VPM, so the number of writes says how many
+    // of them ran: a marker is one word per lane and the count is what the test reads.
+    const marker: qpu.Alu = .{
+        .op_add = .eidx,
+        .add_waddr = qpu.W.vpm,
+        .add_magic = true,
+        .op_mul = .nop,
+    };
+    const nop: qpu.Alu = .{ .op_mul = .nop };
+
+    // A branch with a zero offset, then three markers in its delay slots, then a marker that
+    // should be jumped over, then the one it lands on. Four markers run: the three delay slots
+    // and the target. The fifth is the one the jump skips.
+    {
+        const code = [_]qpu.Inst{
+            qpu.encodeBranch(.{ .bdi = 1, .offset = 8 }).?,
+            qpu.encode(marker).?, // delay slot one
+            qpu.encode(marker).?, // delay slot two
+            qpu.encode(marker).?, // delay slot three
+            qpu.encode(marker).?, // skipped: the branch lands past it
+            qpu.encode(marker).?, // the target, at (0 + 4) * 8 + 8
+            qpu.encode(nop).?,
+        };
+        var env: Env = .{};
+        const r = try run(&code, &env);
+        try testing.expectEqual(@as(usize, 4), r.vpm_out_len);
+    }
+
+    // The same program with the branch not taken runs every marker, which is what says the five
+    // above were skipped by the jump and not by something else refusing to run them.
+    {
+        const code = [_]qpu.Inst{
+            qpu.encode(nop).?,
+            qpu.encode(marker).?,
+            qpu.encode(marker).?,
+            qpu.encode(marker).?,
+            qpu.encode(marker).?,
+            qpu.encode(marker).?,
+            qpu.encode(nop).?,
+        };
+        var env: Env = .{};
+        const r = try run(&code, &env);
+        try testing.expectEqual(@as(usize, 5), r.vpm_out_len);
+    }
+}
+
+test "an absolute branch is an address in memory, not a place in the program" {
+    // An absolute target names somewhere in the core's own address space, and the program was
+    // loaded at `code_addr`, so that is what turns the address into an instruction. A model
+    // taking the target for an offset into the program would jump to the wrong instruction for
+    // every shader not loaded at zero -- which is every real one.
+    const marker: qpu.Alu = .{
+        .op_add = .eidx,
+        .add_waddr = qpu.W.vpm,
+        .add_magic = true,
+        .op_mul = .nop,
+    };
+    const nop: qpu.Alu = .{ .op_mul = .nop };
+    const base: u32 = 0x1000;
+    const code = [_]qpu.Inst{
+        // Instruction five of a program loaded at 0x1000 sits at 0x1028.
+        qpu.encodeBranch(.{ .bdi = 0, .offset = base + 5 * 8 }).?,
+        qpu.encode(marker).?, // delay slot one
+        qpu.encode(marker).?, // delay slot two
+        qpu.encode(marker).?, // delay slot three
+        qpu.encode(marker).?, // skipped
+        qpu.encode(marker).?, // the target
+        qpu.encode(nop).?,
+    };
+    var env: Env = .{ .code_addr = base };
+    const r = try run(&code, &env);
+    try testing.expectEqual(@as(usize, 4), r.vpm_out_len);
+
+    // Told the program sits somewhere else, the same address is a different instruction -- so
+    // the field is really being read, rather than the target happening to be right.
+    var moved: Env = .{ .code_addr = base + 8 };
+    const r2 = try run(&code, &moved);
+    try testing.expectEqual(@as(usize, 5), r2.vpm_out_len);
+
+    // A target below the program is not in it at all.
+    var past: Env = .{ .code_addr = base + 0x100 };
+    try testing.expectError(error.BadInstruction, run(&code, &past));
+}
+
+test "a branch that takes its target from a register says so rather than guessing" {
+    // Two of the four destination modes read the link register or the register file, and this
+    // core models neither. Read as relative they would branch somewhere plausible and run the
+    // wrong code, which is worse than stopping: the shader would draw something subtly wrong
+    // instead of saying it could not be run.
+    const nop: qpu.Alu = .{ .op_mul = .nop };
+    for ([_]u2{ 2, 3 }) |mode| {
+        const code = [_]qpu.Inst{
+            qpu.encodeBranch(.{ .bdi = mode, .offset = 8 }).?,
+            qpu.encode(nop).?,
+            qpu.encode(nop).?,
+            qpu.encode(nop).?,
+        };
+        var env: Env = .{};
+        try testing.expectError(error.Unimplemented, run(&code, &env));
+    }
+}
+
 test "a quad derivative is the difference between neighbouring pixels, not zero" {
     // `fdx` and `fdy` read the pixel next door, which is why the rasteriser shades in quads.
     // Lane 0 and 1 are side by side and lane 2 is below lane 0, so a lane's neighbour across is
@@ -2378,4 +2574,56 @@ test "a quad derivative is the difference between neighbouring pixels, not zero"
     try testing.expectEqual(@as(f32, 2.0), @as(f32, @bitCast(ry.vpm_out[0][2])));
     // And the second quad answers from its own four lanes, not from the first quad's.
     try testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(rx.vpm_out[0][5])));
+}
+
+test "an automatic level of detail follows how fast the coordinate crosses the picture" {
+    // The level is worked out from the rate the coordinate moves in *texels*, so the picture's
+    // size is part of the sum. A model that differenced the normalised coordinate and forgot to
+    // scale it would answer about minus six here instead of two, and read the sharpest level for
+    // a texture being minified to a quarter of its size -- which is the shimmer mipmaps exist to
+    // stop. One texel a pixel is level zero and every doubling climbs a level.
+    const state: tex.TextureState = .{ .base = 0x1000, .width = 256, .height = 256, .format = .rgba8 };
+
+    // Four texels of a 256-wide picture is 4/256 of the way across it.
+    const step: f32 = 4.0 / 256.0;
+    var sv: Vec = @splat(0);
+    var tv: Vec = @splat(0);
+    // Lane 1 is the pixel across from lane 0, so the step between them is the rate across.
+    sv[1] = u(step);
+    sv[3] = u(step);
+    const across = autoLod(state, .{
+        .coord_s = sv,
+        .t = tv,
+        .r = @splat(0),
+        .unnormalized = false,
+        .cube = false,
+    });
+    try testing.expectApproxEqAbs(@as(f32, 2.0), f(across[0]), 0.01);
+    // Every lane of the quad gets the quad's answer, not one of its own.
+    try testing.expectApproxEqAbs(@as(f32, 2.0), f(across[3]), 0.01);
+
+    // The longer of the two steps is the one that counts, so the same distance travelled down
+    // the picture instead of across it gives the same level. A model that only ever differenced
+    // across would answer zero for this.
+    sv = @splat(0);
+    tv[2] = u(step); // lane 2 is the pixel below lane 0
+    tv[3] = u(step);
+    const down = autoLod(state, .{
+        .coord_s = sv,
+        .t = tv,
+        .r = @splat(0),
+        .unnormalized = false,
+        .cube = false,
+    });
+    try testing.expectApproxEqAbs(@as(f32, 2.0), f(down[0]), 0.01);
+
+    // A coordinate that does not move reads the base level rather than an infinity.
+    const still = autoLod(state, .{
+        .coord_s = @splat(0),
+        .t = @splat(0),
+        .r = @splat(0),
+        .unnormalized = false,
+        .cube = false,
+    });
+    try testing.expectEqual(@as(f32, 0.0), f(still[0]));
 }
