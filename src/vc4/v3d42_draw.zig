@@ -35,10 +35,15 @@ pub const Stage = enum {
 
 /// One shaded vertex, as the shader left it in the VPM.
 pub const ShadedVertex = struct {
-    /// The screen position, packed as two 12.4 fixed-point numbers in one word -- X in the low
-    /// half and Y in the high half. A shader packs them itself, so this is the shader's own
-    /// arithmetic read back rather than anything computed here.
-    xy: u32 = 0,
+    /// The screen position in 256ths of a pixel, X then Y. The chip gives each of them a whole
+    /// word, not two halves of one: a shader writes `f2i32` of the position it worked out, so
+    /// these are the shader's own arithmetic read back rather than anything computed here.
+    ///
+    /// 256ths, and not the sixteenths a VideoCore IV uses, because that is the unit the shader
+    /// is told to scale into -- the viewport scale reaches it already multiplied by 256. The
+    /// offset is not in the shader's hands at all: the chip adds the Viewport Offset packet, so
+    /// a position that is here has had it added.
+    pos: [2]i32 = .{ 0, 0 },
     /// The depth, as the shader wrote it.
     z: f32 = 0,
     /// One over the clip-space W, which is what makes a varying's interpolation perspective
@@ -53,13 +58,13 @@ pub const ShadedVertex = struct {
     varyings: [max_varyings]f32 = @splat(0),
     varying_count: u8 = 0,
 
-    /// The screen X in pixels, which is what the rasteriser wants: the shader wrote sixteenths.
+    /// The screen X in pixels, which is what the rasteriser wants: the shader wrote 256ths.
     pub fn x(self: ShadedVertex) f32 {
-        return @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(self.xy)))))) / 16.0;
+        return @as(f32, @floatFromInt(self.pos[0])) / 256.0;
     }
 
     pub fn y(self: ShadedVertex) f32 {
-        return @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(self.xy >> 16)))))) / 16.0;
+        return @as(f32, @floatFromInt(self.pos[1])) / 256.0;
     }
 };
 
@@ -85,10 +90,11 @@ pub const Error = sim.Error || error{
 /// and the first varying is read from the size, and every varying after it one place early.
 pub fn fixedOutputWords(stage: Stage, point_size: bool) usize {
     const fixed: usize = switch (stage) {
-        // Xc, Yc, Zc, Wc, then Xs|Ys, Zs, 1/Wc
-        .coordinate => 7,
-        // Xs|Ys, Zs, 1/Wc
-        .vertex => 3,
+        // Xc, Yc, Zc, Wc, then Xs and Ys. A coordinate shader writes no Zs and no 1/Wc: what the
+        // binner does with a primitive needs neither.
+        .coordinate => 6,
+        // Xs, Ys, Zs, 1/Wc -- the first two a whole word each, not a packed pair.
+        .vertex => 4,
     };
     return fixed + @intFromBool(point_size);
 }
@@ -181,11 +187,22 @@ pub fn shadeBatch(
     const varyings = result.vpm_out_len - fixed;
 
     for (out[0..@min(count, lanes)], 0..) |*v, lane| {
+        // Screen X and Y are a word each. After them a vertex shader writes the depth and one
+        // over W; a coordinate shader writes neither, so the W comes from the clip-space W it
+        // wrote four words earlier and the depth stands at nothing, there being no stage after
+        // the binner that would read it.
+        const clip_w: f32 = if (stage == .coordinate) @bitCast(result.vpm_out[3][lane]) else 0;
         v.* = .{
-            .xy = result.vpm_out[pos][lane],
-            .z = @bitCast(result.vpm_out[pos + 1][lane]),
-            .recip_w = @bitCast(result.vpm_out[pos + 2][lane]),
-            .point_size = if (sized) @as(f32, @bitCast(result.vpm_out[pos + 3][lane])) else null,
+            .pos = .{
+                @bitCast(result.vpm_out[pos][lane]),
+                @bitCast(result.vpm_out[pos + 1][lane]),
+            },
+            .z = if (stage == .coordinate) 0 else @bitCast(result.vpm_out[pos + 2][lane]),
+            .recip_w = if (stage == .coordinate)
+                (if (clip_w == 0) 1 else 1.0 / clip_w)
+            else
+                @bitCast(result.vpm_out[pos + 3][lane]),
+            .point_size = if (sized) @as(f32, @bitCast(result.vpm_out[fixed - 1][lane])) else null,
             .varying_count = @intCast(@min(varyings, max_varyings)),
         };
         for (0..v.varying_count) |k| {
@@ -272,19 +289,18 @@ fn clampTile(coord: f32, size: u32, tiles: u32) u32 {
 /// Nothing in a frame does this except the widening of a point or a line, whose corners are
 /// positions no shader ever wrote. Everything downstream reads a position out of this word, so a
 /// corner that is not put back into it is not a corner the rasteriser can see.
-pub fn packXy(px: f32, py: f32) u32 {
-    const lo: u16 = @bitCast(toFixed(px));
-    const hi: u16 = @bitCast(toFixed(py));
-    return @as(u32, lo) | @as(u32, hi) << 16;
+pub fn packXy(px: f32, py: f32) [2]i32 {
+    return .{ toFixed(px), toFixed(py) };
 }
 
-/// One coordinate in sixteenths of a pixel, clamped to what the sixteen bits hold: a point drawn
-/// far outside the frame would otherwise wrap around and come back inside it.
-fn toFixed(v: f32) i16 {
-    const sixteenths = @round(v * 16.0);
-    if (!(sixteenths > -32768.0)) return -32768;
-    if (!(sixteenths < 32767.0)) return 32767;
-    return @intFromFloat(sixteenths);
+/// One coordinate in 256ths of a pixel, which is the unit the chip's screen coordinates are in,
+/// clamped to what the word holds so that a point far outside the frame does not wrap around and
+/// come back inside it.
+fn toFixed(v: f32) i32 {
+    const units = @round(v * 256.0);
+    if (!(units > -2_147_483_648.0)) return std.math.minInt(i32);
+    if (!(units < 2_147_483_647.0)) return std.math.maxInt(i32);
+    return @intFromFloat(units);
 }
 
 /// How many varyings the rasteriser puts in front of the ones the vertex shader wrote: two for a
@@ -332,7 +348,7 @@ pub fn pointTriangles(v: ShadedVertex, size: f32, shift: u8) ?[2][3]ShadedVertex
     var corners: [4]ShadedVertex = @splat(v);
     for (&corners, [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |*c, st| {
         shiftVaryings(c, shift);
-        c.xy = packXy(cx + (st[0] * 2 - 1) * half, cy + (st[1] * 2 - 1) * half);
+        c.pos = packXy(cx + (st[0] * 2 - 1) * half, cy + (st[1] * 2 - 1) * half);
         if (shift >= 2) {
             c.varyings[0] = st[0];
             c.varyings[1] = st[1];
@@ -370,7 +386,7 @@ pub fn lineTriangles(a: ShadedVertex, b: ShadedVertex, width: f32, shift: u8) ?[
         const px = (if (t == 0) ax else bx) + sgn * ox;
         const py = (if (t == 0) ay else by) + sgn * oy;
         shiftVaryings(e, shift);
-        e.xy = packXy(px, py);
+        e.pos = packXy(px, py);
         if (shift >= 1) e.varyings[0] = t;
     }
     return .{
@@ -473,72 +489,70 @@ test "the two shaders read different amounts of the same attribute" {
     try testing.expectEqual(@as(f32, 20.0), @as(f32, @bitCast(vpm[0][0])));
 }
 
-test "a coordinate shader writes four more words than a vertex shader" {
-    // The clipper needs the clip-space position as well, so a coordinate shader writes Xc, Yc,
-    // Zc and Wc before the screen position -- and the screen position is therefore at word four
-    // of its output and word zero of a vertex shader's. Reading it from the wrong word gives
-    // every vertex a position taken from the middle of the one before it.
-    try testing.expectEqual(@as(usize, 7), fixedOutputWords(.coordinate, false));
-    try testing.expectEqual(@as(usize, 3), fixedOutputWords(.vertex, false));
-    try testing.expectEqual(@as(usize, 8), fixedOutputWords(.coordinate, true));
-    try testing.expectEqual(@as(usize, 4), fixedOutputWords(.vertex, true));
+test "a coordinate shader writes the clip position and a vertex shader the depth" {
+    // A coordinate shader writes Xc, Yc, Zc and Wc for the clipper and then the screen position,
+    // six words; a vertex shader writes the screen position, the depth and one over W, four. So
+    // the screen position sits at word four of one and word zero of the other, and it takes two
+    // words either way. Reading it from the wrong word gives every vertex a position taken from
+    // the middle of the one before it.
+    try testing.expectEqual(@as(usize, 6), fixedOutputWords(.coordinate, false));
+    try testing.expectEqual(@as(usize, 4), fixedOutputWords(.vertex, false));
+    try testing.expectEqual(@as(usize, 7), fixedOutputWords(.coordinate, true));
+    try testing.expectEqual(@as(usize, 5), fixedOutputWords(.vertex, true));
+    try testing.expectEqual(@as(usize, 4), screenPositionOffset(.coordinate));
+    try testing.expectEqual(@as(usize, 0), screenPositionOffset(.vertex));
 
     var s: Scene = .{};
     var m = s.mem();
     s.record1(1, 2, 2);
     var code: [16]qpu.Inst = undefined;
-    s.program(Scene.vs_addr, passThrough(3, &code));
-    s.program(Scene.cs_addr, passThrough(7, &code));
-    // Seven words of VPM for the coordinate shader to pass through, the last three of which are
-    // the screen position it is read for
-    for (0..7) |w| {
+    s.program(Scene.vs_addr, passThrough(4, &code));
+    s.program(Scene.cs_addr, passThrough(6, &code));
+    for (0..6) |w| {
         s.put32(Scene.attr_addr + @as(u32, @intCast(w)) * 4, 0);
     }
 
     var vpm: [32]sim.Vec = @splat(@as(sim.Vec, @splat(0)));
-    vpm[4] = @splat(0x0020_0010); // X = 1.0 px, Y = 2.0 px in sixteenths
-    vpm[5] = @splat(@bitCast(@as(f32, 0.5)));
-    vpm[6] = @splat(@bitCast(@as(f32, 0.25)));
+    vpm[4] = @splat(@bitCast(@as(i32, 1 * 256))); // X = 1.0 px, in 256ths
+    vpm[5] = @splat(@bitCast(@as(i32, 2 * 256))); // Y = 2.0 px
 
     // Run the coordinate shader on that VPM directly, so the position really is read from word
     // four and not from word zero
     const rec = record.readRecord(&m, Scene.rec_addr);
     var buf: [16]qpu.Inst = undefined;
     const program = record.readProgram(&m, rec.coordinate.code, &buf).?;
-    var env: sim.Env = .{ .vpm_in = vpm[0..7] };
+    var env: sim.Env = .{ .vpm_in = vpm[0..6] };
     const result = try sim.run(program, &env);
-    try testing.expectEqual(@as(usize, 7), result.vpm_out_len);
-    try testing.expectEqual(@as(u32, 0x0020_0010), result.vpm_out[4][0]);
+    try testing.expectEqual(@as(usize, 6), result.vpm_out_len);
+    try testing.expectEqual(@as(u32, 1 * 256), result.vpm_out[4][0]);
+    try testing.expectEqual(@as(u32, 2 * 256), result.vpm_out[5][0]);
 }
 
 test "a shaded vertex's position is read from where its stage writes it" {
-    // The same batch, read as each stage: a coordinate shader's screen position is at word four
-    // of its output and a vertex shader's at word zero. Read from the wrong word and every
-    // vertex takes its position from the middle of the words before it -- a triangle somewhere
-    // else entirely, drawn without complaint.
+    // A coordinate shader's screen position is at word four of its output, after the clip-space
+    // position the clipper wants; a vertex shader's is at word zero. Read from the wrong word and
+    // every vertex takes its position from the middle of the words before it -- a triangle
+    // somewhere else entirely, drawn without complaint.
+    //
+    // A coordinate shader writes no depth and no one-over-W: the binner needs neither, so the W
+    // is worked out from the clip-space W it did write, and the depth stands at nothing.
     var s: Scene = .{};
     var m = s.mem();
     s.record1(0, 1, 1);
-    s.put32(Scene.unif_addr + 0, 0x0140_00a0); // X = 10, Y = 20 in sixteenths
-    s.put32(Scene.unif_addr + 4, @bitCast(@as(f32, 0.5)));
-    s.put32(Scene.unif_addr + 8, @bitCast(@as(f32, 0.25)));
+    const words = [6]u32{
+        0, // Xc
+        0, // Yc
+        0, // Zc
+        @bitCast(@as(f32, 4.0)), // Wc, so one over it is a quarter
+        @bitCast(@as(i32, 10 * 256)), // Xs, in 256ths of a pixel
+        @bitCast(@as(i32, 20 * 256)), // Ys
+    };
+    for (words, 0..) |w, i| s.put32(Scene.unif_addr + @as(u32, @intCast(i)) * 4, w);
 
-    // Four words of filler, then the three the stage is read for
+    // Six words, each read from a uniform and written to the VPM
     var code: [32]qpu.Inst = undefined;
     var n: usize = 0;
-    for (0..4) |_| {
-        code[n] = qpu.encode(.{
-            .op_add = .nop,
-            .op_mul = .mov,
-            .mul_a = .{ .mux = .b },
-            .raddr_b = 0,
-            .sig = .{ .small_imm_b = true },
-            .mul_waddr = qpu.W.vpm,
-            .mul_magic = true,
-        }).?;
-        n += 1;
-    }
-    for (0..3) |_| {
+    for (0..words.len) |_| {
         code[n] = qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop }).?;
         code[n + 1] = qpu.encode(.{
             .op_add = .nop,
@@ -560,22 +574,28 @@ test "a shaded vertex's position is read from where its stage writes it" {
     try shadeBatch(&m, rec, 1, Scene.rec_addr, .coordinate, &.{ 0, 1, 2 }, &buf, &vpm, &unifs, &out);
     try testing.expectEqual(@as(f32, 10.0), out[0].x());
     try testing.expectEqual(@as(f32, 20.0), out[0].y());
-    try testing.expectEqual(@as(f32, 0.5), out[0].z);
+    try testing.expectEqual(@as(f32, 0.0), out[0].z);
     try testing.expectEqual(@as(f32, 0.25), out[0].recip_w);
-    // Seven words written and seven fixed, so a coordinate shader leaves no varyings
+    // Six words written and six fixed, so a coordinate shader leaves no varyings
     try testing.expectEqual(@as(u8, 0), out[0].varying_count);
 }
 
-test "a shaded vertex's position is in sixteenths of a pixel" {
-    // A shader packs X and Y itself, as 12.4 fixed point in one word, so what comes back is the
-    // shader's own arithmetic. Reading it as whole pixels puts every triangle sixteen times too
-    // far from the origin.
-    const v: ShadedVertex = .{ .xy = 0x0140_00a0 }; // X = 160/16, Y = 320/16
+test "a shaded vertex's position is in 256ths of a pixel" {
+    // A shader works the position out itself and writes it as whole words, so what comes back is
+    // the shader's own arithmetic. Reading it in the sixteenths a VideoCore IV uses puts every
+    // triangle sixteen times too far from the origin -- which is what this model did before, and
+    // what made it draw nothing a real driver sent in the right place.
+    const v: ShadedVertex = .{ .pos = .{ 2560, 5120 } };
     try testing.expectEqual(@as(f32, 10.0), v.x());
     try testing.expectEqual(@as(f32, 20.0), v.y());
 
+    // A position between two pixels, which is the whole reason for the fraction: a quarter of a
+    // pixel is 64 of these, and no sixteenth can say it.
+    const part: ShadedVertex = .{ .pos = .{ 2560 + 64, 0 } };
+    try testing.expectEqual(@as(f32, 10.25), part.x());
+
     // And a negative coordinate, which a triangle that runs off the left of the screen has
-    const off: ShadedVertex = .{ .xy = @bitCast(@as(u32, 0x0000_fff0)) }; // X = -1.0
+    const off: ShadedVertex = .{ .pos = .{ -256, 0 } };
     try testing.expectEqual(@as(f32, -1.0), off.x());
 }
 
@@ -600,9 +620,9 @@ test "a shader that writes too little is not read as a vertex" {
 test "a triangle goes in the list of every tile its box reaches" {
     // The binner's whole job. A triangle listed in too few tiles is drawn with pieces missing,
     // and the pieces are whole tiles, so the failure looks like a grid.
-    const v0: ShadedVertex = .{ .xy = pack(10, 10) };
-    const v1: ShadedVertex = .{ .xy = pack(200, 20) };
-    const v2: ShadedVertex = .{ .xy = pack(100, 150) };
+    const v0: ShadedVertex = .{ .pos = pack(10, 10) };
+    const v1: ShadedVertex = .{ .pos = pack(200, 20) };
+    const v2: ShadedVertex = .{ .pos = pack(100, 150) };
     const span = tileSpan(v0, v1, v2, 64, 64, 30, 17);
     try testing.expectEqual(@as(u32, 0), span.x0);
     try testing.expectEqual(@as(u32, 0), span.y0);
@@ -611,9 +631,9 @@ test "a triangle goes in the list of every tile its box reaches" {
 
     // A triangle off the top left is clamped to the frame rather than wrapping round it
     const off = tileSpan(
-        .{ .xy = pack(-100, -100) },
-        .{ .xy = pack(-50, -50) },
-        .{ .xy = pack(10, 10) },
+        .{ .pos = pack(-100, -100) },
+        .{ .pos = pack(-50, -50) },
+        .{ .pos = pack(10, 10) },
         64,
         64,
         30,
@@ -626,9 +646,9 @@ test "a triangle goes in the list of every tile its box reaches" {
     // is 12.4 fixed point, so 2047 pixels is as far as one reaches -- well past a 1920-pixel
     // frame, and the reason a clipper runs before the binner does.
     const far = tileSpan(
-        .{ .xy = pack(2000, 2000) },
-        .{ .xy = pack(2000, 2000) },
-        .{ .xy = pack(2000, 2000) },
+        .{ .pos = pack(2000, 2000) },
+        .{ .pos = pack(2000, 2000) },
+        .{ .pos = pack(2000, 2000) },
         64,
         64,
         30,
@@ -638,19 +658,17 @@ test "a triangle goes in the list of every tile its box reaches" {
     try testing.expectEqual(@as(u32, 16), far.y1);
 }
 
-fn pack(x: i32, y: i32) u32 {
-    const xf: u16 = @bitCast(@as(i16, @intCast(x * 16)));
-    const yf: u16 = @bitCast(@as(i16, @intCast(y * 16)));
-    return @as(u32, xf) | (@as(u32, yf) << 16);
+fn pack(x: i32, y: i32) [2]i32 {
+    return .{ x * 256, y * 256 };
 }
 
 test "which side of an edge is inside depends on the winding" {
     // Y grows downwards on a screen, so a triangle wound anticlockwise in the usual sense is
     // clockwise there. A rasteriser that took the sign for granted would draw every
     // front-facing triangle as a back-facing one and cull exactly the wrong half of a scene.
-    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
-    const v1: ShadedVertex = .{ .xy = pack(10, 0) };
-    const v2: ShadedVertex = .{ .xy = pack(0, 10) };
+    const v0: ShadedVertex = .{ .pos = pack(0, 0) };
+    const v1: ShadedVertex = .{ .pos = pack(10, 0) };
+    const v2: ShadedVertex = .{ .pos = pack(0, 10) };
     try testing.expect(isClockwise(v0, v1, v2));
     try testing.expect(!isClockwise(v0, v2, v1));
 
@@ -1429,7 +1447,7 @@ test "a triangle fills the pixels it covers and no others" {
     tile.clear(0xff00_0000, 1.0, 0);
 
     // A right triangle over the tile's top left corner
-    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(20, 0) }, .{ .pos = pack(0, 20) }, .{});
 
     // Inside, well clear of the hypotenuse
     try testing.expectEqual(@as(u32, 0xff00_ff00), tile.at(2, 2));
@@ -1451,7 +1469,7 @@ test "a triangle larger than one batch is drawn whole" {
     var tile: Tile = .{};
     tile.clear(0, 1.0, 0);
 
-    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(63, 0) }, .{ .xy = pack(0, 63) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(63, 0) }, .{ .pos = pack(0, 63) }, .{});
 
     var drawn: usize = 0;
     for (0..tile.height) |y| {
@@ -1467,7 +1485,7 @@ test "a triangle larger than one batch is drawn whole" {
     // one a rasteriser forgets, because every other batch flushed itself by being full.
     var small: Tile = .{};
     small.clear(0, 1.0, 0);
-    try rasterizeTriangle(fs, &unifs, null, &small, .{ .xy = pack(10, 10) }, .{ .xy = pack(14, 10) }, .{ .xy = pack(10, 14) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &small, .{ .pos = pack(10, 10) }, .{ .pos = pack(14, 10) }, .{ .pos = pack(10, 14) }, .{});
     try testing.expect(small.at(11, 11) != 0);
 }
 
@@ -1478,9 +1496,9 @@ test "a varying is interpolated against W, not across the screen" {
     var buf: [8]qpu.Inst = undefined;
     const fs = varyingShader(&buf);
 
-    var v0: ShadedVertex = .{ .xy = pack(0, 0), .recip_w = 1.0, .varying_count = 1 };
-    var v1: ShadedVertex = .{ .xy = pack(32, 0), .recip_w = 1.0, .varying_count = 1 };
-    var v2: ShadedVertex = .{ .xy = pack(0, 32), .recip_w = 1.0, .varying_count = 1 };
+    var v0: ShadedVertex = .{ .pos = pack(0, 0), .recip_w = 1.0, .varying_count = 1 };
+    var v1: ShadedVertex = .{ .pos = pack(32, 0), .recip_w = 1.0, .varying_count = 1 };
+    var v2: ShadedVertex = .{ .pos = pack(0, 32), .recip_w = 1.0, .varying_count = 1 };
     // Not zero at the first vertex: the constant term `ldvary` leaves in r5 is the varying's
     // value there, and a value of zero would hide its loss entirely.
     v0.varyings[0] = 0.25;
@@ -1523,9 +1541,9 @@ test "a fragment behind what is already drawn is thrown away" {
 
     const near = colorUniforms(0xff00_0000);
     const far = colorUniforms(0xff00_00ff);
-    const a: ShadedVertex = .{ .xy = pack(0, 0), .z = 0.2 };
-    const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
-    const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
+    const a: ShadedVertex = .{ .pos = pack(0, 0), .z = 0.2 };
+    const b: ShadedVertex = .{ .pos = pack(40, 0), .z = 0.2 };
+    const c: ShadedVertex = .{ .pos = pack(0, 40), .z = 0.2 };
 
     try rasterizeTriangle(fs, &near, null, &tile, a, b, c, .{});
     try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
@@ -1551,9 +1569,9 @@ test "a triangle facing away is culled only when the frame asks" {
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
 
-    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
-    const v1: ShadedVertex = .{ .xy = pack(30, 0) };
-    const v2: ShadedVertex = .{ .xy = pack(0, 30) };
+    const v0: ShadedVertex = .{ .pos = pack(0, 0) };
+    const v1: ShadedVertex = .{ .pos = pack(30, 0) };
+    const v2: ShadedVertex = .{ .pos = pack(0, 30) };
 
     // Wound the other way, so it faces away
     var tile: Tile = .{};
@@ -1584,14 +1602,14 @@ test "a triangle is drawn where it is, not where the tile is" {
     var tile: Tile = .{ .origin_x = 64, .origin_y = 64 };
     tile.clear(0, 1.0, 0);
     // A triangle entirely inside the second tile across and down
-    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(70, 70) }, .{ .xy = pack(100, 70) }, .{ .xy = pack(70, 100) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(70, 70) }, .{ .pos = pack(100, 70) }, .{ .pos = pack(70, 100) }, .{});
     try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(10, 10));
     try testing.expectEqual(@as(u32, 0), tile.at(1, 1));
 
     // And a triangle in the first tile touches this one not at all
     var elsewhere: Tile = .{ .origin_x = 64, .origin_y = 64 };
     elsewhere.clear(0, 1.0, 0);
-    try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .xy = pack(0, 0) }, .{ .xy = pack(30, 0) }, .{ .xy = pack(0, 30) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .pos = pack(0, 0) }, .{ .pos = pack(30, 0) }, .{ .pos = pack(0, 30) }, .{});
     for (elsewhere.color) |c| try testing.expectEqual(@as(u32, 0), c);
 }
 
@@ -1717,7 +1735,7 @@ test "a fragment whose write was conditioned out keeps the pixel it had" {
 
     var tile: Tile = .{};
     tile.clear(clear, 1.0, 0);
-    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(20, 0) }, .{ .xy = pack(0, 20) }, .{});
+    try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(20, 0) }, .{ .pos = pack(0, 20) }, .{});
 
     var painted: usize = 0;
     var kept: usize = 0;
@@ -1904,7 +1922,7 @@ test "alpha is blended by its own mode, not the colour's" {
 /// A vertex at a pixel position, for the widening tests: they care where a corner lands, which is
 /// read back out of the packed word, so the position has to go in through the same packing.
 fn vertexAt(px: f32, py: f32) ShadedVertex {
-    return .{ .xy = packXy(px, py) };
+    return .{ .pos = packXy(px, py) };
 }
 
 const Bounds = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
@@ -1924,13 +1942,13 @@ fn boundsOf(corners: []const ShadedVertex) Bounds {
 test "a position put back into the packed word comes out where it went in" {
     // Sixteenths of a pixel are what the word holds, so these are the positions widening makes.
     for ([_][2]f32{ .{ 0, 0 }, .{ 10.5, 20.25 }, .{ -3.5, 7.0 }, .{ 100.0625, 0.9375 } }) |p| {
-        const v: ShadedVertex = .{ .xy = packXy(p[0], p[1]) };
+        const v: ShadedVertex = .{ .pos = packXy(p[0], p[1]) };
         try testing.expectEqual(p[0], v.x());
         try testing.expectEqual(p[1], v.y());
     }
     // Far outside the frame the word runs out of bits, and a coordinate is held at the end of
     // its range rather than wrapping round to the other side of the screen.
-    const far: ShadedVertex = .{ .xy = packXy(10_000, -10_000) };
+    const far: ShadedVertex = .{ .pos = packXy(10_000, -10_000) };
     try testing.expect(far.x() > 2000);
     try testing.expect(far.y() < -2000);
 }
@@ -2059,14 +2077,15 @@ test "a point's size is read from the vertex, between the position and the varyi
     var m = s.mem();
     s.record1(0, 1, 1);
     s.put32(Scene.rec_addr, 1 << 0); // point size in shaded vertex data
-    s.put32(Scene.unif_addr + 0, 0x0140_00a0); // X = 10, Y = 20 in sixteenths
-    s.put32(Scene.unif_addr + 4, @bitCast(@as(f32, 0.5)));
-    s.put32(Scene.unif_addr + 8, @bitCast(@as(f32, 0.25)));
-    s.put32(Scene.unif_addr + 12, @bitCast(@as(f32, 7.0))); // the size
-    s.put32(Scene.unif_addr + 16, @bitCast(@as(f32, 0.75))); // and one varying after it
+    s.put32(Scene.unif_addr + 0, @bitCast(@as(i32, 10 * 256))); // Xs, in 256ths of a pixel
+    s.put32(Scene.unif_addr + 4, @bitCast(@as(i32, 20 * 256))); // Ys
+    s.put32(Scene.unif_addr + 8, @bitCast(@as(f32, 0.5)));
+    s.put32(Scene.unif_addr + 12, @bitCast(@as(f32, 0.25)));
+    s.put32(Scene.unif_addr + 16, @bitCast(@as(f32, 7.0))); // the size
+    s.put32(Scene.unif_addr + 20, @bitCast(@as(f32, 0.75))); // and one varying after it
 
     var code: [32]qpu.Inst = undefined;
-    s.program(Scene.vs_addr, uniformsToVpm(5, &code));
+    s.program(Scene.vs_addr, uniformsToVpm(6, &code));
 
     var buf: [32]qpu.Inst = undefined;
     var vpm: [32]sim.Vec = undefined;
@@ -2081,7 +2100,7 @@ test "a point's size is read from the vertex, between the position and the varyi
     try testing.expectEqual(@as(u8, 1), out[0].varying_count);
     try testing.expectEqual(@as(f32, 0.75), out[0].varyings[0]);
 
-    // With the flag clear the same five words are a position and two varyings: the size is not
+    // With the flag clear the same six words are a position and two varyings: the size is not
     // the shader's to give, and the control list's own point size stands instead.
     s.put32(Scene.rec_addr, 0);
     const plain = record.readRecord(&m, Scene.rec_addr);
@@ -2177,9 +2196,9 @@ test "a frame that does not write depth leaves it for the next triangle to test 
 
     const near = colorUniforms(0xff00_0000);
     const far = colorUniforms(0xff00_00ff);
-    const a: ShadedVertex = .{ .xy = pack(0, 0), .z = 0.2 };
-    const b: ShadedVertex = .{ .xy = pack(40, 0), .z = 0.2 };
-    const c: ShadedVertex = .{ .xy = pack(0, 40), .z = 0.2 };
+    const a: ShadedVertex = .{ .pos = pack(0, 0), .z = 0.2 };
+    const b: ShadedVertex = .{ .pos = pack(40, 0), .z = 0.2 };
+    const c: ShadedVertex = .{ .pos = pack(0, 40), .z = 0.2 };
     var d = a;
     var e = b;
     var f_ = c;
@@ -2209,9 +2228,9 @@ test "which facings are drawn is two switches, not one" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
-    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
-    const v1: ShadedVertex = .{ .xy = pack(40, 0) };
-    const v2: ShadedVertex = .{ .xy = pack(0, 40) };
+    const v0: ShadedVertex = .{ .pos = pack(0, 0) };
+    const v1: ShadedVertex = .{ .pos = pack(40, 0) };
+    const v2: ShadedVertex = .{ .pos = pack(0, 40) };
 
     var tile: Tile = .{};
     tile.clear(0, 1.0, 0);
@@ -2309,9 +2328,9 @@ test "a multisampled edge covers some of a pixel's samples and not others" {
 
     // A triangle whose right edge is vertical, falling halfway through column ten: two of that
     // column's samples are to its left and two to its right.
-    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const v1: ShadedVertex = .{ .xy = packXy(10.5, 0) };
-    const v2: ShadedVertex = .{ .xy = packXy(10.5, 30) };
+    const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .pos = packXy(10.5, 0) };
+    const v2: ShadedVertex = .{ .pos = packXy(10.5, 30) };
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
         .samples = ms_samples,
         .oversample = true,
@@ -2346,9 +2365,9 @@ test "the sample mask keeps a multisampled draw out of the samples it names" {
     var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
     tile.clear(0xff00_0000, 1.0, 0);
 
-    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const v1: ShadedVertex = .{ .xy = packXy(20, 0) };
-    const v2: ShadedVertex = .{ .xy = packXy(0, 20) };
+    const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .pos = packXy(20, 0) };
+    const v2: ShadedVertex = .{ .pos = packXy(0, 20) };
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
         .samples = ms_samples,
         .oversample = true,
@@ -2388,9 +2407,9 @@ test "each sample of a multisampled pixel has its own depth" {
     const far = colorUniforms(0xff00_00ff);
     // At 0.52 rather than 0.5, so that where the sloping triangle crosses it falls in the middle
     // of a pixel rather than exactly on the boundary between two.
-    const a: ShadedVertex = .{ .xy = packXy(0, 0), .z = 0.52 };
-    const b: ShadedVertex = .{ .xy = packXy(20, 0), .z = 0.52 };
-    const c: ShadedVertex = .{ .xy = packXy(0, 20), .z = 0.52 };
+    const a: ShadedVertex = .{ .pos = packXy(0, 0), .z = 0.52 };
+    const b: ShadedVertex = .{ .pos = packXy(20, 0), .z = 0.52 };
+    const c: ShadedVertex = .{ .pos = packXy(0, 20), .z = 0.52 };
     try rasterizeTriangle(fs, &far, null, &tile, a, b, c, .{ .samples = ms_samples, .oversample = true });
     for (0..ms_samples) |s| {
         try testing.expectApproxEqAbs(@as(f32, 0.52), tile.depth[tile.index(2, 2, @intCast(s))], 1e-5);
@@ -2518,9 +2537,9 @@ test "a fragment the stencil test rejects is not drawn, and the buffer still cha
     st.test_function = .never;
     st.test_fail_op = .incr;
 
-    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const v1: ShadedVertex = .{ .xy = packXy(20, 0) };
-    const v2: ShadedVertex = .{ .xy = packXy(0, 20) };
+    const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .pos = packXy(20, 0) };
+    const v2: ShadedVertex = .{ .pos = packXy(0, 20) };
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .stencil_front = st });
 
     // Nothing drawn, but the pixels the triangle covered were counted: that a rejected fragment
@@ -2548,9 +2567,9 @@ test "a fragment that passes the stencil and fails the depth gets the depth-fail
 
     // Behind what is already there: the stencil passes and the depth fails.
     const far = [3]ShadedVertex{
-        .{ .xy = packXy(0, 0), .z = 0.9 },
-        .{ .xy = packXy(20, 0), .z = 0.9 },
-        .{ .xy = packXy(0, 20), .z = 0.9 },
+        .{ .pos = packXy(0, 0), .z = 0.9 },
+        .{ .pos = packXy(20, 0), .z = 0.9 },
+        .{ .pos = packXy(0, 20), .z = 0.9 },
     };
     try rasterizeTriangle(fs, &unifs, null, &tile, far[0], far[1], far[2], .{ .stencil_front = st });
     try testing.expectEqual(@as(u8, 9), tile.stencil[tile.index(2, 2, 0)]);
@@ -2558,9 +2577,9 @@ test "a fragment that passes the stencil and fails the depth gets the depth-fail
 
     // In front of it: both pass, so the third operation runs and the pixel is drawn.
     const near = [3]ShadedVertex{
-        .{ .xy = packXy(0, 0), .z = 0.1 },
-        .{ .xy = packXy(20, 0), .z = 0.1 },
-        .{ .xy = packXy(0, 20), .z = 0.1 },
+        .{ .pos = packXy(0, 0), .z = 0.1 },
+        .{ .pos = packXy(20, 0), .z = 0.1 },
+        .{ .pos = packXy(0, 20), .z = 0.1 },
     };
     try rasterizeTriangle(fs, &unifs, null, &tile, near[0], near[1], near[2], .{ .stencil_front = st });
     try testing.expectEqual(@as(u8, 10), tile.stencil[tile.index(2, 2, 0)]);
@@ -2580,9 +2599,9 @@ test "a fragment the shader throws away leaves the stencil as it was" {
     var st = stencilNoop();
     st.pass_op = .incr;
 
-    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const v1: ShadedVertex = .{ .xy = packXy(20, 0) };
-    const v2: ShadedVertex = .{ .xy = packXy(0, 20) };
+    const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .pos = packXy(20, 0) };
+    const v2: ShadedVertex = .{ .pos = packXy(0, 20) };
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .stencil_front = st });
 
     // Wherever the shader drew, the stencil moved; wherever it discarded, neither did.
@@ -2613,9 +2632,9 @@ test "the stencil a triangle uses is the one its own facing was given" {
     var back = stencilNoop();
     back.pass_op = .decr;
 
-    const a: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const b: ShadedVertex = .{ .xy = packXy(20, 0) };
-    const c: ShadedVertex = .{ .xy = packXy(0, 20) };
+    const a: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const b: ShadedVertex = .{ .pos = packXy(20, 0) };
+    const c: ShadedVertex = .{ .pos = packXy(0, 20) };
     // Writing no depth, which is how a shadow volume's counting pass is drawn: were the first
     // triangle to leave its depth behind, the second would fail the depth test rather than reach
     // the pass operation at all.
@@ -2654,14 +2673,14 @@ test "a fragment shader is told where its own program sits, for a branch that na
     code[2] = qpu.nop();
     code[3] = qpu.nop();
     code[4] = qpu.nop();
-    try rasterizeTriangle(code[0..5], &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(8, 0) }, .{ .xy = pack(0, 8) }, .{ .code_addr = at });
+    try rasterizeTriangle(code[0..5], &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(8, 0) }, .{ .pos = pack(0, 8) }, .{ .code_addr = at });
 
     // Told the wrong place, the same branch is out of the program altogether, which the
     // simulator refuses rather than running whatever happens to be there.
     var other: Tile = .{};
     try testing.expectError(
         error.BadInstruction,
-        rasterizeTriangle(code[0..5], &unifs, null, &other, .{ .xy = pack(0, 0) }, .{ .xy = pack(8, 0) }, .{ .xy = pack(0, 8) }, .{ .code_addr = at + 0x1000 }),
+        rasterizeTriangle(code[0..5], &unifs, null, &other, .{ .pos = pack(0, 0) }, .{ .pos = pack(8, 0) }, .{ .pos = pack(0, 8) }, .{ .code_addr = at + 0x1000 }),
     );
 }
 
@@ -2672,9 +2691,9 @@ test "a clip window keeps a draw inside its rectangle" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
-    const v0: ShadedVertex = .{ .xy = pack(0, 0) };
-    const v1: ShadedVertex = .{ .xy = pack(40, 0) };
-    const v2: ShadedVertex = .{ .xy = pack(0, 40) };
+    const v0: ShadedVertex = .{ .pos = pack(0, 0) };
+    const v1: ShadedVertex = .{ .pos = pack(40, 0) };
+    const v2: ShadedVertex = .{ .pos = pack(0, 40) };
 
     // A window over the top-left corner of what the triangle covers.
     var clipped: Tile = .{};
@@ -2707,9 +2726,9 @@ test "a clip window is measured in the frame, not in the tile" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
-    const v0: ShadedVertex = .{ .xy = pack(70, 70) };
-    const v1: ShadedVertex = .{ .xy = pack(100, 70) };
-    const v2: ShadedVertex = .{ .xy = pack(70, 100) };
+    const v0: ShadedVertex = .{ .pos = pack(70, 70) };
+    const v1: ShadedVertex = .{ .pos = pack(100, 70) };
+    const v2: ShadedVertex = .{ .pos = pack(70, 100) };
 
     // The window covers the whole of the tile at 64,64, so a draw there is untouched by it.
     var inside: Tile = .{ .origin_x = 64, .origin_y = 64 };
@@ -2760,9 +2779,9 @@ test "a lane standing in for a pixel off the tile does not count that pixel twic
     st.pass_op = .incr;
 
     // A triangle covering the whole tile, so every pixel passes and is counted exactly once.
-    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
-    const v1: ShadedVertex = .{ .xy = packXy(16, 0) };
-    const v2: ShadedVertex = .{ .xy = packXy(0, 16) };
+    const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .pos = packXy(16, 0) };
+    const v2: ShadedVertex = .{ .pos = packXy(0, 16) };
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .stencil_front = st });
 
     // The pixel at the origin of the hanging quads is the one a second test would reach.
