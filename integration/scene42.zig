@@ -344,23 +344,80 @@ pub const Bounds = struct {
 
 /// What a frame is to be made of, past the triangle and the two colours. The defaults are the
 /// plain frame: a flat shader writing one colour, and nothing else going on.
+/// What a `cfg_bits` packet says, which is most of the fixed-function state that is not a
+/// separate packet of its own. The defaults are a draw that keeps both facings and tests no
+/// depth, so a test sets only the bit it is about.
+pub const Cfg = struct {
+    forward_facing: bool = true,
+    reverse_facing: bool = true,
+    clockwise: bool = false,
+    /// Never nought, less one, and so on up to always at seven.
+    depth_test: u3 = 7,
+    z_updates: bool = false,
+    /// The master switch for the stencil, which the stencil's own packet does not carry.
+    stencil: bool = false,
+    /// The master switch for blending, likewise: a `blend_cfg` without this does nothing.
+    blend: bool = false,
+    point_fill: bool = false,
+};
+
+/// What a `blend_cfg` packet says. Zero and one are the first two factors, and add is the first
+/// mode, so these defaults are the plain replacement a draw does when blending is off anyway.
+pub const Blend = struct {
+    color_src: u4 = 1,
+    color_dst: u4 = 0,
+    color_mode: u4 = 0,
+    alpha_src: u4 = 1,
+    alpha_dst: u4 = 0,
+    alpha_mode: u4 = 0,
+    targets: u4 = 1,
+};
+
+/// What a `stencil_cfg` packet says. Seven is always, and one is keep, so these defaults pass
+/// every fragment and change nothing.
+pub const Stencil = struct {
+    ref: u8 = 0,
+    test_mask: u8 = 0xff,
+    func: u3 = 7,
+    test_fail: u3 = 1,
+    depth_fail: u3 = 1,
+    pass: u3 = 1,
+    front: bool = true,
+    back: bool = true,
+    write_mask: u8 = 0xff,
+};
+
 pub const Options = struct {
     /// The fragment shader to run, or null for the flat one that writes `color`.
     fs_code: ?[]const qpu.Inst = null,
     /// Its uniform stream. The flat shader's four colour channels are written for it, so this is
     /// for a shader of the test's own: addresses to store answers at, values to compute with.
     fs_uniforms: []const u32 = &.{},
+    /// What the vertices are to be read as: points nought, lines one, the loop and the strip
+    /// after it, then triangles at four with their strip and fan.
+    prim: u8 = 4,
+    /// Each of these adds its packet to the bin list, and left out adds nothing at all -- which
+    /// is not the same as adding one with every field clear, the core's own state at the start of
+    /// a frame being neither.
+    cfg: ?Cfg = null,
+    blend: ?Blend = null,
+    /// A set bit keeps what the buffer already held rather than writing the channel, so this is
+    /// the mask the other way round from the one a reader expects.
+    write_mask: ?u32 = null,
+    stencil: ?Stencil = null,
+    point_size: ?f32 = null,
+    line_width: ?f32 = null,
 };
 
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
 pub fn build(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32) Bounds {
-    return buildWith(buf, base, verts, color, clear, .{});
+    return buildWith(buf, base, &verts, color, clear, .{});
 }
 
 /// The same, with the shader and the record under the test's control. Everything else -- the
 /// lists, the record's addresses, the attribute array, the tile loop -- is the frame `build`
 /// draws, because a test of one feature should differ from the plain frame in one thing.
-pub fn buildWith(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32, opts: Options) Bounds {
+pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear: u32, opts: Options) Bounds {
     const b: Builder = .{ .buf = buf, .base = base };
     var code: [16]qpu.Inst = undefined;
 
@@ -406,8 +463,59 @@ pub fn buildWith(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32,
     b.field(p, 0, 5, 1); // one attribute array
     b.field(p, 5, 27, (base + rec) >> 5);
     p = b.op(p, .gl_shader_state);
-    b.field(p, 0, 8, 4); // triangles
-    b.field(p, 8, 32, 3);
+
+    if (opts.cfg) |c| {
+        if (c.forward_facing) b.field(p, 0, 1, 1);
+        if (c.reverse_facing) b.field(p, 1, 1, 1);
+        if (c.clockwise) b.field(p, 2, 1, 1);
+        b.field(p, 12, 3, c.depth_test);
+        if (c.z_updates) b.field(p, 15, 1, 1);
+        if (c.stencil) b.field(p, 18, 1, 1);
+        if (c.blend) b.field(p, 19, 1, 1);
+        if (c.point_fill) b.field(p, 20, 1, 1);
+        p = b.op(p, .cfg_bits);
+    }
+    if (opts.blend) |bl| {
+        // The enables packet is separate from the configuration, and a frame needs both: one
+        // says which targets blend at all, the other how.
+        b.field(p, 0, 8, 1);
+        p = b.op(p, .blend_enables);
+        b.field(p, 0, 4, bl.alpha_mode);
+        b.field(p, 4, 4, bl.alpha_src);
+        b.field(p, 8, 4, bl.alpha_dst);
+        b.field(p, 12, 4, bl.color_mode);
+        b.field(p, 16, 4, bl.color_src);
+        b.field(p, 20, 4, bl.color_dst);
+        b.field(p, 24, 4, bl.targets);
+        p = b.op(p, .blend_cfg);
+    }
+    if (opts.write_mask) |mask| {
+        b.field(p, 0, 32, mask);
+        p = b.op(p, .color_write_masks);
+    }
+    if (opts.stencil) |st| {
+        b.field(p, 0, 8, st.ref);
+        b.field(p, 8, 8, st.test_mask);
+        b.field(p, 16, 3, st.func);
+        b.field(p, 19, 3, st.test_fail);
+        b.field(p, 22, 3, st.depth_fail);
+        b.field(p, 25, 3, st.pass);
+        if (st.front) b.field(p, 28, 1, 1);
+        if (st.back) b.field(p, 29, 1, 1);
+        b.field(p, 32, 8, st.write_mask);
+        p = b.op(p, .stencil_cfg);
+    }
+    if (opts.point_size) |size| {
+        b.field(p, 0, 32, @as(u32, @bitCast(size)));
+        p = b.op(p, .point_size);
+    }
+    if (opts.line_width) |w| {
+        b.field(p, 0, 32, @as(u32, @bitCast(w)));
+        p = b.op(p, .line_width);
+    }
+
+    b.field(p, 0, 8, opts.prim);
+    b.field(p, 8, 32, verts.len);
     p = b.op(p, .vertex_array_prims);
     const bcl_end = b.op(p, .halt);
 

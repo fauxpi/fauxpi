@@ -134,6 +134,9 @@ const Test = struct {
 };
 
 comptime {
+    // Checking every name against every other is a square number of comparisons, which outgrows
+    // the compiler's own budget for a loop it runs at compile time once there are enough tests.
+    @setEvalBranchQuota(20_000);
     // The table leads with the Zero's tests, in the order integration/tests.zig lists them, and
     // the ones only a Pi 4 runs follow: either list names nothing this cannot run.
     if (tests.len < integration_tests.linux.len) @compileError("integration/tests.zig lists other tests");
@@ -180,6 +183,7 @@ const tests = [_]Test{
     .{ .name = "linux_v3d_draw", .run = v3dDraw },
     .{ .name = "v3d42_qpu", .run = v3d42Qpu },
     .{ .name = "v3d42_tmu", .run = v3d42Tmu },
+    .{ .name = "v3d42_fixed", .run = v3d42Fixed },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -323,6 +327,8 @@ fn v3dDraw(p: Params, r: *Result) void {
     const color: u32 = 0xff20_4080;
     const clear: u32 = 0xff80_1008;
 
+    // Where the core was given the buffer, reported so that a frame which came back wrong can be
+    // told apart from one the core wrote somewhere else entirely.
     const built = now();
     const bounds = scene42.build(buf, bo.offset, verts, color, clear);
     r.add("build_us", now() - built);
@@ -456,6 +462,13 @@ const Frame = struct {
     }
 
     /// The address the core sees a slot at, which is what a shader is handed to store through.
+    /// What a pixel of the stored frame holds. The tile store has already put it where the guest
+    /// can read it, so this is the colour the core settled on and not the tile buffer's own.
+    fn pixel(self: *const Frame, x: u32, y: u32) u32 {
+        const at = scene42.target + (y * scene42.width + x) * 4;
+        return std.mem.readInt(u32, self.buf[at..][0..4], .little);
+    }
+
     fn answerAddr(self: *const Frame, slot: u32) u32 {
         return self.base + scene42.scratch + slot * 4;
     }
@@ -518,7 +531,7 @@ fn v3d42Qpu(p: Params, r: *Result) void {
             sh.store(0, 2);
             unifs[4 + i] = f.answerAddr(@intCast(i));
         }
-        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = sh.done(),
             .fs_uniforms = &unifs,
         }));
@@ -561,7 +574,7 @@ fn v3d42Qpu(p: Params, r: *Result) void {
         sh.store(0, 2);
         sh.uniform(1);
         sh.store(1, 3);
-        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = sh.done(),
             .fs_uniforms = &.{ 0x900d, 0x0bad, 1, f.answerAddr(0), f.answerAddr(1) },
         }));
@@ -586,7 +599,7 @@ fn v3d42Qpu(p: Params, r: *Result) void {
         sh.op2(.bor, 3, 20, 20); // instruction seven, the target
         sh.uniform(0);
         sh.store(0, 3);
-        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = sh.done(),
             .fs_uniforms = &.{ 0x900d, 0x0bad, f.answerAddr(0) },
         }));
@@ -608,7 +621,7 @@ fn v3d42Qpu(p: Params, r: *Result) void {
         // `tmuau` takes the access's configuration from the uniform stream: a thirty-two bit
         // access whose operation is nine, write-OR.
         sh.toUnit(scene42.qpu.W.tmuau, 0);
-        const bounds = scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+        const bounds = scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = sh.done(),
             .fs_uniforms = &.{ 0xf0f0_f0f0, f.answerAddr(0), 0xffff_ff00 | (9 << 3) | 7 },
         });
@@ -698,7 +711,7 @@ fn v3d42Tmu(p: Params, r: *Result) void {
         // bits are flags this test leaves alone, the coordinates being the usual normalised ones.
         const p0 = (f.base + scene42.tex_state) | 2;
         const p1 = f.base + scene42.sampler_state;
-        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = scene42.samplingShader(&code),
             .fs_uniforms = &.{
                 @bitCast(c.s),
@@ -717,6 +730,97 @@ fn v3d42Tmu(p: Params, r: *Result) void {
         }
         r.add("tmu_case", i);
     }
+}
+
+/// The fixed-function state a frame carries: blending, the write mask, the depth and stencil
+/// tests, and the primitive the vertices are read as. One test rather than four, because each is
+/// the same frame submitted again with one packet changed, and the checking is the same too.
+///
+/// The colours for the blending cases add channel by channel without carrying into one another,
+/// which makes the blended answer the sum of the two words whatever order the channels sit in.
+fn v3d42Fixed(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const color: u32 = 0x1020_3040;
+    const clear: u32 = 0x0102_0304;
+
+    const Case = struct {
+        what: []const u8,
+        opts: scene42.Options,
+        want: u32,
+    };
+    const cases = [_]Case{
+        // Nothing turned on: the fragment replaces what was there, which is what every other
+        // frame in this file relies on without saying so.
+        .{ .what = "a draw with nothing turned on replaces the pixel", .opts = .{}, .want = color },
+        // One and one with the add mode is the sum of the two. A frame begins with the master
+        // switch already on -- that is the core's own state at the start, not something a driver
+        // has to ask for -- so the enables packet and a configuration are enough.
+        .{
+            .what = "a blend of one and one adds the fragment to what was there",
+            .opts = .{ .blend = .{ .color_src = 1, .color_dst = 1, .alpha_src = 1, .alpha_dst = 1 } },
+            .want = color + clear,
+        },
+        // A set bit keeps the channel, so all four set keep the whole pixel -- and asking for all
+        // four rather than some makes this independent of which channel is which.
+        .{ .what = "a write mask over every channel leaves the pixel alone", .opts = .{ .write_mask = 0xf }, .want = clear },
+        .{ .what = "a write mask over no channel leaves the write alone", .opts = .{ .write_mask = 0 }, .want = color },
+        // The two tests that need no buffer to have been set up: never throws every fragment
+        // away and always keeps every one. A core that reads neither field draws both the same.
+        .{ .what = "a depth test of always keeps the fragment", .opts = .{ .cfg = .{ .depth_test = 7 } }, .want = color },
+        .{ .what = "a depth test of never throws it away", .opts = .{ .cfg = .{ .depth_test = 0 } }, .want = clear },
+        .{
+            .what = "a stencil test of never throws it away",
+            .opts = .{ .cfg = .{ .stencil = true }, .stencil = .{ .func = 0 } },
+            .want = clear,
+        },
+        // The stencil packet without the master switch is no stencil test at all: a fragment the
+        // test would have thrown away survives.
+        .{ .what = "a stencil configured but not switched on tests nothing", .opts = .{ .stencil = .{ .func = 0 } }, .want = color },
+    };
+
+    for (cases, 0..) |c, i| {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, color, clear, c.opts));
+        const got = f.pixel(20, 20);
+        if (got != c.want) {
+            fail("{s}: the pixel is 0x{x:0>8}, where 0x{x:0>8} was asked for", .{ c.what, got, c.want });
+        }
+        // And a pixel the triangle never reached, so that a frame which filled everything is not
+        // mistaken for one that did any of this correctly.
+        if (f.pixel(100, 100) != clear) fail("{s}: a pixel outside the triangle was drawn over", .{c.what});
+        r.add("fixed_case", i);
+    }
+
+    // The primitive modes, where the same run of vertices is read as points, as lines, or as a
+    // strip of triangles rather than as separate ones.
+    const points = [_][2]i32{ .{ 32, 32 }, .{ 96, 32 }, .{ 32, 96 }, .{ 96, 96 } };
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &points, color, clear, .{ .prim = 0, .point_size = 8.0 }));
+    for (points) |pt| {
+        const at = f.pixel(@intCast(pt[0]), @intCast(pt[1]));
+        if (at != color) fail("a point at {d},{d} was not drawn: the pixel is 0x{x:0>8}", .{ pt[0], pt[1], at });
+    }
+    // The middle of the four, which no point of this size reaches.
+    if (f.pixel(64, 64) != clear) fail("the gap between the points was drawn over", .{});
+
+    // A line across the middle, which covers its own midpoint and nothing a long way off it.
+    const line = [_][2]i32{ .{ 16, 64 }, .{ 112, 64 } };
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &line, color, clear, .{ .prim = 1, .line_width = 4.0 }));
+    if (f.pixel(64, 64) != color) fail("the middle of the line was not drawn", .{});
+    if (f.pixel(64, 16) != clear) fail("a pixel well off the line was drawn", .{});
+
+    // Four vertices as a strip, which is two triangles sharing an edge. Read as separate
+    // triangles the same four make one and a leftover, leaving the far corner clear -- so that
+    // corner is what tells the two readings apart.
+    const strip = [_][2]i32{ .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 }, .{ 120, 120 } };
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &strip, color, clear, .{ .prim = 5 }));
+    if (f.pixel(100, 100) != color) fail("the strip's second triangle was not drawn", .{});
+    r.add("prims", 3);
 }
 
 /// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the
