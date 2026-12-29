@@ -1096,6 +1096,9 @@ const PiWindow = struct {
 
         // (The timeline moves on, following the latest, while it is shown)
         const shown = sh.shownTab();
+        // The buses' lines are only laid out on the pins while the pins are what is on screen:
+        // nothing else can tell a frame on a wire from a byte in the console.
+        soc.follow_lines = shown != null and shown.? == .pins;
         const timeline_moved = trace.now_us != self.shown_us and shown != null and shown.? == .pins;
         self.shown_us = trace.now_us;
         const gen = sh.serialGen();
@@ -1501,7 +1504,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 soc.timer.usUntilNextMatch(16),
                 @min(
                     soc.arm_timer.usUntilNextMatch(16),
-                    @min(soc.pm.usUntilWatchdogExpire(16), soc.usUntilPwmEdge(16)),
+                    @min(soc.pm.usUntilWatchdogExpire(16), soc.usUntilPinEdge(16)),
                 ),
             );
             for (0..num_cores) |i| {
@@ -1516,7 +1519,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         soc.arm_timer.advance(timer_ticks, &soc.intc);
         soc.pm.advance(timer_ticks);
         soc.advanceAudio(timer_ticks);
-        soc.advancePwm();
+        soc.advancePins();
         const next_cntpct = (soc.timer.counter * 96) / 5;
         for (0..num_cores) |i| {
             if (!cpus[i].halted_spin) {
@@ -1577,7 +1580,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPinEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1646,7 +1649,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.arm_timer.advance(jump, &soc.intc);
                     soc.pm.advance(jump);
                     soc.advanceAudio(jump);
-                    soc.advancePwm();
+                    soc.advancePins();
                     soc.usb.pollNetwork(soc.vc_ram);
                     soc.sdhci.wifi.pollNetwork();
                     soc.pollGenet();
@@ -1664,7 +1667,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPinEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1693,7 +1696,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     soc.timer.usUntilNextMatch(1_000_000),
                     @min(
                         soc.arm_timer.usUntilNextMatch(1_000_000),
-                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPwmEdge(1_000_000)),
+                        @min(soc.pm.usUntilWatchdogExpire(1_000_000), soc.usUntilPinEdge(1_000_000)),
                     ),
                 );
                 for (0..num_cores) |i| {
@@ -1714,7 +1717,7 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                 soc.arm_timer.advance(jump, &soc.intc);
                 soc.pm.advance(jump);
                 soc.advanceAudio(jump);
-                soc.advancePwm();
+                soc.advancePins();
                 if (soc.timer.counter -| last_guest_vblank_us >= 16_667) {
                     last_guest_vblank_us = soc.timer.counter;
                     soc.triggerVblank();

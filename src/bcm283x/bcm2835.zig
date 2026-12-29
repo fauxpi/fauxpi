@@ -220,6 +220,10 @@ pub const Bcm2835 = struct {
     /// is shown every edge of.
     pin_watchers: [8]pin_watch.Watcher = undefined,
     pin_watcher_count: usize = 0,
+    /// Whether the buses' lines are followed on the pins: set while the window is showing them,
+    /// which is the only time anything can tell. Off, a UART's TX pin idles high as before and
+    /// the frames are never laid out.
+    follow_lines: bool = false,
     i2s: audio_mod.I2sPcm = .{},
     spi0: spi_mod.Spi0 = .{},
     smi: smi_mod.Smi = .{},
@@ -703,12 +707,24 @@ pub const Bcm2835 = struct {
     /// What `Pwm.advance` calls as a channel moves: the pins it drives move with it, and a
     /// device watching one of them is shown that at the moment it happens.
     pub fn pwmEdge(self: *Bcm2835, at_ns: u64, out: [2]bool) void {
-        self.applyPwmPins(out);
+        self.applyAltPins(out);
         self.pollPinWatchers(at_ns);
     }
 
-    /// Drives each pin `GPFSEL` has given to a PWM channel to what that channel is putting out.
-    fn applyPwmPins(self: *Bcm2835, out: [2]bool) void {
+    /// The pins each UART's TX reaches the header on, and the function that selects it there
+    /// (`bcm2835-common.dtsi`, as `Gpio.roleOf` names them).
+    const uart_tx_pins = [_]struct { pin: u6, alt: gpio_mod.Gpio.Function, instance: u1 }{
+        .{ .pin = 14, .alt = .alt0, .instance = 0 },
+        .{ .pin = 14, .alt = .alt5, .instance = 1 },
+    };
+
+    /// Drives each pin `GPFSEL` has given to a PWM channel or a UART to what that function is
+    /// putting out: the channel's level, or the frame on the wire bit by bit.
+    ///
+    /// A UART's TX is only driven while the lines are followed. Outside that the pin is left to
+    /// idle high, which is where a wire with nothing going out on it sits, and the bytes reach
+    /// the console the same either way.
+    fn applyAltPins(self: *Bcm2835, out: [2]bool) void {
         var mask: u64 = 0;
         var levels: u64 = 0;
         for (pwm_mod.Pwm.pins) |p| {
@@ -721,7 +737,24 @@ pub const Bcm2835 = struct {
             mask |= bit;
             if (out[p.channel]) levels |= bit;
         }
+        if (self.follow_lines) {
+            const now_ns = self.nowNs();
+            for (uart_tx_pins) |u| {
+                if (self.gpio.getPinFunction(u.pin) != u.alt) continue;
+                const bit = @as(u64, 1) << u.pin;
+                mask |= bit;
+                if (self.txLine(u.instance).level(now_ns)) levels |= bit;
+            }
+        }
         _ = self.gpio.driveAlt(mask, levels);
+    }
+
+    /// A UART's TX line: UART0 is the PL011, UART1 the mini UART in the AUX block.
+    fn txLine(self: *Bcm2835, instance: u1) *uart_mod.TxLine {
+        return switch (instance) {
+            0 => &self.uart0.tx_line,
+            1 => &self.aux_uart.tx_line,
+        };
     }
 
     /// Whether a device is watching a pin a PWM channel is driving, which is what makes it worth
@@ -740,23 +773,46 @@ pub const Bcm2835 = struct {
     /// time. That is close enough for what these devices do with a pin — an LED cares about how
     /// much of the time it is high, not when — and far too coarse for a protocol timed to the
     /// nanosecond, which is why those devices are kept off the board (`Kind.onChip`).
-    pub fn advancePwm(self: *Bcm2835) void {
+    pub fn advancePins(self: *Bcm2835) void {
         // (A pin only picked up its channel when GPFSEL was written, which the channels know
         // nothing of: settle the pins first, so that `watchingPwmPins` sees them)
-        self.applyPwmPins(self.pwm.outputs());
+        self.applyAltPins(self.pwm.outputs());
         self.pwm.advance(self.cprman.pwmClockHz(), self.nowNs(), self.watchingPwmPins(), self);
-        self.applyPwmPins(self.pwm.outputs());
+        if (self.follow_lines) {
+            const now_ns = self.nowNs();
+            self.uart0.tx_line.advance(now_ns);
+            self.aux_uart.tx_line.advance(now_ns);
+        } else {
+            // Nothing can tell: a byte written is not kept waiting to be laid out as a frame,
+            // so opening the pins does not show a burst of what went out before it was open
+            self.uart0.tx_line.clear();
+            self.aux_uart.tx_line.clear();
+        }
+        self.applyAltPins(self.pwm.outputs());
         self.pollPinWatchers(self.nowNs());
     }
 
     /// When a PWM channel next moves a pin a device is watching, in microseconds on the board's
     /// clock: a core asleep must be woken for it.
-    pub fn usUntilPwmEdge(self: *const Bcm2835, max_us: u64) u64 {
-        if (!self.watchingPwmPins()) return max_us;
-        const at_ns = self.pwm.nextEdgeNs(self.cprman.pwmClockHz()) orelse return max_us;
+    pub fn usUntilPinEdge(self: *const Bcm2835, max_us: u64) u64 {
+        var at_ns: ?u64 = null;
+        if (self.watchingPwmPins()) at_ns = self.pwm.nextEdgeNs(self.cprman.pwmClockHz());
+        if (self.follow_lines) {
+            const now_ns = self.nowNs();
+            for (uart_tx_pins) |u| {
+                if (self.gpio.getPinFunction(u.pin) != u.alt) continue;
+                const line = switch (u.instance) {
+                    0 => &self.uart0.tx_line,
+                    1 => &self.aux_uart.tx_line,
+                };
+                const t = line.nextEdgeNs(now_ns) orelse continue;
+                at_ns = @min(at_ns orelse t, t);
+            }
+        }
+        const at = at_ns orelse return max_us;
         const now_ns = self.nowNs();
-        if (at_ns <= now_ns) return 1;
-        return @max(@min((at_ns - now_ns) / 1000, max_us), 1);
+        if (at <= now_ns) return 1;
+        return @max(@min((at - now_ns) / 1000, max_us), 1);
     }
 
     /// Puts a device on UART `instance`'s line (UART0, the PL011, or UART1, the mini UART), on
@@ -2896,7 +2952,7 @@ test "hardware PWM lights an LED at the duty cycle set and sends a servo where i
             var left = us;
             while (left > 0) : (left -= @min(left, 200)) {
                 s.timer.advance(@min(left, 200), &s.intc);
-                s.advancePwm();
+                s.advancePins();
             }
         }
     }.forUs;
@@ -2951,14 +3007,14 @@ test "a PWM pin reads back on GPLEV and shows on the timeline as the chip's" {
 
     // It starts the period high, and is low once the count passes DAT
     soc.timer.advance(100, &soc.intc);
-    soc.advancePwm();
+    soc.advancePins();
     try std.testing.expect(soc.read32(gplev0) & bit != 0);
     soc.timer.advance(400, &soc.intc);
-    soc.advancePwm();
+    soc.advancePins();
     try std.testing.expect(soc.read32(gplev0) & bit == 0);
     // And high again as it wraps
     soc.timer.advance(600, &soc.intc);
-    soc.advancePwm();
+    soc.advancePins();
     try std.testing.expect(soc.read32(gplev0) & bit != 0);
 
     // Whatever is pulling it: a PWM channel is the chip's own end of the pin
@@ -2994,12 +3050,12 @@ test "software driving a pin lights an LED too, as much as the board's clock can
         // (A slice of guest instructions at a time, as the board's clock moves)
         for (0..33) |_| {
             soc.timer.advance(100, &soc.intc);
-            soc.advancePwm();
+            soc.advancePins();
         }
         soc.write32(gpclr0, 1 << 17);
         for (0..67) |_| {
             soc.timer.advance(100, &soc.intc);
-            soc.advancePwm();
+            soc.advancePins();
         }
     }
     try std.testing.expectApproxEqAbs(@as(f32, 0.33), led.lit(0), 0.03);
@@ -3881,4 +3937,63 @@ test "Bcm2835 reports a temperature its own chip's coefficients read back" {
         const temp_mc = chip.offset - 538 * @as(i32, @intCast(status & 0x3ff));
         try std.testing.expect(@abs(temp_mc - 42_000) <= 538);
     }
+}
+
+test "a UART's TX pin carries its frames while the lines are followed, and idles high otherwise" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.aux_uart.stdout_enabled = false;
+
+    // What the window is shown, which is where a pin's idle level is filled in
+    const trace = try gpa.create(@import("../ui/signal_trace.zig").SignalTrace);
+    defer gpa.destroy(trace);
+    trace.* = .{};
+    soc.gpio.trace = trace;
+    soc.gpio.clock_us = &soc.timer.counter;
+
+    // GPIO14 to ALT5, which is where the mini UART's TX reaches the header
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x04, 2 << 12); // GPFSEL1
+    try std.testing.expectEqual(gpio_mod.Gpio.Function.alt5, soc.gpio.getPinFunction(14));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("UART1 TX", soc.gpio.roleOf(14).name(&buf));
+    const tx = @as(u64, 1) << 14;
+
+    // Nothing is watching the pins: the chip does not drive it, and the window is shown the
+    // idle line a wire with nothing going out on it sits at
+    soc.aux_uart.write32(0x40, 'A');
+    soc.advancePins();
+    try std.testing.expectEqual(@as(u64, 0), soc.gpio.alt_mask & tx);
+    try std.testing.expect(trace.at(0).levels & tx != 0);
+    try std.testing.expect(trace.at(0).defined & tx != 0);
+
+    // Watching them, the chip drives it, and the frame's start bit takes it low
+    soc.follow_lines = true;
+    soc.aux_uart.write32(0x40, 'A');
+    soc.advancePins();
+    try std.testing.expect(soc.gpio.alt_mask & tx != 0);
+    try std.testing.expectEqual(@as(u64, 0), trace.at(0).levels & tx);
+
+    // The byte's eight bits go by least first, and the pin is back at idle after the stop bit.
+    // (A bit is 8.672 us and the board's clock counts whole microseconds, so each is sampled at
+    // the microsecond nearest its middle, as a receiver samples it.)
+    const bit_ns = soc.aux_uart.tx_line.bit_ns;
+    const want = [_]bool{ false, true, false, false, false, false, false, true, false, true };
+    for (want, 0..) |level, k| {
+        soc.timer.counter = (k * bit_ns + bit_ns / 2) / 1000;
+        soc.advancePins();
+        try std.testing.expectEqual(level, trace.at(soc.timer.counter).levels & tx != 0);
+    }
+    soc.timer.counter = want.len * bit_ns / 1000 + 1;
+    soc.advancePins();
+    try std.testing.expect(trace.at(soc.timer.counter).levels & tx != 0);
+    try std.testing.expect(!soc.aux_uart.tx_line.busy());
+
+    // And a core asleep is woken for the next bit rather than sleeping through the frame
+    soc.aux_uart.write32(0x40, 'B');
+    soc.advancePins();
+    try std.testing.expect(soc.usUntilPinEdge(1000) <= bit_ns / 1000 + 1);
 }

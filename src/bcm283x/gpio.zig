@@ -119,7 +119,7 @@ pub const Gpio = struct {
             if (p < 28) {
                 const role = self.roleOf(@intCast(p));
                 self.header_roles[p] = role;
-                // (A UART's TX idles high: what it sends isn't followed bit by bit)
+                // (A UART's TX idles high, which is where it sits unless its line is followed)
                 if (role.bus == .uart and role.line == 0) idle |= bit;
             }
         }
@@ -191,7 +191,7 @@ pub const Gpio = struct {
         t.quiet_inputs = inputs & ~(watched | pulled);
         t.record(.{
             .at_us = if (self.clock_us) |c| c.* else 0,
-            .levels = (self.effectiveLevels() | idle_high) & HEADER_PIN_MASK,
+            .levels = (self.effectiveLevels() | (idle_high & ~self.alt_mask)) & HEADER_PIN_MASK,
             .defined = outputs | ((self.pull_up_mask | self.pull_down_mask | self.ext_mask | self.dev_mask | self.alt_mask) & HEADER_PIN_MASK),
             .outputs = outputs,
             .inputs = inputs,

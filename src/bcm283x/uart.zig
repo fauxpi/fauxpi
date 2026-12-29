@@ -25,6 +25,126 @@ pub const ConsoleOut = struct {
 };
 
 /// ARM PrimeCell PL011 UART0 (`0x20201000`, size `0x1000` for AMBA PeriphID at `0xfe0..0xffc`).
+/// What a UART puts on its TX pin: the bytes software has written, laid out as frames at the
+/// baud rate, so the pin carries what the wire would rather than sitting at idle.
+///
+/// Software outruns the wire. This model's transmit FIFO is never full, so a kernel writes its
+/// boot log far faster than 115200 baud could carry it, and a line that queued every byte would
+/// fall further and further behind the console. The line holds what the chip's FIFO holds and
+/// no more: past that the byte waiting longest is dropped and the wire runs on. The console and
+/// the log keep every byte; this is only what the pin shows, and a line saturated like that is
+/// what a real Pi shows there too.
+pub const TxLine = struct {
+    /// A frame on the wire: its bits, the start bit first (bit 0), and when it began.
+    const Frame = struct { bits: u16, len: u5, start_ns: u64 };
+
+    /// How many bytes the chip's transmit FIFO holds.
+    depth: u8,
+    /// A bit's time, from the baud divisor: zero while that is unset, when nothing is followed.
+    bit_ns: u64 = 0,
+    /// The data bits a frame carries, its parity bit (even, or odd) if it has one, and its stops.
+    data_bits: u4 = 8,
+    parity_even: ?bool = null,
+    stop_bits: u2 = 1,
+    /// The frame on the wire, when the wire is free again, and the bytes waiting behind it.
+    frame: ?Frame = null,
+    free_ns: u64 = 0,
+    queue: [16]u8 = @splat(0),
+    head: u8 = 0,
+    len: u8 = 0,
+
+    /// Nothing on the wire and nothing waiting.
+    pub fn clear(self: *TxLine) void {
+        self.frame = null;
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn cap(self: *const TxLine) u8 {
+        return @min(self.depth, @as(u8, self.queue.len));
+    }
+
+    /// Takes a byte software has written. The byte waiting longest goes when the FIFO is full.
+    pub fn put(self: *TxLine, ch: u8) void {
+        const n = self.cap();
+        if (n == 0) return;
+        if (self.len == n) {
+            self.head = (self.head + 1) % n;
+            self.len -= 1;
+        }
+        self.queue[(self.head + self.len) % n] = ch;
+        self.len += 1;
+    }
+
+    fn take(self: *TxLine) u8 {
+        const ch = self.queue[self.head];
+        self.head = (self.head + 1) % self.cap();
+        self.len -= 1;
+        return ch;
+    }
+
+    /// `ch`'s frame, as the line is set up, starting at `start_ns`.
+    fn frameOf(self: *const TxLine, ch: u8, start_ns: u64) Frame {
+        const d: u16 = ch & ((@as(u16, 1) << self.data_bits) - 1);
+        // The start bit is low, the data follow least first, and the stop bits are high
+        var bits: u16 = d << 1;
+        var len: u5 = 1 + @as(u5, self.data_bits);
+        if (self.parity_even) |even| {
+            const odd = @popCount(d) % 2 == 1;
+            bits |= @as(u16, @intFromBool(odd == even)) << @intCast(len);
+            len += 1;
+        }
+        bits |= ((@as(u16, 1) << self.stop_bits) - 1) << @intCast(len);
+        return .{ .bits = bits, .len = len + self.stop_bits, .start_ns = start_ns };
+    }
+
+    fn endOf(self: *const TxLine, f: Frame) u64 {
+        return f.start_ns + @as(u64, f.len) * self.bit_ns;
+    }
+
+    /// Runs the wire up to `now_ns`: a frame that has gone by makes way for the byte behind it,
+    /// which follows it immediately while any are waiting.
+    pub fn advance(self: *TxLine, now_ns: u64) void {
+        if (self.bit_ns == 0) return self.clear();
+        // With nothing on the wire it has been idle since `free_ns`, and a byte written now
+        // goes out now; behind a frame, the next byte follows the moment that frame ends.
+        if (self.frame == null and self.free_ns < now_ns) self.free_ns = now_ns;
+        while (true) {
+            if (self.frame) |f| {
+                const end = self.endOf(f);
+                if (now_ns < end) return;
+                self.frame = null;
+                self.free_ns = end;
+            }
+            if (self.len == 0) return;
+            self.frame = self.frameOf(self.take(), self.free_ns);
+        }
+    }
+
+    /// The level on the wire at `now_ns`: idle, which is high, outside a frame.
+    pub fn level(self: *const TxLine, now_ns: u64) bool {
+        const f = self.frame orelse return true;
+        if (now_ns < f.start_ns or now_ns >= self.endOf(f)) return true;
+        const k = (now_ns - f.start_ns) / self.bit_ns;
+        return (f.bits >> @intCast(@min(k, 15))) & 1 != 0;
+    }
+
+    /// Whether a frame is on the wire or waiting to go out.
+    pub fn busy(self: *const TxLine) bool {
+        return self.frame != null or self.len != 0;
+    }
+
+    /// When the wire next moves: the next bit of the frame on it, or its end.
+    pub fn nextEdgeNs(self: *const TxLine, now_ns: u64) ?u64 {
+        if (self.bit_ns == 0) return null;
+        const f = self.frame orelse return if (self.len != 0) now_ns else null;
+        const end = self.endOf(f);
+        if (now_ns >= end or now_ns < f.start_ns) return end;
+        const k = (now_ns - f.start_ns) / self.bit_ns + 1;
+        return @min(f.start_ns + k * self.bit_ns, end);
+    }
+};
+
 pub const Pl011Uart = struct {
     pub const BASE_ADDR: u32 = 0x20201000;
     pub const SIZE: u32 = 0x1000;
@@ -59,6 +179,23 @@ pub const Pl011Uart = struct {
     tx_tap: bool = false,
     tx_capture_buf: [64]u8 = undefined,
     tx_capture_len: usize = 0,
+
+    /// What its TX pin carries, for the window and a device watching that pin.
+    tx_line: TxLine = .{ .depth = 16 },
+
+    /// The clock a Raspberry Pi's firmware gives the PL011, which IBRD and FBRD divide.
+    pub const UART_CLOCK_HZ: u64 = 48_000_000;
+
+    /// Settles what a frame looks like and how long its bits are, from the baud divisor and
+    /// LCR_H. Called wherever either is written, and nowhere else.
+    fn refreshLine(self: *Pl011Uart) void {
+        // baud = clock / (16 * (IBRD + FBRD/64)), so a bit is 16 * that divisor's clock periods
+        const div64 = @as(u64, self.ibrd) * 64 + (self.fbrd & 0x3f);
+        self.tx_line.bit_ns = if (div64 == 0) 0 else 16 * div64 * 1_000_000_000 / (64 * UART_CLOCK_HZ);
+        self.tx_line.data_bits = 5 + @as(u4, @truncate((self.lcrh >> 5) & 3));
+        self.tx_line.parity_even = if (self.lcrh & 2 == 0) null else (self.lcrh & 4 != 0);
+        self.tx_line.stop_bits = if (self.lcrh & 8 != 0) 2 else 1;
+    }
 
     pub fn rxSpace(self: *const Pl011Uart) usize {
         return 64 - @as(usize, self.rx_count);
@@ -137,15 +274,25 @@ pub const Pl011Uart = struct {
                     self.tx_log_len += 1;
                 }
                 self.console.put(ch);
+                self.tx_line.put(ch);
                 if (self.stdout_enabled) {
                     const buf = [1]u8{ch};
                     host_posix.writeStdout(&buf);
                 }
                 self.ris |= INT_TX;
             },
-            0x24 => self.ibrd = val,
-            0x28 => self.fbrd = val,
-            0x2c => self.lcrh = val,
+            0x24 => {
+                self.ibrd = val;
+                self.refreshLine();
+            },
+            0x28 => {
+                self.fbrd = val;
+                self.refreshLine();
+            },
+            0x2c => {
+                self.lcrh = val;
+                self.refreshLine();
+            },
             0x30 => self.cr = val,
             0x34 => self.ifls = val,
             0x38 => self.imsc = val,
@@ -200,6 +347,22 @@ pub const AuxMiniUart = struct {
     tx_tap: bool = false,
     tx_capture_buf: [64]u8 = undefined,
     tx_capture_len: usize = 0,
+
+    /// What its TX pin carries, for the window and a device watching that pin.
+    tx_line: TxLine = .{ .depth = 8, .bit_ns = 8 * (270 + 1) * 1_000_000_000 / CORE_CLOCK_HZ },
+
+    /// The VPU core clock, which the firmware fixes at 250 MHz while this UART is the primary
+    /// one, and which BAUD divides.
+    pub const CORE_CLOCK_HZ: u64 = 250_000_000;
+
+    /// Settles what a frame looks like and how long its bits are, from BAUD and the LCR. Called
+    /// wherever either is written, and nowhere else.
+    fn refreshLine(self: *AuxMiniUart) void {
+        // baud = core clock / (8 * (BAUD + 1))
+        self.tx_line.bit_ns = 8 * (@as(u64, self.baud & 0xffff) + 1) * 1_000_000_000 / CORE_CLOCK_HZ;
+        // The mini UART has no parity and one stop bit, and sends seven data bits or eight
+        self.tx_line.data_bits = if (self.lcr & 3 == 3) 8 else 7;
+    }
 
     pub fn rxSpace(self: *const AuxMiniUart) usize {
         return 64 - @as(usize, self.rx_count);
@@ -295,6 +458,7 @@ pub const AuxMiniUart = struct {
                     }
                     if (!self.tx_capture) {
                         self.console.put(ch);
+                        self.tx_line.put(ch);
                         if (self.stdout_enabled) {
                             const buf = [1]u8{ch};
                             host_posix.writeStdout(&buf);
@@ -318,12 +482,120 @@ pub const AuxMiniUart = struct {
                     self.rx_count = 0;
                 }
             },
-            0x4c => self.lcr = val,
+            0x4c => {
+                self.lcr = val;
+                self.refreshLine();
+            },
             0x50 => self.mcr = val,
             0x5c => self.scratch = val,
             0x60 => self.cntl = val,
-            0x68 => self.baud = val,
+            0x68 => {
+                self.baud = val;
+                self.refreshLine();
+            },
             else => {},
         }
     }
 };
+
+const testing = std.testing;
+
+/// The byte a frame carries, read back off the wire: the data bits between the start and the stop.
+fn frameByte(f: anytype, data_bits: u4) u8 {
+    return @truncate((f.bits >> 1) & ((@as(u16, 1) << data_bits) - 1));
+}
+
+test "a mini UART at 115200 baud puts a byte on its pin as a frame, the least bit first" {
+    var u: AuxMiniUart = .{};
+    u.stdout_enabled = false;
+    u.write32(0x4c, 3); // LCR: eight data bits
+    u.write32(0x68, 270); // BAUD: 250 MHz / (8 * 271), which is 115,207 baud
+
+    // A bit is 8.68 us, which the microsecond the pins are recorded at can tell apart
+    const bit = u.tx_line.bit_ns;
+    try testing.expectEqual(@as(u64, 8672), bit);
+
+    u.write32(0x40, 'A'); // 0x41: a low start bit, 1000 0010, then a high stop bit
+    u.tx_line.advance(0);
+    const want = [_]bool{ false, true, false, false, false, false, false, true, false, true };
+    for (want, 0..) |level, k| {
+        // (Sampled in the middle of each bit, where a receiver samples it)
+        try testing.expectEqual(level, u.tx_line.level(k * bit + bit / 2));
+    }
+    // And the wire idles high once the frame has gone by
+    try testing.expect(u.tx_line.level(want.len * bit));
+    u.tx_line.advance(want.len * bit);
+    try testing.expect(!u.tx_line.busy());
+}
+
+test "a PL011's frame is the shape LCR_H gives it: its data bits, parity and stop bits" {
+    var u: Pl011Uart = .{};
+    u.stdout_enabled = false;
+    u.write32(0x24, 26); // IBRD, with FBRD 3: 48 MHz / (16 * 26.05), which is 115,207 baud
+    u.write32(0x28, 3);
+    try testing.expectEqual(@as(u64, 8682), u.tx_line.bit_ns);
+
+    // Seven data bits, even parity, two stop bits: 1 + 7 + 1 + 2 bits to a frame
+    u.write32(0x2c, (2 << 5) | 8 | 4 | 2);
+    try testing.expectEqual(@as(u4, 7), u.tx_line.data_bits);
+    try testing.expectEqual(@as(?bool, true), u.tx_line.parity_even);
+    try testing.expectEqual(@as(u2, 2), u.tx_line.stop_bits);
+
+    u.write32(0x00, 'A'); // 0x41: two bits set, so even parity's bit is low
+    u.tx_line.advance(0);
+    const f = u.tx_line.frame.?;
+    try testing.expectEqual(@as(u5, 11), f.len);
+    try testing.expectEqual(@as(u8, 'A'), frameByte(f, 7));
+    try testing.expect(!u.tx_line.level(8 * u.tx_line.bit_ns + 1)); // the parity bit
+    try testing.expect(u.tx_line.level(9 * u.tx_line.bit_ns + 1)); // both stop bits
+    try testing.expect(u.tx_line.level(10 * u.tx_line.bit_ns + 1));
+
+    // An odd number of bits set puts the parity bit high instead
+    u.tx_line.clear();
+    u.write32(0x00, 'C'); // 0x43: three bits set
+    u.tx_line.advance(0);
+    try testing.expect(u.tx_line.level(8 * u.tx_line.bit_ns + 1));
+}
+
+test "the TX line holds what the chip's FIFO holds, and drops the byte waiting longest" {
+    var line: TxLine = .{ .depth = 2, .bit_ns = 1000 };
+    for ("abcd") |c| line.put(c);
+    // Software outran the wire: of the four written, the two it had room for are what is left
+    try testing.expectEqual(@as(u8, 2), line.len);
+    line.advance(0);
+    try testing.expectEqual(@as(u8, 'c'), frameByte(line.frame.?, 8));
+
+    // The byte behind it follows immediately, so the wire stays saturated rather than drifting
+    // further behind the console with every byte
+    const frame_ns = 10 * line.bit_ns;
+    line.advance(frame_ns + 500);
+    try testing.expectEqual(@as(u8, 'd'), frameByte(line.frame.?, 8));
+    try testing.expectEqual(@as(u64, frame_ns), line.frame.?.start_ns);
+
+    // And with nothing left to send the wire goes idle
+    line.advance(2 * frame_ns);
+    try testing.expect(line.frame == null);
+    try testing.expect(line.level(2 * frame_ns));
+}
+
+test "a line with no baud divisor set carries nothing: there is no frame to lay out" {
+    var line: TxLine = .{ .depth = 8 };
+    line.put('A');
+    line.advance(0);
+    try testing.expect(!line.busy());
+    try testing.expect(line.level(0));
+    try testing.expectEqual(@as(?u64, null), line.nextEdgeNs(0));
+}
+
+test "the next edge is the next bit of the frame on the wire, then its end" {
+    var line: TxLine = .{ .depth = 8, .bit_ns = 100 };
+    line.put('A');
+    line.advance(0);
+    try testing.expectEqual(@as(?u64, 100), line.nextEdgeNs(0));
+    try testing.expectEqual(@as(?u64, 100), line.nextEdgeNs(50));
+    try testing.expectEqual(@as(?u64, 200), line.nextEdgeNs(100));
+    // The frame's last bit runs to its end, and nothing is pending behind it
+    try testing.expectEqual(@as(?u64, 1000), line.nextEdgeNs(950));
+    line.advance(1000);
+    try testing.expectEqual(@as(?u64, null), line.nextEdgeNs(1000));
+}
