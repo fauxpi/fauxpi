@@ -17,7 +17,9 @@
 
 const std = @import("std");
 const fmt = @import("v3d42_format");
-const qpu = fmt.qpu;
+/// The instruction encoding, handed on so that a test can build a shader without importing the
+/// model's own modules: what a guest needs is the format, not the core.
+pub const qpu = fmt.qpu;
 const cl = fmt.cl;
 const record = fmt.shader;
 
@@ -47,7 +49,20 @@ pub const tile_alloc_size: u32 = 0x4000;
 pub const tile_state: u32 = 0x8000;
 /// The frame itself, which the tile store writes and the test reads back.
 pub const target: u32 = 0x10000;
-pub const buffer_size: u32 = target + width * height * 4;
+/// Where a shader under test writes its answers. A fragment shader can reach memory through the
+/// texture unit, so a test of the instruction set has somewhere exact to put a result: a colour
+/// is four bytes of half float by the time it reaches the frame, which is no use for checking
+/// what an integer operation worked out, and a word written here comes back bit for bit.
+pub const scratch: u32 = target + width * height * 4;
+pub const scratch_size: u32 = 0x1000;
+pub const scratch_words: u32 = scratch_size / 4;
+/// Room for a texture a test builds and the unit's two records, which have to be aligned: the
+/// texture record on a sixteen-byte boundary and the sampler on an eight.
+pub const tex_state: u32 = scratch + scratch_size;
+pub const sampler_state: u32 = tex_state + 0x40;
+pub const texels: u32 = tex_state + 0x100;
+pub const texels_size: u32 = 0x4000;
+pub const buffer_size: u32 = texels + texels_size;
 
 /// A frame being written into a buffer. `base` is the address the core sees that buffer at, which
 /// the driver chose and which nothing here may assume anything about.
@@ -88,6 +103,74 @@ pub const Builder = struct {
         std.mem.writeInt(u64, self.buf[end..][0..8], thrsw, .little);
         std.mem.writeInt(u64, self.buf[end + 8 ..][0..8], qpu.nop(), .little);
         std.mem.writeInt(u64, self.buf[end + 16 ..][0..8], qpu.nop(), .little);
+    }
+};
+
+/// A shader being written instruction by instruction. The tests build programs rather than
+/// quoting them as hexadecimal, so that what an instruction is meant to do is legible beside what
+/// it is being checked for.
+pub const Shader = struct {
+    code: []qpu.Inst,
+    len: usize = 0,
+
+    pub fn add(self: *Shader, a: qpu.Alu) void {
+        self.code[self.len] = qpu.encode(a).?;
+        self.len += 1;
+    }
+
+    /// A whole instruction word, for the forms `encode` does not build: a branch is its own form
+    /// and reuses the add slot's bits for a target.
+    pub fn raw(self: *Shader, inst: qpu.Inst) void {
+        self.code[self.len] = inst;
+        self.len += 1;
+    }
+
+    pub fn nop(self: *Shader) void {
+        self.add(.{ .op_mul = .nop });
+    }
+
+    /// Takes the next word of the uniform stream into a register of the file.
+    pub fn uniform(self: *Shader, rf: u6) void {
+        self.add(.{ .sig = .{ .ldunifrf = true }, .sig_addr = rf, .sig_magic = false, .op_mul = .nop });
+    }
+
+    /// Moves a register of the file to one of the addresses the magic space reaches, through the
+    /// mul slot so that the add slot is free for whatever the test is really doing.
+    pub fn toUnit(self: *Shader, waddr: u6, rf: u6) void {
+        self.add(.{
+            .op_add = .nop,
+            .op_mul = .mov,
+            .mul_a = .{ .mux = .a },
+            .raddr_a = rf,
+            .mul_waddr = waddr,
+            .mul_magic = true,
+        });
+    }
+
+    /// An operation on two registers of the file, its answer going to a third.
+    pub fn op2(self: *Shader, o: qpu.AddOp, dst: u6, a: u6, b: u6) void {
+        self.add(.{
+            .op_add = o,
+            .add_a = .{ .mux = .a },
+            .raddr_a = a,
+            .add_b = .{ .mux = .b },
+            .raddr_b = b,
+            .add_waddr = dst,
+            .add_magic = false,
+            .op_mul = .nop,
+        });
+    }
+
+    /// Writes the word in `val` to the address in `addr`, through the texture unit's general
+    /// access. The data is queued first: the address is what retires it, which is the one piece
+    /// of the unit's order a shader cannot get wrong twice.
+    pub fn store(self: *Shader, addr: u6, val: u6) void {
+        self.toUnit(qpu.W.tmud, val);
+        self.toUnit(qpu.W.tmua, addr);
+    }
+
+    pub fn done(self: *const Shader) []const qpu.Inst {
+        return self.code[0..self.len];
     }
 };
 
@@ -158,8 +241,25 @@ pub const Bounds = struct {
     rcl_end: u32,
 };
 
+/// What a frame is to be made of, past the triangle and the two colours. The defaults are the
+/// plain frame: a flat shader writing one colour, and nothing else going on.
+pub const Options = struct {
+    /// The fragment shader to run, or null for the flat one that writes `color`.
+    fs_code: ?[]const qpu.Inst = null,
+    /// Its uniform stream. The flat shader's four colour channels are written for it, so this is
+    /// for a shader of the test's own: addresses to store answers at, values to compute with.
+    fs_uniforms: []const u32 = &.{},
+};
+
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
 pub fn build(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32) Bounds {
+    return buildWith(buf, base, verts, color, clear, .{});
+}
+
+/// The same, with the shader and the record under the test's control. Everything else -- the
+/// lists, the record's addresses, the attribute array, the tile loop -- is the frame `build`
+/// draws, because a test of one feature should differ from the plain frame in one thing.
+pub fn buildWith(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32, opts: Options) Bounds {
     const b: Builder = .{ .buf = buf, .base = base };
     var code: [16]qpu.Inst = undefined;
 
@@ -187,8 +287,13 @@ pub fn build(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32) Bou
 
     b.program(vs, passThroughShader(&code));
     b.program(cs, passThroughShader(&code));
-    b.program(fs, flatShader(&code));
-    for (colorUniforms(color), 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);
+    if (opts.fs_code) |given| {
+        b.program(fs, given);
+        for (opts.fs_uniforms, 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);
+    } else {
+        b.program(fs, flatShader(&code));
+        for (colorUniforms(color), 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);
+    }
 
     // The bin list: how big the frame is, which record to shade with, and one draw of three
     // vertices.

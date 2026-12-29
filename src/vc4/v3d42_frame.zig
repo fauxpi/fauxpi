@@ -632,6 +632,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 const span = draw_mod.tileSpan(t[0], t[1], t[2], extent, extent, across, down);
                 if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
+                    .code_addr = rec.fragment.code,
                     .blend = d.blend,
                     .write_mask = d.write_mask,
                     .depth_func = d.cfg.depth_test_function,

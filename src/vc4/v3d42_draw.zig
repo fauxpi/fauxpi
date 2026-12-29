@@ -789,6 +789,10 @@ pub const RasterOptions = struct {
     /// Which samples this frame writes at all, from Sample State. A mask of nothing draws
     /// nothing, which is how a frame turns a draw off without removing it.
     sample_mask: u4 = 0xf,
+    /// Where the fragment shader's own program sits in the core's address space. A branch that
+    /// names an absolute target is naming an address there, so without this a shader that takes
+    /// one goes nowhere: the vertex stages have always passed it, and this stage had not.
+    code_addr: u32 = 0,
     /// The stencil test for each facing, or null for a draw with the master switch off. The two
     /// are separate because a driver whose facings differ sends a packet for each, which is what
     /// counts a shadow volume's front and back faces in opposite directions in one pass.
@@ -1263,6 +1267,7 @@ const Batch = struct {
             // Only the lanes that were filled cover anything, which is what `msf` reports and
             // what keeps a shader from drawing with the leftovers of the batch before.
             .ms_mask = self.coverageMask(),
+            .code_addr = self.opts.code_addr,
             .memory = self.memory,
         };
         const result = try sim.run(program, &env);
@@ -2599,6 +2604,35 @@ test "the stencil a triangle uses is the one its own facing was given" {
     try testing.expect(after_one != 100);
     // Back where it started: the two facings moved it in opposite directions.
     try testing.expectEqual(@as(u8, 100), after_both);
+}
+
+test "a fragment shader is told where its own program sits, for a branch that names an address" {
+    // An absolute branch's target is an address in the core's address space, so the simulator
+    // turns it into an instruction by subtracting where the program was loaded. The vertex
+    // stages passed that address along from the start; this stage did not, so every absolute
+    // branch in a fragment shader was measured from zero and went nowhere. Nothing in the unit
+    // tests noticed, the whole of this file's rasterising being driven by programs handed over
+    // directly rather than read from a record at an address.
+    var tile: Tile = .{};
+    var unifs = [_]u32{};
+    const at: u32 = 0x4000;
+    var code: [8]qpu.Inst = undefined;
+    // A branch to instruction four of a program loaded at `at`, which is this program's own
+    // last instruction: the two before it are skipped.
+    code[0] = qpu.encodeBranch(.{ .cond = .always, .bdi = 0, .offset = at + 4 * 8 }).?;
+    code[1] = qpu.nop();
+    code[2] = qpu.nop();
+    code[3] = qpu.nop();
+    code[4] = qpu.nop();
+    try rasterizeTriangle(code[0..5], &unifs, null, &tile, .{ .xy = pack(0, 0) }, .{ .xy = pack(8, 0) }, .{ .xy = pack(0, 8) }, .{ .code_addr = at });
+
+    // Told the wrong place, the same branch is out of the program altogether, which the
+    // simulator refuses rather than running whatever happens to be there.
+    var other: Tile = .{};
+    try testing.expectError(
+        error.BadInstruction,
+        rasterizeTriangle(code[0..5], &unifs, null, &other, .{ .xy = pack(0, 0) }, .{ .xy = pack(8, 0) }, .{ .xy = pack(0, 8) }, .{ .code_addr = at + 0x1000 }),
+    );
 }
 
 test "a lane standing in for a pixel off the tile does not count that pixel twice" {

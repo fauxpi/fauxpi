@@ -115,6 +115,7 @@ pub const linux64 = [_]Test{
     .{ .name = "linux_vc4", .about = "the kernel's vc4 driver on a VideoCore VI: its outputs, which socket a monitor is in, and the modes read from that monitor's EDID; needs a board with one" },
     .{ .name = "linux_v3d_submit", .about = "a job submitted to a VideoCore VI's 3D core through the kernel's v3d driver, and the wait for the core to say it has finished it; needs a board with one" },
     .{ .name = "linux_v3d_draw", .about = "a frame built in the guest's own memory and drawn by a VideoCore VI: a shader record, three shaders, an attribute array and both control lists, submitted through the kernel's v3d driver and read back pixel by pixel; needs a board with one" },
+    .{ .name = "v3d42_qpu", .about = "V3D 4.2 features: the QPU instruction set in fragment shaders run on the core itself: integer arithmetic, shifts and the signed and unsigned limits, relative and absolute branches with their delay slots, and the texture unit's atomics; needs a board with a VideoCore VI" },
     .{ .name = "linux_kms64", .about = "a modeset on a VideoCore VI: a dumb buffer shown on the socket a monitor is in, which is what puts a picture up; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },

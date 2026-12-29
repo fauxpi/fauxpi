@@ -178,6 +178,7 @@ const tests = [_]Test{
     .{ .name = "linux_vc4", .run = vc4Card },
     .{ .name = "linux_v3d_submit", .run = v3dSubmit },
     .{ .name = "linux_v3d_draw", .run = v3dDraw },
+    .{ .name = "v3d42_qpu", .run = v3d42Qpu },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -386,6 +387,238 @@ fn v3dDraw(p: Params, r: *Result) void {
     if (inside != color) fail("the pixel at 24,24 is inside the triangle but was not drawn", .{});
     const outside = std.mem.readInt(u32, buf[scene42.target + (100 * scene42.width + 100) * 4 ..][0..4], .little);
     if (outside != clear) fail("the pixel at 100,100 is outside the triangle but was drawn", .{});
+}
+
+/// One buffer, mapped both ways, and the ioctls that put a frame through the core. The feature
+/// tests below submit several frames each -- one per group of things they check -- so that a
+/// failure names a group rather than a shader, and this is what they submit them with.
+const Frame = struct {
+    fd: i32,
+    handle: u32,
+    base: u32,
+    buf: []u8,
+
+    fn open() Frame {
+        const fd = openDriverCard("v3d");
+        var bo: V3dCreateBo = .{ .size = scene42.buffer_size };
+        must(ioctl(fd, drmIowr(0x42, V3dCreateBo), &bo), "V3D_CREATE_BO");
+        if (bo.offset == 0) fail("the core was given a buffer at address zero", .{});
+        var map: V3dMmapBo = .{ .handle = bo.handle };
+        must(ioctl(fd, drmIowr(0x43, V3dMmapBo), &map), "V3D_MMAP_BO");
+        const addr = linux.mmap(null, bo.size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, @intCast(map.offset));
+        if (linux.errno(addr) != .SUCCESS) fail("mmap of a V3D buffer: {s}", .{@tagName(linux.errno(addr))});
+        return .{
+            .fd = fd,
+            .handle = bo.handle,
+            .base = bo.offset,
+            .buf = @as([*]u8, @ptrFromInt(addr))[0..bo.size],
+        };
+    }
+
+    fn close(self: *Frame) void {
+        _ = linux.close(self.fd);
+    }
+
+    /// Clears everything the core will write and everything the test will read, so that a word
+    /// found afterwards was put there by this frame and not left over from the one before.
+    fn reset(self: *Frame) void {
+        @memset(self.buf, 0);
+    }
+
+    fn submit(self: *Frame, bounds: scene42.Bounds) void {
+        var handle = self.handle;
+        var sub: V3dSubmitCl = .{
+            .bcl_start = self.base + scene42.bcl,
+            .bcl_end = self.base + bounds.bcl_end,
+            .rcl_start = self.base + scene42.rcl,
+            .rcl_end = self.base + bounds.rcl_end,
+            .qma = self.base + scene42.tile_alloc,
+            .qms = scene42.tile_alloc_size,
+            .qts = self.base + scene42.tile_state,
+            .bo_handles = @intFromPtr(&handle),
+            .bo_handle_count = 1,
+        };
+        must(ioctl(self.fd, drmIowr(0x40, V3dSubmitCl), &sub), "V3D_SUBMIT_CL");
+        var wait: V3dWaitBo = .{ .handle = self.handle, .timeout_ns = 1_000_000_000 };
+        const e = ioctl(self.fd, drmIowr(0x41, V3dWaitBo), &wait);
+        if (e == .TIME) fail("the core never finished the frame it was given", .{});
+        must(e, "V3D_WAIT_BO");
+    }
+
+    /// A word of the area the shaders under test write their answers to.
+    fn answer(self: *const Frame, slot: u32) u32 {
+        return std.mem.readInt(u32, self.buf[scene42.scratch + slot * 4 ..][0..4], .little);
+    }
+
+    fn setAnswer(self: *Frame, slot: u32, v: u32) void {
+        std.mem.writeInt(u32, self.buf[scene42.scratch + slot * 4 ..][0..4], v, .little);
+    }
+
+    /// The address the core sees a slot at, which is what a shader is handed to store through.
+    fn answerAddr(self: *const Frame, slot: u32) u32 {
+        return self.base + scene42.scratch + slot * 4;
+    }
+};
+
+/// A triangle covering most of the frame, for the tests that care about what a shader computed
+/// rather than where: every one of them wants at least one fragment shaded, and a big triangle
+/// means a tile loop that cannot miss.
+const wide_triangle = [3][2]i32{ .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 } };
+
+/// Checks one answer and says, when it is wrong, what the instruction was meant to do.
+fn expectWord(f: *const Frame, slot: u32, want: u32, what: []const u8) void {
+    const got = f.answer(slot);
+    if (got != want) fail("{s}: the shader wrote 0x{x:0>8}, where 0x{x:0>8} was asked for", .{ what, got, want });
+}
+
+/// The QPU's instruction set, run on the core itself rather than against this repository's own
+/// model of it. A fragment shader reaches memory through the texture unit, so each of these
+/// computes something and stores the answer where the guest can read it back bit for bit -- a
+/// colour would have been through a half float and two roundings by the time it reached the
+/// frame, which says nothing about what an integer operation worked out.
+fn v3d42Qpu(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+    var code: [64]scene42.qpu.Inst = undefined;
+
+    // Integer arithmetic. The operands are chosen so that a wrong answer is a different number
+    // rather than the same one: a negative value read as unsigned, or a logical shift where the
+    // arithmetic one was asked for, both show up here.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20); // 42
+        sh.uniform(21); // 7
+        sh.uniform(22); // 0xdeadbeef, negative read as signed
+        sh.uniform(23); // 4
+        const ops = [_]struct { op: scene42.qpu.AddOp, a: u6, b: u6 }{
+            .{ .op = .add, .a = 20, .b = 21 },
+            .{ .op = .sub, .a = 20, .b = 21 },
+            .{ .op = .band, .a = 20, .b = 21 },
+            .{ .op = .bor, .a = 20, .b = 21 },
+            .{ .op = .bxor, .a = 20, .b = 21 },
+            .{ .op = .shl, .a = 22, .b = 23 },
+            .{ .op = .shr, .a = 22, .b = 23 },
+            .{ .op = .asr, .a = 22, .b = 23 },
+            .{ .op = .min, .a = 22, .b = 23 },
+            .{ .op = .max, .a = 22, .b = 23 },
+            .{ .op = .umin, .a = 22, .b = 23 },
+            .{ .op = .umax, .a = 22, .b = 23 },
+        };
+        var unifs: [4 + ops.len]u32 = undefined;
+        unifs[0] = 42;
+        unifs[1] = 7;
+        unifs[2] = 0xdead_beef;
+        unifs[3] = 4;
+        for (ops, 0..) |o, i| {
+            sh.op2(o.op, 2, o.a, o.b);
+            sh.uniform(0);
+            sh.store(0, 2);
+            unifs[4 + i] = f.answerAddr(@intCast(i));
+        }
+        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = sh.done(),
+            .fs_uniforms = &unifs,
+        }));
+
+        expectWord(&f, 0, 49, "add");
+        expectWord(&f, 1, 35, "sub");
+        expectWord(&f, 2, 42 & 7, "and");
+        expectWord(&f, 3, 42 | 7, "or");
+        expectWord(&f, 4, 42 ^ 7, "xor");
+        expectWord(&f, 5, 0xeadb_eef0, "shift left");
+        expectWord(&f, 6, 0x0dea_dbee, "shift right, which brings in zeros");
+        expectWord(&f, 7, 0xfdea_dbee, "arithmetic shift right, which carries the sign down");
+        expectWord(&f, 8, 0xdead_beef, "signed minimum, where the operand is negative");
+        expectWord(&f, 9, 4, "signed maximum");
+        expectWord(&f, 10, 4, "unsigned minimum, where the same operand is the larger");
+        expectWord(&f, 11, 0xdead_beef, "unsigned maximum");
+        r.add("alu_ops", ops.len);
+    }
+
+    // A relative branch, and the three instructions after it that run before it takes effect.
+    // This is the one worth having: the model counted a branch's target from the wrong place and
+    // ran two delay slots where the chip runs three, and no test anywhere noticed, because
+    // nothing in the suite branched. A shader with a loop or an `if` ran the wrong code.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20); // the marker for having landed past the fall-through
+        sh.uniform(21); // the marker for having landed on it
+        sh.uniform(22); // one, to count the delay slots with
+        sh.op2(.bxor, 2, 2, 2); // the counter starts at nought
+        // The target is counted from four instructions on, so an offset of eight lands on the
+        // fifth: three delay slots, then the instruction the branch is skipping, then this.
+        sh.raw(scene42.qpu.encodeBranch(.{ .cond = .always, .bdi = 1, .offset = 8 }).?);
+        sh.op2(.add, 2, 2, 22); // delay slot one
+        sh.op2(.add, 2, 2, 22); // delay slot two
+        sh.op2(.add, 2, 2, 22); // delay slot three
+        sh.op2(.bor, 3, 21, 21); // skipped: the branch lands past it
+        sh.op2(.bor, 3, 20, 20); // the target
+        sh.uniform(0);
+        sh.store(0, 2);
+        sh.uniform(1);
+        sh.store(1, 3);
+        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = sh.done(),
+            .fs_uniforms = &.{ 0x900d, 0x0bad, 1, f.answerAddr(0), f.answerAddr(1) },
+        }));
+
+        expectWord(&f, 0, 3, "the three instructions after a branch, which run before it takes effect");
+        expectWord(&f, 1, 0x900d, "where a relative branch lands, counted from four instructions on");
+    }
+
+    // An absolute branch, whose target is an address in the core's own space rather than a place
+    // in the program -- so where the driver put the shader is part of the sum.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20);
+        sh.uniform(21);
+        // Instruction seven of this program, named as the address the core will see it at.
+        sh.raw(scene42.qpu.encodeBranch(.{ .cond = .always, .bdi = 0, .offset = f.base + scene42.fs + 7 * 8 }).?);
+        sh.nop(); // delay slot one
+        sh.nop(); // delay slot two
+        sh.nop(); // delay slot three
+        sh.op2(.bor, 3, 21, 21); // skipped
+        sh.op2(.bor, 3, 20, 20); // instruction seven, the target
+        sh.uniform(0);
+        sh.store(0, 3);
+        f.submit(scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = sh.done(),
+            .fs_uniforms = &.{ 0x900d, 0x0bad, f.answerAddr(0) },
+        }));
+
+        expectWord(&f, 0, 0x900d, "where an absolute branch lands, which is an address and not an offset");
+    }
+
+    // An atomic, which the texture unit does where the data lives. A shader runs for however many
+    // fragments the triangle covered, so the count is not something a test can know -- but an OR
+    // gives the same answer however many times it happens, and a plain store of the same word
+    // would lose the bits that were already there. Three outcomes, all of them distinguishable:
+    // the bits merged, the bits replaced, or nothing done at all.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20); // the bits to merge in
+        sh.uniform(0); // where
+        sh.toUnit(scene42.qpu.W.tmud, 20);
+        // `tmuau` takes the access's configuration from the uniform stream: a thirty-two bit
+        // access whose operation is nine, write-OR.
+        sh.toUnit(scene42.qpu.W.tmuau, 0);
+        const bounds = scene42.buildWith(f.buf, f.base, wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = sh.done(),
+            .fs_uniforms = &.{ 0xf0f0_f0f0, f.answerAddr(0), 0xffff_ff00 | (9 << 3) | 7 },
+        });
+        f.setAnswer(0, 0x0f0f_0f0f);
+        f.submit(bounds);
+
+        const got = f.answer(0);
+        if (got == 0xf0f0_f0f0) fail("the atomic replaced the word instead of merging into it", .{});
+        if (got == 0x0f0f_0f0f) fail("the atomic did nothing at all", .{});
+        expectWord(&f, 0, 0xffff_ffff, "an atomic or, which keeps the bits that were already there");
+    }
 }
 
 /// The other half of a VideoCore VI: the display. Asks the vc4 driver's card what outputs the
