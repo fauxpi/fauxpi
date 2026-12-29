@@ -3,6 +3,19 @@ const TouchDisplay = @import("../devices/touch_display.zig").TouchDisplay;
 const i2c_bus = @import("../devices/i2c_bus.zig");
 const bus_log = @import("../devices/bus_log.zig");
 
+/// Told each thing a controller put on its wire, for the chip to lay out on the pins it is on.
+/// A transfer this model does the instant software writes the FIFO took real time on a real
+/// bus, and this is what says so.
+pub const Wire = struct {
+    ctx: *anyopaque,
+    instance: u1,
+    f: *const fn (ctx: *anyopaque, instance: u1, ev: bus_log.I2cEvent) void,
+
+    fn event(w: Wire, ev: bus_log.I2cEvent) void {
+        w.f(w.ctx, w.instance, ev);
+    }
+};
+
 /// BCM2835 Broadcom Serial Controller (`brcm,bcm2835-i2c`)
 /// Used for BSC0 (`0x20205000`), BSC1 (`0x20804000`), and BSC2 (`0x20805000` HDMI DDC).
 pub const BscController = struct {
@@ -47,6 +60,8 @@ pub const BscController = struct {
     log_text: bus_log.Text = .{},
     /// Whether the transfer under way is logged (on the header, until its STOP).
     log_open: bool = false,
+    /// Where what goes on the wire is told, for the window to show it on the pins.
+    wire: ?Wire = null,
     /// The device the transfer under way is with.
     current: ?i2c_bus.Device = null,
     edid: [256]u8 = buildHdmiEdid(1280, 720),
@@ -188,6 +203,7 @@ pub const BscController = struct {
             self.log.add(.{ .start = .{ .addr = addr, .read = is_read } }, &self.log_text);
             self.log_open = true;
         }
+        if (self.wire) |w| w.event(.{ .start = .{ .addr = addr, .read = is_read } });
 
         if (self.dlen == 0) {
             self.s |= S_DONE;
@@ -232,14 +248,18 @@ pub const BscController = struct {
 
     /// The STOP at the end of a transfer.
     fn endTransfer(self: *BscController) void {
+        const was_open = self.current != null;
         if (self.current) |d| d.stop();
         self.current = null;
-        self.logEvent(.stop);
+        // (`startTransfer` ends the last one before beginning its own, and there is no STOP on
+        // the wire for a transfer that was not going on)
+        if (was_open or self.log_open) self.logEvent(.stop);
         self.log_open = false;
     }
 
     fn logEvent(self: *BscController, ev: bus_log.I2cEvent) void {
         if (self.log_open) self.log.add(ev, &self.log_text);
+        if (self.wire) |w| w.event(ev);
     }
 
     /// Generates a 256-byte EDID (Block 0: EDID 1.3 + Detailed Timing Descriptor for `width`x`height`@60Hz,

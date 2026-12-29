@@ -223,6 +223,8 @@ pub const Bcm2835 = struct {
     pin_watcher_count: usize = 0,
     /// What SPI0 has put on its pins, waiting for the board's clock to reach it.
     spi0_wave: pin_wave.PinWave = .{},
+    /// The same for BSC0 and BSC1, the header's two I2C buses.
+    i2c_wave: [2]pin_wave.PinWave = @splat(.{}),
     /// Whether the buses' lines are followed on the pins: set while the window is showing them,
     /// which is the only time anything can tell. Off, a UART's TX pin idles high as before and
     /// the frames are never laid out.
@@ -732,6 +734,92 @@ pub const Bcm2835 = struct {
         const alt = gpio_mod.Gpio.Function.alt0;
     };
 
+    /// The pins each BSC reaches the header on, which ALT0 gives them.
+    const i2c_pins = [2]struct { sda: u6, scl: u6 }{
+        .{ .sda = 0, .scl = 1 },
+        .{ .sda = 2, .scl = 3 },
+    };
+
+    /// The clock the BSCs divide. The reset divisor of 1500 is what makes the bus the 100 kHz
+    /// the datasheet says it is, which is what fixes this at 150 MHz.
+    const BSC_CLOCK_HZ: u64 = 150_000_000;
+
+    fn i2cWireEvent(ctx: *anyopaque, instance: u1, ev: bus_log.I2cEvent) void {
+        const self: *Bcm2835 = @ptrCast(@alignCast(ctx));
+        self.layOutI2cEvent(instance, ev);
+    }
+
+    /// Puts a byte on SDA bit by bit, most significant first, each one held across the clock's
+    /// high half, and the ACK after it. Returns when the wire is free again.
+    fn pushI2cByte(wave: *pin_wave.PinWave, start: u64, half_ns: u64, v: u8, scl: u64, sda: u64, ack: bool) u64 {
+        var at = start;
+        var k: u4 = 8;
+        while (k > 0) {
+            k -= 1;
+            const bit: u64 = if ((v >> @intCast(k)) & 1 != 0) sda else 0;
+            // The bit is put on SDA while the clock is low and read while it is high
+            wave.push(at, bit);
+            wave.push(at + half_ns, bit | scl);
+            at += 2 * half_ns;
+        }
+        // The ninth bit is the ACK, which whoever is being talked to pulls low
+        const a: u64 = if (ack) 0 else sda;
+        wave.push(at, a);
+        wave.push(at + half_ns, a | scl);
+        return at + 2 * half_ns;
+    }
+
+    /// Puts a START on the wire and the address it went to behind it: SDA falls while SCL is
+    /// high, the clock goes down for the first bit, and the address carries the direction it is
+    /// going in its lowest bit.
+    fn pushI2cStart(wave: *pin_wave.PinWave, start: u64, half_ns: u64, addr: u7, read: bool, acked: bool, scl: u64, sda: u64) u64 {
+        var at = start;
+        wave.push(at, scl | sda);
+        wave.push(at + half_ns / 2, scl);
+        at += half_ns;
+        wave.push(at, 0);
+        at += half_ns;
+        return pushI2cByte(wave, at, half_ns, (@as(u8, addr) << 1) | @intFromBool(read), scl, sda, acked);
+    }
+
+    /// Lays out what a BSC put on its wire: a START and the address it went to, a byte and its
+    /// ACK, or a STOP. The controller does a whole transfer the instant software asks for it;
+    /// this is that transfer over the time the bus would have taken for it.
+    ///
+    /// Only while the lines are followed, and only while the bus is slow enough for the board's
+    /// microseconds to tell its clock's halves apart. Standard and fast mode both are; a bus
+    /// driven faster than 500 kHz is not, and shows nothing.
+    fn layOutI2cEvent(self: *Bcm2835, instance: u1, ev: bus_log.I2cEvent) void {
+        if (!self.follow_lines) return;
+        const pins = i2c_pins[instance];
+        if (self.gpio.getPinFunction(pins.scl) != .alt0 or self.gpio.getPinFunction(pins.sda) != .alt0) return;
+        const scl = @as(u64, 1) << pins.scl;
+        const sda = @as(u64, 1) << pins.sda;
+        const wave = &self.i2c_wave[instance];
+        wave.mask = scl | sda;
+
+        const div: u64 = if (instance == 0) self.bsc0.div else self.bsc1.div;
+        const half_ns = div * 1_000_000_000 / (2 * BSC_CLOCK_HZ);
+        if (half_ns < 1000) return;
+
+        var at = wave.startFor(self.nowNs());
+        switch (ev) {
+            // (Both carry the same fields, but as types of their own, so they are taken apart
+            // one at a time)
+            .start => |st| at = pushI2cStart(wave, at, half_ns, st.addr, st.read, true, scl, sda),
+            .no_device => |st| at = pushI2cStart(wave, at, half_ns, st.addr, st.read, false, scl, sda),
+            .byte => |b| at = pushI2cByte(wave, at, half_ns, b.value, scl, sda, b.ack),
+            // And a STOP is SDA rising while SCL is high, which leaves the bus idle
+            .stop => {
+                wave.push(at, 0);
+                wave.push(at + half_ns / 2, scl);
+                wave.push(at + half_ns, scl | sda);
+                at += 2 * half_ns;
+            },
+        }
+        wave.free_ns = at;
+    }
+
     /// Lays out an SPI0 frame on the pins: the clock its divisor asks for, the bit going out on
     /// MOSI and the bit coming back on MISO beside each of its edges.
     ///
@@ -824,6 +912,10 @@ pub const Bcm2835 = struct {
             }
             mask |= self.spi0_wave.mask;
             levels = (levels & ~self.spi0_wave.mask) | (self.spi0_wave.levels & self.spi0_wave.mask);
+            for (&self.i2c_wave) |*w| {
+                mask |= w.mask;
+                levels = (levels & ~w.mask) | (w.levels & w.mask);
+            }
         }
         _ = self.gpio.driveAlt(mask, levels);
     }
@@ -853,6 +945,12 @@ pub const Bcm2835 = struct {
     /// much of the time it is high, not when — and far too coarse for a protocol timed to the
     /// nanosecond, which is why those devices are kept off the board (`Kind.onChip`).
     pub fn advancePins(self: *Bcm2835) void {
+        // Where the buses tell what they put on their wires. Taken afresh every time: the chip
+        // is moved after it is made, so a pointer to it kept from then would not be to where it
+        // ended up.
+        for ([2]*i2c_mod.BscController{ &self.bsc0, &self.bsc1 }, 0..) |bsc, n| {
+            bsc.wire = if (self.follow_lines) .{ .ctx = self, .instance = @intCast(n), .f = i2cWireEvent } else null;
+        }
         // (A pin only picked up its channel when GPFSEL was written, which the channels know
         // nothing of: settle the pins first, so that `watchingPwmPins` sees them)
         self.applyAltPins(self.pwm.outputs());
@@ -862,6 +960,7 @@ pub const Bcm2835 = struct {
             self.uart0.tx_line.advance(now_ns);
             self.aux_uart.tx_line.advance(now_ns);
             self.spi0_wave.advance(now_ns);
+            for (&self.i2c_wave) |*w| w.advance(now_ns);
         } else {
             // Nothing can tell: a byte written is not kept waiting to be laid out as a frame,
             // so opening the pins does not show a burst of what went out before it was open
@@ -869,6 +968,10 @@ pub const Bcm2835 = struct {
             self.aux_uart.tx_line.clear();
             self.spi0_wave.clear();
             self.spi0_wave.mask = 0;
+            for (&self.i2c_wave) |*w| {
+                w.clear();
+                w.mask = 0;
+            }
         }
         self.applyAltPins(self.pwm.outputs());
         self.pollPinWatchers(self.nowNs());
@@ -891,6 +994,9 @@ pub const Bcm2835 = struct {
                 at_ns = @min(at_ns orelse t, t);
             }
             if (self.spi0_wave.nextEdgeNs(now_ns)) |t| at_ns = @min(at_ns orelse t, t);
+            for (&self.i2c_wave) |*w| {
+                if (w.nextEdgeNs(now_ns)) |t| at_ns = @min(at_ns orelse t, t);
+            }
         }
         const at = at_ns orelse return max_us;
         const now_ns = self.nowNs();
@@ -4185,4 +4291,97 @@ test "SPI0 draws no waveform for a clock the board's microseconds cannot tell ap
     soc.write32(base + spi_mod.Spi0.REG_CLK, 4096);
     soc.write32(base + spi_mod.Spi0.REG_FIFO, 0xb2);
     try std.testing.expect(soc.spi0_wave.busy());
+}
+
+test "an I2C transfer is laid out on its pins: a START, the address, and the ACK" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    const trace = try gpa.create(@import("../ui/signal_trace.zig").SignalTrace);
+    defer gpa.destroy(trace);
+    trace.* = .{};
+    soc.gpio.trace = trace;
+    soc.gpio.clock_us = &soc.timer.counter;
+    soc.follow_lines = true;
+    soc.setBmp280(true); // a sensor at 0x76 on I2C1, as it is wired on the header
+
+    // GPIO2 and GPIO3 to ALT0, which is where I2C1 reaches the header
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x00, (4 << 6) | (4 << 9)); // GPFSEL0
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("I2C1 SDA", soc.gpio.roleOf(2).name(&buf));
+    try std.testing.expectEqualStrings("I2C1 SCL", soc.gpio.roleOf(3).name(&buf));
+    const sda = @as(u64, 1) << 2;
+    const scl = @as(u64, 1) << 3;
+
+    // The divisor it comes out of reset with, which makes the bus 100 kHz: a 5 us clock half
+    const base = i2c_mod.BscController.BSC1_BASE;
+    const half_ns: u64 = 5000;
+    try std.testing.expectEqual(half_ns, @as(u64, 1500) * 1_000_000_000 / (2 * Bcm2835.BSC_CLOCK_HZ));
+
+    // A one-byte write to the sensor
+    soc.advancePins();
+    soc.write32(base + 0x0c, 0x76);
+    soc.write32(base + 0x08, 1);
+    soc.write32(base + 0x00, i2c_mod.BscController.C_I2CEN | i2c_mod.BscController.C_ST);
+
+    const at = struct {
+        fn levels(s: *Bcm2835, t: *const @import("../ui/signal_trace.zig").SignalTrace, ns: u64) u64 {
+            s.timer.counter = ns / 1000;
+            s.advancePins();
+            return t.at(s.timer.counter).levels;
+        }
+    }.levels;
+
+    // The bus is idle with both lines high, then SDA falls under a high clock: the START
+    // (SDA falls half a clock in, at 2.5 us, so the three quarter point is the microsecond
+    // that first shows it down)
+    try std.testing.expectEqual(scl | sda, at(&soc, trace, 0) & (scl | sda));
+    try std.testing.expectEqual(scl, at(&soc, trace, 3 * half_ns / 4) & (scl | sda));
+    try std.testing.expectEqual(@as(u64, 0), at(&soc, trace, half_ns) & (scl | sda));
+
+    // Then 0xec: the address 0x76 with a low bit saying it is being written to, most
+    // significant bit first, each bit held across the clock's high half
+    const addr_at = 2 * half_ns;
+    const want = [8]bool{ true, true, true, false, true, true, false, false };
+    for (want, 0..) |bit, k| {
+        const low = at(&soc, trace, addr_at + 2 * k * half_ns + half_ns / 2);
+        try std.testing.expectEqual(@as(u64, 0), low & scl);
+        try std.testing.expectEqual(bit, low & sda != 0);
+        const high = at(&soc, trace, addr_at + (2 * k + 1) * half_ns + half_ns / 2);
+        try std.testing.expect(high & scl != 0);
+        try std.testing.expectEqual(bit, high & sda != 0);
+    }
+
+    // And the sensor pulls SDA down for the ninth bit to say it is there
+    const ack_at = addr_at + 16 * half_ns;
+    try std.testing.expectEqual(@as(u64, 0), at(&soc, trace, ack_at + half_ns / 2) & sda);
+}
+
+test "a bus too fast for the board's microseconds is left alone rather than drawn wrong" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.follow_lines = true;
+    soc.setBmp280(true);
+    soc.write32(gpio_mod.Gpio.BASE_ADDR + 0x00, (4 << 6) | (4 << 9));
+    soc.advancePins(); // which is where a bus is given somewhere to tell what it puts on its wire
+    const base = i2c_mod.BscController.BSC1_BASE;
+
+    // 1 MHz, which is a 500 ns clock half: inside the microsecond the pins are recorded at
+    soc.write32(base + 0x14, 150);
+    soc.write32(base + 0x0c, 0x76);
+    soc.write32(base + 0x08, 1);
+    soc.write32(base + 0x00, i2c_mod.BscController.C_I2CEN | i2c_mod.BscController.C_ST);
+    try std.testing.expect(!soc.i2c_wave[1].busy());
+
+    // Back at 100 kHz the same transfer is laid out
+    soc.write32(base + 0x14, 1500);
+    soc.write32(base + 0x00, i2c_mod.BscController.C_I2CEN | i2c_mod.BscController.C_ST);
+    try std.testing.expect(soc.i2c_wave[1].busy());
 }
