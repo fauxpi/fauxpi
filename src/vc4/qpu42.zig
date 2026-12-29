@@ -435,13 +435,17 @@ pub const BranchCond = enum(u3) {
 /// slot's bits for a target, so a branch can carry neither arithmetic nor a condition code.
 pub const Branch = struct {
     cond: BranchCond = .always,
-    /// Bytes from the instruction after the branch's delay slots.
+    /// The target. For a relative branch (`bdi` 1) this is bytes from the instruction after the
+    /// branch's delay slots; for an absolute one (`bdi` 0) it is the address itself.
     offset: u32 = 0,
     /// Whether to add the register file's `raddr_a` to the target.
     ub: bool = false,
     raddr_a: u6 = 0,
     msfign: u2 = 0,
+    /// How the branch arrives at its target: 0 absolute, 1 relative, 2 the link register, 3 a
+    /// register of the file.
     bdi: u2 = 0,
+    /// The same, for the uniform stream's pointer, which only moves when `ub` is set.
     bdu: u3 = 0,
 };
 
@@ -946,6 +950,27 @@ fn mulSrcCount(op: MulOp) u2 {
 /// Builds an instruction from a decoded one, for the tests to read back. Only the forms the
 /// tests use are handled faithfully; it is not a compiler's packer and makes no attempt at the
 /// operand reordering the real one does to save a bit.
+/// Builds a branch, the counterpart to `encode` for the other form. Returns null for a target
+/// the form cannot carry: the low three bits of the address are not stored, instructions being
+/// eight bytes, so a target that is not a multiple of eight cannot be said at all.
+pub fn encodeBranch(b: Branch) ?Inst {
+    if (b.offset % 8 != 0) return null;
+    // The signal field is what marks the form, and only its top two bits are read: the decoder
+    // checks `sig_bits & 24 == 16`, so sixteen is the value that says branch and nothing else.
+    var inst: Inst = @as(u64, 16) << SIG_SHIFT;
+    // The target is split in two, its low three bits dropped. Bits 3..23 sit in one field and
+    // bits 24..31 in another, which is why a branch's address arrives in two pieces.
+    inst |= @as(u64, (b.offset >> 3) & 0x1f_ffff) << BRANCH_ADDR_LOW_SHIFT;
+    inst |= @as(u64, (b.offset >> 24) & 0xff) << BRANCH_ADDR_HIGH_SHIFT;
+    inst |= @as(u64, @backingInt(b.cond)) << BRANCH_COND_SHIFT;
+    inst |= @as(u64, b.raddr_a) << RADDR_A_SHIFT;
+    inst |= @as(u64, b.msfign) << BRANCH_MSFIGN_SHIFT;
+    inst |= @as(u64, b.bdi) << BRANCH_BDI_SHIFT;
+    inst |= @as(u64, b.bdu) << BRANCH_BDU_SHIFT;
+    if (b.ub) inst |= BRANCH_UB_BIT;
+    return inst;
+}
+
 pub fn encode(a: Alu) ?Inst {
     var sig_bits: ?u5 = null;
     for (sig_table, 0..) |e, i| {
@@ -1238,6 +1263,34 @@ test "a small immediate stands in for a register read" {
     try std.testing.expectEqual(@as(u32, 3), smallImm(3));
     try std.testing.expectEqual(@as(u32, @bitCast(@as(i32, -1))), smallImm(31));
     try std.testing.expectEqual(@as(u32, 0x43000000), smallImm(47));
+}
+
+test "a branch survives being encoded and read back" {
+    // The target is stored in two pieces with its low three bits dropped, so a round trip is
+    // what catches a field packed at the wrong shift or a piece of the address left behind.
+    // A target above sixteen megabytes exercises the high piece, which a program small enough
+    // to fit in the low one would never reach.
+    const b: Branch = .{
+        .cond = .anyna,
+        .offset = (3 << 24) | (0x1234 << 3),
+        .raddr_a = 21,
+        .msfign = 2,
+        .bdi = 3,
+        .bdu = 5,
+        .ub = true,
+    };
+    const back = decode(encodeBranch(b).?).?.branch;
+    try std.testing.expectEqual(b.cond, back.cond);
+    try std.testing.expectEqual(b.offset, back.offset);
+    try std.testing.expectEqual(b.raddr_a, back.raddr_a);
+    try std.testing.expectEqual(b.msfign, back.msfign);
+    try std.testing.expectEqual(b.bdi, back.bdi);
+    try std.testing.expectEqual(b.bdu, back.bdu);
+    try std.testing.expectEqual(b.ub, back.ub);
+
+    // An instruction is eight bytes, so the form has nowhere to put a target that is not a
+    // multiple of eight rather than quietly rounding one.
+    try std.testing.expect(encodeBranch(.{ .offset = 4 }) == null);
 }
 
 test "a branch is a form of its own, not an instruction with a signal" {
