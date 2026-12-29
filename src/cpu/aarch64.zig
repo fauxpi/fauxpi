@@ -32,6 +32,122 @@ pub const PstateFlags = struct {
 };
 
 /// Decodes an ARMv8 A64 logical immediate `(N, imms, immr)` into a 64-bit replicated bitmask.
+/// Which floating-point operation an AdvSIMD three-same encoding names. The group packs two
+/// operations into most opcodes, chosen by bit 23, and another pair by bit 29, which is why the
+/// names here do not line up one to one with the five-bit opcode.
+pub const FpThreeSame = enum {
+    fadd,
+    fsub,
+    fmul,
+    fmulx,
+    fdiv,
+    fmax,
+    fmin,
+    fmaxnm,
+    fminnm,
+    fabd,
+    fmla,
+    fmls,
+    frecps,
+    frsqrts,
+    fcmeq,
+    fcmge,
+    fcmgt,
+    facge,
+    facgt,
+    faddp,
+    fmaxp,
+    fminp,
+    fmaxnmp,
+    fminnmp,
+};
+
+/// The operation an AdvSIMD three-same word names, or null where the encoding is not one of the
+/// floating-point ones. `u` is bit 29 and `a` bit 23, the two selectors; the opcode is bits 15
+/// to 11, and only values from 0b11000 up are floating-point at all.
+pub fn fpThreeSameOp(u: bool, a: bool, opcode: u5) ?FpThreeSame {
+    if (opcode < 0b11000) return null;
+    return switch (opcode) {
+        0b11000 => if (!u) (if (a) .fminnm else .fmaxnm) else (if (a) .fminnmp else .fmaxnmp),
+        0b11001 => if (u) null else (if (a) .fmls else .fmla),
+        0b11010 => if (!u) (if (a) .fsub else .fadd) else (if (a) .fabd else .faddp),
+        0b11011 => if (a) null else (if (u) .fmul else .fmulx),
+        0b11100 => if (!u) (if (a) null else .fcmeq) else (if (a) .fcmgt else .fcmge),
+        0b11101 => if (!u) null else (if (a) .facgt else .facge),
+        0b11110 => if (!u) (if (a) .fmin else .fmax) else (if (a) .fminp else .fmaxp),
+        0b11111 => if (!u) (if (a) .frsqrts else .frecps) else (if (a) null else .fdiv),
+        else => null,
+    };
+}
+
+/// Whether the operation takes its two inputs from neighbouring lanes of one register rather than
+/// from the same lane of two: the pairwise ones walk the first register's lanes in twos and then
+/// the second's, which is how a reduction is written.
+pub fn fpThreeSameIsPairwise(op: FpThreeSame) bool {
+    return switch (op) {
+        .faddp, .fmaxp, .fminp, .fmaxnmp, .fminnmp => true,
+        else => false,
+    };
+}
+
+/// Whether the operation answers with a lane of all ones or all noughts rather than with a
+/// number, which is what a comparison writes so that the result can be used as a mask.
+pub fn fpThreeSameIsCompare(op: FpThreeSame) bool {
+    return switch (op) {
+        .fcmeq, .fcmge, .fcmgt, .facge, .facgt => true,
+        else => false,
+    };
+}
+
+/// One lane of a floating-point three-same operation. `d` is what the destination lane already
+/// held, which only the multiply-accumulate pair reads.
+///
+/// `fmax` and `fmin` answer with a NaN when either input is one; the `nm` pair answer with the
+/// other input instead, which is the whole difference between them. `fmulx` is a multiply whose
+/// answer for nought times infinity is two rather than a NaN, because it exists to be used by the
+/// reciprocal step that follows it.
+pub fn fpThreeSameLane(comptime T: type, op: FpThreeSame, x: T, y: T, d: T) T {
+    return switch (op) {
+        .fadd, .faddp => x + y,
+        .fsub => x - y,
+        .fmul => x * y,
+        .fdiv => x / y,
+        .fabd => @abs(x - y),
+        .fmla => d + x * y,
+        .fmls => d - x * y,
+        .frecps => 2.0 - x * y,
+        .frsqrts => (3.0 - x * y) / 2.0,
+        .fmulx => blk: {
+            const zero_and_inf = (x == 0.0 and std.math.isInf(y)) or (std.math.isInf(x) and y == 0.0);
+            if (zero_and_inf) {
+                const negative = std.math.signbit(x) != std.math.signbit(y);
+                break :blk if (negative) -2.0 else 2.0;
+            }
+            break :blk x * y;
+        },
+        .fmax, .fmaxp => if (std.math.isNan(x) or std.math.isNan(y)) std.math.nan(T) else @max(x, y),
+        .fmin, .fminp => if (std.math.isNan(x) or std.math.isNan(y)) std.math.nan(T) else @min(x, y),
+        .fmaxnm, .fmaxnmp => if (std.math.isNan(x)) y else if (std.math.isNan(y)) x else @max(x, y),
+        .fminnm, .fminnmp => if (std.math.isNan(x)) y else if (std.math.isNan(y)) x else @min(x, y),
+        // A comparison does not come through here.
+        .fcmeq, .fcmge, .fcmgt, .facge, .facgt => unreachable,
+    };
+}
+
+/// Whether a lane of a floating-point comparison is true. The `ac` pair compare magnitudes, which
+/// is what makes them different from the others, and every one of them is false where either
+/// input is a NaN.
+pub fn fpThreeSameTest(comptime T: type, op: FpThreeSame, x: T, y: T) bool {
+    return switch (op) {
+        .fcmeq => x == y,
+        .fcmge => x >= y,
+        .fcmgt => x > y,
+        .facge => @abs(x) >= @abs(y),
+        .facgt => @abs(x) > @abs(y),
+        else => unreachable,
+    };
+}
+
 pub fn decodeLogicalImm(sf: u1, n: u1, imms: u6, immr: u6) ?u64 {
     const not_imms: u7 = (~@as(u7, imms)) & 0x3f;
     const combined: u7 = (@as(u7, n) << 6) | not_imms;
@@ -8198,6 +8314,54 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                     return;
                 }
 
+                // The floating-point half of the group, which shares this encoding class with the
+                // integer operations above and is told apart only by the opcode being 0b11000 or
+                // more. Everything here used to fall out of this function having done nothing:
+                // the lanes kept whatever they held, so a shader's colours arrived unscaled and a
+                // frame came out white, with nothing anywhere saying an instruction was skipped.
+                if (fpThreeSameOp(u, ((inst >> 23) & 1) != 0, opcode)) |fop| {
+                    const double = ((inst >> 22) & 1) != 0;
+                    const fp_ebits: u7 = if (double) 64 else 32;
+                    const fp_lanes: usize = (if (q) @as(usize, 128) else 64) / fp_ebits;
+                    const pairwise = fpThreeSameIsPairwise(fop);
+                    const compare = fpThreeSameIsCompare(fop);
+                    const vd = cpu.vfp.v[rd];
+                    var out: u128 = 0;
+                    for (0..fp_lanes) |i| {
+                        // A pairwise operation reads two neighbours: the first register's lanes
+                        // fill the low half of the answer and the second register's the high.
+                        const half = fp_lanes / 2;
+                        const src = if (!pairwise) va else (if (i < half) va else vb);
+                        const idx_x = if (!pairwise) i else (if (i < half) i * 2 else (i - half) * 2);
+                        const idx_y = if (!pairwise) i else idx_x + 1;
+                        const other = if (pairwise) src else vb;
+                        const sx: u7 = @intCast(idx_x * fp_ebits);
+                        const sy: u7 = @intCast(idx_y * fp_ebits);
+                        const sd: u7 = @intCast(i * fp_ebits);
+                        var lane: u64 = 0;
+                        if (!double) {
+                            const x: f32 = @bitCast(@as(u32, @truncate(src >> sx)));
+                            const y: f32 = @bitCast(@as(u32, @truncate(other >> sy)));
+                            const dv: f32 = @bitCast(@as(u32, @truncate(vd >> sd)));
+                            lane = if (compare)
+                                (if (fpThreeSameTest(f32, fop, x, y)) 0xffff_ffff else 0)
+                            else
+                                @as(u32, @bitCast(fpThreeSameLane(f32, fop, x, y, dv)));
+                        } else {
+                            const x: f64 = @bitCast(@as(u64, @truncate(src >> sx)));
+                            const y: f64 = @bitCast(@as(u64, @truncate(other >> sy)));
+                            const dv: f64 = @bitCast(@as(u64, @truncate(vd >> sd)));
+                            lane = if (compare)
+                                (if (fpThreeSameTest(f64, fop, x, y)) 0xffff_ffff_ffff_ffff else 0)
+                            else
+                                @as(u64, @bitCast(fpThreeSameLane(f64, fop, x, y, dv)));
+                        }
+                        out |= @as(u128, lane) << sd;
+                    }
+                    cpu.vfp.v[rd] = out & mask;
+                    return;
+                }
+
                 const ebits: u7 = @as(u7, 8) << size;
                 const total_bits: usize = if (q) 128 else 64;
                 const lanes: usize = total_bits / ebits;
@@ -8642,6 +8806,78 @@ test "AArch64 pre-decoded NEON/FP load-store (LDR/STR/LDP/STP Q/D)" {
     try std.testing.expectEqual(q1_val, std.mem.readInt(u128, ram[0x3110..][0..16], .little));
     try std.testing.expectEqual(q1_val, std.mem.readInt(u128, ram[0x3130..][0..16], .little));
     try std.testing.expectEqual(@as(u64, @truncate(q0_val)), std.mem.readInt(u64, ram[0x3140..][0..8], .little));
+}
+
+test "a vector floating-point three-same word names the operation the chip names" {
+    // Two words a compiler actually emitted, read out of the test guest with objdump:
+    // `fdiv v0.4s, v0.4s, v1.4s` and `fdiv v19.2s, v20.2s, v19.2s`. Both reached this group and
+    // matched none of its integer operations, so both did nothing at all.
+    const words = [_]u32{ 0x6e21_fc00, 0x2e33_fe93 };
+    for (words) |inst| {
+        // The class every three-same operation shares, floating-point or not.
+        try std.testing.expectEqual(@as(u32, 0x0e20_0400), inst & 0x9f20_0400);
+        const u = ((inst >> 29) & 1) != 0;
+        const a = ((inst >> 23) & 1) != 0;
+        const opcode: u5 = @truncate(inst >> 11);
+        try std.testing.expectEqual(FpThreeSame.fdiv, fpThreeSameOp(u, a, opcode).?);
+    }
+
+    // The rest of the group, by the two selectors and the opcode rather than by whole words, so
+    // that the table is held down without inventing encodings for it.
+    try std.testing.expectEqual(FpThreeSame.fadd, fpThreeSameOp(false, false, 0b11010).?);
+    try std.testing.expectEqual(FpThreeSame.fsub, fpThreeSameOp(false, true, 0b11010).?);
+    try std.testing.expectEqual(FpThreeSame.faddp, fpThreeSameOp(true, false, 0b11010).?);
+    try std.testing.expectEqual(FpThreeSame.fabd, fpThreeSameOp(true, true, 0b11010).?);
+    try std.testing.expectEqual(FpThreeSame.fmul, fpThreeSameOp(true, false, 0b11011).?);
+    try std.testing.expectEqual(FpThreeSame.fmulx, fpThreeSameOp(false, false, 0b11011).?);
+    try std.testing.expectEqual(FpThreeSame.fmax, fpThreeSameOp(false, false, 0b11110).?);
+    try std.testing.expectEqual(FpThreeSame.fmin, fpThreeSameOp(false, true, 0b11110).?);
+    try std.testing.expectEqual(FpThreeSame.fcmeq, fpThreeSameOp(false, false, 0b11100).?);
+    try std.testing.expectEqual(FpThreeSame.fcmgt, fpThreeSameOp(true, true, 0b11100).?);
+
+    // An integer operation of the same class is not one of these: the opcode decides, and
+    // everything below 0b11000 belongs to the half this group does not cover.
+    try std.testing.expectEqual(@as(?FpThreeSame, null), fpThreeSameOp(false, false, 0b10000));
+    // ADD, which is opcode 0b10000 with the bit 23 selector set, must not be read as a float.
+    try std.testing.expectEqual(@as(?FpThreeSame, null), fpThreeSameOp(true, true, 0b00011));
+}
+
+test "a lane of a vector floating-point operation answers what the chip answers" {
+    // The division that started this: a colour channel scaled into nought-to-one. Reading the
+    // lane unchanged, which is what a skipped instruction leaves, gives 128 and a white pixel.
+    try std.testing.expectEqual(@as(f32, 128.0 / 255.0), fpThreeSameLane(f32, .fdiv, 128.0, 255.0, 0.0));
+    try std.testing.expectEqual(@as(f32, 7.0), fpThreeSameLane(f32, .fadd, 3.0, 4.0, 0.0));
+    try std.testing.expectEqual(@as(f32, -1.0), fpThreeSameLane(f32, .fsub, 3.0, 4.0, 0.0));
+    try std.testing.expectEqual(@as(f32, 12.0), fpThreeSameLane(f32, .fmul, 3.0, 4.0, 0.0));
+    try std.testing.expectEqual(@as(f32, 1.0), fpThreeSameLane(f32, .fabd, 3.0, 4.0, 0.0));
+    try std.testing.expectEqual(@as(f64, 0.5), fpThreeSameLane(f64, .fdiv, 1.0, 2.0, 0.0));
+
+    // The accumulating pair are the only ones that read the destination, so a model that ignored
+    // it would answer 12 and -12 here instead.
+    try std.testing.expectEqual(@as(f32, 22.0), fpThreeSameLane(f32, .fmla, 3.0, 4.0, 10.0));
+    try std.testing.expectEqual(@as(f32, -2.0), fpThreeSameLane(f32, .fmls, 3.0, 4.0, 10.0));
+
+    // Where one input is a NaN the plain pair answer with a NaN and the `nm` pair with the other
+    // input: that is the whole difference between them, and the one thing worth pinning.
+    const nan = std.math.nan(f32);
+    try std.testing.expect(std.math.isNan(fpThreeSameLane(f32, .fmax, nan, 1.0, 0.0)));
+    try std.testing.expect(std.math.isNan(fpThreeSameLane(f32, .fmin, 1.0, nan, 0.0)));
+    try std.testing.expectEqual(@as(f32, 1.0), fpThreeSameLane(f32, .fmaxnm, nan, 1.0, 0.0));
+    try std.testing.expectEqual(@as(f32, 1.0), fpThreeSameLane(f32, .fminnm, 1.0, nan, 0.0));
+
+    // Nought times infinity is two for `fmulx`, where a plain multiply gives a NaN.
+    try std.testing.expectEqual(@as(f32, 2.0), fpThreeSameLane(f32, .fmulx, 0.0, std.math.inf(f32), 0.0));
+    try std.testing.expectEqual(@as(f32, -2.0), fpThreeSameLane(f32, .fmulx, -0.0, std.math.inf(f32), 0.0));
+
+    // The comparisons, including the two that compare magnitudes, and a NaN making every one of
+    // them false.
+    try std.testing.expect(fpThreeSameTest(f32, .fcmeq, 2.0, 2.0));
+    try std.testing.expect(fpThreeSameTest(f32, .fcmge, 3.0, 2.0));
+    try std.testing.expect(!fpThreeSameTest(f32, .fcmgt, 2.0, 2.0));
+    try std.testing.expect(fpThreeSameTest(f32, .facgt, -3.0, 2.0));
+    try std.testing.expect(!fpThreeSameTest(f32, .fcmgt, -3.0, 2.0));
+    try std.testing.expect(!fpThreeSameTest(f32, .fcmeq, nan, nan));
+    try std.testing.expect(!fpThreeSameTest(f32, .fcmge, nan, 1.0));
 }
 
 test "AArch64 pre-decoded scalar FP and NEON vector fast-paths" {
