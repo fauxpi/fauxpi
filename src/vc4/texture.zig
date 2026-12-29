@@ -1105,6 +1105,53 @@ test "an EAC block's alpha steps from a base by a scaled modifier" {
     try testing.expectEqual(@as(u8, 0), eacAlpha(&b, 3, 3));
 }
 
+test "an EAC block packs three bits a pixel from the far end, not the near one" {
+    // An EAC selector is not laid out like an ETC1 one: three bits a pixel, most significant
+    // first, counting *down* from pixel (3,3). Reading them in the other order gives every pixel
+    // someone else's selector, which still looks like a texture and is not one.
+    var b: [8]u8 = @splat(0);
+    b[0] = 0; // base
+    b[1] = 0x10; // multiplier 1, table 0
+    // The very last three bits of the block belong to pixel (3,3), so setting them to seven
+    // gives that pixel table 0's last entry and leaves every other pixel on its first.
+    b[7] = 0x07;
+    // Table 0 is { -3, -6, -9, -15, 2, 5, 8, 14 }: entry seven is 14, entry zero is -3.
+    try testing.expectEqual(@as(u8, 14), eacAlpha(&b, 3, 3));
+    try testing.expectEqual(@as(u8, 0), eacAlpha(&b, 0, 0)); // -3, clamped
+    // And the first three bits of the selector word belong to pixel (0,0).
+    var c: [8]u8 = @splat(0);
+    c[1] = 0x10;
+    c[2] = 0xe0; // the top three bits of the first selector byte
+    try testing.expectEqual(@as(u8, 14), eacAlpha(&c, 0, 0));
+    try testing.expectEqual(@as(u8, 0), eacAlpha(&c, 3, 3));
+}
+
+test "a BC3 alpha block's two readings put different values at the same index" {
+    // Which endpoint is larger chooses between eight interpolated values and six plus a fully
+    // clear and a fully opaque. The two readings disagree at every index between, so a reader
+    // that only knew one would be wrong on about half of all blocks -- and the values are what
+    // show it, since both orderings give *some* spread.
+    var b: [8]u8 = @splat(0);
+    b[0] = 210;
+    b[1] = 10;
+    // Selector two for pixel (0,0): the low three bits of the selector word.
+    b[2] = 2;
+    // a0 > a1, so index two is six sevenths of the way from a0 to a1.
+    try testing.expectEqual(@as(u8, @intCast((6 * 210 + 1 * 10) / 7)), bc3Alpha(&b, 0, 0));
+
+    // Swap them, and index two is instead four fifths of the way from a0 to a1 -- a different
+    // number from the same bits, which is the whole point.
+    b[0] = 10;
+    b[1] = 210;
+    try testing.expectEqual(@as(u8, @intCast((4 * 10 + 1 * 210) / 5)), bc3Alpha(&b, 0, 0));
+    // And in that reading index six and seven are the two extremes rather than interpolations,
+    // which is what gives a cutout its hard edge.
+    b[2] = 6;
+    try testing.expectEqual(@as(u8, 0), bc3Alpha(&b, 0, 0));
+    b[2] = 7;
+    try testing.expectEqual(@as(u8, 255), bc3Alpha(&b, 0, 0));
+}
+
 test "an R11 block's multiplier of zero means one, not nothing" {
     // The field cannot spell one, so zero stands for it -- and the step is then taken unscaled
     // rather than multiplied away. A reader that took zero at face value would flatten every
@@ -1113,12 +1160,13 @@ test "an R11 block's multiplier of zero means one, not nothing" {
     var b: [8]u8 = @splat(0);
     b[0] = 128;
     b[1] = 0x00; // multiplier 0, table 0
-    const flat = eac11(&b, 3, 3, false);
-    b[1] = 0x10; // multiplier 1
-    const scaled = eac11(&b, 3, 3, false);
-    // Multiplier one scales the step by eight; multiplier zero does not scale it at all.
-    try testing.expect(flat != scaled);
-    try testing.expect(flat > scaled);
+    // Base 128 is 1028 before the step; table 0's first entry is -3. Unscaled that is 1025, and
+    // a reader that took the multiplier at face value would multiply the step away and get 1028
+    // -- which is still less than the scaled answer, so comparing the two tells nothing. The
+    // value itself is what distinguishes them.
+    try testing.expectApproxEqAbs(@as(f32, 1025) / 2047.0, eac11(&b, 3, 3, false), 0.0001);
+    b[1] = 0x10; // multiplier 1, which scales the same step by eight
+    try testing.expectApproxEqAbs(@as(f32, 1004) / 2047.0, eac11(&b, 3, 3, false), 0.0001);
 }
 
 test "a BC1 block's fourth colour is a hole only when the endpoints are in the second order" {

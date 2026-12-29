@@ -3365,6 +3365,44 @@ test "a depth store spells its value the way its own format asks for" {
     try testing.expectEqual(@as(u32, 0), packed_zs >> 24);
 }
 
+test "each depth and stencil format is the size the chip gives it" {
+    // The sizes cannot be checked through a store alone: a cleared stencil is zero, so a buffer
+    // written four bytes at a time holds the same zeros as one written a byte at a time. The
+    // sizes themselves are what a wrong one trespasses with -- four bytes of a format that is
+    // one tramples the three pixels after it.
+    try testing.expectEqual(@as(?u32, 4), storeBytesPerPixel(40)); // d32f
+    try testing.expectEqual(@as(?u32, 4), storeBytesPerPixel(41)); // d24
+    try testing.expectEqual(@as(?u32, 2), storeBytesPerPixel(42)); // d16
+    try testing.expectEqual(@as(?u32, 4), storeBytesPerPixel(43)); // d24s8
+    try testing.expectEqual(@as(?u32, 1), storeBytesPerPixel(44)); // s8
+    // And a format this model does not write still gets nothing rather than a guessed size.
+    try testing.expectEqual(@as(?u32, null), storeBytesPerPixel(39));
+}
+
+test "a store naming a buffer the chip has no name for writes nothing" {
+    // Four bits name the buffer and only twelve of the sixteen mean anything. A model that took
+    // anything above eight for a depth buffer would write a frame's depth at the address of
+    // whatever the driver meant by a value it never sends -- so the unnamed ones are left alone.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    for ([_]u4{ 12, 13, 14, 15 }) |buffer| {
+        try renderStored(ram, .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } }, 0xff80_4020, .{
+            .buffer = buffer,
+            .image_format = 40,
+        });
+        // Nothing at all: the whole first row of the target is untouched.
+        for (0..tile_size) |x| {
+            try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[Scene.target + x * 4 ..][0..4], .little));
+        }
+    }
+    // And buffer eleven, which the chip does name, still writes.
+    try renderStored(ram, .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } }, 0xff80_4020, .{
+        .buffer = 11,
+        .image_format = 43,
+    });
+    try testing.expectEqual(@as(u32, 0x00ff_ffff), std.mem.readInt(u32, ram[Scene.target + (tile_size - 1) * 4 ..][0..4], .little));
+}
+
 test "a stencil store writes one byte a pixel, not four" {
     // S8 is a byte a pixel, so writing a word would put each pixel's stencil four pixels apart
     // and trample the three after it. The cleared stencil is zero, so this writes a known value

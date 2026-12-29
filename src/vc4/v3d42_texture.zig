@@ -1485,11 +1485,37 @@ test "a level past the first is minified from a power-of-two padding, not from t
     // not four and one, because everything past level one is minified from level one rounded up
     // to a power of two. Getting this wrong puts every level after the second at the wrong
     // address, so a texture reads correctly until something samples far enough down it.
-    const nine = levelLayout(.rgba8, 9, 9, 3, true, false).?;
-    // Level two of a nine-wide image: level one is five, padded to eight, halved to four.
-    try testing.expectEqual(@as(u32, 4), nine[2].width);
+    // Asserted on the rule itself, because a level's recorded width is padded out to whole
+    // microtiles afterwards and that padding swallows the difference at most sizes: halving nine
+    // gives four, already a power of two, and halving ten gives five, which pads back up to the
+    // same four. The rule is where the two readings actually part company.
+    //
+    // Ten halves to five, which rounds up to eight and halves again to four. A model that
+    // skipped the rounding would get two.
+    try testing.expectEqual(@as(u32, 4), dimensionMpad(10, 2, 1));
+    try testing.expectEqual(@as(u32, 2), dimensionMpad(10, 3, 1));
+    // And a size where the rounding survives the padding, so the laid-out level shows it too:
+    // thirty-four halves to seventeen, which rounds up to thirty-two and halves to sixteen.
+    const wide = levelLayout(.rgba8, 34, 34, 3, true, false).?;
+    try testing.expectEqual(@as(u32, 16), wide[2].width);
+    // A power of two needs no rounding, and comes out the same either way.
     const eight = levelLayout(.rgba8, 8, 8, 3, true, false).?;
     try testing.expectEqual(@as(u32, 4), eight[1].width);
+}
+
+test "a compressed level's padding is counted in blocks, not in pixels" {
+    // The same rule again, where it is easiest to get wrong: the power-of-two padding applies to
+    // the level's size *in blocks*. A sixty-four pixel ETC1 level is sixteen blocks across, so
+    // level two is four blocks -- counting the padding in pixels would make it sixteen, and every
+    // level past the first would then be read from the wrong place.
+    const etc = levelLayout(.rgb8_etc2, 64, 64, 3, true, false).?;
+    try testing.expectEqual(@as(u32, 16), etc[0].width);
+    try testing.expectEqual(@as(u32, 8), etc[1].width);
+    try testing.expectEqual(@as(u32, 4), etc[2].width);
+    // And an uncompressed texture of the same pixel size counts the same levels in pixels.
+    const plain = levelLayout(.rgba8, 64, 64, 3, true, false).?;
+    try testing.expectEqual(@as(u32, 64), plain[0].width);
+    try testing.expectEqual(@as(u32, 16), plain[2].width);
 }
 
 test "a level's arrangement follows that level's own size" {
@@ -1586,13 +1612,68 @@ test "a layered lookup reads the layer the third coordinate names" {
     const l2 = try sampleAt(&m, tex, .{}, .{ .s = 0, .t = 0, .r = 2, .unnormalized = true }, null);
     try testing.expectEqual(@as(f32, 0.0), l2[0]);
     try testing.expectEqual(@as(f32, 1.0), l2[1]);
-    // A layer past the last is clamped rather than read from beyond the image.
+    // A layer past the last is clamped to the last, which is only observable if the last layer
+    // holds something: reading past the end of a zeroed buffer gives zero, and so does a layer
+    // that happens to be zero. Blue in the last of the four says which of the two happened.
+    std.mem.writeInt(u32, ram[base + 3 * stride ..][0..4], 0x00ff_0000, .little);
     const far = try sampleAt(&m, tex, .{}, .{ .s = 0, .t = 0, .r = 99, .unnormalized = true }, null);
-    try testing.expectEqual(@as(f32, 0.0), far[0]);
+    try testing.expectEqual(@as(f32, 1.0), far[2]);
     // And a texture with one layer ignores the coordinate entirely, which is what keeps an
     // ordinary 2D lookup from reading off the end when a stale R is still latched.
     var flat = tex;
     flat.depth = 1;
     const only = try sampleAt(&m, flat, .{}, .{ .s = 0, .t = 0, .r = 3, .unnormalized = true }, null);
     try testing.expectEqual(@as(f32, 1.0), only[0]);
+}
+
+test "a compressed texture marked sRGB is converted too, not only an uncompressed one" {
+    // The conversion sits on two paths -- the plain one and the block one -- and a texture that
+    // is both compressed and sRGB is the common case for colour art, so the block path needs it
+    // as much as the other. A model that converted only on one path would light every compressed
+    // sRGB texture too brightly.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    // An individual ETC1 block whose first half is a mid grey: 0x88 per channel gives a base of
+    // eight in four bits, which widens to 0x88.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x88, 0x88, 0x88, 0x00, 0, 0, 0, 0 });
+
+    var tex = etcTexture(base, 4, 4);
+    const plain = try texelAt(&m, tex, 0, 0);
+    tex.srgb = true;
+    const converted = try texelAt(&m, tex, 0, 0);
+    // The curve pulls a mid grey a long way down; whatever the exact value, converted must be
+    // well below the stored one rather than equal to it.
+    try testing.expect(converted[0] < plain[0] - 0.1);
+    try testing.expectApproxEqAbs(srgbToLinear(.{ plain[0], 0, 0, 1 })[0], converted[0], 0.001);
+}
+
+test "trilinear filtering blends the two levels, rather than keeping the nearer one" {
+    // A fractional level of detail with mipmap filtering asks for a blend of the level below and
+    // the level above. Without it a minified texture steps visibly as it crosses a level
+    // boundary, which is exactly what mipmapping was supposed to hide.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var tex: TextureState = .{ .base = 0x8000, .width = 32, .height = 32, .format = .rgba8 };
+    tex.max_level = 2;
+    const levels = levelLayout(tex.format, tex.width, tex.height, tex.max_level, true, false).?;
+    // Level zero black, level one full red.
+    std.mem.writeInt(u32, ram[tex.base..][0..4], 0x0000_0000, .little);
+    std.mem.writeInt(u32, ram[tex.base - levels[1].below_base ..][0..4], 0x0000_00ff, .little);
+
+    // Mipmap filtering on, and a level of detail exactly between the two.
+    const samp: SamplerState = .{ .mip_nearest = false };
+    const mid = try sample(&m, tex, samp, 0, 0, true, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), mid[0], 0.01);
+    // A quarter of the way, and the weight follows the fraction rather than snapping.
+    const quarter = try sample(&m, tex, samp, 0, 0, true, 0.25);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), quarter[0], 0.01);
+    // With mipmap filtering off the same level of detail keeps the nearer level alone.
+    const snapped = try sample(&m, tex, .{ .mip_nearest = true }, 0, 0, true, 0.5);
+    try testing.expectEqual(@as(f32, 0.0), snapped[0]);
 }

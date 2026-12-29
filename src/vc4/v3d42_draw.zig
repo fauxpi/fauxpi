@@ -2590,3 +2590,34 @@ test "the stencil a triangle uses is the one its own facing was given" {
     // Back where it started: the two facings moved it in opposite directions.
     try testing.expectEqual(@as(u8, 100), after_both);
 }
+
+test "a lane standing in for a pixel off the tile does not count that pixel twice" {
+    // A tile whose width or height is odd has a quad hanging off its edge, and the lane for the
+    // pixel that is not there is filled from the quad's own origin so the quad keeps its shape.
+    // That lane must be a helper and nothing more: testing it again would apply the origin
+    // pixel's stencil operation a second time, so a pixel counted once would be counted twice --
+    // which for a shadow volume is the difference between lit and shadowed.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const unifs = colorUniforms(0xffff_ffff);
+
+    // Five by five: the quads at x=4 and y=4 each hang halfway off.
+    var tile: Tile = .{ .width = 5, .height = 5 };
+    tile.clear(0xff00_0000, 1.0, 0);
+
+    var st = stencilNoop();
+    st.pass_op = .incr;
+
+    // A triangle covering the whole tile, so every pixel passes and is counted exactly once.
+    const v0: ShadedVertex = .{ .xy = packXy(0, 0) };
+    const v1: ShadedVertex = .{ .xy = packXy(16, 0) };
+    const v2: ShadedVertex = .{ .xy = packXy(0, 16) };
+    try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .stencil_front = st });
+
+    // The pixel at the origin of the hanging quads is the one a second test would reach.
+    try testing.expectEqual(@as(u8, 1), tile.stencil[tile.index(4, 0, 0)]);
+    try testing.expectEqual(@as(u8, 1), tile.stencil[tile.index(0, 4, 0)]);
+    try testing.expectEqual(@as(u8, 1), tile.stencil[tile.index(4, 4, 0)]);
+    // And an ordinary pixel well inside the tile, for comparison.
+    try testing.expectEqual(@as(u8, 1), tile.stencil[tile.index(1, 1, 0)]);
+}
