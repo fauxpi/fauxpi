@@ -25,10 +25,10 @@
 //! The decoding itself is shared with the VideoCore IV's texture unit, which reads the same
 //! blocks; only the addressing differs between the two cores.
 //!
-//! What is not here: ETC2's own three block modes (T, H and planar, which an ETC1 encoder never
-//! emits but an ETC2 one may), the rest of the compressed formats (EAC, BC, ASTC), YUV, 3D and
-//! cube images, and mipmap levels past the first. A lookup that needs one of those is refused
-//! rather than guessed at, which `qpu42_sim.zig` turns into the shader failing.
+//! What is not here: ASTC, YUV, and 3D and cube images. Nor is a level of detail the chip would
+//! have worked out for itself, which needs the rate a coordinate changes at across a quad. A
+//! lookup that needs one of those is refused rather than guessed at, which `qpu42_sim.zig` turns
+//! into the shader failing.
 
 const std = @import("std");
 const mmu = @import("v3d42_mmu.zig");
@@ -309,6 +309,15 @@ pub const DataFormat = enum(u7) {
     rg32f = 30,
     rgba32f = 31,
     rgb8_etc2 = 32,
+    rgb8_punchthrough_alpha1 = 33,
+    r11_eac = 34,
+    signed_r11_eac = 35,
+    rg11_eac = 36,
+    signed_rg11_eac = 37,
+    rgba8_etc2_eac = 38,
+    bc1 = 48,
+    bc2 = 49,
+    bc3 = 50,
     _,
 };
 
@@ -322,7 +331,11 @@ pub fn blockOf(f: DataFormat) ?Block {
     return switch (f) {
         // GL's ETC1 arrives here as ETC2's RGB8, the one being a subset of the other, so there is
         // no ETC1 format number to read: a driver asking for ETC1 asks for this.
-        .rgb8_etc2 => .{ .width = 4, .height = 4, .bytes = 8 },
+        .rgb8_etc2, .rgb8_punchthrough_alpha1, .r11_eac, .signed_r11_eac, .bc1 => .{ .width = 4, .height = 4, .bytes = 8 },
+        // Sixteen bytes: two blocks, one for the colour and one for the second channel or the
+        // alpha. Which of the two comes first differs between the families, which is the only
+        // thing a reader has to keep straight about them.
+        .rgba8_etc2_eac, .rg11_eac, .signed_rg11_eac, .bc2, .bc3 => .{ .width = 4, .height = 4, .bytes = 16 },
         else => null,
     };
 }
@@ -614,26 +627,66 @@ fn srgbToLinear(t: Texel) Texel {
 fn blockTexelAt(m: *mmu.Mmu, tex: TextureState, b: Block, level: Level, base: u32, x: u32, y: u32) Error!Texel {
     const off = pixelOffset(level.tiling, b.bytes, level.padded_height, level.stride, x / b.width, y / b.height);
 
-    var raw: [8]u8 = @splat(0);
-    m.readBytes(base +% off, &raw);
+    var raw: [16]u8 = @splat(0);
+    m.readBytes(base +% off, raw[0..b.bytes]);
+    const px = x % b.width;
+    const py = y % b.height;
 
-    // Only the two modes ETC1 has. The other three are ETC2's own and spend the differential
-    // mode's bits on something else entirely, so a block in one of them is refused rather than
-    // read as a differential block: that would come back the wrong colour rather than not at
-    // all, and a texture that is merely wrong is the harder of the two to find.
-    switch (texture.etc2Mode(&raw)) {
-        .individual, .differential => {},
+    const t: Texel = switch (tex.format) {
+        .rgb8_etc2 => rgbTexel(texture.etc2Rgb(raw[0..8], px, py, false) orelse return error.UnsupportedTexture),
+        // A punchthrough pixel is a hole: every channel zero, alpha included, rather than a
+        // colour with its alpha cleared. A model that kept the colour would show it wherever
+        // something blended rather than tested.
+        .rgb8_punchthrough_alpha1 => if (texture.etc2Rgb(raw[0..8], px, py, true)) |rgb|
+            rgbTexel(rgb)
+        else
+            .{ 0, 0, 0, 0 },
+        // The alpha block comes first and the colour block second, which is the one thing to get
+        // right here: reading them the other way round gives a plausible picture with nonsense
+        // for an alpha.
+        .rgba8_etc2_eac => blk: {
+            const rgb = texture.etc2Rgb(raw[8..16], px, py, false) orelse return error.UnsupportedTexture;
+            break :blk .{
+                unorm(rgb[0], 8),
+                unorm(rgb[1], 8),
+                unorm(rgb[2], 8),
+                unorm(texture.eacAlpha(raw[0..8], px, py), 8),
+            };
+        },
+        .r11_eac, .signed_r11_eac => .{
+            texture.eac11(raw[0..8], px, py, tex.format == .signed_r11_eac),
+            0,
+            0,
+            1.0,
+        },
+        .rg11_eac, .signed_rg11_eac => .{
+            texture.eac11(raw[0..8], px, py, tex.format == .signed_rg11_eac),
+            texture.eac11(raw[8..16], px, py, tex.format == .signed_rg11_eac),
+            0,
+            1.0,
+        },
+        // BC1 on its own reads its fourth colour as a hole; BC2 and BC3 carry an alpha of their
+        // own, so theirs is always the four-colour mix.
+        .bc1 => rgbaTexel(texture.bc1(raw[0..8], px, py, false)),
+        .bc2 => blk: {
+            const c = texture.bc1(raw[8..16], px, py, true);
+            break :blk .{ unorm(c[0], 8), unorm(c[1], 8), unorm(c[2], 8), unorm(texture.bc2Alpha(raw[0..8], px, py), 8) };
+        },
+        .bc3 => blk: {
+            const c = texture.bc1(raw[8..16], px, py, true);
+            break :blk .{ unorm(c[0], 8), unorm(c[1], 8), unorm(c[2], 8), unorm(texture.bc3Alpha(raw[0..8], px, py), 8) };
+        },
         else => return error.UnsupportedTexture,
-    }
-
-    const rgb = texture.etc1Texel(&raw, x % b.width, y % b.height);
-    const t: Texel = .{
-        unorm(rgb & 0xff, 8),
-        unorm(rgb >> 8 & 0xff, 8),
-        unorm(rgb >> 16 & 0xff, 8),
-        1.0,
     };
     return if (tex.srgb) srgbToLinear(t) else t;
+}
+
+fn rgbTexel(c: [3]u8) Texel {
+    return .{ unorm(c[0], 8), unorm(c[1], 8), unorm(c[2], 8), 1.0 };
+}
+
+fn rgbaTexel(c: [4]u8) Texel {
+    return .{ unorm(c[0], 8), unorm(c[1], 8), unorm(c[2], 8), unorm(c[3], 8) };
 }
 
 /// Samples a texture: the level the lookup asked for, filtered as the sampler asks.
@@ -962,10 +1015,11 @@ test "a differential block's second half is the first plus a delta" {
     try testing.expectEqual(@as(f32, 142.0 / 255.0), (try texelAt(&m, tex, 2, 0))[0]);
 }
 
-test "the three block modes ETC1 cannot express are refused rather than misread" {
+test "the three block modes ETC1 cannot express are read, not taken for differential blocks" {
     // ETC2 spends the encodings where a differential base colour would run outside its five bits
     // on three modes of its own. An ETC1 encoder never emits one, but an ETC2 encoder may, and
-    // reading one as a differential block gives the wrong colour rather than no colour.
+    // reading one as a differential block gives a plausible wrong colour -- the hardest kind of
+    // fault to find, because the texture still looks like a texture.
     //
     // byte 0 = 0x07 is a red of 0 with a delta of -1, which runs below zero: that is T mode.
     const ram = try testing.allocator.alloc(u8, 0x2000);
@@ -973,20 +1027,109 @@ test "the three block modes ETC1 cannot express are refused rather than misread"
     @memset(ram, 0);
     var m: mmu.Mmu = .{ .ram = ram };
     const base: u32 = 0x1000;
-    @memcpy(ram[base..][0..8], &[_]u8{ 0x07, 0x00, 0x00, 0x02, 0, 0, 0, 0 });
-
     const tex = etcTexture(base, 4, 4);
-    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
 
-    // Green running over means H, blue means planar, and each is refused the same way.
-    @memcpy(ram[base..][0..8], &[_]u8{ 0x00, 0xf9, 0x00, 0x02, 0, 0, 0, 0 });
-    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
-    @memcpy(ram[base..][0..8], &[_]u8{ 0x00, 0x00, 0x07, 0x02, 0, 0, 0, 0 });
-    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
+    // T mode, with both bases black and a distance of three: the four paint colours are black,
+    // black plus three, black, black minus three -- so pixel zero is not the red a differential
+    // read would give it.
+    //
+    // Its first base colour is a red of three in four bits, which widens to 0x33; a differential
+    // read of the same bytes would have given a red of zero, so this one value tells the two
+    // readings apart.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x07, 0x00, 0x00, 0x02, 0, 0, 0, 0 });
+    const t = try texelAt(&m, tex, 0, 0);
+    try testing.expectApproxEqAbs(@as(f32, 0x33) / 255.0, t[0], 0.001);
 
-    // The same bits without the differential bit are an individual block, which is read.
+    // Green overflowing means H, blue means planar, and each is read its own way. Planar's whole
+    // point is that a step across the block changes the colour smoothly, which is something no
+    // choice-of-four mode can do -- so a planar block with differing corners must differ across
+    // it. These bytes put a bright red at the horizontal corner.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x00, 0x00, 0xf9, 0x7e, 0, 0, 0, 0 });
+    try testing.expectEqual(texture.Etc2Mode.planar, texture.etc2Mode(ram[base..][0..8]));
+    const left = try texelAt(&m, tex, 0, 0);
+    const right = try texelAt(&m, tex, 3, 0);
+    try testing.expect(right[0] > left[0]);
+
+    // The same bits without the differential bit are an individual block, which is read as one.
     @memcpy(ram[base..][0..8], &[_]u8{ 0x07, 0x00, 0x00, 0x00, 0, 0, 0, 0 });
     _ = try texelAt(&m, tex, 0, 0);
+}
+
+test "a punchthrough block's cleared pixel is a hole, not a colour with its alpha cleared" {
+    // RGB8 punchthrough spends the differential bit on an opaque flag, and in a block that is
+    // not opaque the selector that would have named the second modifier names a hole instead.
+    // Every channel of a hole is zero: a model that kept the colour and only cleared the alpha
+    // would show that colour wherever something blended rather than tested.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    var tex = etcTexture(base, 4, 4);
+    tex.format = .rgb8_punchthrough_alpha1;
+    tex.swizzle = .{ .red, .green, .blue, .alpha };
+
+    // A bright base, the opaque bit clear, and pixel (0,0) given selector 2: msb set, lsb clear.
+    var b: [8]u8 = @splat(0);
+    b[0] = 0xf8; // red base 31
+    b[1] = 0xf8;
+    b[2] = 0xf8;
+    b[3] = 0; // not opaque, table 0, not flipped
+    std.mem.writeInt(u16, b[4..6], 1 << 0, .big); // msb of pixel (0, 0)
+    @memcpy(ram[base..][0..8], &b);
+
+    const hole = try texelAt(&m, tex, 0, 0);
+    try testing.expectEqual(@as(f32, 0.0), hole[3]);
+    try testing.expectEqual(@as(f32, 0.0), hole[0]);
+
+    // With the opaque bit set the same selector is an ordinary colour.
+    b[3] = 2;
+    @memcpy(ram[base..][0..8], &b);
+    const solid = try texelAt(&m, tex, 0, 0);
+    try testing.expectEqual(@as(f32, 1.0), solid[3]);
+    try testing.expect(solid[0] > 0.5);
+}
+
+test "an RGBA8 EAC texture reads its alpha from the first of its two blocks" {
+    // Sixteen bytes a block: the EAC alpha first and the ETC2 colour second. Reading them the
+    // other way round gives a plausible picture with nonsense for an alpha, so this checks that
+    // a known alpha and a known colour each come from the half that holds them.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    var tex = etcTexture(base, 4, 4);
+    tex.format = .rgba8_etc2_eac;
+    tex.swizzle = .{ .red, .green, .blue, .alpha };
+
+    var b: [16]u8 = @splat(0);
+    // Alpha: base 255, multiplier 0, table 0 -- the modifier is then taken unscaled, so the
+    // alpha stays near the top rather than dropping to nothing.
+    b[0] = 255;
+    b[1] = 0x10;
+    // Colour: an individual block with a bright red in its first half.
+    b[8] = 0xf0;
+    @memcpy(ram[base..][0..16], &b);
+
+    const texel = try texelAt(&m, tex, 0, 0);
+    try testing.expect(texel[3] > 0.9);
+    try testing.expect(texel[0] > 0.9);
+    // Green is its base of zero plus the first table's first step, which is two -- the colour
+    // half being read as a colour block and not as more alpha.
+    try testing.expectApproxEqAbs(@as(f32, 2) / 255.0, texel[1], 0.001);
+}
+
+test "a compressed format's block size decides how far apart its blocks sit" {
+    // Eight bytes a block or sixteen changes every offset in the level, so a format read with
+    // the wrong block size gives the right picture only for its first block.
+    try testing.expectEqual(@as(u32, 8), blockOf(.rgb8_etc2).?.bytes);
+    try testing.expectEqual(@as(u32, 8), blockOf(.bc1).?.bytes);
+    try testing.expectEqual(@as(u32, 16), blockOf(.rgba8_etc2_eac).?.bytes);
+    try testing.expectEqual(@as(u32, 16), blockOf(.bc3).?.bytes);
+    try testing.expectEqual(@as(u32, 16), blockOf(.rg11_eac).?.bytes);
+    // And an uncompressed format has no blocks at all, so nothing takes that path.
+    try testing.expectEqual(@as(?Block, null), blockOf(.rgba8));
 }
 
 test "a compressed level is arranged by its size in blocks, not in pixels" {

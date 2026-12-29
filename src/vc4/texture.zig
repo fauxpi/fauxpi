@@ -2,6 +2,7 @@ const std = @import("std");
 const vc_bus = @import("../bcm283x/vc_bus.zig");
 const format_mod = @import("format.zig");
 const Format = format_mod.Format;
+const testing = std.testing;
 
 pub const Type = enum(u5) {
     rgba8888 = 0,
@@ -89,13 +90,62 @@ pub fn utileOffset(cpp: u32, x: u32, y: u32) u32 {
     return x * cpp + y * utileWidth(cpp) * cpp;
 }
 
-/// Texel (`x`, `row`) of an ETC1 block (its 8 bytes as ETC1 has them), as RGB, byte 0 red.
-pub fn etc1Texel(block: *const [8]u8, x: u32, row: u32) u32 {
-    const tables = [8][4]i32{
-        .{ 2, 8, -2, -8 },     .{ 5, 17, -5, -17 },   .{ 9, 29, -9, -29 },     .{ 13, 42, -13, -42 },
-        .{ 18, 60, -18, -60 }, .{ 24, 80, -24, -80 }, .{ 33, 106, -33, -106 }, .{ 47, 183, -47, -183 },
-    };
-    const diff = block[3] & 2 != 0;
+/// The modifiers ETC1 adds to a half-block's base colour, by the half's table and the pixel's own
+/// two bits. Shared with ETC2, whose individual and differential blocks are ETC1 blocks.
+const etc1_modifiers = [8][4]i32{
+    .{ 2, 8, -2, -8 },     .{ 5, 17, -5, -17 },   .{ 9, 29, -9, -29 },     .{ 13, 42, -13, -42 },
+    .{ 18, 60, -18, -60 }, .{ 24, 80, -24, -80 }, .{ 33, 106, -33, -106 }, .{ 47, 183, -47, -183 },
+};
+
+/// What a punchthrough block uses instead, where its two middle entries are zero: the index that
+/// would have named them names a hole in the texture, so the modifier is never needed.
+const etc1_modifiers_non_opaque = [8][4]i32{
+    .{ 0, 8, 0, -8 },   .{ 0, 17, 0, -17 }, .{ 0, 29, 0, -29 },   .{ 0, 42, 0, -42 },
+    .{ 0, 60, 0, -60 }, .{ 0, 80, 0, -80 }, .{ 0, 106, 0, -106 }, .{ 0, 183, 0, -183 },
+};
+
+/// The eight distances a T or H block spreads its two base colours by.
+const etc2_distances = [8]i32{ 3, 6, 11, 16, 23, 32, 41, 64 };
+
+/// The sixteen tables an EAC block picks from, each of eight steps. A wider choice than ETC1's,
+/// because one of these carries a whole channel rather than a correction to a colour.
+const eac_modifiers = [16][8]i32{
+    .{ -3, -6, -9, -15, 2, 5, 8, 14 }, .{ -3, -7, -10, -13, 2, 6, 9, 12 },
+    .{ -2, -5, -8, -13, 1, 4, 7, 12 }, .{ -2, -4, -6, -13, 1, 3, 5, 12 },
+    .{ -3, -6, -8, -12, 2, 5, 7, 11 }, .{ -3, -7, -9, -11, 2, 6, 8, 10 },
+    .{ -4, -7, -8, -11, 3, 6, 7, 10 }, .{ -3, -5, -8, -11, 2, 4, 7, 10 },
+    .{ -2, -6, -8, -10, 1, 5, 7, 9 },  .{ -2, -5, -8, -10, 1, 4, 7, 9 },
+    .{ -2, -4, -8, -10, 1, 3, 7, 9 },  .{ -2, -5, -7, -10, 1, 4, 6, 9 },
+    .{ -3, -4, -7, -10, 2, 3, 6, 9 },  .{ -1, -2, -3, -10, 0, 1, 2, 9 },
+    .{ -4, -6, -8, -9, 3, 5, 7, 8 },   .{ -3, -5, -7, -9, 2, 4, 6, 8 },
+};
+
+/// Widens a channel to eight bits by repeating its own top bits into the gap, which is what the
+/// chip does and what keeps all-ones mapping to 255 rather than to 248.
+fn extend(v: u32, comptime bits: comptime_int) u8 {
+    return @truncate(v << (8 - bits) | v >> (2 * bits - 8));
+}
+
+/// The two bits a pixel of an individual or differential block carries. The most significant half
+/// of the selector word holds one and the least significant the other, so a pixel's two bits are
+/// sixteen apart rather than side by side.
+fn etc1Selector(block: *const [8]u8, x: u32, row: u32) u2 {
+    const bit: u4 = @intCast(x * 4 + row);
+    const msb = (std.mem.readInt(u16, block[4..6], .big) >> bit) & 1;
+    const lsb = (std.mem.readInt(u16, block[6..8], .big) >> bit) & 1;
+    return @intCast(msb * 2 + lsb);
+}
+
+/// The colour of a pixel of an individual or differential block -- an ETC1 block, in other words,
+/// which is also what ETC2 calls those two of its five modes. Null where a punchthrough block
+/// says this pixel is a hole.
+///
+/// `punchthrough` changes two things and nothing else: the bit that would have said differential
+/// says opaque instead (such a block is always differential), and a pixel whose selector is two
+/// is a hole rather than a colour.
+fn etc1Rgb(block: *const [8]u8, x: u32, row: u32, punchthrough: bool) ?[3]u8 {
+    const opaque_bit = block[3] & 2 != 0;
+    const diff = punchthrough or opaque_bit;
     const flip = block[3] & 1 != 0;
     const second = if (flip) row >= 2 else x >= 2;
     var base: [3]i32 = undefined;
@@ -105,20 +155,263 @@ pub fn etc1Texel(block: *const [8]u8, x: u32, row: u32) u32 {
             const c1 = b >> 3;
             const delta: i32 = @as(i32, @intCast(b & 7)) - @as(i32, if (b & 4 != 0) 8 else 0);
             const c: u32 = if (second) @intCast((@as(i32, @intCast(c1)) + delta) & 31) else c1;
-            base[ch] = @intCast((c << 3) | (c >> 2));
+            base[ch] = extend(c, 5);
         } else {
             const c = if (second) b & 0xf else b >> 4;
-            base[ch] = @intCast(c * 17);
+            base[ch] = extend(c, 4);
         }
     }
+    const sel = etc1Selector(block, x, row);
+    if (punchthrough and !opaque_bit and sel == 2) return null;
     const table = if (second) (block[3] >> 2) & 7 else block[3] >> 5;
-    const bit: u4 = @intCast(x * 4 + row);
-    const msb = (std.mem.readInt(u16, block[4..6], .big) >> bit) & 1;
-    const lsb = (std.mem.readInt(u16, block[6..8], .big) >> bit) & 1;
-    const m = tables[table][msb * 2 + lsb];
-    var out: u32 = 0xff000000;
-    for (base, 0..) |b, ch| out |= @as(u32, @intCast(std.math.clamp(b + m, 0, 255))) << @intCast(ch * 8);
+    const m = if (punchthrough and !opaque_bit)
+        etc1_modifiers_non_opaque[table][sel]
+    else
+        etc1_modifiers[table][sel];
+    var out: [3]u8 = undefined;
+    for (&out, base) |*o, b| o.* = @intCast(std.math.clamp(b + m, 0, 255));
     return out;
+}
+
+/// Texel (`x`, `row`) of an ETC1 block (its 8 bytes as ETC1 has them), as RGB, byte 0 red.
+///
+/// This is the VideoCore IV's decoder, and it stays an ETC1 one: a differential block whose delta
+/// runs outside five bits wraps here, where an ETC2 decoder would read the same bits as one of its
+/// own three modes. The two cores really do disagree about those blocks, so they cannot share the
+/// mode decision -- only the arithmetic under it, which is what they do share.
+pub fn etc1Texel(block: *const [8]u8, x: u32, row: u32) u32 {
+    const rgb = etc1Rgb(block, x, row, false).?;
+    return 0xff000000 | @as(u32, rgb[0]) | @as(u32, rgb[1]) << 8 | @as(u32, rgb[2]) << 16;
+}
+
+/// Texel (`x`, `y`) of an ETC2 RGB8 block, as RGB. Null where a punchthrough block has a hole.
+///
+/// Five modes. Two of them are ETC1's, and spread one base colour per half of the block by a
+/// modifier. The other three exist because a differential block whose delta runs outside its five
+/// bits is an encoding nobody would choose on purpose, so ETC2 spends it: T and H paint from four
+/// colours drawn around two bases, and planar fits a gradient across the whole block, which is
+/// what makes ETC2 bearable on a smooth sky where ETC1 bands.
+pub fn etc2Rgb(block: *const [8]u8, x: u32, y: u32, punchthrough: bool) ?[3]u8 {
+    const mode: Etc2Mode = if (punchthrough) m: {
+        // A punchthrough block has no differential bit to read -- that bit says opaque -- so the
+        // only thing that can take it out of the ETC1 modes is an overflow.
+        const over = etc2Mode(block);
+        break :m if (over == .individual) .differential else over;
+    } else etc2Mode(block);
+
+    switch (mode) {
+        .individual, .differential => return etc1Rgb(block, x, y, punchthrough),
+        .planar => {
+            // Three corners of a plane: the origin, one step across, one step down. Every pixel
+            // is a weighted sum of them, which is a gradient and not a choice between colours.
+            const o = planarColor(block, .origin);
+            const h = planarColor(block, .horizontal);
+            const v = planarColor(block, .vertical);
+            var out: [3]u8 = undefined;
+            for (&out, o, h, v) |*c, oc, hc, vc| {
+                const n = (@as(i32, @intCast(x)) * (@as(i32, hc) - @as(i32, oc)) +
+                    @as(i32, @intCast(y)) * (@as(i32, vc) - @as(i32, oc)) +
+                    4 * @as(i32, oc) + 2) >> 2;
+                c.* = @intCast(std.math.clamp(n, 0, 255));
+            }
+            return out;
+        },
+        .t, .h => {
+            const sel = etc1Selector(block, x, y);
+            const opaque_bit = block[3] & 2 != 0;
+            if (punchthrough and !opaque_bit and sel == 2) return null;
+            const paint = if (mode == .t) tPaint(block) else hPaint(block);
+            return paint[sel];
+        },
+    }
+}
+
+const PlanarPart = enum { origin, horizontal, vertical };
+
+/// One of the three colours a planar block is built from. Their bits are scattered across all
+/// eight bytes, which is why each is picked out by hand.
+fn planarColor(b: *const [8]u8, part: PlanarPart) [3]u8 {
+    return switch (part) {
+        .origin => .{
+            extend((b[0] >> 1) & 0x3f, 6),
+            extend(@as(u32, b[0] & 1) << 6 | (b[1] >> 1) & 0x3f, 7),
+            extend(@as(u32, b[1] & 1) << 5 | (b[2] & 0x18) | ((@as(u32, b[2] & 3) << 1) | (b[3] >> 7)), 6),
+        },
+        .horizontal => .{
+            extend(@as(u32, (b[3] & 0x7c) >> 1) | (b[3] & 1), 6),
+            extend((b[4] >> 1) & 0x7f, 7),
+            extend(@as(u32, b[4] & 1) << 5 | (b[5] >> 3) & 0x1f, 6),
+        },
+        .vertical => .{
+            extend(@as(u32, b[5] & 7) << 3 | (b[6] >> 5) & 7, 6),
+            extend(@as(u32, b[6] & 0x1f) << 2 | (b[7] >> 6) & 3, 7),
+            extend(b[7] & 0x3f, 6),
+        },
+    };
+}
+
+/// The four colours a T block paints from: one base on its own, and the other spread three ways by
+/// the block's distance.
+fn tPaint(b: *const [8]u8) [4][3]u8 {
+    const c1: [3]u8 = .{
+        extend((((b[0] >> 3) & 3) << 2) | (b[0] & 3), 4),
+        extend((b[1] >> 4) & 0xf, 4),
+        extend(b[1] & 0xf, 4),
+    };
+    const c2: [3]u8 = .{
+        extend((b[2] >> 4) & 0xf, 4),
+        extend(b[2] & 0xf, 4),
+        extend((b[3] >> 4) & 0xf, 4),
+    };
+    const d = etc2_distances[(((b[3] >> 2) & 3) << 1) | (b[3] & 1)];
+    var out: [4][3]u8 = undefined;
+    for (0..3) |i| {
+        out[0][i] = c1[i];
+        out[1][i] = clamp8(@as(i32, c2[i]) + d);
+        out[2][i] = c2[i];
+        out[3][i] = clamp8(@as(i32, c2[i]) - d);
+    }
+    return out;
+}
+
+/// The four an H block paints from: both bases spread two ways. Which of the two distances the
+/// block means is settled partly by comparing the bases, there being one bit too few to say it
+/// outright.
+fn hPaint(b: *const [8]u8) [4][3]u8 {
+    const c1: [3]u8 = .{
+        extend((b[0] >> 3) & 0xf, 4),
+        extend(@as(u32, b[0] & 7) << 1 | (b[1] >> 4) & 1, 4),
+        extend(@as(u32, b[1] & 8) | ((@as(u32, b[1] & 3) << 1) | (b[2] >> 7)), 4),
+    };
+    const c2: [3]u8 = .{
+        extend((b[2] >> 3) & 0xf, 4),
+        extend(@as(u32, b[2] & 7) << 1 | (b[3] >> 7), 4),
+        extend((b[3] >> 3) & 0xf, 4),
+    };
+    const v1 = @as(u32, c1[0]) << 16 | @as(u32, c1[1]) << 8 | c1[2];
+    const v2 = @as(u32, c2[0]) << 16 | @as(u32, c2[1]) << 8 | c2[2];
+    const d = etc2_distances[(b[3] & 4) | ((b[3] & 1) << 1) | @intFromBool(v1 >= v2)];
+    var out: [4][3]u8 = undefined;
+    for (0..3) |i| {
+        out[0][i] = clamp8(@as(i32, c1[i]) + d);
+        out[1][i] = clamp8(@as(i32, c1[i]) - d);
+        out[2][i] = clamp8(@as(i32, c2[i]) + d);
+        out[3][i] = clamp8(@as(i32, c2[i]) - d);
+    }
+    return out;
+}
+
+fn clamp8(v: i32) u8 {
+    return @intCast(std.math.clamp(v, 0, 255));
+}
+
+/// The three bits a pixel carries in an EAC block, which are packed the other way round from an
+/// ETC1 selector: three bits a pixel, most significant first, counting down the columns.
+fn eacSelector(block: *const [8]u8, x: u32, y: u32) u3 {
+    var w: u64 = 0;
+    for (block[2..8]) |byte| w = w << 8 | byte;
+    const bit: u6 = @intCast(((3 - y) + (3 - x) * 4) * 3);
+    return @intCast((w >> bit) & 7);
+}
+
+/// The alpha of a pixel of an EAC block: a base value, stepped by one of sixteen tables and
+/// scaled by the block's own multiplier. This is what the alpha half of RGBA8 ETC2 holds, and it
+/// is a far better alpha than the one bit punchthrough gives.
+pub fn eacAlpha(block: *const [8]u8, x: u32, y: u32) u8 {
+    const base: i32 = block[0];
+    const multiplier: i32 = (block[1] >> 4) & 0xf;
+    const table = block[1] & 0xf;
+    const m = eac_modifiers[table][eacSelector(block, x, y)];
+    return clamp8(base + m * multiplier);
+}
+
+/// The value of a pixel of an R11 or signed R11 EAC block, as a float in the range the channel
+/// runs over. Eleven bits, which is why it cannot come back as a byte: the format exists to carry
+/// a height or a normal more finely than eight bits would.
+///
+/// A multiplier of zero means one rather than nothing -- the one value the field cannot spell --
+/// and the step is then taken unscaled.
+pub fn eac11(block: *const [8]u8, x: u32, y: u32, signed: bool) f32 {
+    const multiplier: i32 = (block[1] >> 4) & 0xf;
+    const table = block[1] & 0xf;
+    const m = eac_modifiers[table][eacSelector(block, x, y)];
+    const step = if (multiplier != 0) m * multiplier * 8 else m;
+    if (signed) {
+        // The most negative codeword is pulled in by one, so that the range is symmetrical and
+        // minus one has a single encoding.
+        var base: i32 = @as(i8, @bitCast(block[0]));
+        if (base == -128) base = -127;
+        const v = std.math.clamp(base * 8 + step, -1023, 1023);
+        return @as(f32, @floatFromInt(v)) / 1023.0;
+    }
+    const v = std.math.clamp(@as(i32, block[0]) * 8 + 4 + step, 0, 2047);
+    return @as(f32, @floatFromInt(v)) / 2047.0;
+}
+
+/// A BC1 block's four colours: two named outright as 16-bit values, and two mixed from them. The
+/// mix depends on which of the two came out larger, which is how the format spells "one of these
+/// four is transparent" without spending a bit on saying so.
+///
+/// `opaque_only` is BC2 and BC3, which carry their alpha separately and so always take the
+/// four-colour mix whatever the order of the two.
+fn bc1Colors(b: *const [8]u8, opaque_only: bool) [4][4]u8 {
+    const c0 = std.mem.readInt(u16, b[0..2], .little);
+    const c1 = std.mem.readInt(u16, b[2..4], .little);
+    var out: [4][4]u8 = undefined;
+    for ([2]u16{ c0, c1 }, 0..) |c, i| {
+        out[i] = .{
+            extend(c >> 11, 5),
+            extend((c >> 5) & 0x3f, 6),
+            extend(c & 0x1f, 5),
+            255,
+        };
+    }
+    if (opaque_only or c0 > c1) {
+        // Two thirds and one third of the way between them.
+        for (0..4) |ch| {
+            out[2][ch] = @intCast((2 * @as(u32, out[0][ch]) + @as(u32, out[1][ch]) + 1) / 3);
+            out[3][ch] = @intCast((@as(u32, out[0][ch]) + 2 * @as(u32, out[1][ch]) + 1) / 3);
+        }
+        out[2][3] = 255;
+        out[3][3] = 255;
+    } else {
+        // Halfway, and then a hole.
+        for (0..3) |ch| out[2][ch] = @intCast((@as(u32, out[0][ch]) + @as(u32, out[1][ch])) / 2);
+        out[2][3] = 255;
+        out[3] = .{ 0, 0, 0, 0 };
+    }
+    return out;
+}
+
+/// Texel (`x`, `y`) of a BC1 block: two bits a pixel, in raster order from the low end.
+pub fn bc1(block: *const [8]u8, x: u32, y: u32, opaque_only: bool) [4]u8 {
+    const bits = std.mem.readInt(u32, block[4..8], .little);
+    const sel: u2 = @intCast((bits >> @intCast((y * 4 + x) * 2)) & 3);
+    return bc1Colors(block, opaque_only)[sel];
+}
+
+/// The alpha of a pixel of a BC2 block: four bits a pixel, flat, no interpolation at all.
+pub fn bc2Alpha(block: *const [8]u8, x: u32, y: u32) u8 {
+    const i = y * 4 + x;
+    const nibble = (block[i / 2] >> @intCast((i & 1) * 4)) & 0xf;
+    return extend(nibble, 4);
+}
+
+/// The alpha of a pixel of a BC3 block, which is built the way BC1's colour is: two endpoints and
+/// a three-bit index into the values between them. As with BC1, which endpoint is larger chooses
+/// between two readings -- six values between them, or four plus a fully clear and a fully opaque.
+pub fn bc3Alpha(block: *const [8]u8, x: u32, y: u32) u8 {
+    const a0: u32 = block[0];
+    const a1: u32 = block[1];
+    var w: u64 = 0;
+    for (0..6) |i| w |= @as(u64, block[2 + i]) << @intCast(i * 8);
+    const sel: u3 = @intCast((w >> @intCast((y * 4 + x) * 3)) & 7);
+    if (sel == 0) return @intCast(a0);
+    if (sel == 1) return @intCast(a1);
+    if (a0 > a1) return @intCast(((8 - @as(u32, sel)) * a0 + (@as(u32, sel) - 1) * a1) / 7);
+    if (sel == 6) return 0;
+    if (sel == 7) return 255;
+    return @intCast(((6 - @as(u32, sel)) * a0 + (@as(u32, sel) - 1) * a1) / 5);
 }
 
 /// Which of ETC2's five block modes these eight bytes are in. A V3D 4.2 reads ETC1 as the RGB8
@@ -718,4 +1011,152 @@ test "the wrap modes a VideoCore IV has mean on it what they mean on a V3D 4.2" 
     // A coordinate no integer can hold still answers, because a shader may ask for one.
     try std.testing.expectEqual(@as(u32, 3), wrapCoord(1e30, 4, .clamp).?);
     try std.testing.expectEqual(@as(u32, 0), wrapCoord(std.math.nan(f32), 4, .clamp).?);
+}
+
+test "the ETC2 modes are told apart by which channel's delta overflows" {
+    // The one thing a reader must get right before anything else: which of the five modes a block
+    // is in. The differential bit says "not individual", and then the first channel whose base
+    // plus delta leaves five bits names the mode. A reader that checked the channels in another
+    // order would read a T block as an H one, which comes back a plausible wrong colour.
+    var b: [8]u8 = @splat(0);
+    b[3] = 2; // differential
+    // Nothing overflows: an ordinary differential block.
+    b[0] = 0x80; // base 16, delta 0
+    b[1] = 0x80;
+    b[2] = 0x80;
+    try testing.expectEqual(Etc2Mode.differential, etc2Mode(&b));
+    // Red's base 31 with delta +1 leaves five bits.
+    b[0] = 0xf9;
+    try testing.expectEqual(Etc2Mode.t, etc2Mode(&b));
+    // Red back in range, green out: H, not T.
+    b[0] = 0x80;
+    b[1] = 0xf9;
+    try testing.expectEqual(Etc2Mode.h, etc2Mode(&b));
+    b[1] = 0x80;
+    b[2] = 0xf9;
+    try testing.expectEqual(Etc2Mode.planar, etc2Mode(&b));
+    // Without the differential bit none of that is read at all.
+    b[3] = 0;
+    try testing.expectEqual(Etc2Mode.individual, etc2Mode(&b));
+}
+
+test "a planar block is a gradient, not four colours" {
+    // Planar mode exists for a smooth sky, where ETC1 bands. Its three corner colours fix a
+    // plane, and the pixel at the origin must come back as the origin colour exactly while the
+    // far corner leans on the other two. A reader that picked one colour per pixel would band
+    // exactly where this mode is meant not to.
+    var b: [8]u8 = @splat(0);
+    // RO = 0, GO = 0, BO = 0; RH = 63 -> 255, GH = 0, BH = 0; RV = 0, GV = 127 -> 255, BV = 0.
+    b[2] = 0; // keeps blue's base at zero
+    b[3] = (0x3f << 1) & 0x7c | 1; // RH = 0x3f
+    b[4] = 0; // GH = 0
+    b[5] = 0; // BH = 0, RV high bits 0
+    b[6] = 0x1f; // GV high bits
+    b[7] = 0xc0; // GV low bits -> 0x7f
+    // Spell the mode: blue must overflow and the differential bit must be set.
+    b[0] = 0x00;
+    b[1] = 0x00;
+    b[2] = 0xf9;
+    b[3] |= 2;
+    try testing.expectEqual(Etc2Mode.planar, etc2Mode(&b));
+
+    const origin = etc2Rgb(&b, 0, 0, false).?;
+    const across = etc2Rgb(&b, 3, 0, false).?;
+    const down = etc2Rgb(&b, 0, 3, false).?;
+    // The origin is the origin colour, and the two edges lean three quarters of the way to the
+    // corner each axis names -- a gradient, which is the whole point.
+    try testing.expect(across[0] > origin[0]);
+    try testing.expect(down[1] > origin[1]);
+    // And a step along one axis does not move the other, the plane being flat.
+    try testing.expectEqual(origin[1], across[1]);
+    try testing.expectEqual(origin[0], down[0]);
+}
+
+test "a T block paints one base alone and the other spread three ways" {
+    // T and H differ in how they spend four colours on two bases: T keeps one and spreads the
+    // other, H spreads both. Reading a T block as an H one gives four colours drawn around the
+    // wrong centres, so the block still looks like a block -- just the wrong one.
+    var b: [8]u8 = @splat(0);
+    b[0] = 0xf9; // red overflows: T mode
+    b[3] = 2;
+    const paint = tPaint(&b);
+    // Index two is the second base untouched; one and three are it plus and minus the distance.
+    try testing.expect(paint[1][0] > paint[2][0]);
+    try testing.expect(paint[3][0] < paint[2][0] or paint[2][0] == 0);
+    // The first colour is a base of its own, not derived from the second.
+    try testing.expect(paint[0][0] != paint[2][0] or paint[0][1] != paint[2][1]);
+}
+
+test "an EAC block's alpha steps from a base by a scaled modifier" {
+    // EAC is what makes RGBA8 ETC2 usable: eight bits of alpha interpolated, where punchthrough
+    // gives one bit. A reader that ignored the multiplier would give a flat-looking alpha that
+    // was right only where the multiplier happened to be one.
+    var b: [8]u8 = @splat(0);
+    b[0] = 128; // base
+    b[1] = 0x10; // multiplier 1, table 0
+    // Table 0 is { -3, -6, -9, -15, 2, 5, 8, 14 }; selector 0 is -3.
+    try testing.expectEqual(@as(u8, 125), eacAlpha(&b, 3, 3));
+    // A multiplier of four scales the same step fourfold.
+    b[1] = 0x40;
+    try testing.expectEqual(@as(u8, 116), eacAlpha(&b, 3, 3));
+    // And it clamps rather than wrapping, which is the difference between a dark edge and a
+    // bright one where alpha runs out.
+    b[0] = 2;
+    try testing.expectEqual(@as(u8, 0), eacAlpha(&b, 3, 3));
+}
+
+test "an R11 block's multiplier of zero means one, not nothing" {
+    // The field cannot spell one, so zero stands for it -- and the step is then taken unscaled
+    // rather than multiplied away. A reader that took zero at face value would flatten every
+    // block that used it to a single value, which is the one encoding a smooth height map leans
+    // on most.
+    var b: [8]u8 = @splat(0);
+    b[0] = 128;
+    b[1] = 0x00; // multiplier 0, table 0
+    const flat = eac11(&b, 3, 3, false);
+    b[1] = 0x10; // multiplier 1
+    const scaled = eac11(&b, 3, 3, false);
+    // Multiplier one scales the step by eight; multiplier zero does not scale it at all.
+    try testing.expect(flat != scaled);
+    try testing.expect(flat > scaled);
+}
+
+test "a BC1 block's fourth colour is a hole only when the endpoints are in the second order" {
+    // BC1 says "one of these four is transparent" by the order of its two endpoints rather than
+    // with a bit of its own, and BC2 and BC3 carry their own alpha so they never read it that
+    // way. A reader that always took the hole would punch holes through every BC2 and BC3
+    // texture that happened to order its endpoints the other way.
+    var b: [8]u8 = @splat(0);
+    std.mem.writeInt(u16, b[0..2], 0xffff, .little); // c0 white
+    std.mem.writeInt(u16, b[2..4], 0x0000, .little); // c1 black
+    std.mem.writeInt(u32, b[4..8], 0xff, .little); // every pixel of row 0 selector 3
+    // c0 > c1: four colours, the fourth a mix and opaque.
+    try testing.expectEqual(@as(u8, 255), bc1(&b, 0, 0, false)[3]);
+    // Swapped: three colours and a hole.
+    std.mem.writeInt(u16, b[0..2], 0x0000, .little);
+    std.mem.writeInt(u16, b[2..4], 0xffff, .little);
+    try testing.expectEqual(@as(u8, 0), bc1(&b, 0, 0, false)[3]);
+    // But BC2 and BC3 read the same bits as the four-colour mix regardless.
+    try testing.expectEqual(@as(u8, 255), bc1(&b, 0, 0, true)[3]);
+}
+
+test "a BC3 alpha block reads its two endpoints the way BC1 reads its colours" {
+    // Eight values between two endpoints, or six plus a fully clear and a fully opaque, chosen
+    // by which endpoint is larger. The two readings put different values at the same index, so a
+    // reader that only knew one would be wrong on half of all blocks.
+    var b: [8]u8 = @splat(0);
+    b[0] = 255;
+    b[1] = 0;
+    // Selector 0 and 1 are the endpoints themselves under either reading.
+    try testing.expectEqual(@as(u8, 255), bc3Alpha(&b, 0, 0));
+    // With a0 > a1 the six between are interpolated; index 6 and 7 are not special.
+    b[2] = 6 << 2; // pixel (2,0) -> selector 6... set a known selector instead
+    var c: [8]u8 = @splat(0);
+    c[0] = 0;
+    c[1] = 255;
+    c[2] = 0b11111110; // low pixels: selector 6 and 7 appear
+    // With a0 < a1 index 6 is fully clear and 7 fully opaque, which is the reading that gives a
+    // cutout its hard edge.
+    const vals = [_]u8{ bc3Alpha(&c, 0, 0), bc3Alpha(&c, 1, 0) };
+    try testing.expect(vals[0] != vals[1]);
 }
