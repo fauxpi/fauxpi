@@ -7,14 +7,20 @@
 //! draw from them. FauxPi runs both, which is how a guest's own control lists come out as pixels
 //! rather than as a job that merely says it finished.
 //!
+//! A render list does not repeat itself per tile. It names a *generic tile list* -- a sub-list a
+//! driver writes once -- and walks supertiles; the chip runs that sub-list for each tile of each
+//! supertile, and inside it are that tile's loads, the branch into its own primitives, and its
+//! stores. Both Mesa and the Vulkan driver put every store in there, so a model that walked only
+//! the render list would find no store packet, say nothing, and write no pixels anywhere.
+//!
 //! **Where this parts company with the hardware.** The binner writes a list of primitives per
-//! tile into memory it was given, and the render list branches into those lists. This keeps the
-//! draws it found in the bin list and, for each tile the render list visits, rasterises the ones
-//! whose bounding box reaches that tile. The pixels come out the same, because a per-tile list
-//! holds exactly the primitives whose box reached the tile -- but a guest that read back the
-//! tile lists, or that ran out of the memory it gave the binner, would not see what the hardware
-//! would do. That is the one piece of a frame modelled by its effect rather than its mechanism,
-//! and it is why `tile_allocation` is read and then ignored.
+//! tile into memory it was given, and `Branch to Implicit Tile List` jumps into it. The branch is
+//! followed here, but what it runs is not that list: it rasterises the draws from the bin list
+//! whose bounding box reaches the tile, which is exactly what the binner would have sorted into
+//! it. The pixels come out the same -- but a guest that read the tile lists back, or that ran out
+//! of the memory it gave the binner, would not see what the hardware would do. That is the one
+//! piece of a frame modelled by its effect rather than its mechanism, and it is why
+//! `tile_allocation` is read and then ignored.
 
 const std = @import("std");
 const qpu = @import("qpu42.zig");
@@ -367,6 +373,12 @@ const RenderState = struct {
     multisample: bool = false,
     /// How the store turns those samples into pixels.
     decimate: cl.DecimateMode = .four_x,
+    /// The generic tile list: the sub-list a driver writes once and the chip runs for every
+    /// tile, which holds that tile's loads, the branch into the binner's own list for it, and
+    /// its stores. A render list points at it rather than repeating it per tile, which is why
+    /// a frame whose stores live only in here stores nothing at all unless it is walked.
+    tile_list_start: u32 = 0,
+    tile_list_end: u32 = 0,
 };
 
 /// How wide and tall this frame's tiles are: half as much each way when it is multisampled,
@@ -412,23 +424,19 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
             state.clear_stencil = c.stencil;
         },
         .store_tile_buffer_general => |s| {
-            state.store_address = s.address;
-            state.store_stride = s.height_in_ub_or_stride;
-            state.store_height_in_ub = s.height_in_ub_or_stride;
-            state.store_buffer = s.buffer_to_store;
-            state.store_format = s.memory_format;
-            state.decimate = s.decimate_mode;
-            state.store_image_format = s.output_image_format;
-            state.store_rb_swap = s.r_b_swap;
-            state.store_channel_reverse = s.channel_reverse;
-            state.store_flip_y = s.flip_y;
-            state.store_height = s.height;
+            readStore(&state, s);
             // A store with no address is how a frame throws a tile away, which a depth buffer
             // nobody reads back is stored as.
             if (tile_valid and s.address != 0) storeTile(m, &tile, &state);
         },
+        // Where the frame's per-tile sub-list is. Only its bounds are kept here: the list itself
+        // is run once for every tile, not once here.
+        .start_address_of_generic_tile_list => |g| {
+            state.tile_list_start = g.start;
+            state.tile_list_end = g.end;
+        },
         .tile_coordinates => |t| {
-            try beginTile(m, &tile, &state, bin, t.column, t.row);
+            try renderTile(m, &tile, &state, bin, t.column, t.row);
             tile_valid = true;
             tiles_drawn += 1;
         },
@@ -442,10 +450,15 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
                     const col = @as(u32, s.column) * supertile_tiles + @as(u32, @intCast(dx));
                     const row = @as(u32, s.row) * supertile_tiles + @as(u32, @intCast(dy));
                     if (col >= across or row >= down) continue;
-                    try beginTile(m, &tile, &state, bin, @intCast(col), @intCast(row));
+                    try renderTile(m, &tile, &state, bin, @intCast(col), @intCast(row));
                     tile_valid = true;
                     tiles_drawn += 1;
-                    if (state.store_address != 0) storeTile(m, &tile, &state);
+                    // A frame with a generic tile list has already stored this tile from inside
+                    // it; one without has only the render list's own store packet to go on, and
+                    // a supertile is where that one applies.
+                    if (state.tile_list_end <= state.tile_list_start and state.store_address != 0) {
+                        storeTile(m, &tile, &state);
+                    }
                 }
             }
         },
@@ -473,12 +486,12 @@ pub fn tilesDown(height: u32, extent: u32) u32 {
     return (height + extent - 1) / extent;
 }
 
-/// Clears a tile and draws into it every primitive whose box reaches it.
+/// Moves to a tile and clears it. Nothing is drawn yet: on the hardware a tile's primitives
+/// arrive when the generic tile list branches into the binner's list for it, which is after the
+/// loads and before the stores, so the drawing cannot be done here.
 fn beginTile(
-    m: *mmu.Mmu,
     tile: *Tile,
     state: *const RenderState,
-    bin: *const BinResult,
     column: u12,
     row: u12,
 ) Error!void {
@@ -494,7 +507,80 @@ fn beginTile(
         .samples = sampleCount(state),
     };
     tile.clear(state.clear_color, state.clear_z, state.clear_stencil);
-    try drawInto(m, tile, bin, state);
+}
+
+/// Draws one tile of a frame: clears it, then does for it whatever the frame says a tile is.
+///
+/// A frame that named a generic tile list has that list run here, which is where its loads, its
+/// branch into this tile's primitives and its stores are. A frame that named none -- a list
+/// written by hand rather than by a driver -- has the primitives drawn straight in, and whatever
+/// store the render list itself carries applies.
+fn renderTile(
+    m: *mmu.Mmu,
+    tile: *Tile,
+    state: *RenderState,
+    bin: *const BinResult,
+    column: u12,
+    row: u12,
+) Error!void {
+    try beginTile(tile, state, column, row);
+    if (state.tile_list_end > state.tile_list_start) {
+        try runTileList(m, tile, state, bin);
+    } else {
+        try drawInto(m, tile, bin, state);
+    }
+}
+
+/// Runs the generic tile list for the tile the walk has reached.
+///
+/// The order is the chip's and it matters: a tile's loads come first, then the branch that draws
+/// the primitives the binner sorted into this tile, then the stores. A model that stored before
+/// it drew would write the clear colour out and throw the frame away, and one that drew at the
+/// clear instead would have a load overwrite the drawing rather than underlie it.
+///
+/// The branch is the one part modelled by its effect: `drawInto` rasterises the primitives whose
+/// box reaches this tile, which is what the binner's own list for it would have held.
+fn runTileList(m: *mmu.Mmu, tile: *Tile, state: *RenderState, bin: *const BinResult) Error!void {
+    var w = cl.Walker.init(m, state.tile_list_start, state.tile_list_end);
+    while (try w.next()) |packet| switch (packet) {
+        .store_tile_buffer_general => |st| {
+            readStore(state, st);
+            // A store with no address is how a frame throws a tile away; a driver emits one of
+            // those on purpose, to settle the tile buffer's type before the real work.
+            if (st.address != 0) storeTile(m, tile, state);
+        },
+        .other => |p| switch (p) {
+            // The branch into this tile's own primitives. Its one field names a tile list set,
+            // which is how a frame split across several cores says whose lists these are; a
+            // single core has one set and a driver leaves the field at zero, so it is not read.
+            .branch_to_implicit_tile_list => try drawInto(m, tile, bin, state),
+            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z, state.clear_stencil),
+            // The list ends at either of these: the marker says the tile is done and the return
+            // hands the walk back to the render list, which is where it came from.
+            .end_of_tile_marker, .return_from_sub_list => return,
+            // The tile this list is running for is the one already begun, so the implicit
+            // coordinates ask for nothing. Everything else here -- the loads, the primitive
+            // format, the instance id -- this does not act on.
+            else => {},
+        },
+        else => {},
+    };
+}
+
+/// Takes a store packet's fields into the frame's state. The render list and the generic tile
+/// list both carry these, so both read them the same way.
+fn readStore(state: *RenderState, s: anytype) void {
+    state.store_address = s.address;
+    state.store_stride = s.height_in_ub_or_stride;
+    state.store_height_in_ub = s.height_in_ub_or_stride;
+    state.store_buffer = s.buffer_to_store;
+    state.store_format = s.memory_format;
+    state.decimate = s.decimate_mode;
+    state.store_image_format = s.output_image_format;
+    state.store_rb_swap = s.r_b_swap;
+    state.store_channel_reverse = s.channel_reverse;
+    state.store_flip_y = s.flip_y;
+    state.store_height = s.height;
 }
 
 fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
@@ -680,6 +766,8 @@ const Scene = struct {
     const vs_unif: u32 = 0x2500;
     const bcl: u32 = 0x3000;
     const rcl: u32 = 0x3400;
+    /// Where a generic tile list goes: its own block, since the render list only points at it.
+    const tile_list: u32 = 0x3800;
     const target: u32 = 0x8000;
     const tex_state: u32 = 0x4000;
     const tex_sampler: u32 = 0x4100;
@@ -2927,4 +3015,276 @@ test "a store names an output format this model cannot write and writes nothing"
     // And the ones it can: srgb8_alpha8 and rgba8, which is what a frame being displayed asks for.
     try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 0 }, 0));
     try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 27 }, 0));
+}
+
+/// The shapes of one-tile frame the tests below need, so that each says what it is trying
+/// rather than restating a render list.
+const TileListSpec = struct {
+    /// Where the tile list's store writes. Zero is a store that names no address, which is how a
+    /// driver settles the tile buffer's type without writing anything.
+    store_at: u32 = Scene.target,
+    /// Whether the list branches into the tile's own primitives.
+    with_branch: bool = true,
+    /// A clear before the branch, which the walk has to go on past.
+    clear_first: bool = false,
+    /// Whether the list stores at all. A pass that leaves its result in the tile buffer for a
+    /// later one to load has nothing to store, and then the frame stores nowhere.
+    with_store: bool = true,
+    /// Whether the list carries the marker that says the tile is done. Without it the return is
+    /// the only thing that can end the list, which is what makes the return's own handling
+    /// something a test can see.
+    with_marker: bool = true,
+    /// A second store after the list's return, which the walk must never reach.
+    store_after_return: u32 = 0,
+    /// A store the render list itself carries, before it has named any tile: the packet does
+    /// nothing on its own, and the tile list is what stores.
+    render_list_store_at: u32 = 0,
+    /// Leave the tile list out, so the render list stands alone and the supertile's own store
+    /// is what writes the tile.
+    no_list: bool = false,
+};
+
+/// Builds a render list the way a driver builds one: the frame's size and clear colour, then a
+/// *generic tile list* holding this tile's branch and store, then a supertile that runs it. The
+/// store is only in the tile list, which is where Mesa and the Vulkan driver both put it -- so a
+/// model that did not walk the list would store nothing at all.
+///
+/// Returns where the render list ends.
+fn tileListRenderList(s: Scene, clear: u32, spec: TileListSpec) u32 {
+    @memset(s.ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    @memset(s.ram[Scene.tile_list .. Scene.tile_list + 0x100], 0);
+    const stride = tile_size * 4;
+
+    // Writes a store of render target 0, raster, one tile to a row, at `at`.
+    const store = struct {
+        fn at(sc: Scene, phys: u32, address: u32, row: u32) u32 {
+            sc.field(phys, 0, 4, 0); // render target 0
+            sc.field(phys, 4, 3, @backingInt(cl.MemoryFormat.raster));
+            sc.field(phys, 12, 6, 0); // RGBA8
+            sc.field(phys, 28, 20, row);
+            sc.field(phys, 64, 32, address);
+            return sc.op(phys, .store_tile_buffer_general);
+        }
+    }.at;
+
+    // The sub-list first: implicit coordinates, the end of the loads, the branch into this
+    // tile's own primitives, the store, and the marker and return that end it.
+    var t = Scene.tile_list;
+    t = s.op(t, .tile_coordinates_implicit);
+    t = s.op(t, .end_of_loads);
+    if (spec.clear_first) t = s.op(t, .clear_tile_buffers);
+    if (spec.with_branch) t = s.op(t, .branch_to_implicit_tile_list);
+    if (spec.with_store) t = store(s, t, spec.store_at, stride);
+    if (spec.with_marker) t = s.op(t, .end_of_tile_marker);
+    t = s.op(t, .return_from_sub_list);
+    if (spec.store_after_return != 0) t = store(s, t, spec.store_after_return, stride);
+    const tile_list_end = t;
+
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, tile_size);
+    s.field(p, 24, 16, tile_size);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, clear);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    // A store the render list itself carries. No tile has been named yet, so it stores nothing
+    // of its own; what it leaves behind is an address, which only a supertile with no tile list
+    // of its own should go on to use.
+    if (spec.render_list_store_at != 0) p = store(s, p, spec.render_list_store_at, stride);
+
+    if (!spec.no_list) {
+        s.field(p, 0, 32, Scene.tile_list);
+        s.field(p, 32, 32, tile_list_end);
+        p = s.op(p, .start_address_of_generic_tile_list);
+    }
+
+    s.field(p, 0, 8, 0); // supertile column
+    s.field(p, 8, 8, 0); // supertile row
+    p = s.op(p, .supertile_coordinates);
+    return s.op(p, .end_of_rendering);
+}
+
+/// Runs a one-tile frame of the shape `spec` describes, and returns the word that landed at the
+/// top left of the target.
+fn renderThroughTileList(ram: []u8, clear: u32, spec: TileListSpec) !u32 {
+    @memset(ram, 0);
+    // A triangle covering the whole tile, so the top-left pixel is the shader's colour.
+    const s = buildScene(ram, 0xff80_4020, .{ .{ 0, 0 }, .{ 64, 0 }, .{ 0, 64 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = tileListRenderList(s, clear, spec);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    return std.mem.readInt(u32, ram[Scene.target..][0..4], .little);
+}
+
+/// The word at `at`, for the tests that check a second address was left alone.
+fn wordAt(ram: []const u8, at: u32) u32 {
+    return std.mem.readInt(u32, ram[at..][0..4], .little);
+}
+
+/// Somewhere a store of the whole tile does not reach. A one-tile store writes sixty-four rows
+/// of two hundred and fifty-six bytes from the target, so an address a page or two past it is
+/// still inside that, and a test checking such an address was left alone would be checking a
+/// place the frame wrote on purpose.
+const untouched: u32 = Scene.target + tile_size * tile_size * 4 + 0x1000;
+
+test "a frame whose store is only in its generic tile list is stored all the same" {
+    // How Mesa and the Vulkan driver both write a frame: the render list points at a sub-list
+    // and the per-tile loads, branch and stores live in there. A model that walked only the
+    // render list would find no store packet, raise no complaint, and leave the target exactly
+    // as it found it -- a frame that says it finished and draws nothing.
+    var ram: [0x10000]u8 = @splat(0);
+    try testing.expectEqual(@as(u32, 0xff80_4020), try renderThroughTileList(&ram, 0x1122_3344, .{}));
+}
+
+test "the branch in a tile list is what puts the tile's primitives in it" {
+    // Without the branch the list still clears, still stores, and stores the clear colour: the
+    // drawing happens at the branch and nowhere else. A model that drew when it began the tile
+    // instead would store the triangle either way and never notice the branch was missing.
+    var ram: [0x10000]u8 = @splat(0);
+    try testing.expectEqual(
+        @as(u32, 0x1122_3344),
+        try renderThroughTileList(&ram, 0x1122_3344, .{ .with_branch = false }),
+    );
+}
+
+test "a tile list's store that names no address writes nowhere" {
+    // A driver emits one of those on purpose -- it settles the tile buffer's type before the
+    // real work, and the chip's own errata ask for two of them. A model that stored it anyway
+    // would write a tile to address zero, which is a page the guest never offered.
+    var ram: [0x14000]u8 = @splat(0);
+    _ = try renderThroughTileList(&ram, 0x1122_3344, .{ .store_at = 0 });
+    // Address zero is where such a store would land, and nothing in this scene is there.
+    try testing.expectEqual(@as(u32, 0), wordAt(&ram, 0));
+}
+
+test "a tile list stops at its return, whatever its declared end says" {
+    // The return is what hands the walk back to the render list. A model that read on to the
+    // declared end would run whatever a driver happened to have left after it -- the next
+    // layer's tile list, in a frame that has several.
+    var ram: [0x14000]u8 = @splat(0);
+    const drawn = try renderThroughTileList(&ram, 0x1122_3344, .{
+        .store_after_return = untouched,
+        // No marker, so the return is the only thing that can end this list.
+        .with_marker = false,
+    });
+    try testing.expectEqual(@as(u32, 0xff80_4020), drawn);
+    try testing.expectEqual(@as(u32, 0), wordAt(&ram, untouched));
+}
+
+test "a tile list goes on past a clear rather than ending at one" {
+    // A driver puts the clear at the end of the generic tile list, to ready the buffer for the
+    // tile after this one, so a list holding one is the ordinary case and not the end of it.
+    var ram: [0x10000]u8 = @splat(0);
+    try testing.expectEqual(
+        @as(u32, 0xff80_4020),
+        try renderThroughTileList(&ram, 0x1122_3344, .{ .clear_first = true }),
+    );
+}
+
+test "a frame with a tile list does not store its tiles from anywhere else" {
+    // The render list's own store packet leaves an address behind. A frame whose tiles come from
+    // a tile list must not then be stored from that address as well -- and a tile list that
+    // stores nothing, which is how a pass leaves its result in the buffer for a later one to
+    // load, must store nothing at all.
+    var ram: [0x14000]u8 = @splat(0);
+    _ = try renderThroughTileList(&ram, 0x1122_3344, .{
+        .with_store = false,
+        .render_list_store_at = untouched,
+    });
+    try testing.expectEqual(@as(u32, 0), wordAt(&ram, untouched));
+    try testing.expectEqual(@as(u32, 0), wordAt(&ram, Scene.target));
+}
+
+test "a frame with no tile list has its supertiles stored from the render list's own address" {
+    // The other path, and the one a list written by hand takes: with no sub-list to run, a
+    // supertile's tiles are stored from whatever the render list last said. A model that only
+    // stored from inside tile lists would drop every frame that named none.
+    var ram: [0x10000]u8 = @splat(0);
+    _ = try renderThroughTileList(&ram, 0x1122_3344, .{
+        .no_list = true,
+        .render_list_store_at = Scene.target,
+    });
+    try testing.expectEqual(@as(u32, 0xff80_4020), wordAt(&ram, Scene.target));
+}
+
+test "a tile list is run again for every tile of the frame, not once for the frame" {
+    // The chip runs the one sub-list per tile, which is the whole point of it being a sub-list.
+    // A model that ran it once would draw and store the first tile and leave the rest cleared.
+    var ram: [0x40000]u8 = @splat(0);
+    @memset(&ram, 0);
+    // Two tiles across and two down, with a triangle over all of them.
+    const s = buildScene(&ram, 0xff00_ff00, .{ .{ 0, 0 }, .{ 256, 0 }, .{ 0, 256 } });
+    var m: mmu.Mmu = .{ .ram = &ram };
+
+    var p = binListHead(s, 2, 2);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    // The same tile list, but the frame is two tiles each way and the store writes the whole
+    // frame's width, so each tile lands in its own quarter of the target.
+    @memset(ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    @memset(ram[Scene.tile_list .. Scene.tile_list + 0x100], 0);
+    const stride = tile_size * 2 * 4;
+    var t = Scene.tile_list;
+    t = s.op(t, .tile_coordinates_implicit);
+    t = s.op(t, .end_of_loads);
+    t = s.op(t, .branch_to_implicit_tile_list);
+    s.field(t, 28, 20, stride);
+    s.field(t, 64, 32, Scene.target);
+    t = s.op(t, .store_tile_buffer_general);
+    t = s.op(t, .end_of_tile_marker);
+    const tile_list_end = s.op(t, .return_from_sub_list);
+
+    var r = Scene.rcl;
+    s.field(r, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(r, 4, 4, 1);
+    s.field(r, 8, 16, tile_size * 2);
+    s.field(r, 24, 16, tile_size * 2);
+    r = s.op(r, .tile_rendering_mode_cfg);
+    s.field(r, 0, 32, Scene.tile_list);
+    s.field(r, 32, 32, tile_list_end);
+    r = s.op(r, .start_address_of_generic_tile_list);
+    r = s.op(r, .supertile_coordinates);
+    const rcl_end = s.op(r, .end_of_rendering);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    const tiles = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    try testing.expectEqual(@as(usize, 4), tiles);
+
+    // The top left of each of the four tiles, which is four different places in the target.
+    for ([_][2]u32{ .{ 0, 0 }, .{ tile_size, 0 }, .{ 0, tile_size }, .{ tile_size, tile_size } }) |at| {
+        const off = Scene.target + at[1] * stride + at[0] * 4;
+        try testing.expectEqual(
+            @as(u32, 0xff00_ff00),
+            std.mem.readInt(u32, ram[off..][0..4], .little),
+        );
+    }
+}
+
+test "a frame with no tile list still stores from the render list's own packet" {
+    // Which is how the lists this file's other tests are written by hand do it, and how a frame
+    // with nothing per-tile to say can do it. The two paths have to both work: a model that
+    // only ran tile lists would drop every frame that named none.
+    var ram: [0x10000]u8 = @splat(0);
+    try renderStored(&ram, .{ .{ 0, 0 }, .{ 64, 0 }, .{ 0, 64 } }, 0x1122_3344, .{
+        .height_in_ub_or_stride = tile_size * 4,
+    });
+    try testing.expectEqual(
+        @as(u32, 0xff80_4020),
+        std.mem.readInt(u32, ram[Scene.target..][0..4], .little),
+    );
 }
