@@ -195,6 +195,9 @@ const Tmu = struct {
     /// The coordinates latched since the last lookup. S arrives with the retiring write itself.
     t: Vec = splat(0),
     r: Vec = splat(0),
+    /// The level of detail a shader asked for, where it asked. A `textureLod` latches this and
+    /// then retires through `tmuslod`, which is how an explicit level reaches the unit.
+    l: Vec = splat(0),
     /// Words a shader pushed to `tmud`, waiting for the address that retires them. A general
     /// access with nothing here is a load and one with something here is a store: the unit is
     /// told which by what it was given, not by a bit.
@@ -660,9 +663,8 @@ fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
 /// which is the S coordinate: the chip takes the last coordinate and the question together.
 fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const memory = s.env.memory orelse return error.NoTextureMemory;
-    // A cube lookup picks a face from three coordinates and an explicit-LOD one reads a level
-    // this does not build, so neither is answered with level zero and a straight face.
-    if (waddr == qpu.W.tmuscm or waddr == qpu.W.tmuslod) return error.Unimplemented;
+    // A cube lookup picks a face from three coordinates, which this does not do.
+    if (waddr == qpu.W.tmuscm) return error.Unimplemented;
     if (s.tmu.cfg_len < 2) return error.TmuNotConfigured;
     const p0 = s.tmu.cfg[0];
     const p1 = s.tmu.cfg[1];
@@ -678,6 +680,10 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     // and samples row zero for every row -- a texture squashed into its own top row.
     const fetch = waddr == qpu.W.tmusf;
     const unnormalized = fetch or p1 & 2 != 0;
+    // An explicit level of detail, which `textureLod` and the mipmapped `texelFetch` both send:
+    // the level was latched before the write that retires the lookup. A texelFetch names a level
+    // outright, so its number is an integer; `textureLod` names a fractional one to blend across.
+    const explicit = waddr == qpu.W.tmuslod or fetch;
     const state = tex.readTextureState(memory, p0 & ~@as(u32, 0xf));
     const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
     if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
@@ -685,7 +691,13 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     for (0..lanes) |i| {
         const cs = if (fetch) @as(f32, @floatFromInt(coord_s[i])) else f(coord_s[i]);
         const ct = if (fetch) @as(f32, @floatFromInt(s.tmu.t[i])) else f(s.tmu.t[i]);
-        const texel = tex.sample(memory, state, sampler, cs, ct, unnormalized) catch
+        const lod: ?f32 = if (!explicit)
+            null
+        else if (fetch)
+            @floatFromInt(s.tmu.l[i])
+        else
+            f(s.tmu.l[i]);
+        const texel = tex.sample(memory, state, sampler, cs, ct, unnormalized, lod) catch
             return error.Unimplemented;
         if (wide) {
             // One channel a word, as a float: what a shader asked for when it set the output
@@ -865,6 +877,7 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
         // variants of it that say what kind of lookup this is.
         qpu.W.tmut => s.tmu.t = mergeLanes(s.tmu.t, v, mask),
         qpu.W.tmur => s.tmu.r = mergeLanes(s.tmu.r, v, mask),
+        qpu.W.tmul => s.tmu.l = mergeLanes(s.tmu.l, v, mask),
         qpu.W.tmus, qpu.W.tmusf, qpu.W.tmuslod, qpu.W.tmuscm => try tmuLookup(s, waddr, v),
         // Plain memory, the unit's other job. D only queues a word; A retires the access, and
         // the `u` form of it spends a uniform on the configuration first -- so a model that

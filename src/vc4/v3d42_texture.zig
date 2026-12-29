@@ -16,9 +16,19 @@
 //! A sampler that assumed raster would read a recognisable image for exactly those textures a
 //! driver happened to import linearly, and noise for every other.
 //!
-//! What is not here: the compressed formats (ETC2, EAC, BC, ASTC), YUV, 3D and cube images, and
-//! mipmap levels past the first. A lookup that needs one of those is refused rather than guessed
-//! at, which `qpu42_sim.zig` turns into the shader failing.
+//! **A compressed texture** stores a block of pixels where an ordinary one stores a pixel, and
+//! the chip addresses that block exactly as it would a texel of the block's size: a level is laid
+//! out as an image of blocks, as many across and down as the level needs, through the same
+//! arrangement rule and the same offset arithmetic. So the only new thing a compressed format
+//! needs is the unpacking of a pixel out of its block. ETC1 is read here, and it has no format
+//! number of its own -- GL's ETC1 arrives as ETC2's RGB8, the one being a subset of the other.
+//! The decoding itself is shared with the VideoCore IV's texture unit, which reads the same
+//! blocks; only the addressing differs between the two cores.
+//!
+//! What is not here: ETC2's own three block modes (T, H and planar, which an ETC1 encoder never
+//! emits but an ETC2 one may), the rest of the compressed formats (EAC, BC, ASTC), YUV, 3D and
+//! cube images, and mipmap levels past the first. A lookup that needs one of those is refused
+//! rather than guessed at, which `qpu42_sim.zig` turns into the shader failing.
 
 const std = @import("std");
 const mmu = @import("v3d42_mmu.zig");
@@ -110,6 +120,167 @@ pub fn pixelOffset(tiling: Tiling, cpp: u32, image_h: u32, stride: u32, x: u32, 
     };
 }
 
+/// The arrangement of the whole mipmap tree, which is the part of a texture the record does not
+/// describe. A record gives one address, and it is *level zero's* -- but the driver lays the
+/// levels down smallest first, so every smaller level sits at a lower address than the one the
+/// chip was given. To reach level three the chip has to know how big levels one, two and three
+/// came out, which means working the sizes out by exactly the rule the driver used.
+///
+/// Two things make that rule more than a halving. The dimensions of level two and beyond are
+/// minified from a *power-of-two padding* of level one rather than from the image, so a level of
+/// nine is followed by levels of four and two rather than four and one. And each level is padded
+/// out to whole microtiles or whole UIF blocks by its own arrangement, with a UIF level padded
+/// further still to keep its rows out of one another's page-cache sets.
+pub const Level = struct {
+    /// The level's size in pixels, or in blocks for a compressed format: what the arrangement and
+    /// the offset arithmetic are worked out against.
+    width: u32,
+    height: u32,
+    tiling: Tiling,
+    /// Whole UIF block rows of padding added below the level, to shift its columns out of one
+    /// another's page-cache sets.
+    ub_pad: u32,
+    /// The level's height once padded, which the UIF arrangement needs.
+    padded_height: u32,
+    stride: u32,
+    size: u32,
+    /// How far *below* the record's base address this level begins. Level zero's is zero.
+    below_base: u32,
+};
+
+pub const max_levels = 16;
+
+const ublock_size = 64;
+const uifblock_row_size = 4 * 4 * ublock_size;
+const uif_page_size = 4096;
+const page_cache_size = uif_page_size * 8;
+const page_ub_rows = uif_page_size / uifblock_row_size;
+const page_ub_rows_times_1_5 = (page_ub_rows * 3) >> 1;
+const page_cache_ub_rows = page_cache_size / uifblock_row_size;
+const page_cache_minus_1_5_ub_rows = page_cache_ub_rows - page_ub_rows_times_1_5;
+
+fn minify(v: u32, level: u5) u32 {
+    return @max(v >> level, 1);
+}
+
+fn alignUp(v: u32, to: u32) u32 {
+    return (v + to - 1) / to * to;
+}
+
+/// The power-of-two padded dimension level `level` is minified from. Level one is minified from
+/// the image itself; every level after it from level one rounded up to a power of two, which is
+/// why a level of nine is followed by four and then two rather than four and then one.
+fn dimensionMpad(dimension: u32, level: u5, block: u32) u32 {
+    // Half the image, rounded up to whole blocks, rounded up to a power of two, back in pixels;
+    // then minified the rest of the way. Level one is the one this is measured from, so level two
+    // takes one halving of it, level three two, and so on.
+    const in_blocks = @max((minify(dimension, 1) + block - 1) / block, 1);
+    const pot = std.math.ceilPowerOfTwoAssert(u32, in_blocks);
+    return minify(block * pot, level - 1);
+}
+
+/// How many whole UIF block rows of padding a level of this height wants. A level whose rows
+/// land on a page-cache boundary would have two of its columns in the same set, so it is pushed
+/// off that boundary -- unless it is small enough to fit in the cache entire, or already far
+/// enough away, in which case nothing is added.
+fn ubPadFor(cpp: u32, height: u32) u32 {
+    const block_h = uifBlockHeight(cpp);
+    const height_ub = height / block_h;
+    const in_pc = height_ub % page_cache_ub_rows;
+    if (in_pc == 0) return 0;
+    if (in_pc < page_ub_rows_times_1_5) {
+        return if (height_ub < page_cache_ub_rows) 0 else page_ub_rows_times_1_5 - in_pc;
+    }
+    // Close enough to the boundary that rounding up and letting the XOR bit do the work is
+    // cheaper than padding away from it.
+    if (in_pc > page_cache_minus_1_5_ub_rows) return page_cache_ub_rows - in_pc;
+    return 0;
+}
+
+/// Works out where every level of a texture sits, by the rule the driver lays them out with.
+/// `top` says level zero is kept in full UIF because something outside the 3D core reads it.
+///
+/// The levels are walked from the smallest up, which is the order they are stored in, and each
+/// one's size is added to how far the next sits below the base. Level zero comes out at zero,
+/// which is where the record's address points.
+pub fn levelLayout(f: DataFormat, width: u32, height: u32, last_level: u4, tiled: bool, top: bool) ?[max_levels]Level {
+    const b: Block = blockOf(f) orelse .{ .width = 1, .height = 1, .bytes = bytesPerPixel(f) orelse return null };
+    const uw = utileWidth(b.bytes);
+    const uh = utileHeight(b.bytes);
+    const bw = uw * 2;
+    const bh = uh * 2;
+
+    var out: [max_levels]Level = undefined;
+    var below: u32 = 0;
+    var level: u5 = last_level;
+    while (true) : (level -= 1) {
+        // Level zero and level one are minified from the image; the rest from level one rounded
+        // up to a power of two.
+        var lw = if (level < 2) minify(width, level) else dimensionMpad(width, level, b.width);
+        var lh = if (level < 2) minify(height, level) else dimensionMpad(height, level, b.height);
+        lw = (lw + b.width - 1) / b.width;
+        lh = (lh + b.height - 1) / b.height;
+
+        var tiling: Tiling = .raster;
+        var pad: u32 = 0;
+        if (!tiled) {
+            tiling = .raster;
+        } else if ((level != 0 or !top) and (lw <= uw or lh <= uh)) {
+            tiling = .linear_tile;
+            lw = alignUp(lw, uw);
+            lh = alignUp(lh, uh);
+        } else if ((level != 0 or !top) and lw <= bw) {
+            tiling = .ublinear_1;
+            lw = alignUp(lw, bw);
+            lh = alignUp(lh, bh);
+        } else if ((level != 0 or !top) and lw <= 2 * bw) {
+            tiling = .ublinear_2;
+            lw = alignUp(lw, 2 * bw);
+            lh = alignUp(lh, bh);
+        } else {
+            // The width goes up to a four-block column of UIF blocks; the height only to whole
+            // blocks, and then by whatever padding keeps the columns apart.
+            lw = alignUp(lw, 4 * bw);
+            lh = alignUp(lh, bh);
+            pad = ubPadFor(b.bytes, lh);
+            lh += pad * bh;
+            // Padding that lands the level exactly on the page-cache size is what the XOR bit is
+            // for: the chip then misaligns the odd columns itself.
+            tiling = if ((lh / bh) % page_cache_ub_rows == 0) .uif_xor else .uif;
+        }
+
+        const stride = lw * b.bytes;
+        var size = lh * stride;
+        // The chip aligns level one's base to a page when level one or anything below it could
+        // be XOR'd; the smaller levels inherit that alignment by being powers of two.
+        if (level == 1 and lw > 4 * bw and lh > page_cache_minus_1_5_ub_rows * bh) {
+            size = alignUp(size, uif_page_size);
+        }
+
+        out[level] = .{
+            .width = lw,
+            .height = lh,
+            .tiling = tiling,
+            .ub_pad = pad,
+            .padded_height = lh,
+            .stride = stride,
+            .size = size,
+            .below_base = below,
+        };
+        // Level zero is the last one laid down, so nothing is added after it: everything else
+        // sits below the address the record gives.
+        if (level == 0) break;
+        below += size;
+    }
+
+    // What was accumulated is each level's distance below the *start* of level zero's own run,
+    // counted from the smallest up -- so turn it round: a level sits below the base by the
+    // total minus its own accumulated figure.
+    const total = below;
+    for (out[0 .. @as(u5, last_level) + 1]) |*l| l.below_base = total - l.below_base;
+    return out;
+}
+
 /// What the bits at a texel's address mean. The numbering is the chip's own, and the gaps in it
 /// are the formats below that are not read here.
 pub const DataFormat = enum(u7) {
@@ -137,8 +308,24 @@ pub const DataFormat = enum(u7) {
     r32f = 29,
     rg32f = 30,
     rgba32f = 31,
+    rgb8_etc2 = 32,
     _,
 };
+
+/// A compressed format stores a block of pixels where an ordinary one stores a pixel. The block's
+/// shape and size is what the arrangement is worked out against: a level is laid out as an image
+/// of blocks, each block sitting exactly where a texel of that many bytes would sit in an image
+/// that many blocks across. Null for a format whose unit is a pixel.
+pub const Block = struct { width: u32, height: u32, bytes: u32 };
+
+pub fn blockOf(f: DataFormat) ?Block {
+    return switch (f) {
+        // GL's ETC1 arrives here as ETC2's RGB8, the one being a subset of the other, so there is
+        // no ETC1 format number to read: a driver asking for ETC1 asks for this.
+        .rgb8_etc2 => .{ .width = 4, .height = 4, .bytes = 8 },
+        else => null,
+    };
+}
 
 /// How many bytes one texel takes, which is also what decides how a microtile is shaped. Null for
 /// a format this does not read: a compressed one, where a block and not a pixel is the unit.
@@ -364,23 +551,98 @@ pub fn readSamplerState(m: *mmu.Mmu, addr: u32) SamplerState {
     };
 }
 
-/// Reads one texel of level zero at a pixel coordinate already brought into the image.
+/// Reads one texel of level zero at a pixel coordinate already brought into the image. Level
+/// zero's arrangement comes from the record's own flags rather than from the layout rule, which
+/// is the one level where the two can disagree: a window or a scanout buffer is kept in full UIF
+/// whatever its size would otherwise call for, and only the record says so.
 pub fn texelAt(m: *mmu.Mmu, tex: TextureState, x: u32, y: u32) Error!Texel {
-    const cpp = bytesPerPixel(tex.format) orelse return error.UnsupportedTexture;
-    const tiling = tilingFor(cpp, tex.width, tex.height, true, tex.level_0_strictly_uif, tex.level_0_xor);
-    // The height the layout is worked out against includes whatever padding the driver added to
-    // keep the UIF columns out of one another's page-cache sets.
-    const padded_h = tex.height + @as(u32, tex.ub_pad) * utileHeight(cpp) * 2;
-    const off = pixelOffset(tiling, cpp, padded_h, tex.width * cpp, x, y);
-    var raw: [16]u8 = @splat(0);
-    m.readBytes(tex.base +% off, raw[0..cpp]);
-    return decodeTexel(tex.format, raw[0..cpp]) orelse error.UnsupportedTexture;
+    const cpp = (blockOf(tex.format) orelse Block{
+        .width = 1,
+        .height = 1,
+        .bytes = bytesPerPixel(tex.format) orelse return error.UnsupportedTexture,
+    }).bytes;
+    const b = blockOf(tex.format) orelse Block{ .width = 1, .height = 1, .bytes = cpp };
+    const across = (tex.width + b.width - 1) / b.width;
+    const down = (tex.height + b.height - 1) / b.height;
+    const level: Level = .{
+        .width = across,
+        .height = down,
+        .tiling = tilingFor(cpp, across, down, true, tex.level_0_strictly_uif, tex.level_0_xor),
+        .ub_pad = tex.ub_pad,
+        .padded_height = down + @as(u32, tex.ub_pad) * uifBlockHeight(cpp),
+        .stride = across * cpp,
+        .size = 0,
+        .below_base = 0,
+    };
+    return texelAtLevel(m, tex, level, x, y);
 }
 
-/// Samples a texture, nearest texel, level zero -- which is every lookup a shader can ask for
-/// here. A filtered or mipmapped one is refused rather than answered with the nearest texel and
-/// a straight face: a blurred edge that should be sharp is a thing somebody would spend a day
-/// looking for.
+/// Reads one texel of a given level. The level says where it is and how it is arranged; the
+/// record says what the bits mean. A smaller level sits *below* the address the record carries,
+/// the driver having laid the levels down smallest first.
+pub fn texelAtLevel(m: *mmu.Mmu, tex: TextureState, level: Level, x: u32, y: u32) Error!Texel {
+    const base = tex.base -% level.below_base;
+    if (blockOf(tex.format)) |b| return blockTexelAt(m, tex, b, level, base, x, y);
+    const cpp = bytesPerPixel(tex.format) orelse return error.UnsupportedTexture;
+    const off = pixelOffset(level.tiling, cpp, level.padded_height, level.stride, x, y);
+    var raw: [16]u8 = @splat(0);
+    m.readBytes(base +% off, raw[0..cpp]);
+    const t = decodeTexel(tex.format, raw[0..cpp]) orelse return error.UnsupportedTexture;
+    return if (tex.srgb) srgbToLinear(t) else t;
+}
+
+/// Undoes the sRGB transfer curve on the colour channels, leaving alpha alone. A texture marked
+/// sRGB holds values a display wants and a shader does not: everything a shader does with a
+/// colour -- blending, lighting, a weighted average of four texels -- is only right in a linear
+/// space, which is why the unit converts on the way in rather than leaving it to the shader.
+fn srgbToLinear(t: Texel) Texel {
+    var out = t;
+    for (out[0..3]) |*c| {
+        c.* = if (c.* <= 0.04045)
+            c.* / 12.92
+        else
+            std.math.pow(f32, (c.* + 0.055) / 1.055, 2.4);
+    }
+    return out;
+}
+
+/// Reads one texel out of a compressed level: finds the block it is in, then unpacks the pixel
+/// from the block. The chip addresses the block exactly as it would a texel of the block's size,
+/// so this goes through the same arrangement and the same offset arithmetic as an ordinary
+/// format -- with the level's size in blocks rather than in pixels, and the block's bytes for a
+/// pixel's. Mesa lays a level out that way for every compressed format it supports.
+fn blockTexelAt(m: *mmu.Mmu, tex: TextureState, b: Block, level: Level, base: u32, x: u32, y: u32) Error!Texel {
+    const off = pixelOffset(level.tiling, b.bytes, level.padded_height, level.stride, x / b.width, y / b.height);
+
+    var raw: [8]u8 = @splat(0);
+    m.readBytes(base +% off, &raw);
+
+    // Only the two modes ETC1 has. The other three are ETC2's own and spend the differential
+    // mode's bits on something else entirely, so a block in one of them is refused rather than
+    // read as a differential block: that would come back the wrong colour rather than not at
+    // all, and a texture that is merely wrong is the harder of the two to find.
+    switch (texture.etc2Mode(&raw)) {
+        .individual, .differential => {},
+        else => return error.UnsupportedTexture,
+    }
+
+    const rgb = texture.etc1Texel(&raw, x % b.width, y % b.height);
+    const t: Texel = .{
+        unorm(rgb & 0xff, 8),
+        unorm(rgb >> 8 & 0xff, 8),
+        unorm(rgb >> 16 & 0xff, 8),
+        1.0,
+    };
+    return if (tex.srgb) srgbToLinear(t) else t;
+}
+
+/// Samples a texture: the level the lookup asked for, filtered as the sampler asks.
+///
+/// `lod` is an explicit level of detail where the lookup carried one, and null where it did not.
+/// A lookup with no explicit level and a minifying filter would need the *rate* the coordinate is
+/// changing at to choose a level, and that rate comes from the pixel next door -- which this model
+/// cannot see (see the note in `qpu42_sim.zig` about quads). So an automatic level is refused
+/// rather than answered with level zero, which would be sharp where the hardware blurs.
 ///
 /// `unnormalized` says the coordinates are already in texels, which is how a texelFetch arrives
 /// and what the flag in the lookup's own parameter asks for. Normalised is the usual case: the
@@ -393,10 +655,18 @@ pub fn sample(
     s: f32,
     t: f32,
     unnormalized: bool,
+    lod: ?f32,
 ) Error!Texel {
-    if (!samp.mag_nearest or !samp.min_nearest) return error.UnsupportedTexture;
-    if (tex.max_level != tex.base_level) return error.UnsupportedTexture;
-    if (tex.extended or tex.srgb) return error.UnsupportedTexture;
+    if (tex.extended) return error.UnsupportedTexture;
+
+    const levels = levelLayout(
+        tex.format,
+        tex.width,
+        tex.height,
+        tex.max_level,
+        true,
+        tex.level_0_strictly_uif,
+    ) orelse return error.UnsupportedTexture;
 
     var cs = s;
     var ct = t;
@@ -404,22 +674,27 @@ pub fn sample(
     if (tex.flip_x) cs = 1.0 - cs;
     if (tex.flip_y) ct = 1.0 - ct;
 
-    // A coordinate that is not a number cannot be brought into the image at all; the hardware
-    // reads somewhere, but nothing says where, so this reads the first texel rather than
-    // pretending to know.
-    const fx = if (unnormalized) @floor(cs) else @floor(cs * @as(f32, @floatFromInt(tex.width)));
-    const fy = if (unnormalized) @floor(ct) else @floor(ct * @as(f32, @floatFromInt(tex.height)));
-    const ix = texture.wrapCoord(fx, tex.width, samp.wrap_s);
-    const iy = texture.wrapCoord(fy, tex.height, samp.wrap_t);
-    const raw: Texel = if (ix != null and iy != null)
-        try texelAt(m, tex, ix.?, iy.?)
-    else
-        .{
-            @bitCast(samp.border[0]),
-            @bitCast(samp.border[1]),
-            @bitCast(samp.border[2]),
-            @bitCast(samp.border[3]),
-        };
+    // Which level, and whether two of them are blended. A magnifying lookup is always on the base
+    // level: there is nothing larger to go to.
+    const base: u32 = tex.base_level;
+    const top: u32 = @max(tex.max_level, tex.base_level);
+    const d = lod orelse 0.0;
+    const magnifying = d <= 0.0;
+    if (lod == null and top != base and !samp.min_nearest) return error.UnsupportedTexture;
+
+    const filter_nearest = if (magnifying) samp.mag_nearest else samp.min_nearest;
+    const chosen = @min(base + @as(u32, @intFromFloat(@max(@floor(d), 0.0))), top);
+    const one = try sampleLevel(m, tex, samp, levels[chosen], chosen, cs, ct, unnormalized, filter_nearest);
+
+    // Between two levels, where the sampler asked for it and there is a level to go to. The
+    // fraction of the level of detail is the weight: that is the whole of trilinear filtering,
+    // and without it a minified texture steps visibly as it crosses a level boundary.
+    var raw = one;
+    if (!samp.mip_nearest and !magnifying and chosen < top) {
+        const next = try sampleLevel(m, tex, samp, levels[chosen + 1], chosen + 1, cs, ct, unnormalized, filter_nearest);
+        const w = d - @floor(d);
+        for (&raw, one, next) |*c, a, b| c.* = a + (b - a) * w;
+    }
 
     var out: Texel = undefined;
     for (&out, tex.swizzle) |*c, sw| {
@@ -434,6 +709,70 @@ pub fn sample(
         };
     }
     return out;
+}
+
+/// One level, filtered. Nearest takes the texel the coordinate lands in; linear takes the four it
+/// lands between and weighs each by how much of it the coordinate covers -- which is why the
+/// coordinate is shifted half a texel first: a coordinate in the middle of a texel should be that
+/// texel alone, and the centres are what the weights are measured between.
+fn sampleLevel(
+    m: *mmu.Mmu,
+    tex: TextureState,
+    samp: SamplerState,
+    level: Level,
+    index: u32,
+    s: f32,
+    t: f32,
+    unnormalized: bool,
+    nearest: bool,
+) Error!Texel {
+    // A level's own size in pixels, which is what a normalised coordinate is scaled by: the
+    // padding a level carries is not part of the picture, and neither is the rounding up to whole
+    // microtiles that `level.width` has already had.
+    const w = minify(tex.width, @intCast(@min(index, 31)));
+    const h = minify(tex.height, @intCast(@min(index, 31)));
+
+    const fs = if (unnormalized) s else s * @as(f32, @floatFromInt(w));
+    const ft = if (unnormalized) t else t * @as(f32, @floatFromInt(h));
+
+    if (nearest) return wrappedTexel(m, tex, samp, level, @floor(fs), @floor(ft), w, h);
+
+    const x0 = @floor(fs - 0.5);
+    const y0 = @floor(ft - 0.5);
+    const wx = fs - 0.5 - x0;
+    const wy = ft - 0.5 - y0;
+    const c00 = try wrappedTexel(m, tex, samp, level, x0, y0, w, h);
+    const c10 = try wrappedTexel(m, tex, samp, level, x0 + 1, y0, w, h);
+    const c01 = try wrappedTexel(m, tex, samp, level, x0, y0 + 1, w, h);
+    const c11 = try wrappedTexel(m, tex, samp, level, x0 + 1, y0 + 1, w, h);
+    var out: Texel = undefined;
+    for (&out, c00, c10, c01, c11) |*c, a, bb, cc, dd| {
+        c.* = (a * (1 - wx) + bb * wx) * (1 - wy) + (cc * (1 - wx) + dd * wx) * wy;
+    }
+    return out;
+}
+
+/// One texel, with the coordinate brought into the image the way the wrap modes say. A coordinate
+/// the border mode puts outside reads no texel at all: the sampler's own border colour stands in.
+fn wrappedTexel(
+    m: *mmu.Mmu,
+    tex: TextureState,
+    samp: SamplerState,
+    level: Level,
+    fx: f32,
+    fy: f32,
+    w: u32,
+    h: u32,
+) Error!Texel {
+    const ix = texture.wrapCoord(fx, w, samp.wrap_s);
+    const iy = texture.wrapCoord(fy, h, samp.wrap_t);
+    if (ix == null or iy == null) return .{
+        @bitCast(samp.border[0]),
+        @bitCast(samp.border[1]),
+        @bitCast(samp.border[2]),
+        @bitCast(samp.border[3]),
+    };
+    return texelAtLevel(m, tex, level, ix.?, iy.?);
 }
 
 // --- Tests -----------------------------------------------------------------------------------
@@ -565,6 +904,164 @@ test "a compressed format is refused rather than read as something else" {
     try testing.expect(decodeTexel(@fromBackingInt(@intCast(32)), &raw) == null);
 }
 
+/// A state record for a `w` by `h` ETC1 texture at `base`. Each test writes its own blocks, so
+/// one of the decoding says nothing about the addressing and the other way round -- which is why
+/// the two are tested apart.
+fn etcTexture(base: u32, w: u32, h: u32) TextureState {
+    return .{
+        .base = base,
+        .width = w,
+        .height = h,
+        .format = .rgb8_etc2,
+        // What Mesa asks for: RGB8 carries no alpha, so the record supplies a one.
+        .swizzle = .{ .red, .green, .blue, .one },
+    };
+}
+
+test "an ETC1 block's two halves get their own base colour" {
+    // Worked through by hand from the block's own bits rather than from this decoder. Individual
+    // mode, table 0, every pixel's two bits zero so every one takes the first modifier, +2:
+    //   byte 0 = 0x80   red 8 in the first half, 0 in the second; a four-bit channel is times 17
+    //   byte 1 = 0x00   no green anywhere
+    //   byte 2 = 0x00   no blue
+    //   byte 3 = 0x00   tables 0 and 0, not differential, not flipped -- so left half, right half
+    // First half red is 8 * 17 + 2 = 138; second half 0 * 17 + 2 = 2.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x80, 0x00, 0x00, 0x00, 0, 0, 0, 0 });
+
+    const tex = etcTexture(base, 4, 4);
+    const left = try texelAt(&m, tex, 0, 0);
+    try testing.expectEqual(@as(f32, 138.0 / 255.0), left[0]);
+    try testing.expectEqual(@as(f32, 2.0 / 255.0), left[1]);
+    // The right half of the same block, which is the whole point of the mode: one block, two
+    // colours. A decoder that read the first half's colour for all sixteen pixels would give a
+    // picture that looks right until something put detail inside a block.
+    const right = try texelAt(&m, tex, 2, 0);
+    try testing.expectEqual(@as(f32, 2.0 / 255.0), right[0]);
+    // And alpha is one: RGB8 carries none, and the record's swizzle is what supplies it.
+    try testing.expectEqual(@as(f32, 1.0), left[3]);
+}
+
+test "a differential block's second half is the first plus a delta" {
+    // The other ETC1 mode, again by hand. byte 0 = 0x81 is a five-bit red of 16 and a delta of
+    // +1; byte 3 = 0x02 sets the differential bit. A five-bit channel is widened by repeating
+    // its top bits: 16 -> (16 << 3) | (16 >> 2) = 132, and 17 -> 140. Both take the +2 modifier.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x81, 0x00, 0x00, 0x02, 0, 0, 0, 0 });
+
+    const tex = etcTexture(base, 4, 4);
+    try testing.expectEqual(@as(f32, 134.0 / 255.0), (try texelAt(&m, tex, 0, 0))[0]);
+    try testing.expectEqual(@as(f32, 142.0 / 255.0), (try texelAt(&m, tex, 2, 0))[0]);
+}
+
+test "the three block modes ETC1 cannot express are refused rather than misread" {
+    // ETC2 spends the encodings where a differential base colour would run outside its five bits
+    // on three modes of its own. An ETC1 encoder never emits one, but an ETC2 encoder may, and
+    // reading one as a differential block gives the wrong colour rather than no colour.
+    //
+    // byte 0 = 0x07 is a red of 0 with a delta of -1, which runs below zero: that is T mode.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x07, 0x00, 0x00, 0x02, 0, 0, 0, 0 });
+
+    const tex = etcTexture(base, 4, 4);
+    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
+
+    // Green running over means H, blue means planar, and each is refused the same way.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x00, 0xf9, 0x00, 0x02, 0, 0, 0, 0 });
+    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x00, 0x00, 0x07, 0x02, 0, 0, 0, 0 });
+    try testing.expectError(error.UnsupportedTexture, texelAt(&m, tex, 0, 0));
+
+    // The same bits without the differential bit are an individual block, which is read.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x07, 0x00, 0x00, 0x00, 0, 0, 0, 0 });
+    _ = try texelAt(&m, tex, 0, 0);
+}
+
+test "a compressed level is arranged by its size in blocks, not in pixels" {
+    // The thing that makes a compressed texture work at all. A 64 by 64 ETC1 image is 16 by 16
+    // blocks of eight bytes, and eight-byte texels sit four across and two down in a microtile --
+    // so sixteen blocks across is two UIF block columns, not the many a 64-pixel width would be.
+    // A sampler that chose the arrangement from the pixel count would read a different block for
+    // every coordinate past the first column and come back with noise.
+    try testing.expectEqual(Tiling.ublinear_2, tilingFor(8, 16, 16, true, false, false));
+    try testing.expectEqual(Tiling.uif, tilingFor(8, 64, 64, true, false, false));
+}
+
+test "a block sits where a texel of its own size would sit" {
+    // The block is addressed exactly as an eight-byte texel: the block next door is eight bytes
+    // on, and the ninth block across is a whole UIF block column on -- 256 bytes -- because that
+    // is where an eight-byte texel at (8, 0) would be. Pixels (0,0), (4,0) and (32,0) are in
+    // those three blocks, so each is written a red the others do not have.
+    const ram = try testing.allocator.alloc(u8, 0x4000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    // Individual mode, table 0, all bits zero: the first half's red is the top nibble times 17,
+    // plus the +2 modifier.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x10, 0, 0, 0, 0, 0, 0, 0 }); // red 1 * 17 + 2 = 19
+    @memcpy(ram[base + 8 ..][0..8], &[_]u8{ 0x20, 0, 0, 0, 0, 0, 0, 0 }); // 2 * 17 + 2 = 36
+    @memcpy(ram[base + 256 ..][0..8], &[_]u8{ 0x30, 0, 0, 0, 0, 0, 0, 0 }); // 3 * 17 + 2 = 53
+
+    const tex = etcTexture(base, 64, 64);
+    try testing.expectEqual(@as(f32, 19.0 / 255.0), (try texelAt(&m, tex, 0, 0))[0]);
+    try testing.expectEqual(@as(f32, 36.0 / 255.0), (try texelAt(&m, tex, 4, 0))[0]);
+    try testing.expectEqual(@as(f32, 53.0 / 255.0), (try texelAt(&m, tex, 32, 0))[0]);
+}
+
+test "a pixel's row inside its block is read the way ETC1 orders them" {
+    // ETC1 numbers a block's pixels down each column: the two bits for (x, y) are at x * 4 + y.
+    // A VideoCore IV reads the rows bottom up unless told otherwise, which is that core's own
+    // quirk and not this one's -- taking its order here would turn every block upside down.
+    //
+    // Individual mode again, but with the pixel at (0, 0) given the fourth modifier instead of
+    // the first: bit 0 of both the most and least significant halves. Table 0's fourth entry is
+    // -8, so red there is 8 * 17 - 8 = 128 where the rest of the column is 138.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x80, 0, 0, 0x00, 0x00, 0x01, 0x00, 0x01 });
+
+    const tex = etcTexture(base, 4, 4);
+    try testing.expectEqual(@as(f32, 128.0 / 255.0), (try texelAt(&m, tex, 0, 0))[0]);
+    try testing.expectEqual(@as(f32, 138.0 / 255.0), (try texelAt(&m, tex, 0, 1))[0]);
+    // And bit 4, which is (1, 0): the next column along, not the next row down.
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x80, 0, 0, 0x00, 0x00, 0x10, 0x00, 0x10 });
+    try testing.expectEqual(@as(f32, 138.0 / 255.0), (try texelAt(&m, tex, 0, 0))[0]);
+    try testing.expectEqual(@as(f32, 128.0 / 255.0), (try texelAt(&m, tex, 1, 0))[0]);
+}
+
+test "a sample of an ETC1 texture reaches the shader as a colour" {
+    // End to end through the sampler, which is how a shader meets one: a normalised coordinate,
+    // nearest texel, and the record's swizzle supplying the alpha that RGB8 does not carry. This
+    // is the path a compositor's ETC1 probe takes, and it returned nothing at all before.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..8], &[_]u8{ 0x80, 0x00, 0x00, 0x00, 0, 0, 0, 0 });
+
+    const tex = etcTexture(base, 4, 4);
+    const t = try sample(&m, tex, .{}, 0.1, 0.1, false, null);
+    try testing.expectEqual(@as(f32, 138.0 / 255.0), t[0]);
+    try testing.expectEqual(@as(f32, 1.0), t[3]);
+}
+
 test "a texture state record is read field by field where the chip keeps them" {
     var ram: [256]u8 = @splat(0);
     var m: mmu.Mmu = .{ .ram = &ram };
@@ -657,24 +1154,126 @@ test "a sample takes the nearest texel and the swizzle the record asked for" {
         .swizzle = .{ .alpha, .alpha, .alpha, .one },
     };
     const samp: SamplerState = .{};
-    const t = try sample(&m, tex, samp, 0.1, 0.1, false);
+    const t = try sample(&m, tex, samp, 0.1, 0.1, false, null);
     try testing.expectEqual(@as(f32, 1.0), t[0]);
     try testing.expectEqual(@as(f32, 1.0), t[1]);
     try testing.expectEqual(@as(f32, 1.0), t[3]);
     // And a coordinate in the next texel along reads a texel that was never written
-    try testing.expectEqual(@as(f32, 0.0), (try sample(&m, tex, samp, 0.3, 0.1, false))[0]);
+    try testing.expectEqual(@as(f32, 0.0), (try sample(&m, tex, samp, 0.3, 0.1, false, null))[0]);
 }
 
-test "a filtered or mipmapped lookup is refused, not answered with the nearest texel" {
+test "a lookup with no explicit level and a minifying filter is refused" {
+    // Choosing a level needs the rate the coordinate changes at, which comes from the pixel next
+    // door -- and this model's sixteen lanes are not a quad, so there is no neighbour to ask.
+    // Answering with level zero would be sharp where the hardware blurs, which looks like a win
+    // until a minified texture shimmers.
     const ram = try testing.allocator.alloc(u8, 0x2000);
     defer testing.allocator.free(ram);
     @memset(ram, 0);
     var m: mmu.Mmu = .{ .ram = ram };
-    const tex: TextureState = .{ .base = 0x100, .width = 4, .height = 4, .format = .rgba8 };
-    try testing.expectError(error.UnsupportedTexture, sample(&m, tex, .{ .mag_nearest = false }, 0, 0, false));
-    var mipped = tex;
+    var mipped: TextureState = .{ .base = 0x1000, .width = 8, .height = 8, .format = .rgba8 };
     mipped.max_level = 3;
-    try testing.expectError(error.UnsupportedTexture, sample(&m, mipped, .{}, 0, 0, false));
+    try testing.expectError(error.UnsupportedTexture, sample(&m, mipped, .{ .min_nearest = false }, 0, 0, false, null));
+    // With a level named outright there is nothing to work out, so the same texture is read.
+    _ = try sample(&m, mipped, .{ .min_nearest = false }, 0, 0, false, 1.0);
+}
+
+test "a linear filter blends the four texels the coordinate falls between" {
+    // Four texels in a row, two of them bright. A coordinate halfway between a dark and a bright
+    // one must come back halfway between the two: nearest would snap to one or the other, and a
+    // model that filtered by reading the nearest and calling it linear would look right only
+    // where the coordinate happened to land on a texel centre.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    // A four-wide image is a line of microtiles, so the row is four words from the base.
+    std.mem.writeInt(u32, ram[base..][0..4], 0x0000_0000, .little); // (0,0) black
+    std.mem.writeInt(u32, ram[base + 4 ..][0..4], 0x0000_00ff, .little); // (1,0) full red
+
+    const tex: TextureState = .{ .base = base, .width = 4, .height = 4, .format = .rgba8 };
+    const samp: SamplerState = .{ .mag_nearest = false, .wrap_s = .clamp, .wrap_t = .clamp };
+    // Texel centres are at 0.5 and 1.5 in texels; 1.0 is exactly between them.
+    const mid = try sample(&m, tex, samp, 1.0, 0.5, true, null);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), mid[0], 0.01);
+    // And on a centre it is that texel alone, which is what the half-texel shift is for.
+    const on = try sample(&m, tex, samp, 1.5, 0.5, true, null);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), on[0], 0.01);
+}
+
+test "an explicit level reads the level, which sits below the address the record carries" {
+    // The levels are laid down smallest first and the record points at level zero, so level one
+    // is *before* the base in memory. A model that read every level from the base would hand back
+    // level zero's texels whatever level was asked for -- a mipmapped texture that never blurs.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var tex: TextureState = .{ .base = 0x8000, .width = 32, .height = 32, .format = .rgba8 };
+    tex.max_level = 2;
+    const levels = levelLayout(tex.format, tex.width, tex.height, tex.max_level, true, false).?;
+    try testing.expectEqual(@as(u32, 0), levels[0].below_base);
+    try testing.expect(levels[1].below_base > 0);
+    try testing.expect(levels[2].below_base > levels[1].below_base);
+
+    // A red texel at the start of level zero and a green one at the start of level one.
+    std.mem.writeInt(u32, ram[tex.base..][0..4], 0x0000_00ff, .little);
+    std.mem.writeInt(u32, ram[tex.base - levels[1].below_base ..][0..4], 0x0000_ff00, .little);
+
+    const samp: SamplerState = .{};
+    const l0 = try sample(&m, tex, samp, 0, 0, true, 0.0);
+    try testing.expectEqual(@as(f32, 1.0), l0[0]);
+    try testing.expectEqual(@as(f32, 0.0), l0[1]);
+    const l1 = try sample(&m, tex, samp, 0, 0, true, 1.0);
+    try testing.expectEqual(@as(f32, 0.0), l1[0]);
+    try testing.expectEqual(@as(f32, 1.0), l1[1]);
+}
+
+test "a level past the first is minified from a power-of-two padding, not from the image" {
+    // The rule that catches a model out: a level of nine is followed by levels of four and two,
+    // not four and one, because everything past level one is minified from level one rounded up
+    // to a power of two. Getting this wrong puts every level after the second at the wrong
+    // address, so a texture reads correctly until something samples far enough down it.
+    const nine = levelLayout(.rgba8, 9, 9, 3, true, false).?;
+    // Level two of a nine-wide image: level one is five, padded to eight, halved to four.
+    try testing.expectEqual(@as(u32, 4), nine[2].width);
+    const eight = levelLayout(.rgba8, 8, 8, 3, true, false).?;
+    try testing.expectEqual(@as(u32, 4), eight[1].width);
+}
+
+test "a level's arrangement follows that level's own size" {
+    // Each level chooses its arrangement afresh: a big level is UIF and the small ones at the
+    // bottom of the same tree are a single line of microtiles. A model that used level zero's
+    // arrangement throughout would read the small levels as though they were tiled like the
+    // large one.
+    const levels = levelLayout(.rgba8, 256, 256, 7, true, false).?;
+    try testing.expect(levels[0].tiling == .uif or levels[0].tiling == .uif_xor);
+    try testing.expectEqual(Tiling.linear_tile, levels[7].tiling);
+}
+
+test "an sRGB texture is converted to linear on the way in" {
+    // A texture marked sRGB holds what a display wants, and everything a shader does with a
+    // colour is only right in a linear space. Half of full is a long way from half in sRGB: the
+    // curve puts 0.5 at about 0.21, and a model that skipped the conversion would light and
+    // blend every sRGB texture too brightly.
+    const ram = try testing.allocator.alloc(u8, 0x2000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    std.mem.writeInt(u32, ram[base..][0..4], 0xff80_8080, .little);
+
+    var tex: TextureState = .{ .base = base, .width = 4, .height = 4, .format = .rgba8 };
+    const plain = try sample(&m, tex, .{}, 0, 0, true, null);
+    try testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), plain[0], 0.001);
+
+    tex.srgb = true;
+    const converted = try sample(&m, tex, .{}, 0, 0, true, null);
+    try testing.expectApproxEqAbs(@as(f32, 0.2158), converted[0], 0.001);
+    // Alpha is not a colour and keeps its value.
+    try testing.expectApproxEqAbs(@as(f32, 1.0), converted[3], 0.001);
 }
 
 test "a coordinate outside a bordered texture takes the border colour" {
@@ -688,7 +1287,7 @@ test "a coordinate outside a bordered texture takes the border colour" {
         .wrap_t = .border,
         .border = .{ @bitCast(@as(f32, 0.5)), 0, 0, @bitCast(@as(f32, 1.0)) },
     };
-    const t = try sample(&m, tex, samp, 1.5, 0.5, false);
+    const t = try sample(&m, tex, samp, 1.5, 0.5, false, null);
     try testing.expectEqual(@as(f32, 0.5), t[0]);
     try testing.expectEqual(@as(f32, 1.0), t[3]);
 }

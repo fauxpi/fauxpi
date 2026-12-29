@@ -89,6 +89,62 @@ pub fn utileOffset(cpp: u32, x: u32, y: u32) u32 {
     return x * cpp + y * utileWidth(cpp) * cpp;
 }
 
+/// Texel (`x`, `row`) of an ETC1 block (its 8 bytes as ETC1 has them), as RGB, byte 0 red.
+pub fn etc1Texel(block: *const [8]u8, x: u32, row: u32) u32 {
+    const tables = [8][4]i32{
+        .{ 2, 8, -2, -8 },     .{ 5, 17, -5, -17 },   .{ 9, 29, -9, -29 },     .{ 13, 42, -13, -42 },
+        .{ 18, 60, -18, -60 }, .{ 24, 80, -24, -80 }, .{ 33, 106, -33, -106 }, .{ 47, 183, -47, -183 },
+    };
+    const diff = block[3] & 2 != 0;
+    const flip = block[3] & 1 != 0;
+    const second = if (flip) row >= 2 else x >= 2;
+    var base: [3]i32 = undefined;
+    for (0..3) |ch| {
+        const b: u32 = block[ch];
+        if (diff) {
+            const c1 = b >> 3;
+            const delta: i32 = @as(i32, @intCast(b & 7)) - @as(i32, if (b & 4 != 0) 8 else 0);
+            const c: u32 = if (second) @intCast((@as(i32, @intCast(c1)) + delta) & 31) else c1;
+            base[ch] = @intCast((c << 3) | (c >> 2));
+        } else {
+            const c = if (second) b & 0xf else b >> 4;
+            base[ch] = @intCast(c * 17);
+        }
+    }
+    const table = if (second) (block[3] >> 2) & 7 else block[3] >> 5;
+    const bit: u4 = @intCast(x * 4 + row);
+    const msb = (std.mem.readInt(u16, block[4..6], .big) >> bit) & 1;
+    const lsb = (std.mem.readInt(u16, block[6..8], .big) >> bit) & 1;
+    const m = tables[table][msb * 2 + lsb];
+    var out: u32 = 0xff000000;
+    for (base, 0..) |b, ch| out |= @as(u32, @intCast(std.math.clamp(b + m, 0, 255))) << @intCast(ch * 8);
+    return out;
+}
+
+/// Which of ETC2's five block modes these eight bytes are in. A V3D 4.2 reads ETC1 as the RGB8
+/// subset of ETC2, so a block it is given may be in one of the three modes ETC1 cannot express --
+/// and a decoder has to know which, because they share the differential mode's bits and mean
+/// something else by them.
+pub const Etc2Mode = enum { individual, differential, t, h, planar };
+
+pub fn etc2Mode(block: *const [8]u8) Etc2Mode {
+    if (block[3] & 2 == 0) return .individual;
+    // The three are spelled by a base colour whose delta takes it outside the five bits it is
+    // stored in: ETC1 wraps there and nobody encodes a block that way on purpose, so ETC2 spends
+    // those encodings on its own modes. Red overflowing means T, green H, blue planar.
+    for (0..3) |ch| {
+        const b = block[ch];
+        const base: i32 = @intCast(b >> 3);
+        const delta: i32 = @as(i32, @intCast(b & 7)) - @as(i32, if (b & 4 != 0) 8 else 0);
+        if (base + delta < 0 or base + delta > 31) return switch (ch) {
+            0 => .t,
+            1 => .h,
+            else => .planar,
+        };
+    }
+    return .differential;
+}
+
 pub const Config = struct {
     offset: u32 = 0,
     type: Type = .rgba8888,

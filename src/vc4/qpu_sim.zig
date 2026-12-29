@@ -2693,7 +2693,7 @@ const PrecomputedTex = struct {
                 const off = pt.base_off + pt.utileOffset(bx >> 1, by >> 2) + ((((by & 3) << 1) | (bx & 1)) << 3);
                 if (off + 8 > memory.len) return error.Unsupported;
                 const row = if (p.etc_flip) y & 3 else 3 - (y & 3);
-                return etc1Texel(memory[off..][0..8], x & 3, row);
+                return texture.etc1Texel(memory[off..][0..8], x & 3, row);
             },
             else => {},
         }
@@ -2907,38 +2907,6 @@ fn yuvToRgb(y: u8, cb: u8, cr: u8) u32 {
     const g = std.math.clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
     const b = std.math.clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
     return 0xff000000 | @as(u32, @intCast(b)) << 16 | @as(u32, @intCast(g)) << 8 | @as(u32, @intCast(r));
-}
-
-/// Texel (`x`, `row`) of an ETC1 block (its 8 bytes as ETC1 has them), as RGB, byte 0 red.
-fn etc1Texel(block: *const [8]u8, x: u32, row: u32) u32 {
-    const tables = [8][4]i32{
-        .{ 2, 8, -2, -8 },     .{ 5, 17, -5, -17 },   .{ 9, 29, -9, -29 },     .{ 13, 42, -13, -42 },
-        .{ 18, 60, -18, -60 }, .{ 24, 80, -24, -80 }, .{ 33, 106, -33, -106 }, .{ 47, 183, -47, -183 },
-    };
-    const diff = block[3] & 2 != 0;
-    const flip = block[3] & 1 != 0;
-    const second = if (flip) row >= 2 else x >= 2;
-    var base: [3]i32 = undefined;
-    for (0..3) |ch| {
-        const b: u32 = block[ch];
-        if (diff) {
-            const c1 = b >> 3;
-            const delta: i32 = @as(i32, @intCast(b & 7)) - @as(i32, if (b & 4 != 0) 8 else 0);
-            const c: u32 = if (second) @intCast((@as(i32, @intCast(c1)) + delta) & 31) else c1;
-            base[ch] = @intCast((c << 3) | (c >> 2));
-        } else {
-            const c = if (second) b & 0xf else b >> 4;
-            base[ch] = @intCast(c * 17);
-        }
-    }
-    const table = if (second) (block[3] >> 2) & 7 else block[3] >> 5;
-    const bit: u4 = @intCast(x * 4 + row);
-    const msb = (std.mem.readInt(u16, block[4..6], .big) >> bit) & 1;
-    const lsb = (std.mem.readInt(u16, block[6..8], .big) >> bit) & 1;
-    const m = tables[table][msb * 2 + lsb];
-    var out: u32 = 0xff000000;
-    for (base, 0..) |b, ch| out |= @as(u32, @intCast(std.math.clamp(b + m, 0, 255))) << @intCast(ch * 8);
-    return out;
 }
 
 pub fn sample(memory: []const u8, p0: u32, p1: u32, s: f32, t: f32) Error!u32 {
