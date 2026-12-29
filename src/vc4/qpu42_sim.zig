@@ -12,6 +12,12 @@
 //! asks: `ldunif` takes the next uniform, `ldvary` the next varying, `ldtmu` the texture unit's
 //! answer, and each names where the value lands. Nothing advances unasked.
 //!
+//! There are two uniform streams, not one. `ldunif` takes the next word of the stream the driver
+//! wrote, whose order the compiler fixed; `ldunifa` takes the word at an address the shader put
+//! in `unifa` and moves that address on four bytes. The second is how a shader reads a uniform
+//! whose index it only works out as it runs -- an array, or a uniform block -- and it reaches
+//! memory rather than the stream. The two keep their own places, so a shader can read from both.
+//!
 //! The second difference is the register file. A VideoCore IV had two files of thirty-two, and
 //! which one an operand came from was part of the operand. Here there is one flat space of
 //! sixty-four write addresses, and a flag on each slot chooses between the register file and the
@@ -21,11 +27,17 @@
 //! **What is not here.** The operations a shader compiler actually emits are executed; the rest
 //! of the instruction set decodes (see `qpu42.zig`) and then stops with `error.Unimplemented`
 //! rather than computing something plausible. Left out: the 16-bit vector operations (`vfmul`,
-//! `vfmin`, `vfmax`, `vfpack`), the flag-stack manipulations beyond pushing and testing,
-//! barriers and semaphores, and the quad-derivative instructions `fdx` and `fdy`. A shader that
-//! uses one says so rather than drawing something wrong. The texture unit is here, but only the
+//! `vfmin`, `vfmax`, `vfpack`), lane rotation, branching with a link, barriers and semaphores,
+//! the second thread, and the quad-derivative instructions `fdx` and `fdy`. A shader that uses
+//! one says so rather than drawing something wrong. The texture unit is here, but only the
 //! lookups `v3d42_texture.zig` can answer: an unfiltered sample of one level, of a format it
 //! reads.
+//!
+//! `fdx` and `fdy` are not a gap in this file. They read the pixel next door, which means the
+//! sixteen lanes have to be four quads of four neighbouring pixels, helper invocations included.
+//! A fragment batch here is filled with covered pixels in the order the rasteriser found them,
+//! so lane 1 is not lane 0's right-hand neighbour and an uncovered pixel is not in the batch at
+//! all. Running them would need `v3d42_draw.zig` to shade in quads, not a new case here.
 
 const std = @import("std");
 const qpu = @import("qpu42.zig");
@@ -51,6 +63,7 @@ pub const max_vpm_out = 64;
 pub const Error = error{
     /// An instruction the chip defines that this model does not run (see the note above).
     Unimplemented,
+    NoUnifaMemory,
     /// A word that is no instruction at all.
     BadInstruction,
     /// The program ran longer than it was allowed, which for a shader means it never ended.
@@ -150,6 +163,8 @@ pub const Result = struct {
     /// anything at all.
     memory_loads: usize = 0,
     memory_stores: usize = 0,
+    /// How many words the shader took from the uniform-address stream.
+    unifa_words_read: usize = 0,
     instructions: usize = 0,
 
     pub fn vpmOut(self: *const Result) []const Vec {
@@ -210,6 +225,12 @@ const State = struct {
     /// because a tile-buffer write with configuration spends one, and that happens inside the
     /// write rather than at a signal.
     uniform_idx: usize = 0,
+    /// Where the *other* uniform stream is reading. A shader puts an address in `unifa` and
+    /// every `ldunifa` after it takes the word there and moves on four bytes, which is how a
+    /// shader reads a uniform whose index it only works out as it runs -- an array, or a
+    /// uniform block. Unlike `ldunif` this reaches memory, and the address is the same in every
+    /// lane, the whole point being that the words come back in order rather than per lane.
+    unifa: u32 = 0,
 
     env: *const Env,
     out: *Result,
@@ -378,6 +399,34 @@ fn mergeLanes(old: Vec, new: Vec, mask: u16) Vec {
         if (mask & (@as(u16, 1) << @intCast(i)) != 0) out[i] = new[i];
     }
     return out;
+}
+
+/// How an update combines the flags already there with what this result tests for.
+///
+/// A push replaces the flags and keeps the old ones as a second set; an update narrows the set
+/// in place, which is how a compiler writes a condition inside a condition. The names say the
+/// combination: `and` keeps the lanes the old flags had and this test also sets, `nor` keeps the
+/// lanes neither had, and the `n` after either of those inverts the test first. So an `if` inside
+/// an `if` is an `andz`, and the `else` of it an `andnz` -- a model that pushed instead would let
+/// the inner condition run in lanes the outer one had already turned off.
+fn updateMask(uf: qpu.Uf, old: u16, v: Vec, carry: u16) Error!u16 {
+    const test_mask = switch (uf) {
+        .none => return old,
+        .andz, .andnz, .nornz, .norz => pushMask(.pushz, v, carry),
+        .andn, .andnn, .nornn, .norn => pushMask(.pushn, v, carry),
+        .andc, .andnc, .nornc, .norc => pushMask(.pushc, v, carry),
+        _ => return error.Unimplemented,
+    };
+    // The `n` forms test the opposite of what they name, which is the one thing to get right
+    // here: `andnz` keeps the live lanes whose result was *not* zero.
+    const t = switch (uf) {
+        .andnz, .nornz, .andnn, .nornn, .andnc, .nornc => ~test_mask,
+        else => test_mask,
+    };
+    return switch (uf) {
+        .andz, .andnz, .andn, .andnn, .andc, .andnc => old & t,
+        else => ~(old | t),
+    };
 }
 
 /// What a push tests for: the result's zero, its sign, or the carry the operation produced.
@@ -837,6 +886,9 @@ fn writeResult(s: *State, waddr: u6, magic: bool, v: Vec, mask: u16) Error!void 
         // Every lane of r5 takes the same value, which is what a shader wants when it is
         // broadcasting a constant rather than a per-lane one.
         qpu.W.r5rep => s.acc[5] = splat(v[0]),
+        // Aiming the other uniform stream. The address is one value, not sixteen: the stream is
+        // the shader's, not the lane's, so lane zero's word is the whole of it.
+        qpu.W.unifa => s.unifa = v[0],
         else => return error.Unimplemented,
     }
 }
@@ -943,9 +995,21 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     s.tmu.out_read += 1;
                     out.texture_words_read += 1;
                 }
-                if (a.sig.ldunifa or a.sig.ldunifarf or a.sig.ucb or a.sig.rotate) {
-                    return error.Unimplemented;
+                // The other uniform stream: the word `unifa` points at, and the pointer moves
+                // on. A shader reads a run of them to reach the one it wants, so a dummy load
+                // whose result goes nowhere is a step rather than a waste.
+                if (a.sig.ldunifa or a.sig.ldunifarf) {
+                    const memory = env.memory orelse return error.NoUnifaMemory;
+                    const v = splat(memory.read32(s.unifa));
+                    s.unifa +%= 4;
+                    out.unifa_words_read += 1;
+                    if (a.sig.ldunifarf) {
+                        try writeResult(&s, a.sig_addr, a.sig_magic, v, 0xffff);
+                    } else {
+                        s.acc[5] = v;
+                    }
                 }
+                if (a.sig.ucb or a.sig.rotate) return error.Unimplemented;
 
                 // A VPM load as an add-slot operation, which is the other way a vertex shader
                 // reads its input: the stream, not an address.
@@ -976,7 +1040,7 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                         s.flag_b = s.flag_a;
                         s.flag_a = pushMask(a.flags.apf, r, carry);
                     }
-                    if (a.flags.auf != .none) return error.Unimplemented;
+                    s.flag_a = try updateMask(a.flags.auf, s.flag_a, r, carry);
                 }
 
                 if (a.op_mul != .nop) {
@@ -993,7 +1057,7 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                         s.flag_b = s.flag_a;
                         s.flag_a = pushMask(a.flags.mpf, r, 0);
                     }
-                    if (a.flags.muf != .none) return error.Unimplemented;
+                    s.flag_a = try updateMask(a.flags.muf, s.flag_a, r, 0);
                 }
 
                 // A thread switch ends the program here: the other thread's turn is not
@@ -1654,6 +1718,294 @@ const PlainScene = struct {
         return std.mem.readInt(u32, s.ram[at + off ..][0..4], .little);
     }
 };
+
+/// An add of a register-file word with itself, whose result the flags can then test. The flag
+/// behaviour is the caller's, which is the whole of what these tests vary.
+fn addSelf(rf: u6, flags: qpu.Flags) qpu.Alu {
+    return .{
+        .op_add = .add,
+        .add_a = .{ .mux = .a },
+        .add_b = .{ .mux = .a },
+        .raddr_a = rf,
+        .add_waddr = qpu.W.r1,
+        .add_magic = true,
+        .op_mul = .nop,
+        .flags = flags,
+    };
+}
+
+/// A multiply-slot move of a register-file word, whose result the flags can test. The slot
+/// matters: the two update the same flags and a model can easily wire only one of them.
+fn mulSelf(rf: u6, flags: qpu.Flags) qpu.Alu {
+    return .{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .a },
+        .raddr_a = rf,
+        .mul_waddr = 60,
+        .mul_magic = false,
+        .flags = flags,
+    };
+}
+
+/// Writes `v` to the VPM under condition `c`, which is how these tests read a flag back: the
+/// word is taken either way and the lanes the condition kept out come through as zero, so what
+/// the first lane holds says whether the flag kept it.
+fn writeIf(v: u6, c: qpu.Cond) qpu.Alu {
+    return .{
+        .op_add = .nop,
+        .op_mul = .mov,
+        .mul_a = .{ .mux = .b },
+        .raddr_b = v,
+        .sig = .{ .small_imm_b = true },
+        .mul_waddr = qpu.W.vpm,
+        .mul_magic = true,
+        .flags = .{ .mc = c },
+    };
+}
+
+test "an update narrows the flags already there rather than replacing them" {
+    // The whole point of an update: a condition written inside a condition must not run in the
+    // lanes the outer one turned off. A model that pushed instead would let it, and a shader
+    // would draw in pixels its own `if` had already excluded.
+    //
+    // Push on a zero result, so flag A is every lane. Then update with `andnz` on a result that
+    // is zero everywhere, which keeps the lanes whose result was *not* zero: none. A push there
+    // would also leave none, so the telling pair is this against `andz` below -- what separates
+    // them is that `andz`'s own test sets every lane, and only an and keeps them.
+    var e: Env = .{ .uniforms = &.{0} };
+    var code = prog(4, .{
+        toRf(0),
+        addSelf(0, .{ .apf = .pushz }),
+        addSelf(0, .{ .auf = .andnz }),
+        writeIf(7, .ifa),
+    });
+    var r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0), r.vpm_out[0][0]);
+
+    // The same program with `andz`, whose test is also every lane, so the and leaves every lane.
+    code[2] = qpu.encode(addSelf(0, .{ .auf = .andz })).?;
+    e = .{ .uniforms = &.{0} };
+    r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 7), r.vpm_out[0][0]);
+}
+
+test "an update tests the opposite of what its name says where the name says not" {
+    // `andnz` keeps the live lanes whose result was not zero and `andz` the ones whose result
+    // was. Reading the pair the wrong way round inverts every condition a compiler nests, which
+    // is the kind of fault that draws a shape inside out rather than not at all.
+    var e: Env = .{ .uniforms = &.{1} };
+    // Flag A is every lane to begin with: push on a zero result, with rf0 holding one and the
+    // push testing rf1, which is zero.
+    var code = prog(4, .{
+        toRf(0),
+        addSelf(1, .{ .apf = .pushz }),
+        // Now update on a result that is *not* zero anywhere. `andnz` keeps those lanes.
+        addSelf(0, .{ .auf = .andnz }),
+        writeIf(5, .ifa),
+    });
+    var r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 5), r.vpm_out[0][0]);
+
+    // And `andz` on the same result keeps none of them.
+    code[2] = qpu.encode(addSelf(0, .{ .auf = .andz })).?;
+    e = .{ .uniforms = &.{1} };
+    r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0), r.vpm_out[0][0]);
+}
+
+test "either slot can update the flags, not just the add slot" {
+    // Both slots can narrow the same flags and a model that wired only one would leave a shader
+    // that updates from the multiply slot running in lanes its condition had turned off --
+    // which is the fault this whole mechanism exists to prevent, in the half that is easy to
+    // forget because the add slot is the one a test reaches for first.
+    var e: Env = .{ .uniforms = &.{0} };
+    var code = prog(4, .{
+        toRf(0),
+        addSelf(0, .{ .apf = .pushz }), // flag A is every lane
+        mulSelf(0, .{ .muf = .andnz }), // result zero, so `andnz` keeps none of them
+        writeIf(7, .ifa),
+    });
+    var r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0), r.vpm_out[0][0]);
+
+    // And `andz` from the same slot keeps every lane.
+    code[2] = qpu.encode(mulSelf(0, .{ .muf = .andz })).?;
+    e = .{ .uniforms = &.{0} };
+    r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 7), r.vpm_out[0][0]);
+}
+
+test "an update leaves the second flag set where the last push put it" {
+    // A push is a stack two deep and an update is not: an update rewrites A in place and leaves
+    // B alone. A model that pushed instead would lose what the last push had set aside, and a
+    // shader reading it back under `ifb` would act on the wrong lanes.
+    var e: Env = .{ .uniforms = &.{ 0, 1 } };
+    const code = prog(6, .{
+        toRf(0), // zero
+        toRf(1), // one
+        // Push on a zero result: A is every lane.
+        addSelf(0, .{ .apf = .pushz }),
+        // Push again on a result that is not zero: A becomes none and the old A moves to B.
+        addSelf(1, .{ .apf = .pushz }),
+        // Update A. B must come through this untouched.
+        addSelf(0, .{ .auf = .andz }),
+        writeIf(9, .ifb),
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 9), r.vpm_out[0][0]);
+}
+
+test "the twelve ways of combining a flag with a test, and the refusal of the rest" {
+    // Tested here rather than through a program because the encoder cannot build the refusal:
+    // the three unnamed codes do not fit the field beside the bit that tells an add-slot update
+    // from a multiply-slot one, so only a raw instruction word could carry one.
+    //
+    // `and` keeps what both had, `nor` what neither had, and an `n` inverts the test first.
+    const all: u16 = 0xffff;
+    const none: u16 = 0;
+    const zero: Vec = @splat(0); // every lane zero, so `z` is every lane
+    const one: Vec = @splat(1); // no lane zero, and none negative either
+
+    try testing.expectEqual(all, try updateMask(.andz, all, zero, 0));
+    try testing.expectEqual(none, try updateMask(.andz, all, one, 0));
+    try testing.expectEqual(none, try updateMask(.andnz, all, zero, 0));
+    try testing.expectEqual(all, try updateMask(.andnz, all, one, 0));
+
+    // An update only ever narrows through an `and`: a lane the old flags did not have cannot
+    // come back, however the test turns out.
+    try testing.expectEqual(none, try updateMask(.andz, none, zero, 0));
+
+    // `nor` is the one that can set a lane the old flags lacked -- neither had it.
+    try testing.expectEqual(all, try updateMask(.norz, none, one, 0));
+    try testing.expectEqual(none, try updateMask(.norz, none, zero, 0));
+    try testing.expectEqual(all, try updateMask(.nornz, none, zero, 0));
+
+    // The sign and the carry are the other two tests, read the same way.
+    const negative: Vec = @splat(0x8000_0000);
+    try testing.expectEqual(all, try updateMask(.andn, all, negative, 0));
+    try testing.expectEqual(none, try updateMask(.andn, all, one, 0));
+    try testing.expectEqual(all, try updateMask(.andc, all, zero, all));
+    try testing.expectEqual(none, try updateMask(.andc, all, zero, none));
+
+    // Nothing asked for leaves the flags exactly as they were.
+    try testing.expectEqual(all, try updateMask(.none, all, one, 0));
+
+    // And the three the hardware does not name are refused rather than read as a neighbour.
+    try testing.expectError(error.Unimplemented, updateMask(@fromBackingInt(13), all, zero, 0));
+}
+
+test "the uniform address stream reads memory and walks forward a word at a time" {
+    // The other uniform stream. A shader aims it with `unifa` and every load after takes the
+    // word there and moves on four bytes, which is how it reads a uniform whose index it only
+    // works out as it runs. A model that read the ordinary stream instead would hand back a
+    // compile-time constant and the shader would index nothing.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    m.write32(PlainScene.at, 0x1111_1111);
+    m.write32(PlainScene.at + 4, 0x2222_2222);
+    m.write32(PlainScene.at + 8, 0x3333_3333);
+
+    var e: Env = .{ .uniforms = &.{PlainScene.at}, .memory = &m };
+    const code = prog(8, .{
+        toRf(0),
+        toUnit(0, qpu.W.unifa),
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop },
+        toUnit(1, qpu.W.vpm),
+        toUnit(2, qpu.W.vpm),
+        toUnit(3, qpu.W.vpm),
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0x1111_1111), r.vpm_out[0][0]);
+    try testing.expectEqual(@as(u32, 0x2222_2222), r.vpm_out[1][0]);
+    try testing.expectEqual(@as(u32, 0x3333_3333), r.vpm_out[2][0]);
+    try testing.expectEqual(@as(usize, 3), r.unifa_words_read);
+    // One uniform, the address: the stream the loads read is memory, not that one.
+    try testing.expectEqual(@as(usize, 1), r.uniforms_read);
+}
+
+test "reading the uniform address stream does not spend an ordinary uniform" {
+    // Two streams, each with its own place in it. A model that moved the ordinary one along as
+    // well would leave every `ldunif` after an array read holding its neighbour's value -- and
+    // a shader that read a uniform before and after would see the two disagree, which is the
+    // kind of fault that shows up as one wrong constant rather than as a failure.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    m.write32(PlainScene.at, 0x1111);
+    m.write32(PlainScene.at + 4, 0x2222);
+
+    // The address, then a uniform that must still be there when the shader asks for it.
+    var e: Env = .{ .uniforms = &.{ PlainScene.at, 0xcafe }, .memory = &m };
+    const code = prog(6, .{
+        toRf(0),
+        toUnit(0, qpu.W.unifa),
+        .{ .sig = .{ .ldunifa = true }, .op_mul = .nop },
+        .{ .sig = .{ .ldunifa = true }, .op_mul = .nop },
+        toRf(1),
+        toUnit(1, qpu.W.vpm),
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0xcafe), r.vpm_out[0][0]);
+    try testing.expectEqual(@as(usize, 2), r.uniforms_read);
+    try testing.expectEqual(@as(usize, 2), r.unifa_words_read);
+}
+
+test "a uniform address load whose result goes nowhere still moves the stream on" {
+    // A compiler reaches a uniform it wants by loading the ones before it and throwing them
+    // away, which is cheaper than writing the address again. So the step has to happen even
+    // where nothing takes the word.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    m.write32(PlainScene.at, 0xdead);
+    m.write32(PlainScene.at + 8, 0xfeed);
+
+    var e: Env = .{ .uniforms = &.{PlainScene.at}, .memory = &m };
+    const code = prog(6, .{
+        toRf(0),
+        toUnit(0, qpu.W.unifa),
+        // Two into r5, which nothing reads, then the third into a register.
+        .{ .sig = .{ .ldunifa = true }, .op_mul = .nop },
+        .{ .sig = .{ .ldunifa = true }, .op_mul = .nop },
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        toUnit(1, qpu.W.vpm),
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0xfeed), r.vpm_out[0][0]);
+    try testing.expectEqual(@as(usize, 3), r.unifa_words_read);
+}
+
+test "the uniform address is the shader's and not the lane's" {
+    // Sixteen lanes, one stream: the words come back in the order the shader asked for them,
+    // the same value in every lane. A model that kept an address a lane would hand each lane a
+    // different word and an array read would come apart.
+    var scene: PlainScene = .{};
+    var m = scene.memory();
+    m.write32(PlainScene.at, 0xabcd_1234);
+
+    var e: Env = .{ .uniforms = &.{PlainScene.at}, .memory = &m };
+    const code = prog(4, .{
+        toRf(0),
+        toUnit(0, qpu.W.unifa),
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        toUnit(1, qpu.W.vpm),
+    });
+    const r = try run(&code, &e);
+    for (0..lanes) |i| try testing.expectEqual(@as(u32, 0xabcd_1234), r.vpm_out[0][i]);
+}
+
+test "a uniform address load with no memory behind it is refused" {
+    // The ordinary uniform stream needs no memory and this one does. A model that quietly read
+    // zero would hand the shader an index of nothing and the array read would land at the base.
+    var e: Env = .{ .uniforms = &.{0x400} };
+    const code = prog(3, .{
+        toRf(0),
+        toUnit(0, qpu.W.unifa),
+        .{ .sig = .{ .ldunifarf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+    });
+    try testing.expectError(error.NoUnifaMemory, run(&code, &e));
+}
 
 /// Moves a register-file word to one of the unit's write addresses. Most of these tests are a
 /// column of these, so saying it once keeps them readable.
