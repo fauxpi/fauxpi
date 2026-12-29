@@ -7,6 +7,7 @@ const cprman_mod = @import("cprman.zig");
 const pm_mod = @import("pm.zig");
 const gpio_mod = @import("gpio.zig");
 const uart_mod = @import("uart.zig");
+const pin_wave = @import("pin_wave.zig");
 const bluetooth_mod = @import("../devices/bluetooth.zig");
 const dma_mod = @import("dma.zig");
 const sdhost_mod = @import("sdhost.zig");
@@ -220,6 +221,8 @@ pub const Bcm2835 = struct {
     /// is shown every edge of.
     pin_watchers: [8]pin_watch.Watcher = undefined,
     pin_watcher_count: usize = 0,
+    /// What SPI0 has put on its pins, waiting for the board's clock to reach it.
+    spi0_wave: pin_wave.PinWave = .{},
     /// Whether the buses' lines are followed on the pins: set while the window is showing them,
     /// which is the only time anything can tell. Off, a UART's TX pin idles high as before and
     /// the frames are never laid out.
@@ -718,6 +721,68 @@ pub const Bcm2835 = struct {
         .{ .pin = 14, .alt = .alt5, .instance = 1 },
     };
 
+    /// The pins SPI0 reaches the header on, which ALT0 gives it (`Gpio.roleOf` names them the
+    /// way the Pico's pinout does). The AUX controllers' pins are not laid out.
+    const spi0_pins = struct {
+        const miso: u6 = 9;
+        const mosi: u6 = 10;
+        const sck: u6 = 11;
+        /// CE0 and CE1, which CS picks between.
+        const ce = [2]u6{ 8, 7 };
+        const alt = gpio_mod.Gpio.Function.alt0;
+    };
+
+    /// Lays out an SPI0 frame on the pins: the clock its divisor asks for, the bit going out on
+    /// MOSI and the bit coming back on MISO beside each of its edges.
+    ///
+    /// The controller exchanges a frame the instant software writes the FIFO. This is the same
+    /// frame over the time the wire would have taken for it, which is what a Pi shows on these
+    /// pins. Only while the lines are followed; nothing else can tell.
+    fn layOutSpi0Frame(self: *Bcm2835, out: u16, in: u16, bits: u5) void {
+        if (!self.follow_lines or bits == 0) return;
+        if (self.gpio.getPinFunction(spi0_pins.sck) != spi0_pins.alt) return;
+        const sck = @as(u64, 1) << spi0_pins.sck;
+        const mosi = @as(u64, 1) << spi0_pins.mosi;
+        const miso = @as(u64, 1) << spi0_pins.miso;
+        var mask: u64 = sck;
+        if (self.gpio.getPinFunction(spi0_pins.mosi) == spi0_pins.alt) mask |= mosi;
+        if (self.gpio.getPinFunction(spi0_pins.miso) == spi0_pins.alt) mask |= miso;
+        self.spi0_wave.mask = mask;
+
+        // SCK is the core clock over CLK's divisor, which is even and reads zero for 65536
+        const cdiv: u64 = if (self.spi0.clk == 0) 65536 else self.spi0.clk;
+        const half_ns = @max(cdiv * 1_000_000_000 / (2 * uart_mod.AuxMiniUart.CORE_CLOCK_HZ), 1);
+        const cpol = self.spi0.cs & spi_mod.Spi0.CS_CPOL != 0;
+        // CPHA says which of the clock's edges the bit on the wire is sampled on: with it clear
+        // the bit is there before the first edge, with it set the first edge is what puts it there
+        const cpha = self.spi0.cs & spi_mod.Spi0.CS_CPHA != 0;
+        const idle: u64 = if (cpol) sck else 0;
+
+        // What the pins did is recorded against the board's clock, which counts whole
+        // microseconds, so a clock whose half period is shorter than one cannot be drawn: every
+        // edge would land on the same microsecond as the last and the picture would be a
+        // waveform the wire never carried. Above that the chip select alone says a transfer is
+        // going on, which is as much as this can honestly show. A display's SPI runs at tens of
+        // megahertz and is always in this case; a sensor's, at tens of kilohertz, never is.
+        if (half_ns < 1000) return;
+
+        var at = self.spi0_wave.startFor(self.nowNs());
+        var k: u5 = bits;
+        while (k > 0) {
+            k -= 1;
+            // A frame goes out most significant bit first
+            const b: u4 = @intCast(@min(k, 15));
+            var lv: u64 = 0;
+            if ((out >> b) & 1 != 0) lv |= mosi;
+            if ((in >> b) & 1 != 0) lv |= miso;
+            self.spi0_wave.push(at, lv | (if (cpha) (idle ^ sck) else idle) & mask);
+            self.spi0_wave.push(at + half_ns, lv | (if (cpha) idle else (idle ^ sck)) & mask);
+            at += 2 * half_ns;
+        }
+        self.spi0_wave.push(at, idle & mask);
+        self.spi0_wave.free_ns = at;
+    }
+
     /// Drives each pin `GPFSEL` has given to a PWM channel or a UART to what that function is
     /// putting out: the channel's level, or the frame on the wire bit by bit.
     ///
@@ -745,6 +810,20 @@ pub const Bcm2835 = struct {
                 mask |= bit;
                 if (self.txLine(u.instance).level(now_ns)) levels |= bit;
             }
+            // SPI0 holds its chip select for as long as a transfer is active, which is state
+            // rather than a waveform; its clock and data are where the frames laid out on them
+            // have got to.
+            const ta = self.spi0.cs & spi_mod.Spi0.CS_TA != 0;
+            const which = self.spi0.cs & spi_mod.Spi0.CS_CS_MASK;
+            const pol = self.spi0.cs & spi_mod.Spi0.CS_CSPOL != 0;
+            for (spi0_pins.ce, 0..) |pin, n| {
+                if (self.gpio.getPinFunction(pin) != spi0_pins.alt) continue;
+                const bit = @as(u64, 1) << pin;
+                mask |= bit;
+                if ((ta and which == n) == pol) levels |= bit;
+            }
+            mask |= self.spi0_wave.mask;
+            levels = (levels & ~self.spi0_wave.mask) | (self.spi0_wave.levels & self.spi0_wave.mask);
         }
         _ = self.gpio.driveAlt(mask, levels);
     }
@@ -782,11 +861,14 @@ pub const Bcm2835 = struct {
             const now_ns = self.nowNs();
             self.uart0.tx_line.advance(now_ns);
             self.aux_uart.tx_line.advance(now_ns);
+            self.spi0_wave.advance(now_ns);
         } else {
             // Nothing can tell: a byte written is not kept waiting to be laid out as a frame,
             // so opening the pins does not show a burst of what went out before it was open
             self.uart0.tx_line.clear();
             self.aux_uart.tx_line.clear();
+            self.spi0_wave.clear();
+            self.spi0_wave.mask = 0;
         }
         self.applyAltPins(self.pwm.outputs());
         self.pollPinWatchers(self.nowNs());
@@ -808,6 +890,7 @@ pub const Bcm2835 = struct {
                 const t = line.nextEdgeNs(now_ns) orelse continue;
                 at_ns = @min(at_ns orelse t, t);
             }
+            if (self.spi0_wave.nextEdgeNs(now_ns)) |t| at_ns = @min(at_ns orelse t, t);
         }
         const at = at_ns orelse return max_us;
         const now_ns = self.nowNs();
@@ -971,6 +1054,7 @@ pub const Bcm2835 = struct {
             if (d.selected and d.instance == instance) break d.device.transfer(out, bits);
         } else 0;
         if (self.spi_logging) self.spi_log[instance].frame(out, in, bits, false, &self.spi_text[instance]);
+        if (instance == 0) self.layOutSpi0Frame(out, in, bits);
         return in;
     }
 
@@ -3996,4 +4080,109 @@ test "a UART's TX pin carries its frames while the lines are followed, and idles
     soc.aux_uart.write32(0x40, 'B');
     soc.advancePins();
     try std.testing.expect(soc.usUntilPinEdge(1000) <= bit_ns / 1000 + 1);
+}
+
+/// A device on SPI0 that answers every frame with what it was sent, for the pin tests: a frame
+/// only reaches the chip to be laid out when something is listening on the bus.
+const SpiEcho = struct {
+    pub fn spiSelect(_: *SpiEcho, _: bool) void {}
+    pub fn spiTransfer(_: *SpiEcho, out: u16, _: u5) u16 {
+        return out;
+    }
+};
+
+test "SPI0 lays a frame on its pins, and holds its chip select for the transfer" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    const trace = try gpa.create(@import("../ui/signal_trace.zig").SignalTrace);
+    defer gpa.destroy(trace);
+    trace.* = .{};
+    soc.gpio.trace = trace;
+    soc.gpio.clock_us = &soc.timer.counter;
+    soc.follow_lines = true;
+    var echo: SpiEcho = .{};
+    try soc.attachSpi(@import("../devices/spi_bus.zig").Device.of(SpiEcho, &echo), 0, null);
+
+    // GPIO7 to GPIO11 to ALT0, which is where SPI0 reaches the header
+    const g = gpio_mod.Gpio.BASE_ADDR;
+    soc.write32(g + 0x00, (4 << 21) | (4 << 24) | (4 << 27)); // GPFSEL0: CE1, CE0, MISO
+    soc.write32(g + 0x04, 4 | (4 << 3)); // GPFSEL1: MOSI, SCK
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("SPI0 SCK", soc.gpio.roleOf(11).name(&buf));
+    const sck = @as(u64, 1) << 11;
+    const mosi = @as(u64, 1) << 10;
+    const ce0 = @as(u64, 1) << 8;
+
+    // A 61 kHz clock, whose half period the board's microseconds can tell apart
+    const base = spi_mod.Spi0.BASE_ADDR;
+    soc.write32(base + spi_mod.Spi0.REG_CLK, 4096);
+    // Its half period in nanoseconds, which is not a whole number of microseconds: sampling by
+    // microsecond alone would drift off the bits by the end of the frame
+    const half_ns = 4096 * 1_000_000_000 / (2 * 250_000_000);
+
+    // Idle, with no transfer active, the chip select sits high
+    soc.advancePins();
+    try std.testing.expect(trace.at(0).levels & ce0 != 0);
+
+    // A transfer starts and 0xb2 goes out, most significant bit first. (Read the other way
+    // about it would be 0x4d, so which end of the frame goes first is told apart here; 0xa5 and
+    // the other palindromes could not tell.)
+    soc.write32(base + spi_mod.Spi0.REG_CS, spi_mod.Spi0.CS_TA);
+    soc.advancePins();
+    try std.testing.expectEqual(@as(u64, 0), trace.at(0).levels & ce0);
+    soc.write32(base + spi_mod.Spi0.REG_FIFO, 0xb2);
+
+    const want = [8]bool{ true, false, true, true, false, false, true, false };
+    for (want, 0..) |bit, k| {
+        // The bit is on MOSI before the clock's edge, and held across it
+        soc.timer.counter = (2 * k * half_ns + half_ns / 2) / 1000;
+        soc.advancePins();
+        try std.testing.expectEqual(@as(u64, 0), trace.at(soc.timer.counter).levels & sck);
+        try std.testing.expectEqual(bit, trace.at(soc.timer.counter).levels & mosi != 0);
+        soc.timer.counter = ((2 * k + 1) * half_ns + half_ns / 2) / 1000;
+        soc.advancePins();
+        try std.testing.expect(trace.at(soc.timer.counter).levels & sck != 0);
+        try std.testing.expectEqual(bit, trace.at(soc.timer.counter).levels & mosi != 0);
+    }
+
+    // The clock is back at its idle level once the frame has gone by
+    soc.timer.counter = 16 * half_ns / 1000 + 1;
+    soc.advancePins();
+    try std.testing.expectEqual(@as(u64, 0), trace.at(soc.timer.counter).levels & sck);
+
+    // And the chip select goes back up when the transfer ends
+    soc.write32(base + spi_mod.Spi0.REG_CS, 0);
+    soc.advancePins();
+    try std.testing.expect(trace.at(soc.timer.counter).levels & ce0 != 0);
+}
+
+test "SPI0 draws no waveform for a clock the board's microseconds cannot tell apart" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.follow_lines = true;
+    var echo: SpiEcho = .{};
+    try soc.attachSpi(@import("../devices/spi_bus.zig").Device.of(SpiEcho, &echo), 0, null);
+    const g = gpio_mod.Gpio.BASE_ADDR;
+    soc.write32(g + 0x00, (4 << 21) | (4 << 24) | (4 << 27));
+    soc.write32(g + 0x04, 4 | (4 << 3));
+
+    // 31 MHz, as a display is driven: a half period of 16 ns, far inside one microsecond
+    const base = spi_mod.Spi0.BASE_ADDR;
+    soc.write32(base + spi_mod.Spi0.REG_CLK, 8);
+    soc.write32(base + spi_mod.Spi0.REG_CS, spi_mod.Spi0.CS_TA);
+    soc.write32(base + spi_mod.Spi0.REG_FIFO, 0xb2);
+    try std.testing.expect(!soc.spi0_wave.busy());
+
+    // Slow it to 61 kHz and the same byte is laid out
+    soc.write32(base + spi_mod.Spi0.REG_CLK, 4096);
+    soc.write32(base + spi_mod.Spi0.REG_FIFO, 0xb2);
+    try std.testing.expect(soc.spi0_wave.busy());
 }
