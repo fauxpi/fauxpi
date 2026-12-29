@@ -190,7 +190,7 @@ pub const Shell = struct {
         cpu,
         device: usize,
     };
-    // HDMI0, HDMI1, DSI and the pins, then each port's, the CPU's, and each device's
+    // HDMI0, HDMI1, DSI, each port's and the pins', then the CPU's and each device's
     pub const max_tabs = 4 + num_ports + 1 + board_state.max_pin_devices;
 
     pub const PiView = enum { display, pins };
@@ -989,13 +989,28 @@ pub const Shell = struct {
         } else if (sh.attached().len > 0) sh.device_tab = 0;
     }
 
-    /// The tabs: (on a Raspberry Pi, its displays' and its pins') each port's there is (in the
-    /// ports' order), the CPU's, then each device's.
+    /// The tabs of the ports there are, of one kind or of every kind, in the ports' own order.
+    fn portTabs(sh: *const Shell, out: []Tab, want: enum { console, bus, all }) usize {
+        var n: usize = 0;
+        for (std.enums.values(SerialPort)) |port| {
+            if (!sh.portShown(port)) continue;
+            if (want != .all and port.isConsole() != (want == .console)) continue;
+            out[n] = .{ .port = port };
+            n += 1;
+        }
+        return n;
+    }
+
+    /// The tabs, in the order someone watching a board is likely to want them: on a Raspberry Pi
+    /// what it shows, then what it says, then its pins and the buses they are wired to; and on a
+    /// microcontroller, which has no pins of its own to show, each port's in the ports' order.
+    /// Then the CPU's, and each device's.
     pub fn tabs(sh: *const Shell, buf: *[max_tabs]Tab) []Tab {
         var n: usize = 0;
-        if (!sh.status.board_model.isMicrocontroller()) {
+        const pi = !sh.status.board_model.isMicrocontroller();
+        if (pi) {
             // Each display's, while its own cable is in (with nothing behind it, its "no
-            // signal"), and then its pins'
+            // signal")
             if (sh.status.hdmi_connected) {
                 buf[n] = .{ .display = .hdmi };
                 n += 1;
@@ -1008,14 +1023,13 @@ pub const Shell = struct {
                 buf[n] = .{ .display = .dsi };
                 n += 1;
             }
+            // Then what it is saying, which on a board being watched boot is the boot log, and
+            // only then its pins and the buses a device on them is talked to over.
+            n += sh.portTabs(buf[n..], .console);
             buf[n] = .pins;
             n += 1;
         }
-        for (std.enums.values(SerialPort)) |port| {
-            if (!sh.portShown(port)) continue;
-            buf[n] = .{ .port = port };
-            n += 1;
-        }
+        n += sh.portTabs(buf[n..], if (pi) .bus else .all);
         if (sh.cpu_available) {
             buf[n] = .cpu;
             n += 1;
@@ -1546,7 +1560,7 @@ const PiArea = struct {
 /// The tabs' small pills (in a row, from the left), the tab shown, and how many there are.
 fn tabPills(cx: *BuildContext, sh: *Shell) struct { row: Widget, shown: ?Shell.Tab, count: usize } {
     // A choice of each there is, in a small pill (as the pins' toggle): (a Raspberry Pi's
-    // displays and pins) each attached bus's, USB's, the CPU's, and then each device's
+    // displays, its consoles and its pins) each attached bus's, the CPU's, and then each device's
     const all_labels = [num_ports][]const u8{ "UART0", "UART1", "USB", "SPI0", "SPI1", "I2C0", "I2C1" };
     sh.pickTab();
     var tab_buf: [Shell.max_tabs]Shell.Tab = undefined;
@@ -3489,14 +3503,14 @@ test "a Raspberry Pi's UART has a tab once it is used, its console taking the ke
     try testing.expect(hid.kbd_state[2] != 0);
     tw.ui.key(.{ .key = .a, .pressed = false });
 
-    // UART0 printed: its tab, after the pins'
+    // UART0 printed: its tab, between the display's and the pins'
     tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
     tw.shell.serialPrinted(.uart0, "login: ");
     var buf: [Shell.max_tabs][]const u8 = undefined;
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "GPIO", "UART0" }), tabLabels(tw, &buf));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "UART0", "GPIO" }), tabLabels(tw, &buf));
     // Still the display shown, until its tab is chosen
     try testing.expectEqual(Shell.Tab{ .display = .hdmi }, tw.shell.shownTab().?);
-    tw.shell.showAvailable(2);
+    tw.shell.showAvailable(1);
     tw.frame();
     try testing.expectEqual(Shell.Tab{ .port = .uart0 }, tw.shell.shownTab().?);
     try testing.expect(tw.find(ConsoleArea) != null);
@@ -3509,6 +3523,37 @@ test "a Raspberry Pi's UART has a tab once it is used, its console taking the ke
     tw.shell.setSerialAvailable(@splat(false));
     tw.frame();
     try testing.expectEqual(Shell.Tab{ .display = .hdmi }, tw.shell.shownTab().?);
+}
+
+test "a Raspberry Pi's tabs run picture, console, pins, then the buses" {
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    tw.status.board_model = .pi_3_b_plus;
+    tw.shell.sheet_open = false;
+    // Everything at once: both UARTs talking and both I2C buses driven
+    tw.shell.setSerialAvailable(.{ true, true, false, false, false, true, true });
+    var buf: [Shell.max_tabs][]const u8 = undefined;
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "HDMI", "UART0", "UART1", "GPIO", "I2C0", "I2C1" }),
+        tabLabels(tw, &buf),
+    );
+    // What a board says comes before what it is wired to, whichever of them there are
+    tw.shell.setSerialAvailable(.{ false, false, false, false, false, false, true });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "GPIO", "I2C1" }), tabLabels(tw, &buf));
+    tw.shell.setSerialAvailable(.{ false, true, false, false, false, false, false });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "HDMI", "UART1", "GPIO" }), tabLabels(tw, &buf));
+}
+
+test "a Pico's tabs are its ports' in the ports' own order, having no pins of its own to show" {
+    const tw = try TestWindow.create(1280, 764);
+    defer tw.destroy();
+    tw.status.board_model = .pico_2;
+    tw.status.power_connected = true;
+    // A microcontroller's window draws its board rather than a pins tab, so nothing divides its
+    // consoles from its buses and they stay in one run
+    tw.shell.setSerialAvailable(.{ true, false, true, false, false, false, true });
+    var buf: [Shell.max_tabs][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "UART0", "USB", "I2C1" }), tabLabels(tw, &buf));
 }
 
 test "the pointer on the Touch Display's picture touches it" {

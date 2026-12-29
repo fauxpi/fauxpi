@@ -2887,7 +2887,24 @@ pub fn ChipArch(comptime model: Model, comptime arch: Arch) type {
 /// The Pico's serial ports.
 /// Where the window's console reads: the UARTs, the USB serial port, and (what they sent and got
 /// back) the SPIs.
-pub const SerialPort = enum { uart0, uart1, usb, spi0, spi1, i2c0, i2c1 };
+pub const SerialPort = enum {
+    uart0,
+    uart1,
+    usb,
+    spi0,
+    spi1,
+    i2c0,
+    i2c1,
+
+    /// Whether it is a port the board talks out of rather than a bus it drives devices over. The
+    /// boot log comes out of one of these, which is why a window puts their tabs first.
+    pub fn isConsole(self: SerialPort) bool {
+        return switch (self) {
+            .uart0, .uart1, .usb => true,
+            .spi0, .spi1, .i2c0, .i2c1 => false,
+        };
+    }
+};
 
 const I2cLog = bus_log.I2cLog;
 const SpiLog = bus_log.SpiLog;
