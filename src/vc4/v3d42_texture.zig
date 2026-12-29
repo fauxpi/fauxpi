@@ -25,10 +25,13 @@
 //! The decoding itself is shared with the VideoCore IV's texture unit, which reads the same
 //! blocks; only the addressing differs between the two cores.
 //!
-//! What is not here: ASTC, YUV, and 3D and cube images. Nor is a level of detail the chip would
-//! have worked out for itself, which needs the rate a coordinate changes at across a quad. A
-//! lookup that needs one of those is refused rather than guessed at, which `qpu42_sim.zig` turns
-//! into the shader failing.
+//! What is not here: ASTC and YUV. A lookup in one of those is refused rather than guessed at,
+//! which `qpu42_sim.zig` turns into the shader failing.
+//!
+//! A level of detail the chip works out for itself is not decided here either, but it is no
+//! longer missing: it comes from the rate a coordinate changes at across a quad, and a single
+//! sample holds one lane of that with no neighbour to compare against. The texture unit has all
+//! sixteen lanes, so it works the level out and sends it down as an explicit one.
 
 const std = @import("std");
 const mmu = @import("v3d42_mmu.zig");
@@ -744,11 +747,12 @@ fn cubeFace(s: f32, t: f32, r: f32) struct { index: u32, s: f32, t: f32 } {
     return .{ .index = index, .s = (sc / ma + 1.0) * 0.5, .t = (tc / ma + 1.0) * 0.5 };
 }
 
-/// `lod` is an explicit level of detail where the lookup carried one, and null where it did not.
-/// A lookup with no explicit level and a minifying filter would need the *rate* the coordinate is
-/// changing at to choose a level, and that rate comes from the pixel next door -- which this model
-/// cannot see (see the note in `qpu42_sim.zig` about quads). So an automatic level is refused
-/// rather than answered with level zero, which would be sharp where the hardware blurs.
+/// `lod` is the level of detail to read, and null where the caller has none to give. A minifying
+/// lookup needs one: the level follows from the *rate* the coordinate is changing at, which comes
+/// from the pixel next door, and one sample is a single lane with no neighbour in it. The texture
+/// unit works that rate out from the whole quad and passes the answer in, so null here means
+/// nobody did -- which is refused rather than answered with level zero, sharp where the hardware
+/// blurs. `texelCoord` is the quantity to difference.
 ///
 /// `unnormalized` says the coordinates are already in texels, which is how a texelFetch arrives
 /// and what the flag in the lookup's own parameter asks for. Normalised is the usual case: the
@@ -779,6 +783,29 @@ pub const Coord = struct {
     /// face. This is what `tmuscm` asks for.
     cube: bool = false,
 };
+
+/// Where a lookup lands, counted in texels of the base level: the cube transform applied and the
+/// normalised scaling undone. This is the quantity a level of detail is worked out from, and it
+/// is public because the rate it changes at belongs to the lookup as a whole -- a single sample
+/// has one lane of it and no neighbour to difference against, while the texture unit holds all
+/// sixteen. The record's flips are left out on purpose: mirroring an axis negates a rate without
+/// changing how fast it moves, and a level of detail is chosen from the magnitude.
+pub fn texelCoord(tex: TextureState, coord: Coord) struct { s: f32, t: f32 } {
+    var cs = coord.s;
+    var ct = coord.t;
+    if (coord.cube) {
+        const face = cubeFace(coord.s, coord.t, coord.r);
+        cs = face.s;
+        ct = face.t;
+    }
+    // Unnormalised coordinates are already in texels; normalised ones are a fraction of the
+    // picture, so the picture's size is what turns them into texels.
+    if (coord.unnormalized and !coord.cube) return .{ .s = cs, .t = ct };
+    return .{
+        .s = cs * @as(f32, @floatFromInt(tex.width)),
+        .t = ct * @as(f32, @floatFromInt(tex.height)),
+    };
+}
 
 /// The same lookup, with the third coordinate and the cube flag a caller can reach.
 pub fn sampleAt(
@@ -1413,9 +1440,10 @@ test "a sample takes the nearest texel and the swizzle the record asked for" {
 
 test "a lookup with no explicit level and a minifying filter is refused" {
     // Choosing a level needs the rate the coordinate changes at, which comes from the pixel next
-    // door -- and this model's sixteen lanes are not a quad, so there is no neighbour to ask.
-    // Answering with level zero would be sharp where the hardware blurs, which looks like a win
-    // until a minified texture shimmers.
+    // door: a single sample is one lane and has no neighbour in it. The texture unit does hold
+    // the whole quad and works the level out there, so reaching this function with no level at
+    // all means nobody did -- and answering with level zero would be sharp where the hardware
+    // blurs, which looks like a win until a minified texture shimmers.
     const ram = try testing.allocator.alloc(u8, 0x2000);
     defer testing.allocator.free(ram);
     @memset(ram, 0);
