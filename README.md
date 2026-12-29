@@ -13,9 +13,11 @@ FauxPi is a Raspberry Pi hardware simulator application.
 - **Supported Boards**:
   - Raspberry Pi 1 A+ and B+
   - Raspberry Pi 3 A+ and B+
+  - Raspberry Pi 4 B and Raspberry Pi 400
   - Raspberry Pi Zero, Zero W, and Zero 2 W
   - Raspberry Pi Pico, Pico W, Pico 2 and Pico 2 W
-- **VideoCore IV Graphics**: Efficiently simulates accelerated video.
+- **VideoCore Graphics**: Efficiently simulates accelerated video: VideoCore IV on the earlier
+  boards, and VideoCore VI on the Raspberry Pi 4 and 400.
 - **Interactive Board Sheet**: Connect and disconnect connectors like a real piece of hardware.
 - **Storage**: Manage multiple SD card images.
 - **Networking & Audio**: Ethernet, Wi-Fi, Bluetooth and audio supported.
