@@ -181,7 +181,10 @@ pub fn boardBoundsWithPeripherals(drawing: *const board.Board) board.Rect {
         @max(r.x + r.w, hl.right_cable_max_x)
     else
         r.x + r.w + 2.0;
-    const y1 = if (has_bottom) @max(r.y + r.h, hl.bottom_cable_max_y) else r.y + r.h + 2.0;
+    var y1 = if (has_bottom) @max(r.y + r.h, hl.bottom_cable_max_y) else r.y + r.h + 2.0;
+    // A board whose sockets are along its back edge has its devices below it instead of above,
+    // so the room for their boxes goes there (`device_drawing`)
+    if (has_back and has_gpio) y1 = @max(y1, drawing.drawnHeight() - HubLayout.devices_min_y);
     r.x = x0;
     r.y = y0;
     r.w = x1 - x0;
@@ -533,6 +536,33 @@ pub fn paintBoard(
 
 /// Draws the board at a scale and place worked out already: where something else is drawn around
 /// it (a device's box), what it all comes to says how big it is.
+/// How far outside a cut board's band anything plugged into it may still be drawn: the cables
+/// above its back edge, and the devices below the cut.
+const cut_margin: f32 = 4096;
+
+/// Fades the bottom of a cut board into the window, so that it reads as a board running on past
+/// what is drawn rather than one that ends there. Painted in bands, the surface over the board,
+/// since there is no gradient to fill with.
+fn fadeCutEdge(c: *Canvas, band: Rect, surface: Color) void {
+    const steps = 24;
+    // From just below the sockets, which reach about two thirds of the way down the band, so
+    // that what is left of the board under them goes rather than stopping at a hard edge
+    const depth = band.h * 0.45;
+    if (depth <= 0) return;
+    const step_h = depth / steps;
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        const f = @as(f32, @floatFromInt(i + 1)) / steps;
+        c.fillRect(.{
+            .x = band.x,
+            .y = band.y + band.h - depth + @as(f32, @floatFromInt(i)) * step_h,
+            .w = band.w,
+            // (Over the next band's top, so no seam shows between them)
+            .h = step_h + 1,
+        }, surface.withAlpha(f));
+    }
+}
+
 pub fn paintBoardAt(
     c: *Canvas,
     b: *const board.Board,
@@ -557,6 +587,19 @@ pub fn paintBoardAt(
             };
         }
     }.f;
+
+    // A board drawn as a band of itself is cut off at the band's edge: everything is drawn
+    // inside that, and the body runs on past it so its far corners are not rounded where there
+    // is no corner, only a cut.
+    const drawn_h = b.drawnHeight();
+    const band = map(tr, .{ .x = 0, .y = 0, .w = b.width, .h = drawn_h });
+    const cropped = b.shown_h > 0;
+    const old_clip = if (cropped) c.clipTo(.{
+        .x = band.x - cut_margin,
+        .y = band.y - cut_margin,
+        .w = band.w + 2 * cut_margin,
+        .h = band.h + cut_margin,
+    }) else null;
 
     const outline = map(tr, .{ .x = 0, .y = 0, .w = b.width, .h = b.height });
     c.fillRoundedRect(outline, .all(b.corner * s), t.on_surface.withAlpha(0.04));
@@ -729,6 +772,11 @@ pub fn paintBoardAt(
                 hovered,
             );
         }
+    }
+
+    if (cropped) {
+        fadeCutEdge(c, band, t.surface);
+        c.restoreClip(old_clip);
     }
 }
 
@@ -1879,4 +1927,37 @@ test "a line lands on whole pixels" {
     const thin = alignedRect(.{ .x = 3.1, .y = 3.1, .w = 0.2, .h = 0.2 }, 2);
     try std.testing.expectEqual(@as(f32, 2), thin.w);
     try std.testing.expectEqual(@as(f32, 2), thin.h);
+}
+
+test "a 400 is drawn as the band of itself its sockets are in, not as a whole keyboard" {
+    const b = &board.pi400;
+    // The board is 122 mm deep and only the first 24 of it is drawn
+    try std.testing.expectEqual(@as(f32, 122), b.height);
+    try std.testing.expectEqual(@as(f32, 24), b.drawnHeight());
+    try std.testing.expect(b.socketsOnBack());
+
+    // Every socket and the header are inside the band
+    for (b.parts) |p| {
+        if (p.kind == .keys) continue;
+        try std.testing.expect(p.rect.y + p.rect.h <= b.drawnHeight());
+    }
+
+    // Which is what it is framed to, so its sockets come out the size other boards' do rather
+    // than a tenth of it
+    const bounds = boardBoundsWithPeripherals(b);
+    try std.testing.expect(bounds.h < b.height);
+    const pi4 = boardBoundsWithPeripherals(&board.pi4_b);
+    try std.testing.expect(bounds.h < 2 * pi4.h);
+
+    // And there is room below it for the devices on its header, where they do not cross the
+    // cables coming down into its sockets
+    try std.testing.expect(bounds.y + bounds.h >= b.drawnHeight() - HubLayout.devices_min_y);
+    try std.testing.expect(bounds.y <= -HubLayout.back_ext_mm);
+}
+
+test "every board drawn whole is framed to the whole of it" {
+    for ([_]*const board.Board{ &board.pi4_b, &board.pi_zero, &board.pi3_b_plus }) |b| {
+        try std.testing.expectEqual(b.height, b.drawnHeight());
+        try std.testing.expect(!b.socketsOnBack());
+    }
 }

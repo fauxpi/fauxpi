@@ -211,7 +211,9 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         for (pads[0..n]) |pd| {
             if (pd.pad.top) on_top += 1;
         }
-        p.top = n == 0 or on_top * 2 >= n;
+        // Over the header, unless the board's sockets are along its back edge: there the space
+        // above it is where their cables go, so the devices go below instead, clear of them.
+        p.top = !b.socketsOnBack() and (n == 0 or on_top * 2 >= n);
 
         // Its wires: from the other side first (they come round the board's left end), then the
         // rest from the left
@@ -219,7 +221,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         var near: f32 = 0;
         for (pads[0..n]) |pd| if (pd.pad.top != p.top) {
             p.wires[p.wire_count] = .{ .label = pd.label, .pad = pd.pad.at, .pin = pd.pad.pin, .around = .{
-                .out_y = if (pd.pad.top) -numbers_h - 0.8 else b.height + numbers_h + 0.8,
+                .out_y = if (pd.pad.top) -numbers_h - 0.8 else b.drawnHeight() + numbers_h + 0.8,
                 .round_x = around_x - @as(f32, @floatFromInt(p.wire_count)) * 0.8,
             } };
             p.wire_count += 1;
@@ -247,7 +249,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         const w = @max(title_w + 4, @as(f32, @floatFromInt(p.wire_count)) * pitch + 1);
         // Over its pins; with none, along the board from its left end
         const centre = if (near > 0) sum_x / near else w / 2;
-        p.rect = .{ .x = centre - w / 2, .y = if (p.top) -box_gap - box_h else b.height + box_gap, .w = w, .h = box_h };
+        p.rect = .{ .x = centre - w / 2, .y = if (p.top) -box_gap - box_h else b.drawnHeight() + box_gap, .w = w, .h = box_h };
         l.boxes[l.count] = p;
         l.count += 1;
     }
@@ -272,14 +274,20 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
     if (add) {
         var right: ?f32 = null;
         for (l.boxes[0..l.count]) |*p| {
-            if (p.top) right = @max(right orelse p.rect.x + p.rect.w, p.rect.x + p.rect.w);
+            if (p.top != b.socketsOnBack()) right = @max(right orelse p.rect.x + p.rect.w, p.rect.x + p.rect.w);
         }
         const w = canvas_mod.measure(font, name_size, add_label) + name_size * 1.2 + 5;
+        const on_back = b.socketsOnBack();
         l.boxes[l.count] = .{
             .index = add_index,
             .bus = .i2c0,
-            .top = true,
-            .rect = .{ .x = if (right) |r| r + box_space else 0, .y = -box_gap - box_h, .w = w, .h = box_h },
+            .top = !on_back,
+            .rect = .{
+                .x = if (right) |r| r + box_space else 0,
+                .y = if (on_back) b.drawnHeight() + box_gap else -box_gap - box_h,
+                .w = w,
+                .h = box_h,
+            },
         };
         l.count += 1;
     }
@@ -293,7 +301,7 @@ pub fn layout(b: *const board.Board, chip: Chip, devices: []const PinDevice, use
         const pitch = (p.rect.w - 1) / n;
         for (p.wires[0..p.wire_count], 0..) |*w, k| w.x = p.rect.x + 0.5 + (@as(f32, @floatFromInt(k)) + 0.5) * pitch;
         const edge = if (p.top) p.rect.y + p.rect.h else p.rect.y;
-        const pins_edge = if (p.top) -numbers_h else b.height + numbers_h;
+        const pins_edge = if (p.top) -numbers_h else b.drawnHeight() + numbers_h;
         var rights: usize = 0;
         var lefts: usize = 0;
         for (p.wires[0..p.wire_count]) |w| {
@@ -567,4 +575,30 @@ test "on a Raspberry Pi's header, a wire from the inner row goes between the out
     try testing.expectApproxEqAbs(pin[0] + 1.27, sck.?.pad[0], 0.01);
     try testing.expectApproxEqAbs(pin[1] - 1.27, sck.?.pad[1], 0.01);
     try testing.expect(sck.?.pad[1] > cs.?.pad[1]);
+}
+
+test "a 400's devices go below it, clear of the cables coming down into its sockets" {
+    const font = try Font.init(canvas_mod.fira_ttf);
+    const used: [BusId.all.len]u64 = @splat(0);
+    const devices = [_]PinDevice{
+        .init(.lis3dh, .i2c0, .{}),
+        .init(.servo, .gpio, .{}),
+    };
+    const l = layout(&board.pi400, .bcm283x, &devices, used, &font, true);
+    try testing.expect(l.count >= 3); // the two devices and the box to add another with
+
+    // Every box is under the band of the board that is drawn, not in the space above its back
+    // edge, which is where the plugs and their cables are
+    for (l.boxes[0..l.count]) |p| {
+        try testing.expect(!p.top);
+        try testing.expect(p.rect.y >= board.pi400.drawnHeight());
+    }
+
+    // Where a Pi 4's go above it, as every board with its sockets along its sides does
+    const on_a_4 = layout(&board.pi4_b, .bcm283x, &devices, used, &font, true);
+    var any_top = false;
+    for (on_a_4.boxes[0..on_a_4.count]) |p| {
+        if (p.top) any_top = true;
+    }
+    try testing.expect(any_top);
 }

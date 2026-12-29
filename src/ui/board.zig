@@ -96,19 +96,39 @@ pub const Board = struct {
     corner: f32 = 3,
     holes: []const [2]f32,
     hole_diameter: f32 = 2.75,
+    /// How deep a band of it, from its back edge, is drawn; zero to draw it whole. See
+    /// `drawnHeight`.
+    shown_h: f32 = 0,
     parts: []const Part,
 
     /// The area drawn: the board, and what sticks out past its edges.
+    /// How deep a band of the board, from its back edge, is worth drawing: zero for a board
+    /// drawn whole. A Pi 400 is a keyboard with a Pi along its back edge, and all a window has
+    /// to show is that edge — drawn whole, the sockets come out a tenth the size they are on
+    /// every other board.
+    pub fn drawnHeight(b: *const Board) f32 {
+        return if (b.shown_h > 0) b.shown_h else b.height;
+    }
+
+    /// Whether its sockets are along its back edge, plugged into from above (a Pi 400's are).
+    pub fn socketsOnBack(b: *const Board) bool {
+        for (b.parts) |p| {
+            if (p.faces == .top) return true;
+        }
+        return false;
+    }
+
     pub fn bounds(b: *const Board) Rect {
         var x0: f32 = 0;
         var y0: f32 = 0;
         var x1: f32 = b.width;
-        var y1: f32 = b.height;
+        var y1: f32 = b.drawnHeight();
         for (b.parts) |p| {
             x0 = @min(x0, p.rect.x);
             y0 = @min(y0, p.rect.y);
             x1 = @max(x1, p.rect.x + p.rect.w);
-            y1 = @max(y1, p.rect.y + p.rect.h);
+            // (Of a board drawn as a band of itself, only what is in the band)
+            if (p.rect.y < y1) y1 = @max(y1, @min(p.rect.y + p.rect.h, b.drawnHeight()));
         }
         return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
     }
@@ -244,6 +264,10 @@ pub const pi4_b: Board = .{
 pub const pi400: Board = .{
     .width = 286,
     .height = 122,
+    // The sockets reach 16.2 mm in from the back edge and the GPIO header 7.6 mm, so this is
+    // all of them with a few millimetres of board under them. The rest — the keyboard — is
+    // faded off rather than drawn: there is nothing on it to plug anything into.
+    .shown_h = 24,
     .corner = 6,
     // A keyboard, with nothing to screw it to
     .holes = &.{},
