@@ -66,6 +66,10 @@ pub const Draw = struct {
     /// It travels with the draw rather than being read again at render time, because the frame
     /// may have moved the window on between the two.
     clip: ?draw_mod.ClipWindow = null,
+    /// Where the middle of the viewport sat, in 256ths of a pixel, when this draw was binned. A
+    /// shader works out a position about that middle and the chip adds this, so a draw whose
+    /// viewport is not at the frame's own origin lands in the wrong place without it.
+    viewport: [2]i32 = .{ 0, 0 },
     /// How wide this draw's points and lines are drawn, in pixels. Both are list state like the
     /// blending above, so a draw carries what was in force when it was recorded. A list that
     /// sets neither gets one pixel, which is what the chip resets them to.
@@ -249,6 +253,8 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     // No clip window until a packet sends one, which is not the same as a window of nothing: a
     // frame that has sent none may write anywhere.
     var current_clip: ?draw_mod.ClipWindow = null;
+    // No offset until a packet sends one, which is the same as a viewport at the frame's origin.
+    var current_viewport: [2]i32 = .{ 0, 0 };
     var current_attributes: u5 = 0;
     var current_point_size: f32 = 1;
     var current_line_width: f32 = 1;
@@ -277,6 +283,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
         },
         .blend_constant_color => |c| current_constant = c.rgba,
         .color_write_masks => |masks| current_write_mask = @truncate(masks.mask),
+        .viewport_offset => |v| current_viewport = .{ v.x, v.y },
         .clip_window => |window| current_clip = .{
             .x = window.x,
             .y = window.y,
@@ -305,6 +312,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .clip = current_clip,
+                .viewport = current_viewport,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
@@ -342,6 +350,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .clip = current_clip,
+                .viewport = current_viewport,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
@@ -641,6 +650,14 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 &shaded,
             ) catch continue;
 
+            // The shader wrote positions about the middle of the viewport; the chip puts that
+            // middle where the packet says. Doing it here, before anything reads a position,
+            // leaves every stage after it working in the frame's own coordinates.
+            for (shaded[0..corners]) |*v| {
+                v.pos[0] +%= d.viewport[0];
+                v.pos[1] +%= d.viewport[1];
+            }
+
             var tris: [2][3]draw_mod.ShadedVertex = undefined;
             const n = primitiveTriangles(d, rec.disable_implicit_point_line_varyings, shaded[0..corners], &tris);
             for (tris[0..n]) |t| {
@@ -873,10 +890,10 @@ const Scene = struct {
     }
 };
 
-/// A vertex shader that passes three VPM words through: the packed screen position, the depth
-/// and one over W, which is the least a vertex shader can write.
+/// A vertex shader that passes four VPM words through: screen X, screen Y, the depth and one
+/// over W, which is the least a vertex shader can write.
 fn passThroughVertexShader(buf: []qpu.Inst) []const qpu.Inst {
-    for (0..3) |i| {
+    for (0..4) |i| {
         buf[i] = qpu.encode(.{
             .op_add = .ldvpmd,
             .add_waddr = qpu.W.vpm,
@@ -884,7 +901,7 @@ fn passThroughVertexShader(buf: []qpu.Inst) []const qpu.Inst {
             .op_mul = .nop,
         }).?;
     }
-    return buf[0..3];
+    return buf[0..4];
 }
 
 fn loadUniform(reg: u6) qpu.Inst {
@@ -986,10 +1003,9 @@ fn addTexture(s: Scene, texel: u32) void {
     s.program(Scene.fs, texturedFragmentShader(&tex_buf));
 }
 
-fn pack16(x: i32, y: i32) u32 {
-    const xf: u16 = @bitCast(@as(i16, @intCast(x * 16)));
-    const yf: u16 = @bitCast(@as(i16, @intCast(y * 16)));
-    return @as(u32, xf) | (@as(u32, yf) << 16);
+/// A whole-pixel position in the 256ths the chip's screen coordinates are counted in.
+fn fixed(v: i32) u32 {
+    return @bitCast(v * 256);
 }
 
 /// A whole frame in memory: a 128-by-128 target, one triangle, a flat fragment shader.
@@ -1003,17 +1019,18 @@ fn buildScene(ram: []u8, colour: u32, verts: [3][2]i32) Scene {
     s.put32(Scene.rec + 32, Scene.vs_unif);
     s.put32(Scene.rec + 12, Scene.fs);
     s.put32(Scene.rec + 16, Scene.fs_unif);
-    // One attribute of three floats a vertex, all three read by the vertex shader
+    // One attribute of four words a vertex, all four read by the vertex shader
     s.put32(Scene.rec + record.record_size + 0, Scene.attrs);
-    s.put32(Scene.rec + record.record_size + 4, 2 |
-        (@as(u32, @backingInt(record.AttributeType.float)) << 2) | (3 << 8) | (3 << 12));
-    s.put32(Scene.rec + record.record_size + 8, 12);
+    s.put32(Scene.rec + record.record_size + 4, 3 |
+        (@as(u32, @backingInt(record.AttributeType.float)) << 2) | (4 << 8) | (4 << 12));
+    s.put32(Scene.rec + record.record_size + 8, 16);
 
     for (verts, 0..) |v, i| {
-        const base = Scene.attrs + @as(u32, @intCast(i)) * 12;
-        s.put32(base + 0, pack16(v[0], v[1]));
-        s.put32(base + 4, @bitCast(@as(f32, 0.5)));
-        s.put32(base + 8, @bitCast(@as(f32, 1.0)));
+        const base = Scene.attrs + @as(u32, @intCast(i)) * 16;
+        s.put32(base + 0, fixed(v[0]));
+        s.put32(base + 4, fixed(v[1]));
+        s.put32(base + 8, @bitCast(@as(f32, 0.5)));
+        s.put32(base + 12, @bitCast(@as(f32, 1.0)));
     }
 
     s.program(Scene.vs, passThroughVertexShader(&buf));
@@ -1662,17 +1679,19 @@ test "the same triangle drawn by index comes out where it was drawn by counting"
     const s = buildScene(ram, colour, verts);
     const where = [3]u32{ 5, 11, 7 };
     for (verts, where) |v, slot| {
-        const at = Scene.attrs + slot * 12;
-        s.put32(at + 0, pack16(v[0], v[1]));
-        s.put32(at + 4, @bitCast(@as(f32, 0.5)));
-        s.put32(at + 8, @bitCast(@as(f32, 1.0)));
+        const at = Scene.attrs + slot * 16;
+        s.put32(at + 0, fixed(v[0]));
+        s.put32(at + 4, fixed(v[1]));
+        s.put32(at + 8, @bitCast(@as(f32, 0.5)));
+        s.put32(at + 12, @bitCast(@as(f32, 1.0)));
     }
     // What a counting draw would have read is now a triangle somewhere else entirely.
     for (0..3) |i| {
-        const at = Scene.attrs + @as(u32, @intCast(i)) * 12;
-        s.put32(at + 0, pack16(@intCast(100 + i * 5), 110));
-        s.put32(at + 4, @bitCast(@as(f32, 0.5)));
-        s.put32(at + 8, @bitCast(@as(f32, 1.0)));
+        const at = Scene.attrs + @as(u32, @intCast(i)) * 16;
+        s.put32(at + 0, fixed(@intCast(100 + i * 5)));
+        s.put32(at + 4, fixed(110));
+        s.put32(at + 8, @bitCast(@as(f32, 0.5)));
+        s.put32(at + 12, @bitCast(@as(f32, 1.0)));
     }
     for (where, 0..) |slot, i| {
         std.mem.writeInt(u16, ram[0x6000 + i * 2 ..][0..2], @intCast(slot), .little);
@@ -2448,6 +2467,51 @@ test "a multisampled frame whose rasteriser is not oversampled writes whole pixe
         if (px == colour) inside += 1 else try testing.expectEqual(clear, px);
     };
     try testing.expect(inside > 500);
+}
+
+test "a viewport offset moves the whole picture, the shader knowing nothing of it" {
+    // The shader works a position out about the middle of the viewport; the chip puts that middle
+    // where the Viewport Offset packet says. So the same vertices, with an offset added, draw the
+    // same triangle somewhere else -- and a model that read the packet and did nothing with it
+    // would draw both in the same place, which is what this one did.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    const verts = [3][2]i32{ .{ 4, 4 }, .{ 34, 4 }, .{ 4, 34 } };
+
+    const run = struct {
+        fn go(mm: *mmu.Mmu, r: []u8, offset: ?[2]i32) !void {
+            @memset(r, 0);
+            const sc = buildScene(r, colour, verts);
+            var p = binListHead(sc, 2, 2);
+            if (offset) |off| {
+                // Whole pixels, so the fraction is the offset times 256 and no blocks are needed.
+                sc.field(p, 0, 22, @intCast(off[0] * 256));
+                sc.field(p, 32, 22, @intCast(off[1] * 256));
+                p = sc.op(p, .viewport_offset);
+            }
+            sc.field(p, 0, 8, 4);
+            sc.field(p, 8, 32, 3);
+            p = sc.op(p, .vertex_array_prims);
+            _ = sc.op(p, .halt);
+            const rcl_end = buildRenderList(sc, 2, 2, clear);
+            const bin = try runBin(mm, Scene.bcl, Scene.bcl + 0x400);
+            _ = try runRender(mm, Scene.rcl, rcl_end, &bin);
+        }
+    };
+
+    // With no packet the triangle is where its vertices say.
+    var m: mmu.Mmu = .{ .ram = ram };
+    try run.go(&m, ram, null);
+    try testing.expectEqual(colour, pixelAt(ram, 10, 10, 2));
+    try testing.expectEqual(clear, pixelAt(ram, 74, 74, 2));
+
+    // Offset by 64 both ways, the same vertices draw the same shape 64 pixels along and down:
+    // what was covered at 10,10 is covered at 74,74, and 10,10 is now background.
+    try run.go(&m, ram, .{ 64, 64 });
+    try testing.expectEqual(colour, pixelAt(ram, 74, 74, 2));
+    try testing.expectEqual(clear, pixelAt(ram, 10, 10, 2));
 }
 
 test "a multisampled store that does not resolve writes the first sample alone" {

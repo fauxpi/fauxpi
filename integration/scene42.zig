@@ -192,7 +192,7 @@ pub const Shader = struct {
 /// position, the depth, and one over W. That is the least a shader at this stage can write, and
 /// the hardware reads those three from fixed places in what it wrote.
 pub fn passThroughShader(buf: []qpu.Inst) []const qpu.Inst {
-    for (0..3) |i| {
+    for (0..4) |i| {
         buf[i] = qpu.encode(.{
             .op_add = .ldvpmd,
             .add_waddr = qpu.W.vpm,
@@ -200,7 +200,7 @@ pub fn passThroughShader(buf: []qpu.Inst) []const qpu.Inst {
             .op_mul = .nop,
         }).?;
     }
-    return buf[0..3];
+    return buf[0..4];
 }
 
 /// A fragment shader that writes one colour, the way a real one does: its four channels arrive as
@@ -322,10 +322,10 @@ pub fn samplingShader(code: []qpu.Inst) []const qpu.Inst {
 }
 
 /// A screen position as the hardware wants it: pixels in sixteenths, x and y packed into a word.
-fn pack16(x: i32, y: i32) u32 {
-    const xf: u16 = @bitCast(@as(i16, @intCast(x * 16)));
-    const yf: u16 = @bitCast(@as(i16, @intCast(y * 16)));
-    return @as(u32, xf) | (@as(u32, yf) << 16);
+/// A whole-pixel position in the 256ths the chip's screen coordinates are counted in. The chip
+/// gives screen X and screen Y a word each, so there is nothing to pack them into.
+fn fixed(v: i32) u32 {
+    return @bitCast(v * 256);
 }
 
 /// The four channels of a packed colour, as a shader's uniforms carry them.
@@ -448,15 +448,16 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
 
     // One attribute of three floats a vertex, all three read by both stages.
     b.put32(rec + record.record_size + 0, base + attrs);
-    b.put32(rec + record.record_size + 4, 2 |
-        (@as(u32, @backingInt(record.AttributeType.float)) << 2) | (3 << 8) | (3 << 12));
-    b.put32(rec + record.record_size + 8, 12);
+    b.put32(rec + record.record_size + 4, 3 |
+        (@as(u32, @backingInt(record.AttributeType.float)) << 2) | (4 << 8) | (4 << 12));
+    b.put32(rec + record.record_size + 8, 16);
 
     for (verts, 0..) |v, i| {
-        const at = attrs + @as(u32, @intCast(i)) * 12;
-        b.put32(at + 0, pack16(v[0], v[1]));
-        b.put32(at + 4, @bitCast(@as(f32, 0.5)));
-        b.put32(at + 8, @bitCast(@as(f32, 1.0)));
+        const at = attrs + @as(u32, @intCast(i)) * 16;
+        b.put32(at + 0, fixed(v[0]));
+        b.put32(at + 4, fixed(v[1]));
+        b.put32(at + 8, @bitCast(@as(f32, 0.5)));
+        b.put32(at + 12, @bitCast(@as(f32, 1.0)));
     }
 
     b.program(vs, passThroughShader(&code));

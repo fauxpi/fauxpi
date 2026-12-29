@@ -524,7 +524,11 @@ pub const Decoded = union(enum) {
     /// How wide a line is drawn, in pixels, for the draws that follow.
     line_width: struct { width: f32 },
     clip_window: struct { x: u16, y: u16, width: u16, height: u16 },
-    viewport_offset: struct { x: i16, y: i16 },
+    /// Where the middle of the viewport sits, in 256ths of a pixel. The packet keeps each
+    /// coordinate in two pieces -- a signed count of 64-pixel blocks and an unsigned fraction
+    /// within one -- because the fraction alone cannot go negative, and a viewport may begin left
+    /// of the frame. They are added up here, nothing downstream having any use for the halves.
+    viewport_offset: struct { x: i32, y: i32 },
     clipper_xy_scaling: struct { x: f32, y: f32 },
     clipper_z_scale_and_offset: struct { scale: f32, offset: f32 },
     tile_coordinates: struct { column: u12, row: u12 },
@@ -767,10 +771,16 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             .width = @truncate(bits(body, 32, 16)),
             .height = @truncate(bits(body, 48, 16)),
         } },
-        .viewport_offset => return .{ .viewport_offset = .{
-            .x = @bitCast(@as(u16, @truncate(bits(body, 0, 16)))),
-            .y = @bitCast(@as(u16, @truncate(bits(body, 16, 16)))),
-        } },
+        .viewport_offset => {
+            // The fine part is 22 bits with eight of them a fraction, so it is already in 256ths;
+            // the coarse part counts blocks of 64 pixels, which is 16384 of them.
+            const coarse_x: i32 = @as(i10, @bitCast(@as(u10, @truncate(bits(body, 22, 10)))));
+            const coarse_y: i32 = @as(i10, @bitCast(@as(u10, @truncate(bits(body, 54, 10)))));
+            return .{ .viewport_offset = .{
+                .x = coarse_x * 16384 + @as(i32, @intCast(bits(body, 0, 22))),
+                .y = coarse_y * 16384 + @as(i32, @intCast(bits(body, 32, 22))),
+            } };
+        },
         .clipper_xy_scaling => return .{ .clipper_xy_scaling = .{
             .x = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))),
             .y = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
@@ -1037,6 +1047,40 @@ test "configuration bits come out of the one word they are packed into" {
     try testing.expect(c.stencil);
     try testing.expect(c.blend);
     try testing.expect(!c.provoking_vertex);
+}
+
+test "a viewport offset is a count of blocks and a fraction of one" {
+    // The chip splits each coordinate because the fractional part is unsigned and a viewport may
+    // start left of the frame: the blocks carry the sign. Read as one number -- as a VideoCore
+    // IV's packet would be -- a viewport anywhere but the origin puts the whole picture in the
+    // wrong place.
+    var b: Builder = .{};
+    b.op(.viewport_offset);
+    b.field(0, 22, 640 * 256); // the middle of a 1280-wide frame
+    b.field(32, 22, 360 * 256); // and of a 720-tall one
+
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    const v = (try w.next()).?.viewport_offset;
+    try testing.expectEqual(@as(i32, 640 * 256), v.x);
+    try testing.expectEqual(@as(i32, 360 * 256), v.y);
+}
+
+test "a viewport offset left of the frame counts backwards in blocks" {
+    // A negative offset arrives as a negative block count with a positive fraction inside it,
+    // which is how the driver writes one: two blocks back and sixteen pixels on is -112 pixels.
+    var b: Builder = .{};
+    b.op(.viewport_offset);
+    b.field(0, 22, 16 * 256);
+    b.field(22, 10, @as(u10, @bitCast(@as(i10, -2))));
+    b.field(32, 22, 0);
+    b.field(54, 10, @as(u10, @bitCast(@as(i10, -1))));
+
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    const v = (try w.next()).?.viewport_offset;
+    try testing.expectEqual(@as(i32, (-2 * 64 + 16) * 256), v.x);
+    try testing.expectEqual(@as(i32, -64 * 256), v.y);
 }
 
 test "a configuration of nothing draws neither facing" {
