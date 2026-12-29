@@ -68,6 +68,12 @@ pub fn tilingFor(cpp: u32, width: u32, height: u32, tiled: bool, top: bool, xor:
     return if (xor) .uif_xor else .uif;
 }
 
+/// How tall a UIF block is, in pixels: two microtiles. A store names its buffer's height in these
+/// rather than in pixels, since a UIF image is padded up to whole blocks anyway.
+pub fn uifBlockHeight(cpp: u32) u32 {
+    return utileHeight(cpp) * 2;
+}
+
 /// The byte offset of a pixel from the start of its level. `image_h` is the level's height in
 /// pixels as the record gives it, which the UIF arrangement needs because its groups run down the
 /// image before they run across it.

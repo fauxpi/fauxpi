@@ -184,6 +184,19 @@ pub const TileBufferGeneral = struct {
     /// How the samples of a multisampled tile become the pixels written. Meaningless for a
     /// single-sampled tile, whose pixels are its samples.
     decimate_mode: DecimateMode,
+    /// Whether the buffer in memory has blue where the tile buffer has red, which is what a
+    /// driver sets for a BGRA surface -- and most of what a Pi puts on its display is one. A
+    /// model that ignored it would draw every frame with red and blue the wrong way round.
+    r_b_swap: bool,
+    /// Whether the buffer names its channels in the opposite order throughout, which is what an
+    /// ABGR surface is.
+    channel_reverse: bool,
+    /// Whether the rows go to memory bottom-up, counted from `height`, which is what a buffer
+    /// scanned out the other way up asks for.
+    flip_y: bool,
+    /// How tall the buffer is in memory. The chip reads it only to flip, which is why a list
+    /// that does not flip may leave it at zero.
+    height: u32,
 };
 
 /// Where the shader records are, which is how one packet stands for three shaders, their
@@ -653,6 +666,10 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
                 .output_image_format = @truncate(bits(body, 12, 6)),
                 .clear_buffer_being_stored = bits(body, 18, 1) != 0,
                 .decimate_mode = @fromBackingInt(@as(u2, @truncate(bits(body, 10, 2)))),
+                .channel_reverse = bits(body, 19, 1) != 0,
+                .r_b_swap = bits(body, 20, 1) != 0,
+                .flip_y = bits(body, 7, 1) != 0,
+                .height = @truncate(bits(body, 48, 16)),
                 // Twenty bits that straddle three bytes, and the only thing that says where the
                 // next row of a raster buffer begins.
                 .height_in_ub_or_stride = @truncate(bits(body, 28, 20)),

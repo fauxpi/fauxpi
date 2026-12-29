@@ -351,7 +351,17 @@ const RenderState = struct {
     /// both. Only a render target is written out, so a frame that stores its depth gets nothing
     /// rather than its colour at the depth buffer's address.
     store_buffer: u4 = 0,
+    /// The one field that means two things: a raster buffer's stride in bytes, and a UIF
+    /// buffer's height in UIF blocks. A model that read it as a stride either way would scatter
+    /// a tiled frame across memory.
+    store_height_in_ub: u32 = 0,
     store_format: cl.MemoryFormat = .raster,
+    /// What the pixels become in memory, and whether their channels are reordered on the way.
+    store_image_format: u6 = 0,
+    store_rb_swap: bool = false,
+    store_channel_reverse: bool = false,
+    store_flip_y: bool = false,
+    store_height: u32 = 0,
     /// Whether the tile buffer holds four samples a pixel. It decides the size of a tile as well
     /// as its depth, the buffer being the same memory either way.
     multisample: bool = false,
@@ -404,9 +414,15 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         .store_tile_buffer_general => |s| {
             state.store_address = s.address;
             state.store_stride = s.height_in_ub_or_stride;
+            state.store_height_in_ub = s.height_in_ub_or_stride;
             state.store_buffer = s.buffer_to_store;
             state.store_format = s.memory_format;
             state.decimate = s.decimate_mode;
+            state.store_image_format = s.output_image_format;
+            state.store_rb_swap = s.r_b_swap;
+            state.store_channel_reverse = s.channel_reverse;
+            state.store_flip_y = s.flip_y;
+            state.store_height = s.height;
             // A store with no address is how a frame throws a tile away, which a depth buffer
             // nobody reads back is stored as.
             if (tile_valid and s.address != 0) storeTile(m, &tile, &state);
@@ -566,26 +582,81 @@ fn readUniforms(m: *mmu.Mmu, addr: u32, buf: []u32) []const u32 {
 /// Writes a finished tile where the store packet said. Only raster is written: the chip's own
 /// UIF tilings are what it prefers, but a Pi 4's display scans out raster, so that is what a
 /// driver asks for when the frame is to be shown.
+/// Which arrangement of pixels a store names. Unlike a texture, whose level says nothing and
+/// whose arrangement both the driver and the chip work out from its size, a store is told: the
+/// same six arrangements, by name, in the packet's Memory Format field.
+fn storeTiling(f: cl.MemoryFormat) texture.Tiling {
+    return switch (f) {
+        .raster => .raster,
+        .lineartile => .linear_tile,
+        .ub_linear_1 => .ublinear_1,
+        .ub_linear_2 => .ublinear_2,
+        .uif_no_xor => .uif,
+        .uif_xor => .uif_xor,
+        _ => .raster,
+    };
+}
+
+/// How many bytes a pixel takes in memory, for the output image formats this model writes: the
+/// ones that are eight bits a channel in a thirty-two bit word, which is what a frame being
+/// displayed or read back as an image asks for. Anything else gets null and nothing written --
+/// writing four bytes of a format that is two would be both the wrong colour and the wrong size,
+/// trampling the pixel after it.
+fn storeBytesPerPixel(format: u6) ?u32 {
+    return switch (format) {
+        // srgb8_alpha8, srgb, rgba8, rgb8, rgba8i, rgba8ui
+        0, 1, 27, 28, 31, 34 => 4,
+        else => null,
+    };
+}
+
+/// The word a store writes, from the word the tile buffer holds. The tile has a pixel as the
+/// shader left it, red in the low byte; these two bits say the buffer in memory names its
+/// channels in another order. Reverse turns the whole word around and the swap then exchanges
+/// the outer two, which is the order the chip applies them in.
+fn storeSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
+    const in = [4]u32{ px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff };
+    // Each step builds a fresh array: assigning a literal back into the one it was built from
+    // reads elements that have already been overwritten.
+    const ordered: [4]u32 = if (reverse) .{ in[3], in[2], in[1], in[0] } else in;
+    const out: [4]u32 = if (rb_swap) .{ ordered[2], ordered[1], ordered[0], ordered[3] } else ordered;
+    return out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24;
+}
+
 fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
-    if (state.store_format != .raster or state.store_stride == 0) return;
     // Buffer 8 is None, 9 and above are Z and stencil, which this model does not write out: a
     // frame storing its depth gets nothing at that address rather than its colour, which would
     // land in the middle of whatever the driver meant to read back.
     if (state.store_buffer >= 8) return;
+    const cpp = storeBytesPerPixel(state.store_image_format) orelse return;
+    const tiling = storeTiling(state.store_format);
+    // A raster store with no stride has nowhere to put its second row.
+    if (tiling == .raster and state.store_stride == 0) return;
+    // The field carries the stride for a raster buffer and the height in UIF blocks for a tiled
+    // one, which the arrangement needs in pixels because its groups run down before they run
+    // across.
+    const image_h = state.store_height_in_ub * texture.uifBlockHeight(cpp);
+
     for (0..tile.height) |y| {
         const fy = tile.origin_y + y;
         if (fy >= state.height) break;
+        // Flipped, the rows go to memory bottom-up, counted from the buffer's own height.
+        const dy = if (state.store_flip_y and state.store_height > 0)
+            state.store_height - 1 - @min(fy, state.store_height - 1)
+        else
+            fy;
         for (0..tile.width) |x| {
             const fx = tile.origin_x + x;
             if (fx >= state.width) break;
-            const dst = state.store_address +% @as(u32, @intCast(fy * state.store_stride + fx * 4));
             // How the samples of a multisampled pixel become the one word written: averaged,
             // which is the point of multisampling, or the first of them for a frame that asked
             // for no resolve. A single-sampled pixel is its own sample either way.
-            m.write32(dst, switch (state.decimate) {
+            const px = switch (state.decimate) {
                 .sample_zero => tile.at(@intCast(x), @intCast(y)),
                 else => tile.resolved(@intCast(x), @intCast(y)),
-            });
+            };
+            const off = texture.pixelOffset(tiling, cpp, image_h, state.store_stride, @intCast(fx), @intCast(dy));
+            m.write32(state.store_address +% off, storeSwizzle(px, state.store_rb_swap, state.store_channel_reverse));
         }
     }
 }
@@ -2576,4 +2647,284 @@ test "the stencil a tile starts from is the one the frame's clear values name" {
     try testing.expectEqual(colour, try run.go(ram, &m, 0x5a));
     // Cleared to anything else: it does not.
     try testing.expectEqual(clear, try run.go(ram, &m, 0x5b));
+}
+
+/// A one-tile render list whose store can be told any arrangement, format and swizzle, for the
+/// tests below to vary one of them at a time.
+const StoreSpec = struct {
+    memory_format: cl.MemoryFormat = .raster,
+    image_format: u6 = 0,
+    /// The stride for a raster store, the height in UIF blocks for a tiled one.
+    height_in_ub_or_stride: u32 = tile_size * 4,
+    r_b_swap: bool = false,
+    channel_reverse: bool = false,
+    flip_y: bool = false,
+    height: u32 = 0,
+    buffer: u4 = 0,
+};
+
+fn storeRenderList(s: Scene, clear: u32, spec: StoreSpec) u32 {
+    @memset(s.ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, tile_size);
+    s.field(p, 24, 16, tile_size);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, clear);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    s.field(p, 0, 12, 0);
+    s.field(p, 12, 12, 0);
+    p = s.op(p, .tile_coordinates);
+
+    s.field(p, 0, 4, spec.buffer);
+    s.field(p, 4, 3, @backingInt(spec.memory_format));
+    s.field(p, 7, 1, @intFromBool(spec.flip_y));
+    s.field(p, 12, 6, spec.image_format);
+    s.field(p, 19, 1, @intFromBool(spec.channel_reverse));
+    s.field(p, 20, 1, @intFromBool(spec.r_b_swap));
+    s.field(p, 28, 20, spec.height_in_ub_or_stride);
+    s.field(p, 48, 16, spec.height);
+    s.field(p, 64, 32, Scene.target);
+    p = s.op(p, .store_tile_buffer_general);
+    return s.op(p, .end_of_rendering);
+}
+
+/// Draws `corners` and stores the tile as `spec` says, then returns the word that landed at
+/// `offset` bytes into the target.
+fn storedCornersAt(ram: []u8, corners: [3][2]i32, spec: StoreSpec, offset: u32) !u32 {
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xff80_4020, corners);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = storeRenderList(s, 0, spec);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    return std.mem.readInt(u32, ram[Scene.target + offset ..][0..4], .little);
+}
+
+/// The same, for a triangle over the tile's whole top-left corner.
+fn storedWordAt(ram: []u8, spec: StoreSpec, offset: u32) !u32 {
+    return storedCornersAt(ram, .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } }, spec, offset);
+}
+
+/// Draws `corners` over a cleared tile and stores it as `spec` says, leaving the result in `ram`
+/// for the caller to read however it likes.
+fn renderStored(ram: []u8, corners: [3][2]i32, clear: u32, spec: StoreSpec) !void {
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xff80_4020, corners);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = storeRenderList(s, clear, spec);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+}
+
+/// The first row of a raster buffer whose leftmost pixel is still the cleared colour: where the
+/// triangle stops, found rather than assumed.
+fn firstClearRow(ram: []const u8, clear: u32, stride: u32, rows: u32) ?u32 {
+    for (0..rows) |r| {
+        const w = std.mem.readInt(u32, ram[Scene.target + r * stride ..][0..4], .little);
+        if (w == clear) return @intCast(r);
+    }
+    return null;
+}
+
+test "a tile stored in UIF goes where the arrangement puts it, not where a raster row would" {
+    // A UIF buffer is microtiles of four by four grouped into blocks of two by two, those blocks
+    // in groups of four columns that run the whole height before the next group starts. The
+    // offsets below are that arrangement worked out by hand for a 64-pixel-tall buffer at four
+    // bytes a pixel, which is eight UIF blocks down.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xff80_4020;
+    const spec: StoreSpec = .{ .memory_format = .uif_no_xor, .height_in_ub_or_stride = 8 };
+
+    // The first pixel of the first microtile of the first block.
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 0));
+    // The microtile to its right is 64 bytes on, and the one below it 128.
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 64));
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 128));
+    // The next block across is a whole 256-byte block on, and the next one down four of them.
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 256));
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 1024));
+    // Within a microtile, a row is sixteen bytes: pixel (0,1) sits there, and it is inside the
+    // triangle, so a raster store would have put it 256 bytes on instead.
+    try testing.expectEqual(colour, try storedWordAt(ram, spec, 16));
+
+    // And where the triangle does not reach, the cleared colour, not the drawn one.
+    try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, spec, 1024 * 7 + 192));
+}
+
+test "the one store field is a stride for a raster buffer and a block height for a tiled one" {
+    // Reading the height in UIF blocks as though it were a stride scatters a tiled frame across
+    // memory, and there is nothing in the packet to tell the two apart but the memory format.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xff80_4020;
+
+    // Raster: the second row is a stride on, and the field is that stride.
+    try testing.expectEqual(colour, try storedWordAt(
+        ram,
+        .{ .memory_format = .raster, .height_in_ub_or_stride = 512 },
+        512,
+    ));
+    // A taller UIF buffer puts its fifth block column further on, because the four before it run
+    // the whole height first. Pixel (32,0) is where that shows.
+    const tall = try storedWordAt(
+        ram,
+        .{ .memory_format = .uif_no_xor, .height_in_ub_or_stride = 16 },
+        8192,
+    );
+    const short = try storedWordAt(
+        ram,
+        .{ .memory_format = .uif_no_xor, .height_in_ub_or_stride = 8 },
+        8192,
+    );
+    // Eight blocks down puts it at 8192; sixteen puts it twice as far, so the shorter buffer has
+    // the pixel there and the taller one does not.
+    try testing.expectEqual(colour, short);
+    try testing.expectEqual(@as(u32, 0), tall);
+}
+
+test "each memory format the store can name puts a pixel somewhere of its own" {
+    // The field is read, not assumed: a model that treated every arrangement as raster would
+    // pass every raster test and write a tiled frame into nonsense.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xff80_4020;
+
+    // Sixteen bytes in is pixel (0,1) in every tiled arrangement -- one row inside the microtile
+    // -- and pixel (4,0) in a raster one. A triangle two pixels wide and forty tall covers the
+    // first and not the second, so the word at that offset tells the two apart.
+    const thin: [3][2]i32 = .{ .{ 0, 0 }, .{ 2, 0 }, .{ 0, 40 } };
+    for ([_]cl.MemoryFormat{ .lineartile, .ub_linear_1, .ub_linear_2, .uif_no_xor, .uif_xor }) |f| {
+        try testing.expectEqual(colour, try storedCornersAt(
+            ram,
+            thin,
+            .{ .memory_format = f, .height_in_ub_or_stride = 8 },
+            16,
+        ));
+    }
+    try testing.expectEqual(@as(u32, 0), try storedCornersAt(
+        ram,
+        thin,
+        .{ .memory_format = .raster, .height_in_ub_or_stride = 256 },
+        16,
+    ));
+    // And raster does put that row a stride on, where no tiled arrangement puts anything of a
+    // triangle this thin.
+    try testing.expectEqual(colour, try storedCornersAt(
+        ram,
+        thin,
+        .{ .memory_format = .raster, .height_in_ub_or_stride = 256 },
+        256,
+    ));
+
+    // The arrangements part company further out. Pixel (8,0) is the second block of a UIF buffer
+    // and the third microtile of a line of them, so the two put it in different places.
+    try testing.expectEqual(colour, try storedWordAt(
+        ram,
+        .{ .memory_format = .uif_no_xor, .height_in_ub_or_stride = 8 },
+        256,
+    ));
+    try testing.expectEqual(colour, try storedWordAt(
+        ram,
+        .{ .memory_format = .lineartile, .height_in_ub_or_stride = 8 },
+        128,
+    ));
+    // The XOR arrangement exchanges the odd block groups' rows, so the fifth block column lands
+    // elsewhere than it would without it.
+    try testing.expectEqual(@as(u32, 0), try storedWordAt(
+        ram,
+        .{ .memory_format = .uif_xor, .height_in_ub_or_stride = 8 },
+        8192,
+    ));
+}
+
+test "a store swaps and reverses the channels its buffer asks it to" {
+    // Most of what a Pi puts on its display is a BGRA buffer, so a model that ignored the swap
+    // would draw every frame of it with red and blue the wrong way round -- and nothing else
+    // about the frame would look wrong.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+
+    // The shader's colour is 0xff80_4020: red 0x20, green 0x40, blue 0x80, alpha 0xff.
+    try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{}, 0));
+    // Swapped: red and blue change places, alpha stays where it is.
+    try testing.expectEqual(@as(u32, 0xff20_4080), try storedWordAt(ram, .{ .r_b_swap = true }, 0));
+    // Reversed: the whole word turns around, so alpha ends up in the low byte.
+    try testing.expectEqual(@as(u32, 0x2040_80ff), try storedWordAt(ram, .{ .channel_reverse = true }, 0));
+    // Both: reversed first, then the outer two of that exchanged.
+    try testing.expectEqual(
+        @as(u32, 0x20ff_8040),
+        try storedWordAt(ram, .{ .r_b_swap = true, .channel_reverse = true }, 0),
+    );
+}
+
+test "a flipped store writes its rows up from the bottom of the buffer" {
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const colour: u32 = 0xff80_4020;
+    const clear: u32 = 0xff00_0000;
+    const stride = tile_size * 4;
+    const rows = tile_size;
+    const corners: [3][2]i32 = .{ .{ 0, 0 }, .{ 40, 0 }, .{ 0, 40 } };
+    const plain: StoreSpec = .{ .height_in_ub_or_stride = stride };
+    const flipped: StoreSpec = .{ .height_in_ub_or_stride = stride, .flip_y = true, .height = rows };
+
+    // Unflipped, the triangle's first row is the buffer's first row and it stops somewhere down.
+    try renderStored(ram, corners, clear, plain);
+    try testing.expectEqual(colour, std.mem.readInt(u32, ram[Scene.target..][0..4], .little));
+    const stops = firstClearRow(ram, clear, stride, rows).?;
+    try testing.expect(stops > 1 and stops < rows);
+
+    // Flipped, the same rows come out the other way up: the first row of the buffer is the
+    // cleared one and the last is the triangle's first. Where it stops is the mirror of where it
+    // stopped before -- which is what an off-by-one in the flip gets wrong, and nothing else
+    // about the frame would look amiss.
+    try renderStored(ram, corners, clear, flipped);
+    try testing.expectEqual(clear, std.mem.readInt(u32, ram[Scene.target..][0..4], .little));
+    try testing.expectEqual(
+        colour,
+        std.mem.readInt(u32, ram[Scene.target + (rows - 1) * stride ..][0..4], .little),
+    );
+    // Row `rows - stops` is the first one the triangle reaches from the bottom.
+    try testing.expectEqual(
+        colour,
+        std.mem.readInt(u32, ram[Scene.target + (rows - stops) * stride ..][0..4], .little),
+    );
+    try testing.expectEqual(
+        clear,
+        std.mem.readInt(u32, ram[Scene.target + (rows - stops - 1) * stride ..][0..4], .little),
+    );
+}
+
+test "a store names an output format this model cannot write and writes nothing" {
+    // Four bytes of a format that is two would be the wrong colour and the wrong size, trampling
+    // the pixel after it. Nothing written is wrong too, but visibly so.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    // bgr565, which is sixteen bits a pixel.
+    try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 7 }, 0));
+    // rgba32f, which is a hundred and twenty-eight.
+    try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 9 }, 0));
+    // And the ones it can: srgb8_alpha8 and rgba8, which is what a frame being displayed asks for.
+    try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 0 }, 0));
+    try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 27 }, 0));
 }
