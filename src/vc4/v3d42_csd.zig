@@ -6,6 +6,17 @@
 //! the driver writes it last. There is no binning, no tile, and nothing to rasterise: the only
 //! thing a compute shader produces is what it writes to memory through the texture unit.
 //!
+//! Shared memory is worth a word, because it looks like a gap and is not one. There is no
+//! register for it anywhere in the CSD: the driver allocates a buffer of its own, big enough for
+//! every work group's slice, and passes its address to the shader as an ordinary uniform. A
+//! shared variable is then reached through the texture unit's general memory access like any
+//! other address, which this model already answers. Nothing here has to know.
+//!
+//! Barriers are a real gap. A batch runs to completion here before the next one starts, so an
+//! invocation that waits at a barrier for one in a later batch would wait for something that has
+//! not happened -- and cannot, without running the batches interleaved. `barrierid` is refused
+//! rather than answered, so a shader that uses one says so.
+//!
 //! The grouping is the part worth explaining. The chip runs sixteen invocations at a time, one
 //! to a lane, and calls that a batch. Work groups are gathered into supergroups of `wgs_per_sg`,
 //! and a supergroup's invocations are cut into batches in order, so a work group smaller than
@@ -46,6 +57,14 @@ pub const Config = struct {
     /// one too many and a work group is done twice.
     batches_per_sg: u32 = 0,
     num_batches: u32 = 0,
+    /// The highest supergroup identifier the dispatch uses, which the chip needs for its own
+    /// bookkeeping and a model does not: the supergroups are walked in order here.
+    max_sg_id: u32 = 0,
+    /// Whether this job may run at the same time as the one before it. Read and then ignored,
+    /// and that is not a gap: overlapping is an optimisation the chip may take, and running the
+    /// jobs one after another is a valid way to run them either way. A driver that needed them
+    /// separated clears the bit, and separated is what it gets.
+    overlap_with_prev: bool = false,
     /// Where the shader is, with the same flags in the low bits as a shader record carries, and
     /// where its uniform stream starts.
     shader: record.ShaderAddr = .{
@@ -65,6 +84,8 @@ pub fn readConfig(cfg: [7]u32) Config {
         .wg_size = if (cfg[3] & 0xff == 0) 256 else cfg[3] & 0xff,
         .wgs_per_sg = if (cfg[3] >> 8 & 0xf == 0) 16 else cfg[3] >> 8 & 0xf,
         .batches_per_sg = (cfg[3] >> 12 & 0xff) + 1,
+        .max_sg_id = cfg[3] >> 20 & 0x3f,
+        .overlap_with_prev = cfg[3] >> 26 & 1 != 0,
         .num_batches = cfg[4] +% 1,
         .shader = record.shaderAddrOf(cfg[5], cfg[6]),
     };
@@ -562,4 +583,20 @@ test "each invocation is told which work group of its supergroup it is in" {
     for ([_]u32{ 0, 1, 2, 3, 0, 1 }, 0..) |in_sg, x| {
         try testing.expectEqual(in_sg << 16, job.word(@intCast(x * 4)));
     }
+}
+
+test "the configuration's remaining two fields are read, not left at zero" {
+    // The supergroup identifier and the overlap bit share the third register with the sizes, so
+    // a model that masked them off would also be masking the fields beside them. Reading them
+    // proves where the three fields that matter end.
+    var words = configWords(.{ 1, 1, 1 }, 1, 1);
+    words[3] |= 1 << 26; // overlap with the previous job
+    words[3] |= 5 << 20; // supergroups up to five
+    const cfg = readConfig(words);
+    try testing.expect(cfg.overlap_with_prev);
+    try testing.expectEqual(@as(u32, 5), cfg.max_sg_id);
+    // And the fields below them are untouched by either.
+    try testing.expectEqual(@as(u32, 1), cfg.wg_size);
+    try testing.expectEqual(@as(u32, 1), cfg.wgs_per_sg);
+    try testing.expectEqual(@as(u32, 1), cfg.batches_per_sg);
 }

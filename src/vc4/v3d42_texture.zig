@@ -691,6 +691,59 @@ fn rgbaTexel(c: [4]u8) Texel {
 
 /// Samples a texture: the level the lookup asked for, filtered as the sampler asks.
 ///
+/// Which face of a cube a direction points at, and where on it. The largest of the three
+/// coordinates names the axis and its sign the face, in the order GL lays the six out: positive
+/// X, negative X, positive Y, negative Y, positive Z, negative Z. The other two are divided by
+/// the largest and shifted into the range a texture is read over, which is why the arithmetic is
+/// the same for every face but the signs differ.
+fn cubeFace(s: f32, t: f32, r: f32) struct { index: u32, s: f32, t: f32 } {
+    const as = @abs(s);
+    const at = @abs(t);
+    const ar = @abs(r);
+    var index: u32 = undefined;
+    var sc: f32 = undefined;
+    var tc: f32 = undefined;
+    var ma: f32 = undefined;
+    if (as >= at and as >= ar) {
+        ma = as;
+        if (s > 0) {
+            index = 0;
+            sc = -r;
+            tc = -t;
+        } else {
+            index = 1;
+            sc = r;
+            tc = -t;
+        }
+    } else if (at >= ar) {
+        ma = at;
+        if (t > 0) {
+            index = 2;
+            sc = s;
+            tc = r;
+        } else {
+            index = 3;
+            sc = s;
+            tc = -r;
+        }
+    } else {
+        ma = ar;
+        if (r > 0) {
+            index = 4;
+            sc = s;
+            tc = -t;
+        } else {
+            index = 5;
+            sc = -s;
+            tc = -t;
+        }
+    }
+    // A direction of nothing at all points nowhere; the centre of a face is as good an answer as
+    // any and keeps the arithmetic from dividing by zero.
+    if (ma == 0) return .{ .index = index, .s = 0.5, .t = 0.5 };
+    return .{ .index = index, .s = (sc / ma + 1.0) * 0.5, .t = (tc / ma + 1.0) * 0.5 };
+}
+
 /// `lod` is an explicit level of detail where the lookup carried one, and null where it did not.
 /// A lookup with no explicit level and a minifying filter would need the *rate* the coordinate is
 /// changing at to choose a level, and that rate comes from the pixel next door -- which this model
@@ -710,7 +763,49 @@ pub fn sample(
     unnormalized: bool,
     lod: ?f32,
 ) Error!Texel {
+    return sampleAt(m, tex, samp, .{ .s = s, .t = t, .unnormalized = unnormalized }, lod);
+}
+
+/// Where a lookup is reading. S and T are the usual two; R is the third, which names a layer of
+/// an array, a slice of a 3D image, or -- for a cube lookup -- the third direction of the vector
+/// the three of them make up.
+pub const Coord = struct {
+    s: f32,
+    t: f32,
+    r: f32 = 0,
+    unnormalized: bool = false,
+    /// A cube lookup, where the three coordinates are a direction rather than a position: the
+    /// largest of them picks a face and the other two, divided by it, are the position on that
+    /// face. This is what `tmuscm` asks for.
+    cube: bool = false,
+};
+
+/// The same lookup, with the third coordinate and the cube flag a caller can reach.
+pub fn sampleAt(
+    m: *mmu.Mmu,
+    tex: TextureState,
+    samp: SamplerState,
+    coord: Coord,
+    lod: ?f32,
+) Error!Texel {
     if (tex.extended) return error.UnsupportedTexture;
+
+    // A cube lookup reduces to an ordinary one on a face: six faces laid out as six layers, in
+    // the order GL names them. Dividing by the largest coordinate projects the direction onto
+    // that face's plane, which is the whole of cube mapping.
+    var s = coord.s;
+    var t = coord.t;
+    var layer: f32 = coord.r;
+    var unnormalized = coord.unnormalized;
+    if (coord.cube) {
+        const face = cubeFace(coord.s, coord.t, coord.r);
+        s = face.s;
+        t = face.t;
+        layer = @floatFromInt(face.index);
+        // A face's coordinates come out of the projection already between zero and one, whatever
+        // the direction was, so they are normalised whether or not the lookup said so.
+        unnormalized = false;
+    }
 
     const levels = levelLayout(
         tex.format,
@@ -735,16 +830,27 @@ pub fn sample(
     const magnifying = d <= 0.0;
     if (lod == null and top != base and !samp.min_nearest) return error.UnsupportedTexture;
 
+    // Which layer: a slice of a 3D image or a face or element of an array, whose levels are the
+    // same shape and sit `array_stride` apart. A model that ignored it would read layer zero for
+    // every lookup, so a cube map would show one face six times.
+    const layers = @max(tex.depth, 1);
+    const slice: u32 = if (layers <= 1) 0 else @min(
+        @as(u32, @intFromFloat(@max(@round(if (coord.cube or unnormalized) layer else layer * @as(f32, @floatFromInt(layers))), 0.0))),
+        layers - 1,
+    );
+    var layered = tex;
+    layered.base = tex.base +% slice *% tex.array_stride;
+
     const filter_nearest = if (magnifying) samp.mag_nearest else samp.min_nearest;
     const chosen = @min(base + @as(u32, @intFromFloat(@max(@floor(d), 0.0))), top);
-    const one = try sampleLevel(m, tex, samp, levels[chosen], chosen, cs, ct, unnormalized, filter_nearest);
+    const one = try sampleLevel(m, layered, samp, levels[chosen], chosen, cs, ct, unnormalized, filter_nearest);
 
     // Between two levels, where the sampler asked for it and there is a level to go to. The
     // fraction of the level of detail is the weight: that is the whole of trilinear filtering,
     // and without it a minified texture steps visibly as it crosses a level boundary.
     var raw = one;
     if (!samp.mip_nearest and !magnifying and chosen < top) {
-        const next = try sampleLevel(m, tex, samp, levels[chosen + 1], chosen + 1, cs, ct, unnormalized, filter_nearest);
+        const next = try sampleLevel(m, layered, samp, levels[chosen + 1], chosen + 1, cs, ct, unnormalized, filter_nearest);
         const w = d - @floor(d);
         for (&raw, one, next) |*c, a, b| c.* = a + (b - a) * w;
     }
@@ -1433,4 +1539,60 @@ test "a coordinate outside a bordered texture takes the border colour" {
     const t = try sample(&m, tex, samp, 1.5, 0.5, false, null);
     try testing.expectEqual(@as(f32, 0.5), t[0]);
     try testing.expectEqual(@as(f32, 1.0), t[3]);
+}
+
+test "a cube lookup picks its face from the largest of the three coordinates" {
+    // A cube map is six faces laid out as six layers, and the direction a shader hands over picks
+    // one: the largest coordinate names the axis and its sign the face. A model that ignored the
+    // third coordinate would read one face six times, which on a skybox shows as the same wall in
+    // every direction.
+    try testing.expectEqual(@as(u32, 0), cubeFace(1, 0, 0).index);
+    try testing.expectEqual(@as(u32, 1), cubeFace(-1, 0, 0).index);
+    try testing.expectEqual(@as(u32, 2), cubeFace(0, 1, 0).index);
+    try testing.expectEqual(@as(u32, 3), cubeFace(0, -1, 0).index);
+    try testing.expectEqual(@as(u32, 4), cubeFace(0, 0, 1).index);
+    try testing.expectEqual(@as(u32, 5), cubeFace(0, 0, -1).index);
+    // A direction down the middle of a face reads its centre, whatever the vector's length.
+    const centre = cubeFace(0, 0, 5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), centre.s, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), centre.t, 0.001);
+    // And a direction leaning off it lands off centre, in the range a texture is read over.
+    const off = cubeFace(0.5, 0, 1);
+    try testing.expect(off.s > 0.5 and off.s <= 1.0);
+}
+
+test "a layered lookup reads the layer the third coordinate names" {
+    // The layers of an array or a 3D image sit `array_stride` apart and the record points at the
+    // first. A model that ignored the third coordinate would hand back layer zero for every
+    // lookup -- a cube map showing one face six times, or a 3D texture flattened to one slice.
+    const ram = try testing.allocator.alloc(u8, 0x8000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    const stride: u32 = 0x400;
+
+    // Red in layer zero, green in layer two.
+    std.mem.writeInt(u32, ram[base..][0..4], 0x0000_00ff, .little);
+    std.mem.writeInt(u32, ram[base + 2 * stride ..][0..4], 0x0000_ff00, .little);
+
+    var tex: TextureState = .{ .base = base, .width = 4, .height = 4, .format = .rgba8 };
+    tex.depth = 4;
+    tex.array_stride = stride;
+
+    // Unnormalized, so the third coordinate is the layer outright.
+    const l0 = try sampleAt(&m, tex, .{}, .{ .s = 0, .t = 0, .r = 0, .unnormalized = true }, null);
+    try testing.expectEqual(@as(f32, 1.0), l0[0]);
+    const l2 = try sampleAt(&m, tex, .{}, .{ .s = 0, .t = 0, .r = 2, .unnormalized = true }, null);
+    try testing.expectEqual(@as(f32, 0.0), l2[0]);
+    try testing.expectEqual(@as(f32, 1.0), l2[1]);
+    // A layer past the last is clamped rather than read from beyond the image.
+    const far = try sampleAt(&m, tex, .{}, .{ .s = 0, .t = 0, .r = 99, .unnormalized = true }, null);
+    try testing.expectEqual(@as(f32, 0.0), far[0]);
+    // And a texture with one layer ignores the coordinate entirely, which is what keeps an
+    // ordinary 2D lookup from reading off the end when a stale R is still latched.
+    var flat = tex;
+    flat.depth = 1;
+    const only = try sampleAt(&m, flat, .{}, .{ .s = 0, .t = 0, .r = 3, .unnormalized = true }, null);
+    try testing.expectEqual(@as(f32, 1.0), only[0]);
 }

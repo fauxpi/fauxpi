@@ -672,8 +672,6 @@ fn runMul(s: *State, a: qpu.Alu, va: Vec, vb: Vec) Error!Vec {
 /// which is the S coordinate: the chip takes the last coordinate and the question together.
 fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const memory = s.env.memory orelse return error.NoTextureMemory;
-    // A cube lookup picks a face from three coordinates, which this does not do.
-    if (waddr == qpu.W.tmuscm) return error.Unimplemented;
     if (s.tmu.cfg_len < 2) return error.TmuNotConfigured;
     const p0 = s.tmu.cfg[0];
     const p1 = s.tmu.cfg[1];
@@ -693,6 +691,9 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     // the level was latched before the write that retires the lookup. A texelFetch names a level
     // outright, so its number is an integer; `textureLod` names a fractional one to blend across.
     const explicit = waddr == qpu.W.tmuslod or fetch;
+    // A cube lookup: the three coordinates are a direction and not a position, so the unit picks
+    // a face from the largest of them before it reads anything.
+    const cube = waddr == qpu.W.tmuscm;
     const state = tex.readTextureState(memory, p0 & ~@as(u32, 0xf));
     const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
     if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
@@ -706,7 +707,16 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
             @floatFromInt(s.tmu.l[i])
         else
             f(s.tmu.l[i]);
-        const texel = tex.sample(memory, state, sampler, cs, ct, unnormalized, lod) catch
+        // The third coordinate names a layer of an array, a slice of a 3D image, or the third
+        // direction of a cube lookup's vector.
+        const cr = if (fetch) @as(f32, @floatFromInt(s.tmu.r[i])) else f(s.tmu.r[i]);
+        const texel = tex.sampleAt(memory, state, sampler, .{
+            .s = cs,
+            .t = ct,
+            .r = cr,
+            .unnormalized = unnormalized,
+            .cube = cube,
+        }, lod) catch
             return error.Unimplemented;
         if (wide) {
             // One channel a word, as a float: what a shader asked for when it set the output
@@ -1502,18 +1512,24 @@ test "the unit refuses what it has not been told, and what it cannot read" {
         });
         try testing.expectError(error.TmuNotConfigured, run(&code, &e));
     }
+}
 
-    // And a cube lookup, which picks a face this model does not build.
-    {
-        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
-        const code = prog(4, .{
-            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
-            .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
-            .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmuscm, .mul_magic = true },
-            .{ .op_mul = .nop },
-        });
-        try testing.expectError(error.Unimplemented, run(&code, &e));
-    }
+test "a cube lookup retires through its own write address and is answered" {
+    // `tmuscm` is how a shader asks for a cube lookup: the same two configuration words, but the
+    // coordinates are a direction and the unit picks a face from the largest of them. It was
+    // refused outright before, so a skybox or a reflection got a failed shader rather than a
+    // picture.
+    var scene = TexScene.init();
+    var m = scene.memory();
+    var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
+    const code = prog(4, .{
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.tmuscm, .mul_magic = true },
+        .{ .op_mul = .nop },
+    });
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(usize, 1), r.texture_lookups);
 }
 
 /// The half float a value becomes, as the test below wants to say it rather than as a number.
