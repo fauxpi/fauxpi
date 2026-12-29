@@ -24,6 +24,8 @@
 //! comes out short does.
 
 const std = @import("std");
+const csd = @import("v3d42_csd.zig");
+const qpu = @import("qpu42.zig");
 const frame = @import("v3d42_frame.zig");
 const mmu = @import("v3d42_mmu.zig");
 
@@ -114,9 +116,11 @@ pub const V3d42 = struct {
     /// The global memory protection unit, which fences a client's pages off from another's.
     pub const GMP_STATUS = 0x0800;
     pub const GMP_CFG = 0x0804;
-    /// The compute shader dispatcher.
+    /// The compute shader dispatcher. Its seven configuration registers run from CFG0 on, and
+    /// the write to CFG0 is what starts the job -- so the driver writes the other six first.
     pub const CSD_STATUS = 0x0900;
     pub const CSD_QUEUED_CFG0 = 0x0904;
+    pub const CSD_QUEUED_CFG6 = CSD_QUEUED_CFG0 + 6 * 4;
     pub const ERR_FDBGO = 0x0f04;
     pub const ERR_FDBGB = 0x0f08;
     pub const ERR_FDBGR = 0x0f0c;
@@ -236,6 +240,11 @@ pub const V3d42 = struct {
     /// submits them, the bin job being the render job's dependency.
     bin: frame.BinResult = .{},
 
+    /// What the last compute dispatch did. The chip keeps no such thing -- a job's output is
+    /// whatever it wrote to memory -- so this is for the tests and for anyone looking at why a
+    /// compute job produced nothing.
+    dispatch_result: csd.Result = .{},
+
     pub fn init(self: *V3d42) void {
         self.* = .{};
         self.words[HUB_AXICFG / 4] = 0xf;
@@ -325,6 +334,19 @@ pub const V3d42 = struct {
         // is making slow progress from one that has hung. A list run to its end stopped there.
         self.word(CORE0 + ca).* = end;
         self.word(CORE0 + CTL_INT_STS).* |= if (thread == 0) INT_FLDONE else INT_FRDONE;
+    }
+
+    /// Runs a compute job: the seven registers as they stand, every batch of the dispatch, and
+    /// the done interrupt whatever came of it. A job that produced nothing still finishes, for
+    /// the same reason a control list that could not be read does: a dispatch that never
+    /// completed would cost the guest the scheduler's timeout and a core reset, which is a far
+    /// worse way to say that one shader was not understood.
+    fn runDispatch(self: *V3d42, ram: []u8) void {
+        var cfg: [7]u32 = undefined;
+        for (&cfg, 0..) |*w, i| w.* = self.word(CORE0 + CSD_QUEUED_CFG0 + @as(u32, @intCast(i * 4))).*;
+        var m = self.memory(ram);
+        self.dispatch_result = csd.dispatch(&m, csd.readConfig(cfg));
+        self.reportMmuFault(&m);
     }
 
     /// Whether either block is asking for the line: a status bit its mask does not cover. The
@@ -436,6 +458,7 @@ pub const V3d42 = struct {
             },
             CSD_QUEUED_CFG0 => {
                 self.word(CORE0 + offset).* = val;
+                self.runDispatch(ram);
                 self.word(CORE0 + CTL_INT_STS).* |= INT_CSDDONE;
             },
             else => self.word(CORE0 + offset).* = val,
@@ -768,4 +791,57 @@ test "with the MMU off a list is read where it says, as it was before the driver
     v.write32(V3d42.CORE0 + V3d42.CLE_CT0QEA, bcl + 0x40, ram);
     try std.testing.expectEqual(@as(u32, 64), v.bin.width);
     try std.testing.expect(v.read32(V3d42.MMU_CTL) & V3d42.MMU_CTL_PT_INVALID == 0);
+}
+
+/// Memory for the dispatch test below, which is a real one and so needs a shader, a uniform
+/// stream and somewhere to write in it.
+var dispatch_ram: [0x8000]u8 = @splat(0);
+
+test "writing the compute dispatcher's first register runs the job the other six describe" {
+    // The register plumbing, end to end. A model that raised the done interrupt without running
+    // anything -- which is what this did before there was a dispatcher -- would pass every test
+    // the driver makes and leave every compute shader's output buffer exactly as it found it.
+    @memset(&dispatch_ram, 0);
+    const code_at: u32 = 0x1000;
+    const unif_at: u32 = 0x2000;
+    const out_at: u32 = 0x3000;
+
+    // A shader that stores the word it was given at the address it was given: two uniforms, a
+    // queued data word and the address that retires it.
+    const code = [_]u64{
+        qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop }).?,
+        qpu.encode(.{ .sig = .{ .ldunifrf = true }, .sig_addr = 3, .sig_magic = false, .op_mul = .nop }).?,
+        qpu.encode(.{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 3, .mul_waddr = qpu.W.tmud, .mul_magic = true }).?,
+        qpu.encode(.{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tmua, .mul_magic = true }).?,
+        qpu.encode(.{ .op_mul = .nop }).?,
+    };
+    for (code, 0..) |w, i| std.mem.writeInt(u64, dispatch_ram[code_at + i * 8 ..][0..8], w, .little);
+    std.mem.writeInt(u32, dispatch_ram[unif_at..][0..4], out_at, .little);
+    std.mem.writeInt(u32, dispatch_ram[unif_at + 4 ..][0..4], 0xfeed_face, .little);
+
+    var v: V3d42 = undefined;
+    v.init();
+    const core = V3d42.CORE0;
+    v.write32(core + V3d42.CTL_INT_MSK_CLR, V3d42.INT_CSDDONE, &dispatch_ram);
+
+    // One work group of one invocation: a single batch. The six registers after the first, then
+    // the first, which is the write that sets it going.
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 4, 1 << 16, &dispatch_ram); // one in y
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 8, 1 << 16, &dispatch_ram); // one in z
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 12, 1 | 1 << 8, &dispatch_ram); // one invocation, one group
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 16, 0, &dispatch_ram); // one batch
+    v.write32(core + V3d42.CSD_QUEUED_CFG0 + 20, code_at, &dispatch_ram);
+    v.write32(core + V3d42.CSD_QUEUED_CFG6, unif_at, &dispatch_ram);
+    try std.testing.expect(!v.irqPending());
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, dispatch_ram[out_at..][0..4], .little));
+
+    v.write32(core + V3d42.CSD_QUEUED_CFG0, 1 << 16, &dispatch_ram);
+    try std.testing.expectEqual(V3d42.INT_CSDDONE, v.read32(core + V3d42.CTL_INT_STS));
+    try std.testing.expectEqual(@as(?u32, null), v.dispatch_result.failed_at);
+    try std.testing.expectEqual(@as(u32, 1), v.dispatch_result.invocations);
+    // And the shader's own output, which is the only thing a compute job leaves behind.
+    try std.testing.expectEqual(
+        @as(u32, 0xfeed_face),
+        std.mem.readInt(u32, dispatch_ram[out_at..][0..4], .little),
+    );
 }

@@ -94,16 +94,21 @@ pub const AttributeType = enum(u3) {
     _,
 };
 
-fn shaderAddrAt(m: *mmu.Mmu, code_word: u32, uniforms_word: u32) ShaderAddr {
-    const w = m.read32(code_word);
+/// Takes apart the word a shader's address travels in. The compute dispatcher is given the same
+/// word in a register rather than in a record, which is why this is separate from the read.
+pub fn shaderAddrOf(w: u32, uniforms: u32) ShaderAddr {
     return .{
         // The address is the word with its three flag bits taken off, the code being aligned.
         .code = w & ~@as(u32, 7),
-        .uniforms = m.read32(uniforms_word),
+        .uniforms = uniforms,
         .four_way_threadable = w & 1 != 0,
         .start_in_final_thread_section = w & 2 != 0,
         .propagate_nans = w & 4 != 0,
     };
+}
+
+fn shaderAddrAt(m: *mmu.Mmu, code_word: u32, uniforms_word: u32) ShaderAddr {
+    return shaderAddrOf(m.read32(code_word), m.read32(uniforms_word));
 }
 
 /// Reads the shader record a GL Shader State packet pointed at.

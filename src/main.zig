@@ -65,6 +65,7 @@ pub const vc4_v3d42_cl = @import("vc4/v3d42_cl.zig");
 pub const vc4_v3d42_shader = @import("vc4/v3d42_shader.zig");
 pub const vc4_v3d42_draw = @import("vc4/v3d42_draw.zig");
 pub const vc4_v3d42_frame = @import("vc4/v3d42_frame.zig");
+pub const vc4_v3d42_csd = @import("vc4/v3d42_csd.zig");
 pub const vc4_hdmi_pi4 = @import("vc4/hdmi_pi4.zig");
 pub const profile = @import("profile.zig");
 pub const vc4_hvs = @import("vc4/hvs.zig");

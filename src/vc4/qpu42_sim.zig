@@ -103,6 +103,17 @@ pub const Env = struct {
     tlb_color_in: Vec = splat(0),
     /// Which samples each lane covers, as `msf` reports it.
     ms_mask: Vec = splat(0xf),
+    /// Whether this is a compute shader, whose thread starts with the dispatcher's payload in
+    /// register-file words 0 and 2 -- the same place a fragment shader finds its own.
+    compute: bool = false,
+    /// That payload: the work group each lane is in, and where in it the lane lies. A compute
+    /// shader reads these first thing, so a model that left them at zero would run every
+    /// invocation of a thousand as invocation zero of work group zero.
+    cs_payload: [2]Vec = @splat(@as(Vec, @splat(0))),
+    /// Which lanes are really doing work. A batch at the end of a dispatch may be part empty,
+    /// and the chip disables the lanes beyond the end rather than letting them run: a lane left
+    /// live there would store a word for an invocation the application never asked for.
+    active_lanes: u16 = 0xffff,
     /// The core's own address space, which the texture unit reads the texture and sampler
     /// records and the texels themselves out of. A texture lookup is the one thing a shader does
     /// that reaches past its registers and the streams it was handed, so a shader run without
@@ -348,7 +359,7 @@ fn mulOperandKind(op: qpu.MulOp) OperandKind {
 
 /// Which lanes a condition lets through.
 fn condMask(c: qpu.Cond, s: *const State) u16 {
-    return switch (c) {
+    const by_cond: u16 = switch (c) {
         .none => 0xffff,
         .ifa => s.flag_a,
         .ifna => ~s.flag_a,
@@ -356,6 +367,9 @@ fn condMask(c: qpu.Cond, s: *const State) u16 {
         .ifnb => ~s.flag_b,
         _ => 0,
     };
+    // A disabled lane writes nothing, whatever the condition says: the two are and-ed, not one
+    // or the other, so an unconditional write in a part-empty batch still misses the dead lanes.
+    return by_cond & s.env.active_lanes;
 }
 
 fn mergeLanes(old: Vec, new: Vec, mask: u16) Vec {
@@ -838,6 +852,13 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
         s.rf[0] = env.frag_w;
         s.rf[1] = env.frag_centroid_w;
         s.rf[2] = env.frag_z;
+    }
+    if (env.compute) {
+        // The dispatcher's payload, in the two words the compiler reads it from. Word 1 is not
+        // one of them: a 7.x core moved the pair to words 3 and 2, and a model writing all three
+        // would have a 4.2 shader reading the wrong one of them without saying so.
+        s.rf[0] = env.cs_payload[0];
+        s.rf[2] = env.cs_payload[1];
     }
     var pc: usize = 0;
     var varying_idx: usize = 0;
