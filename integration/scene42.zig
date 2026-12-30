@@ -471,7 +471,21 @@ pub const Options = struct {
     /// render list itself. What this exercises is the branch and the return that undoes it: a
     /// frame whose return went astray stores its first tile and loses the rest.
     store_via_branch: bool = false,
+    /// What the store writes, as the chip numbers its output formats. Nought is srgb8_alpha8 and
+    /// twenty-seven rgba8, both four bytes a pixel; the narrower ones pack the same colour into
+    /// two bytes or one, and the stride goes with them.
+    output_format: u6 = 0,
 };
+
+/// How many bytes a pixel the store writes for `output_format`, which a test reading the frame
+/// back needs as much as the store does.
+pub fn outputBytesPerPixel(format: u6) u32 {
+    return switch (format) {
+        4, 6, 7, 45, 29 => 2,
+        30 => 1,
+        else => 4,
+    };
+}
 
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
 pub fn build(buf: []u8, base: u32, verts: [3][2]i32, color: u32, clear: u32) Bounds {
@@ -654,13 +668,14 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     }
 
     const store = struct {
-        fn emit(bb: Builder, at: u32, ms: bool) u32 {
+        fn emit(bb: Builder, at: u32, ms: bool, out_format: u6) u32 {
             bb.field(at, 0, 4, 0); // colour buffer zero
             bb.field(at, 4, 3, @backingInt(cl.MemoryFormat.raster));
             // Four samples a pixel are folded back into one on the way out, which is what a
             // frame that multisampled only to smooth its edges asks for.
             if (ms) bb.field(at, 10, 2, @backingInt(cl.DecimateMode.four_x));
-            bb.field(at, 28, 20, width * 4); // the stride, in bytes a row
+            bb.field(at, 12, 6, out_format);
+            bb.field(at, 28, 20, width * outputBytesPerPixel(out_format)); // the stride, in bytes a row
             bb.field(at, 64, 32, bb.base + target);
             return bb.op(at, .store_tile_buffer_general);
         }
@@ -681,7 +696,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         t = b.op(t, .end_of_loads);
         if (opts.clear_in_tile_list) t = b.op(t, .clear_tile_buffers);
         t = b.op(t, .branch_to_implicit_tile_list);
-        t = store(b, t, opts.multisample);
+        t = store(b, t, opts.multisample, opts.output_format);
         t = b.op(t, .end_of_tile_marker);
         const tile_list_end = b.op(t, .return_from_sub_list);
 
@@ -707,7 +722,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         // tile branches into. The chip stores whichever tile was named last, so one shared store
         // serves them all: what the branch has to get right is coming back for the next one.
         if (opts.store_via_branch) {
-            const after = store(b, sub_list, opts.multisample);
+            const after = store(b, sub_list, opts.multisample, opts.output_format);
             _ = b.op(after, .return_from_sub_list);
         }
         const rows = if (opts.multisample) height / ms_tile_size else down;
@@ -721,7 +736,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
                     b.field(p, 0, 32, base + sub_list);
                     p = b.op(p, .branch_to_sub_list);
                 } else {
-                    p = store(b, p, opts.multisample);
+                    p = store(b, p, opts.multisample, opts.output_format);
                 }
             }
         }

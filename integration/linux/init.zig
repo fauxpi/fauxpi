@@ -191,6 +191,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_indexed", .run = v3d42Indexed },
     .{ .name = "v3d42_raster", .run = v3d42Raster },
     .{ .name = "v3d42_lines", .run = v3d42Lines },
+    .{ .name = "v3d42_formats", .run = v3d42Formats },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -474,6 +475,18 @@ const Frame = struct {
     fn pixel(self: *const Frame, x: u32, y: u32) u32 {
         const at = scene42.target + (y * scene42.width + x) * 4;
         return std.mem.readInt(u32, self.buf[at..][0..4], .little);
+    }
+
+    /// A pixel of a frame stored in a format narrower than four bytes, read at the width that
+    /// format really wrote. Reading two-byte pixels as words would pick up the pixel next door.
+    fn narrowPixel(self: *const Frame, x: u32, y: u32, format: u6) u32 {
+        const cpp = scene42.outputBytesPerPixel(format);
+        const at = scene42.target + (y * scene42.width + x) * cpp;
+        return switch (cpp) {
+            1 => self.buf[at],
+            2 => std.mem.readInt(u16, self.buf[at..][0..2], .little),
+            else => std.mem.readInt(u32, self.buf[at..][0..4], .little),
+        };
     }
 
     fn answerAddr(self: *const Frame, slot: u32) u32 {
@@ -761,6 +774,83 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// Storing a frame in a colour format narrower than four bytes a pixel, which a sixteen-bit
+/// display mode and a single-channel target both ask for.
+///
+/// Every one of these wrote nothing at all before, which on a screen is a frame that never
+/// arrives: the store knew how many bytes a pixel the four-byte formats were and treated every
+/// other one as a format it could not write. The colours below are built from the channels rather
+/// than written out, so each case says which bits the format puts where.
+fn v3d42Formats(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    // A colour whose channels are all different and none of them symmetrical, so that a format
+    // packing them in the wrong order cannot come out right by accident.
+    const drawn: u32 = 0xff80_4020;
+    const red: u32 = 0x20;
+    const green: u32 = 0x40;
+    const blue: u32 = 0x80;
+    const alpha: u32 = 0xff;
+
+    const Case = struct { what: []const u8, format: u6, want: u32 };
+    const cases = [_]Case{
+        .{ .what = "bgr565", .format = 7, .want = (blue >> 3) | (green >> 2) << 5 | (red >> 3) << 11 },
+        .{ .what = "abgr1555", .format = 4, .want = (alpha >> 7) | (blue >> 3) << 1 | (green >> 3) << 6 | (red >> 3) << 11 },
+        .{ .what = "abgr4444", .format = 6, .want = (alpha >> 4) | (blue >> 4) << 4 | (green >> 4) << 8 | (red >> 4) << 12 },
+        .{ .what = "rgba5551", .format = 45, .want = (red >> 3) | (green >> 3) << 5 | (blue >> 3) << 10 | (alpha >> 7) << 15 },
+        .{ .what = "rg8", .format = 29, .want = red | green << 8 },
+        .{ .what = "r8", .format = 30, .want = red },
+        // And the four-byte form the other tests use, so that a model storing every format as
+        // this one would fail the cases above rather than this one failing on its own.
+        .{ .what = "rgba8", .format = 27, .want = drawn },
+    };
+
+    // A clear colour as well, and both read back in the format under test. Checking one pixel of
+    // a frame that is all one colour would say nothing about how far apart the pixels are: every
+    // offset lands on the same colour, so a store writing four bytes where it should write two
+    // reads back correct. The triangle's left edge is at x equal to eight, so a pixel just inside
+    // it and one just outside pin the spacing down -- get the bytes a pixel wrong and the edge
+    // moves, and the pixel inside comes back as the clear colour.
+    const cleared: u32 = 0xff10_3050;
+    const clear_red: u32 = 0x50;
+    const clear_green: u32 = 0x30;
+    const clear_blue: u32 = 0x10;
+    const clear_alpha: u32 = 0xff;
+
+    for (cases) |c| {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, cleared, .{
+            .output_format = c.format,
+        }));
+
+        const got = f.narrowPixel(10, 20, c.format);
+        if (got == 0) {
+            fail("{s}: nothing was stored at all, which is a frame that never arrives", .{c.what});
+        }
+        if (got != c.want) {
+            fail("{s}: the frame holds 0x{x}, where the channels packed as that format arranges them are 0x{x}", .{ c.what, got, c.want });
+        }
+
+        // The same colour the same way, built from the clear's own channels.
+        const want_clear: u32 = switch (c.format) {
+            7 => (clear_blue >> 3) | (clear_green >> 2) << 5 | (clear_red >> 3) << 11,
+            4 => (clear_alpha >> 7) | (clear_blue >> 3) << 1 | (clear_green >> 3) << 6 | (clear_red >> 3) << 11,
+            6 => (clear_alpha >> 4) | (clear_blue >> 4) << 4 | (clear_green >> 4) << 8 | (clear_red >> 4) << 12,
+            45 => (clear_red >> 3) | (clear_green >> 3) << 5 | (clear_blue >> 3) << 10 | (clear_alpha >> 7) << 15,
+            29 => clear_red | clear_green << 8,
+            30 => clear_red,
+            else => cleared,
+        };
+        const outside = f.narrowPixel(4, 20, c.format);
+        if (outside != want_clear) {
+            fail("{s}: four pixels left of the triangle's edge the frame holds 0x{x}, where the clear colour packed that way is 0x{x} -- the pixels are not the width the format says", .{ c.what, outside, want_clear });
+        }
+        r.add("format", c.format);
     }
 }
 

@@ -125,6 +125,7 @@ pub const linux64 = [_]Test{
     .{ .name = "v3d42_indexed", .about = "V3D 4.2 features: a draw that names its vertices through an index buffer rather than counting through the array: both index widths and an offset into the buffer; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_raster", .about = "V3D 4.2 features: the depth offset, wireframe triangles, and a render list that reaches its stores through a branch into a sub-list; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_lines", .about = "V3D 4.2 features: which direction a line's width is measured along, across the shallower axis or square to the line; needs a board with a VideoCore VI" },
+    .{ .name = "v3d42_formats", .about = "V3D 4.2 features: storing a frame in a colour format narrower than four bytes a pixel, which a sixteen-bit display mode and a single-channel target both ask for; needs a board with a VideoCore VI" },
     .{ .name = "linux_kms64", .about = "a modeset on a VideoCore VI: a dumb buffer shown on the socket a monitor is in, which is what puts a picture up; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },

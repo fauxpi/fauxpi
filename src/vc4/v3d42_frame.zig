@@ -814,6 +814,12 @@ fn storeBytesPerPixel(format: u6) ?u32 {
     return switch (format) {
         // srgb8_alpha8, srgb, rgba8, rgb8, rgba8i, rgba8ui
         0, 1, 27, 28, 31, 34 => 4,
+        // abgr1555, abgr4444, bgr565, rgba5551, rg8: sixteen bits a pixel, all of them narrower
+        // than what the tile buffer holds, so storing one throws precision away rather than
+        // needing any that is not there
+        4, 6, 7, 45, 29 => 2,
+        // r8
+        30 => 1,
         // d32f, d24, d24s8
         40, 41, 43 => 4,
         // d16
@@ -821,6 +827,36 @@ fn storeBytesPerPixel(format: u6) ?u32 {
         // s8
         44 => 1,
         else => null,
+    };
+}
+
+/// The word a colour goes out as, packed the way the format arranges its channels.
+///
+/// The chip names a format's channels from its low bits upwards, which is why `bgr565` has red at
+/// the top: it is the familiar sixteen-bit colour, named from the other end. The tile buffer holds
+/// eight bits a channel with red in the low byte, so every format here is a matter of dropping
+/// bits, and the four-byte ones are the word itself.
+///
+/// What is not here is every format wider than eight bits a channel -- the float and the ten-bit
+/// ones -- because the tile buffer has nothing more to give them. Those want a wider tile buffer
+/// first, and that buffer is shared with the VideoCore IV, so it is not a change this file can
+/// make on its own.
+fn colorWord(format: u6, px: u32) u32 {
+    const r = px & 0xff;
+    const g = (px >> 8) & 0xff;
+    const b = (px >> 16) & 0xff;
+    const a = (px >> 24) & 0xff;
+    return switch (format) {
+        // Alpha in the bottom bit, then blue, green and red above it.
+        4 => (a >> 7) | (b >> 3) << 1 | (g >> 3) << 6 | (r >> 3) << 11,
+        6 => (a >> 4) | (b >> 4) << 4 | (g >> 4) << 8 | (r >> 4) << 12,
+        // Green gets the spare bit, as it always does: the eye sees more of it than of the others.
+        7 => (b >> 3) | (g >> 2) << 5 | (r >> 3) << 11,
+        // The same five-five-five-one the other way round, red at the bottom.
+        45 => (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 | (a >> 7) << 15,
+        29 => r | g << 8,
+        30 => r,
+        else => px,
     };
 }
 
@@ -973,7 +1009,14 @@ fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
                 .sample_zero => tile.at(@intCast(x), @intCast(y)),
                 else => tile.resolved(@intCast(x), @intCast(y)),
             };
-            m.write32(state.store_address +% off, storeSwizzle(px, state.store_rb_swap, state.store_channel_reverse));
+            // Swizzled first and packed after: the chip reorders the channels and then lays them
+            // out, so a narrow format drops bits from the channel that ended up there.
+            const w = colorWord(state.store_image_format, storeSwizzle(px, state.store_rb_swap, state.store_channel_reverse));
+            switch (cpp) {
+                1 => m.write8(state.store_address +% off, @truncate(w)),
+                2 => m.write16(state.store_address +% off, @truncate(w)),
+                else => m.write32(state.store_address +% off, w),
+            }
         }
     }
 }
@@ -3533,18 +3576,45 @@ test "a flipped store writes its rows up from the bottom of the buffer" {
     );
 }
 
-test "a store names an output format this model cannot write and writes nothing" {
-    // Four bytes of a format that is two would be the wrong colour and the wrong size, trampling
-    // the pixel after it. Nothing written is wrong too, but visibly so.
+test "a store packs a colour the way its output format arranges the channels" {
     const ram = try testing.allocator.alloc(u8, 0x20000);
     defer testing.allocator.free(ram);
-    // bgr565, which is sixteen bits a pixel.
-    try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 7 }, 0));
-    // rgba32f, which is a hundred and twenty-eight.
+
+    // The colour every case below starts from, as the tile buffer holds it: red in the low byte.
+    const px: u32 = 0xff80_4020;
+    const r: u32 = 0x20;
+    const g: u32 = 0x40;
+    const b: u32 = 0x80;
+    const a: u32 = 0xff;
+
+    // Four bytes a pixel, the word itself: srgb8_alpha8 and rgba8, which is what a frame being
+    // displayed asks for.
+    try testing.expectEqual(px, try storedWordAt(ram, .{ .image_format = 0 }, 0));
+    try testing.expectEqual(px, try storedWordAt(ram, .{ .image_format = 27 }, 0));
+
+    // Two bytes a pixel. Each expectation is built from the channels rather than written out, so
+    // that it says which bits the format puts where rather than restating a number.
+    const bgr565 = (b >> 3) | (g >> 2) << 5 | (r >> 3) << 11;
+    try testing.expectEqual(bgr565, try storedWordAt(ram, .{ .image_format = 7 }, 0) & 0xffff);
+    const abgr1555 = (a >> 7) | (b >> 3) << 1 | (g >> 3) << 6 | (r >> 3) << 11;
+    try testing.expectEqual(abgr1555, try storedWordAt(ram, .{ .image_format = 4 }, 0) & 0xffff);
+    const abgr4444 = (a >> 4) | (b >> 4) << 4 | (g >> 4) << 8 | (r >> 4) << 12;
+    try testing.expectEqual(abgr4444, try storedWordAt(ram, .{ .image_format = 6 }, 0) & 0xffff);
+    const rgba5551 = (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 | (a >> 7) << 15;
+    try testing.expectEqual(rgba5551, try storedWordAt(ram, .{ .image_format = 45 }, 0) & 0xffff);
+    try testing.expectEqual(r | g << 8, try storedWordAt(ram, .{ .image_format = 29 }, 0) & 0xffff);
+
+    // One byte a pixel, which is what the next three bytes say: they are the red of the three
+    // pixels after this one, all of them the same colour, and not the rest of a word this store
+    // had no business writing.
+    try testing.expectEqual(r | r << 8 | r << 16 | r << 24, try storedWordAt(ram, .{ .image_format = 30 }, 0));
+
+    // Two bytes a pixel, said the same way: the top half of the word is the pixel next door.
+    try testing.expectEqual(bgr565 | bgr565 << 16, try storedWordAt(ram, .{ .image_format = 7 }, 0));
+
+    // rgba32f is still refused, and has to be: the tile buffer holds eight bits a channel, so
+    // there is nothing for the other twenty-four to be made of.
     try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 9 }, 0));
-    // And the ones it can: srgb8_alpha8 and rgba8, which is what a frame being displayed asks for.
-    try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 0 }, 0));
-    try testing.expectEqual(@as(u32, 0xff80_4020), try storedWordAt(ram, .{ .image_format = 27 }, 0));
 }
 
 /// The shapes of one-tile frame the tests below need, so that each says what it is trying
