@@ -29,6 +29,10 @@ const qpu = @import("qpu42.zig");
 const frame = @import("v3d42_frame.zig");
 const mmu = @import("v3d42_mmu.zig");
 
+/// Which half of a frame the core was asked for, so that a refusal of one kind is reported once
+/// rather than on every frame of a running desktop.
+const Refusal = enum { bin, render };
+
 pub const V3d42 = struct {
     /// The hub, where `bcm2711.dtsi` puts it. The two blocks are one window to FauxPi because
     /// they are adjacent and a board has either this core or a VideoCore IV's in the same place.
@@ -239,6 +243,9 @@ pub const V3d42 = struct {
     /// this, which is why a frame's two lists have to be submitted in that order -- as a driver
     /// submits them, the bin job being the render job's dependency.
     bin: frame.BinResult = .{},
+    /// Which refusals have already been reported, so that a frame the model cannot draw says so
+    /// once rather than on every frame of a running desktop.
+    said: std.EnumSet(Refusal) = .{},
 
     /// What the last compute dispatch did. The chip keeps no such thing -- a job's output is
     /// whatever it wrote to memory -- so this is for the tests and for anyone looking at why a
@@ -324,9 +331,12 @@ pub const V3d42 = struct {
         if (thread == 0) {
             // The bin list says how big the frame is and what it holds. Keeping that is the
             // binner's whole output as far as the render thread is concerned.
-            self.bin = frame.runBin(&m, start, end) catch .{};
+            self.bin = frame.runBin(&m, start, end) catch |err| blk: {
+                self.sayRefused(.bin, err);
+                break :blk .{};
+            };
         } else {
-            _ = frame.runRender(&m, start, end, &self.bin) catch {};
+            _ = frame.runRender(&m, start, end, &self.bin) catch |err| self.sayRefused(.render, err);
         }
         self.reportMmuFault(&m);
         self.word(CORE0 + ea).* = end;
@@ -334,6 +344,26 @@ pub const V3d42 = struct {
         // is making slow progress from one that has hung. A list run to its end stopped there.
         self.word(CORE0 + ca).* = end;
         self.word(CORE0 + CTL_INT_STS).* |= if (thread == 0) INT_FLDONE else INT_FRDONE;
+    }
+
+    /// Says that a list was refused, once for each kind of refusal.
+    ///
+    /// The job still finishes, for the reason `runControlList` gives, and that is what makes this
+    /// worth saying out loud: a frame the model cannot draw comes back holding exactly what the
+    /// clear left in it, which looks to a guest like a GPU that works and a shell that drew
+    /// nothing. Three separate faults in this core were each found only after a picture came back
+    /// blank and the model, which knew precisely which packet it would not accept, said not a
+    /// word about it.
+    fn sayRefused(self: *V3d42, which: Refusal, err: anyerror) void {
+        if (self.said.contains(which)) return;
+        self.said.insert(which);
+        std.log.warn("the V3D could not finish {s} a frame: {s}. What it had drawn by then is what the frame holds", .{
+            switch (which) {
+                .bin => "binning",
+                .render => "rendering",
+            },
+            @errorName(err),
+        });
     }
 
     /// Runs a compute job: the seven registers as they stand, every batch of the dispatch, and
