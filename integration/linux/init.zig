@@ -192,6 +192,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_raster", .run = v3d42Raster },
     .{ .name = "v3d42_lines", .run = v3d42Lines },
     .{ .name = "v3d42_formats", .run = v3d42Formats },
+    .{ .name = "v3d42_wide", .run = v3d42Wide },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -489,6 +490,15 @@ const Frame = struct {
         };
     }
 
+    /// One word of a pixel stored in a format of more than four bytes, `k` counting words from
+    /// the pixel's start: `rgba16f` keeps red and green in word nought and blue and alpha in word
+    /// one, and `rgba32f` gives each channel a word of its own.
+    fn wideWord(self: *const Frame, x: u32, y: u32, format: u6, k: u32) u32 {
+        const cpp = scene42.outputBytesPerPixel(format);
+        const at = scene42.target + (y * scene42.width + x) * cpp + k * 4;
+        return std.mem.readInt(u32, self.buf[at..][0..4], .little);
+    }
+
     fn answerAddr(self: *const Frame, slot: u32) u32 {
         return self.base + scene42.scratch + slot * 4;
     }
@@ -774,6 +784,80 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// Storing a frame in a colour format with more than eight bits of a channel, which is what a
+/// float render target is for.
+///
+/// The tile buffer used to hold eight bits a channel, so these formats had nothing to be made of
+/// and the store refused them. It holds the channels themselves now, and the narrowing happens
+/// where the colour meets memory, so what a shader wrote survives as far as the format can carry
+/// it. A half-float target carries it exactly.
+fn v3d42Wide(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const drawn: u32 = 0xff80_4020;
+    // What the shader really hands the tile buffer: its colour as half floats, which is what
+    // `vfpack` makes and what an eight-bit target used to round away. A float target is the first
+    // one that can show it, so it is what these expect.
+    const chan = [4]f32{
+        @floatCast(@as(f16, @floatCast(@as(f32, 0x20) / 255.0))),
+        @floatCast(@as(f16, @floatCast(@as(f32, 0x40) / 255.0))),
+        @floatCast(@as(f16, @floatCast(@as(f32, 0x80) / 255.0))),
+        @floatCast(@as(f16, @floatCast(@as(f32, 0xff) / 255.0))),
+    };
+
+    // rgba16f: eight bytes a pixel, two channels to a word, and every channel kept exactly,
+    // because a half float is what arrived.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{ .output_format = 18 }));
+    for (0..4) |c| {
+        const word = f.wideWord(20, 20, 18, @intCast(c / 2));
+        const got: u16 = @truncate(if (c % 2 == 0) word else word >> 16);
+        const want: u16 = @bitCast(@as(f16, @floatCast(chan[c])));
+        if (got != want) {
+            fail("rgba16f channel {d} came back as 0x{x}, where the half float the shader wrote is 0x{x}", .{ c, got, want });
+        }
+    }
+    r.add("rgba16f", 1);
+
+    // rgba32f: sixteen bytes a pixel, a whole float each, holding the same numbers widened.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{ .output_format = 9 }));
+    for (0..4) |c| {
+        const got: f32 = @bitCast(f.wideWord(20, 20, 9, @intCast(c)));
+        if (got != chan[c]) {
+            fail("rgba32f channel {d} came back as {d}, where {d} was asked for", .{ c, got, chan[c] });
+        }
+    }
+    r.add("rgba32f", 1);
+
+    // rgb10_a2: four bytes again, but ten bits of each colour, so a channel lands four times
+    // higher than an eight-bit one would and the two alpha bits are all the way up.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{ .output_format = 3 }));
+    const wide = f.wideWord(20, 20, 3, 0);
+    if (wide >> 30 != 3) {
+        fail("rgb10_a2 alpha came back as {d}, where an opaque colour is three", .{wide >> 30});
+    }
+    for (0..3) |c| {
+        const got = wide >> @intCast(c * 10) & 0x3ff;
+        const want: u32 = @intFromFloat(chan[c] * 1023.0 + 0.5);
+        if (got != want) {
+            fail("rgb10_a2 channel {d} came back as {d} of a thousand, where {d} was asked for", .{ c, got, want });
+        }
+    }
+    r.add("rgb10_a2", 1);
+
+    // And the eight-bit form of the same draw, so that a model storing every format as a float
+    // one would fail here rather than passing everything above by accident.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{ .output_format = 27 }));
+    if (f.pixel(20, 20) != drawn) {
+        fail("rgba8 came back as 0x{x}, where 0x{x} was asked for", .{ f.pixel(20, 20), drawn });
     }
 }
 

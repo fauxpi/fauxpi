@@ -426,6 +426,14 @@ const RenderState = struct {
     /// more supertiles than the chip will walk, so that is where this starts.
     supertile_w: u32 = 1,
     supertile_h: u32 = 1,
+    /// The clear colour, as Tile Rendering Mode Cfg (Clear Colours Part 1) carries it.
+    ///
+    /// Parts 2 and 3 carry the rest of a clear value wider than a word, and nothing reads them,
+    /// so a frame clearing a float or ten-bit target to anything but an ordinary colour clears it
+    /// to the wrong one -- the word is read as eight bits a channel whatever the target holds.
+    /// Black and the ordinary colours come out right, which is what nearly every frame clears to.
+    /// Doing better needs the per-target internal format out of Tile Rendering Mode Cfg (Colour),
+    /// which the decoder hands over as `render_color` and nothing yet reads.
     clear_color: u32 = 0,
     clear_z: f32 = 1.0,
     clear_stencil: u8 = 0,
@@ -820,6 +828,18 @@ fn storeBytesPerPixel(format: u6) ?u32 {
         4, 6, 7, 45, 29 => 2,
         // r8
         30 => 1,
+        // rgb10_a2 and r11f_g11f_b10f: four bytes, but more than eight bits of some channel, so
+        // these are the narrow formats' opposite -- the tile buffer has to hold the range for
+        // them to be worth storing
+        3, 8 => 4,
+        // rgba16f, rg32f: a half float a channel over four channels, or a whole one over two
+        18, 10 => 8,
+        // rgba32f: a whole float a channel, the widest the chip stores
+        9 => 16,
+        // rg16f, r32f
+        19, 11 => 4,
+        // r16f
+        20 => 2,
         // d32f, d24, d24s8
         40, 41, 43 => 4,
         // d16
@@ -828,6 +848,87 @@ fn storeBytesPerPixel(format: u6) ?u32 {
         44 => 1,
         else => null,
     };
+}
+
+/// How many words `colorBits` fills for a format: its bytes a pixel, rounded up.
+fn colorWordCount(format: u6) u32 {
+    return ((storeBytesPerPixel(format) orelse 4) + 3) / 4;
+}
+
+/// An unsigned eleven- or ten-bit float, which `r11f_g11f_b10f` is three of.
+///
+/// A half float is a sign, five bits of exponent and ten of mantissa; these two are the same five
+/// bits of exponent -- the same bias of fifteen -- with six and five bits of mantissa and no sign
+/// at all. So each is a half float with its sign dropped and its mantissa shortened, which is why
+/// this is a shift rather than an exponent rebuilt from scratch. Rounding to nearest before the
+/// shift may carry into the exponent, and that is right: a mantissa of all ones rounding up is the
+/// next exponent with no mantissa.
+fn packedFloat(v: f32, comptime mantissa_bits: u5) u32 {
+    // Both formats are unsigned, so anything below nought is nought rather than its magnitude.
+    if (!(v > 0)) return 0;
+    const h: u32 = @as(u16, @bitCast(@as(f16, @floatCast(v))));
+    const drop: u5 = 10 - mantissa_bits;
+    const half: u32 = @as(u32, 1) << (drop - 1);
+    const rounded = (h & 0x7fff) + half;
+    const width: u32 = 5 + @as(u32, mantissa_bits);
+    const max = (@as(u32, 1) << @intCast(width)) - 1;
+    return @min(rounded >> drop, max);
+}
+
+/// The bits a colour goes out as, packed the way the format arranges its channels, as up to four
+/// words -- `rgba32f` being sixteen bytes of them.
+///
+/// The chip names a format's channels from its low bits upwards, which is why `bgr565` has red at
+/// the top: it is the familiar sixteen-bit colour, named from the other end.
+///
+/// This is where a colour is narrowed and nowhere else, which is why it takes channels rather than
+/// a word: the tile buffer holds what the shader wrote, and only the format says how much of that
+/// survives. An eight-bit channel is clamped into nought and one and scaled; a float one is not
+/// clamped at all, because a float target holding a number above one is the reason to ask for it.
+fn colorBits(format: u6, c: draw_mod.Rgba) [4]u32 {
+    // A channel as an `n`-bit fraction of its full range, which is what every normalised format
+    // wants and the only place the nought-to-one clamp belongs.
+    const norm = struct {
+        fn to(v: f32, comptime bits: u5) u32 {
+            const max: f32 = @floatFromInt((@as(u32, 1) << bits) - 1);
+            return @intFromFloat(std.math.clamp(v, 0.0, 1.0) * max + 0.5);
+        }
+    }.to;
+    const half = struct {
+        fn of(v: f32) u32 {
+            return @as(u16, @bitCast(@as(f16, @floatCast(v))));
+        }
+    }.of;
+    const whole = struct {
+        fn of(v: f32) u32 {
+            return @bitCast(v);
+        }
+    }.of;
+
+    var out: [4]u32 = @splat(0);
+    switch (format) {
+        // Ten bits of each colour and two of alpha, the alpha being a quarter at a time.
+        3 => out[0] = norm(c[0], 10) | norm(c[1], 10) << 10 | norm(c[2], 10) << 20 | norm(c[3], 2) << 30,
+        // Eleven bits of red and green, ten of blue, and no alpha to put anywhere.
+        8 => out[0] = packedFloat(c[0], 6) | packedFloat(c[1], 6) << 11 | packedFloat(c[2], 5) << 22,
+        9 => for (0..4) |k| {
+            out[k] = whole(c[k]);
+        },
+        10 => for (0..2) |k| {
+            out[k] = whole(c[k]);
+        },
+        11 => out[0] = whole(c[0]),
+        18 => {
+            out[0] = half(c[0]) | half(c[1]) << 16;
+            out[1] = half(c[2]) | half(c[3]) << 16;
+        },
+        19 => out[0] = half(c[0]) | half(c[1]) << 16,
+        20 => out[0] = half(c[0]),
+        // Everything else is eight bits a channel or narrower, and goes through the word form so
+        // that there is one description of each of those layouts rather than two.
+        else => out[0] = colorWord(format, draw_mod.packRgba(c)),
+    }
+    return out;
 }
 
 /// The word a colour goes out as, packed the way the format arranges its channels.
@@ -841,6 +942,50 @@ fn storeBytesPerPixel(format: u6) ?u32 {
 /// ones -- because the tile buffer has nothing more to give them. Those want a wider tile buffer
 /// first, and that buffer is shared with the VideoCore IV, so it is not a change this file can
 /// make on its own.
+/// The colour some words hold, which is `colorBits` run backwards.
+///
+/// A float channel comes back exactly; a narrow one cannot, because the bits it dropped are gone.
+fn colorFromBits(format: u6, w: [4]u32) draw_mod.Rgba {
+    // An `n`-bit fraction back to the nought-to-one it stood for.
+    const norm = struct {
+        fn of(v: u32, comptime bits: u5) f32 {
+            const max: f32 = @floatFromInt((@as(u32, 1) << bits) - 1);
+            return @as(f32, @floatFromInt(v)) / max;
+        }
+    }.of;
+    const half = struct {
+        fn of(v: u32) f32 {
+            return @floatCast(@as(f16, @bitCast(@as(u16, @truncate(v)))));
+        }
+    }.of;
+    const whole = struct {
+        fn of(v: u32) f32 {
+            return @bitCast(v);
+        }
+    }.of;
+    // The two packed floats run backwards: a shift back up into a half float's mantissa, with the
+    // sign left clear, which is exact because neither format has bits a half float lacks.
+    const packed_float = struct {
+        fn of(v: u32, comptime mantissa_bits: u5) f32 {
+            return @floatCast(@as(f16, @bitCast(@as(u16, @intCast(v << (10 - mantissa_bits))))));
+        }
+    }.of;
+
+    return switch (format) {
+        3 => .{ norm(w[0] & 0x3ff, 10), norm(w[0] >> 10 & 0x3ff, 10), norm(w[0] >> 20 & 0x3ff, 10), norm(w[0] >> 30 & 3, 2) },
+        // No alpha in the format, so an opaque one: a colour carrying none is opaque rather than
+        // invisible, the same as the narrow formats without one.
+        8 => .{ packed_float(w[0] & 0x7ff, 6), packed_float(w[0] >> 11 & 0x7ff, 6), packed_float(w[0] >> 22 & 0x3ff, 5), 1.0 },
+        9 => .{ whole(w[0]), whole(w[1]), whole(w[2]), whole(w[3]) },
+        10 => .{ whole(w[0]), whole(w[1]), 0, 1.0 },
+        11 => .{ whole(w[0]), 0, 0, 1.0 },
+        18 => .{ half(w[0]), half(w[0] >> 16), half(w[1]), half(w[1] >> 16) },
+        19 => .{ half(w[0]), half(w[0] >> 16), 0, 1.0 },
+        20 => .{ half(w[0]), 0, 0, 1.0 },
+        else => draw_mod.unpackRgba(colorFromWord(format, w[0])),
+    };
+}
+
 /// The colour a word holds, which is `colorWord` run backwards: what a load has to do, because a
 /// buffer being loaded was written in the format it is being loaded as.
 ///
@@ -936,6 +1081,13 @@ fn loadSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
     return out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24;
 }
 
+/// The channel reorder a store applies, done on the channels rather than on a packed word, so
+/// that it works the same for a format whose channels are not bytes.
+fn swizzleRgba(c: draw_mod.Rgba, rb_swap: bool, reverse: bool) draw_mod.Rgba {
+    const ordered: draw_mod.Rgba = if (reverse) .{ c[3], c[2], c[1], c[0] } else c;
+    return if (rb_swap) .{ ordered[2], ordered[1], ordered[0], ordered[3] } else ordered;
+}
+
 fn storeSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
     const in = [4]u32{ px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff };
     // Each step builds a fresh array: assigning a literal back into the one it was built from
@@ -973,22 +1125,25 @@ fn loadTile(m: *mmu.Mmu, tile: *Tile, state: *const RenderState) void {
             const fx = tile.origin_x + x;
             if (fx >= state.width) break;
             const off = texture.pixelOffset(tiling, cpp, image_h, state.load_stride, @intCast(fx), @intCast(dy));
-            const w: u32 = switch (cpp) {
-                1 => m.read8(state.load_address +% off),
-                2 => m.read16(state.load_address +% off),
-                else => m.read32(state.load_address +% off),
-            };
+            var w: [4]u32 = @splat(0);
+            switch (cpp) {
+                1 => w[0] = m.read8(state.load_address +% off),
+                2 => w[0] = m.read16(state.load_address +% off),
+                else => for (0..cpp / 4) |k| {
+                    w[k] = m.read32(state.load_address +% off +% @as(u32, @intCast(k * 4)));
+                },
+            }
             const samples = @min(tile.samples, draw_mod.ms_samples);
             for (0..samples) |sample| {
                 const i = tile.index(@intCast(x), @intCast(y), @intCast(sample));
                 if (zs) {
-                    const d = zStencilFromWord(state.load_image_format, w);
+                    const d = zStencilFromWord(state.load_image_format, w[0]);
                     if (state.load_buffer != 10) tile.depth[i] = d.z;
                     if (state.load_buffer != 9) tile.stencil[i] = d.stencil;
                 } else {
                     // Unpacked out of the format first and swizzled after, which is the store's
                     // own order run backwards.
-                    tile.color[i] = loadSwizzle(colorFromWord(state.load_image_format, w), state.load_rb_swap, state.load_channel_reverse);
+                    tile.color[i] = swizzleRgba(colorFromBits(state.load_image_format, w), state.load_rb_swap, state.load_channel_reverse);
                 }
             }
         }
@@ -1040,17 +1195,24 @@ fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
                 }
                 continue;
             }
-            const px = switch (state.decimate) {
-                .sample_zero => tile.at(@intCast(x), @intCast(y)),
-                else => tile.resolved(@intCast(x), @intCast(y)),
+            const c = switch (state.decimate) {
+                .sample_zero => tile.atRgba(@intCast(x), @intCast(y)),
+                else => tile.resolvedRgba(@intCast(x), @intCast(y)),
             };
             // Swizzled first and packed after: the chip reorders the channels and then lays them
-            // out, so a narrow format drops bits from the channel that ended up there.
-            const w = colorWord(state.store_image_format, storeSwizzle(px, state.store_rb_swap, state.store_channel_reverse));
+            // out, so a narrow format drops bits from the channel that ended up there. The
+            // reorder happens on the channels themselves, because by the time they are packed
+            // they may be eleven bits wide, or a float, and no longer separable.
+            const w = colorBits(state.store_image_format, swizzleRgba(c, state.store_rb_swap, state.store_channel_reverse));
             switch (cpp) {
-                1 => m.write8(state.store_address +% off, @truncate(w)),
-                2 => m.write16(state.store_address +% off, @truncate(w)),
-                else => m.write32(state.store_address +% off, w),
+                1 => m.write8(state.store_address +% off, @truncate(w[0])),
+                2 => m.write16(state.store_address +% off, @truncate(w[0])),
+                // Four bytes and up: a run of words, which is what the wide formats are. The
+                // microtile of a wide pixel is narrower so that it still holds sixty-four bytes,
+                // which `pixelOffset` already knows from the bytes a pixel.
+                else => for (0..cpp / 4) |k| {
+                    m.write32(state.store_address +% off +% @as(u32, @intCast(k * 4)), w[k]);
+                },
             }
         }
     }
@@ -3647,9 +3809,32 @@ test "a store packs a colour the way its output format arranges the channels" {
     // Two bytes a pixel, said the same way: the top half of the word is the pixel next door.
     try testing.expectEqual(bgr565 | bgr565 << 16, try storedWordAt(ram, .{ .image_format = 7 }, 0));
 
-    // rgba32f is still refused, and has to be: the tile buffer holds eight bits a channel, so
-    // there is nothing for the other twenty-four to be made of.
-    try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 9 }, 0));
+    // And rgba32f, which is the opposite case: four whole floats, sixteen bytes a pixel, so the
+    // first word is red on its own rather than a colour with the others packed around it.
+    //
+    // Red comes back as the *half* float of its fraction, not the whole one, and that is the
+    // right answer rather than a rounding slip. A shader writing to an eight-bit target packs its
+    // colour into half floats, which is what `vfpack` is for, so a half float is what the tile
+    // buffer was handed. While the buffer held bytes that was invisible -- the value was rounded
+    // back to a byte before anyone could look. A float target is the first one that can show it,
+    // and showing it is correct: this is the number the shader really wrote.
+    const red_f: f32 = @floatCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r)) / 255.0)));
+    try testing.expectEqual(@as(u32, @bitCast(red_f)), try storedWordAt(ram, .{ .image_format = 9 }, 0));
+
+    // The same colour through a half-float target, which keeps exactly what the shader wrote and
+    // so needs no such caveat: red in the low half of the word, green in the high.
+    const rg16f = try storedWordAt(ram, .{ .image_format = 19 }, 0);
+    try testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r)) / 255.0)))), @as(u16, @truncate(rg16f)));
+    try testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(g)) / 255.0)))), @as(u16, @truncate(rg16f >> 16)));
+
+    // And rgb10_a2, where the colour is normalised again but into ten bits rather than eight, so
+    // every channel lands above where an eight-bit one would: a byte's worth of red is not a
+    // tenth of the range but four times itself and a bit.
+    const wide = try storedWordAt(ram, .{ .image_format = 3 }, 0);
+    try testing.expectEqual(@as(u32, 3), wide >> 30);
+    // Red to within the half float it came through, which is a count or two of a thousand.
+    const want_r10: u32 = @intFromFloat(@as(f32, @floatCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r)) / 255.0)))) * 1023.0 + 0.5);
+    try testing.expectEqual(want_r10, wide & 0x3ff);
 }
 
 test "a load reads a narrow format back the way the store wrote it" {

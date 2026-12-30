@@ -760,14 +760,19 @@ pub const Tile = struct {
     /// multisampled frame's tiles are half as wide and half as tall -- the chip has one tile
     /// buffer and four samples of a 64-by-64 tile would not fit in it.
     samples: u32 = 1,
-    color: [tile_size * tile_size]u32 = @splat(0),
+    /// A colour a channel at a time, and not as eight-bit words, because the chip's tile buffer
+    /// is not eight bits a channel unless the target is. A float target holds what a shader wrote
+    /// -- outside nought to one as readily as inside it, which is the whole point of drawing into
+    /// one -- so quantising here would throw the range away before the store could keep it. The
+    /// narrowing happens once, where the colour meets memory in the format that memory holds.
+    color: [tile_size * tile_size]Rgba = @splat(@as(Rgba, @splat(0))),
     depth: [tile_size * tile_size]f32 = @splat(1.0),
     /// Eight bits a sample that no draw interpolates: whatever a draw leaves here, a later draw
     /// reads back, which is how a shape drawn once becomes a mask for the next.
     stencil: [tile_size * tile_size]u8 = @splat(0),
 
     pub fn clear(self: *Tile, color: u32, depth: f32, stencil: u8) void {
-        @memset(&self.color, color);
+        @memset(&self.color, unpackRgba(color));
         @memset(&self.depth, depth);
         @memset(&self.stencil, stencil);
     }
@@ -780,23 +785,44 @@ pub const Tile = struct {
 
     /// A pixel's first sample, which for a single-sampled tile is the pixel.
     pub fn at(self: *const Tile, x: u32, y: u32) u32 {
+        return packRgba(self.atRgba(x, y));
+    }
+
+    /// The same pixel with nothing taken off it, for a store whose format can hold more than
+    /// eight bits of a channel.
+    pub fn atRgba(self: *const Tile, x: u32, y: u32) Rgba {
         return self.color[self.index(x, y, 0)];
+    }
+
+    /// The colour at a buffer index as an eight-bit word, and the same set the other way. The
+    /// buffer holds channels now, but a caller with an index in hand and a word to compare is
+    /// speaking about an eight-bit target, where a word is the whole truth.
+    pub fn wordAt(self: *const Tile, i: usize) u32 {
+        return packRgba(self.color[i]);
+    }
+
+    pub fn setWordAt(self: *Tile, i: usize, px: u32) void {
+        self.color[i] = unpackRgba(px);
     }
 
     /// A pixel's colour as a store resolves it: the mean of its samples, which is what makes a
     /// multisampled edge a gradient rather than a staircase.
     pub fn resolved(self: *const Tile, x: u32, y: u32) u32 {
-        if (self.samples == 1) return self.at(x, y);
-        var sum: [4]u32 = @splat(0);
+        return packRgba(self.resolvedRgba(x, y));
+    }
+
+    /// The resolve a store reads, averaged channel by channel. Averaging the floats rather than
+    /// the bytes is both simpler and closer: no channel is rounded until the store rounds it.
+    pub fn resolvedRgba(self: *const Tile, x: u32, y: u32) Rgba {
+        if (self.samples == 1) return self.atRgba(x, y);
+        var sum: Rgba = @splat(0);
         for (0..self.samples) |s| {
             const px = self.color[self.index(x, y, @intCast(s))];
-            for (&sum, 0..) |*c, k| c.* += (px >> @intCast(k * 8)) & 0xff;
+            for (&sum, px) |*c, v| c.* += v;
         }
-        var out: u32 = 0;
-        for (sum, 0..) |c, k| {
-            out |= ((c + self.samples / 2) / self.samples) << @intCast(k * 8);
-        }
-        return out;
+        const n: f32 = @floatFromInt(self.samples);
+        for (&sum) |*c| c.* /= n;
+        return sum;
     }
 };
 
@@ -889,9 +915,9 @@ pub const Blend = struct {
 };
 
 /// A colour as the blender works on it: four channels from nought to one, red first.
-const Rgba = [4]f32;
+pub const Rgba = [4]f32;
 
-fn unpackRgba(px: u32) Rgba {
+pub fn unpackRgba(px: u32) Rgba {
     var out: Rgba = undefined;
     for (&out, 0..) |*c, i| {
         c.* = @as(f32, @floatFromInt(@as(u8, @truncate(px >> @intCast(i * 8))))) / 255.0;
@@ -899,7 +925,7 @@ fn unpackRgba(px: u32) Rgba {
     return out;
 }
 
-fn packRgba(c: Rgba) u32 {
+pub fn packRgba(c: Rgba) u32 {
     var px: u32 = 0;
     for (c, 0..) |v, i| {
         const scaled = std.math.clamp(v, 0.0, 1.0) * 255.0 + 0.5;
@@ -967,16 +993,20 @@ fn blendPixel(b: Blend, src: Rgba, dst: Rgba) sim.Error!Rgba {
 
 /// The colour to leave in a pixel: blended if the target blends, then with the channels the
 /// write mask protects taken back from what was there.
-fn colorToWrite(opts: RasterOptions, src_px: u32, dst_px: u32) sim.Error!u32 {
-    if (opts.blend == null and opts.write_mask == 0) return src_px;
-    const dst = unpackRgba(dst_px);
-    const src = unpackRgba(src_px);
+fn colorToWrite(opts: RasterOptions, src: Rgba, dst: Rgba) sim.Error!Rgba {
+    if (opts.blend == null and opts.write_mask == 0) return src;
     const mixed = if (opts.blend) |b| try blendPixel(b, src, dst) else src;
     var out = mixed;
     for (&out, 0..) |*c, i| {
         if (opts.write_mask >> @intCast(i) & 1 != 0) c.* = dst[i];
     }
-    return packRgba(out);
+    return out;
+}
+
+/// `colorToWrite` as a test asks it: a word in each hand and a word back. An eight-bit target is
+/// the one where a word says everything about a colour, so these read the same as they always did.
+fn colorToWriteWord(opts: RasterOptions, src: u32, dst: u32) sim.Error!u32 {
+    return packRgba(try colorToWrite(opts, unpackRgba(src), unpackRgba(dst)));
 }
 
 /// Draws one triangle into a tile, running the fragment shader over the pixels it covers.
@@ -999,18 +1029,21 @@ const TlbConf = struct {
 
 /// Turns what a shader wrote to the tile buffer into the pixel the target holds.
 ///
-/// A colour leaves a shader as floats and reaches memory as four bytes, and the step between is
-/// the tile buffer's, not the shader's. For an eight-bit target a shader packs its four channels
-/// into two words of half floats -- which is the whole reason `vfpack` exists -- and says so in
-/// the specifier; for a float target it writes a word a channel. Either way the channels are
-/// clamped into range and scaled here, because the target holds bytes and a shader may write any
-/// number it likes.
+/// A colour leaves a shader as floats and reaches memory in whatever the target's format holds,
+/// and the step between is the tile buffer's, not the shader's. For an eight-bit target a shader
+/// packs its four channels into two words of half floats -- which is the whole reason `vfpack`
+/// exists -- and says so in the specifier; for a float target it writes a word a channel.
+///
+/// The channels are passed on as the shader wrote them, clamped nowhere. A shader may write any
+/// number it likes, and for a float target any number it likes is the answer: clamping to nought
+/// and one here would throw away the range before the store could keep it, which is the whole
+/// reason to draw into a float target. The store clamps, once, into what its own format holds.
 ///
 /// What is refused rather than guessed: an integer target, a depth or stencil write, the
 /// per-sample form, and the unswapped half-float order. Mesa emits none of them for an ordinary
 /// colour, so none has ever been seen, and a channel order guessed wrong is a picture whose
 /// red and blue have traded places.
-fn tlbPixel(r: *const sim.Result) sim.Error!sim.Vec {
+fn tlbPixel(r: *const sim.Result) sim.Error![lanes]Rgba {
     const conf = r.tlb_conf;
     if (r.tlb_len == 0) return error.Unimplemented;
     if (conf & TlbConf.per_pixel == 0) return error.Unimplemented;
@@ -1040,15 +1073,11 @@ fn tlbPixel(r: *const sim.Result) sim.Error!sim.Vec {
 
     // A channel the shader did not write is zero, except alpha, which is one: a shader writing
     // three channels means an opaque colour, not an invisible one.
-    var out: sim.Vec = @splat(0);
+    var out: [lanes]Rgba = @splat(@as(Rgba, @splat(0)));
     for (0..lanes) |i| {
-        var px: u32 = 0;
         for (0..4) |c| {
-            const v: f32 = if (c < count) @bitCast(channels[c][i]) else if (c == 3) 1.0 else 0.0;
-            const scaled = std.math.clamp(v, 0.0, 1.0) * 255.0 + 0.5;
-            px |= @as(u32, @intFromFloat(scaled)) << @intCast(c * 8);
+            out[i][c] = if (c < count) @bitCast(channels[c][i]) else if (c == 3) 1.0 else 0.0;
         }
-        out[i] = px;
     }
     return out;
 }
@@ -1692,7 +1721,7 @@ test "a triangle is drawn where it is, not where the tile is" {
     var elsewhere: Tile = .{ .origin_x = 64, .origin_y = 64 };
     elsewhere.clear(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .pos = pack(0, 0) }, .{ .pos = pack(30, 0) }, .{ .pos = pack(0, 30) }, .{});
-    for (elsewhere.color) |c| try testing.expectEqual(@as(u32, 0), c);
+    for (0..elsewhere.color.len) |i| try testing.expectEqual(@as(u32, 0), elsewhere.wordAt(i));
 }
 
 /// A result as if a shader had written these words under this specifier, for testing the
@@ -1717,19 +1746,19 @@ test "four channels of half float become the pixel they describe" {
     // the earlier channel in the low half of each word. Red ends up in the low byte of the
     // pixel, which is where the target keeps it.
     const words = [_]u32{ halfPair(1.0, 0.0), halfPair(0.0, 1.0) };
-    const px = (try tlbPixel(&wroteToTlb(0xff, &words)))[0];
+    const px = packRgba((try tlbPixel(&wroteToTlb(0xff, &words)))[0]);
     try testing.expectEqual(@as(u32, 0xff00_00ff), px);
 
     // A channel between the ends is scaled into the byte, not truncated to one end or the other.
     const half = [_]u32{ halfPair(0.5, 0.25), halfPair(0.0, 1.0) };
-    const mid = (try tlbPixel(&wroteToTlb(0xff, &half)))[0];
+    const mid = packRgba((try tlbPixel(&wroteToTlb(0xff, &half)))[0]);
     try testing.expectEqual(@as(u32, 128), mid & 0xff);
     try testing.expectEqual(@as(u32, 64), (mid >> 8) & 0xff);
 
     // And one outside them is clamped rather than wrapping: a shader may write any number, and a
     // brightness of two is white, not black.
     const over = [_]u32{ halfPair(2.0, -1.0), halfPair(0.0, 1.0) };
-    const clamped = (try tlbPixel(&wroteToTlb(0xff, &over)))[0];
+    const clamped = packRgba((try tlbPixel(&wroteToTlb(0xff, &over)))[0]);
     try testing.expectEqual(@as(u32, 0xff), clamped & 0xff);
     try testing.expectEqual(@as(u32, 0), (clamped >> 8) & 0xff);
 }
@@ -1738,7 +1767,7 @@ test "a two-channel write leaves blue dark and alpha opaque" {
     // A shader writing fewer channels than the target has means the rest are absent, not black
     // all the way through: an absent alpha is one, or every such pixel would be invisible.
     const words = [_]u32{halfPair(1.0, 0.5)};
-    const px = (try tlbPixel(&wroteToTlb(0xff & ~@as(u8, 1), &words)))[0];
+    const px = packRgba((try tlbPixel(&wroteToTlb(0xff & ~@as(u8, 1), &words)))[0]);
     try testing.expectEqual(@as(u32, 0xff), px & 0xff);
     try testing.expectEqual(@as(u32, 128), (px >> 8) & 0xff);
     try testing.expectEqual(@as(u32, 0), (px >> 16) & 0xff);
@@ -1750,7 +1779,7 @@ test "a float colour is a word a channel, as many as the specifier says" {
     // the specifier count them rather than choosing between two sizes.
     const conf: u8 = 0x38 | 0x04 | 3; // float, render target zero, per pixel, four channels
     const words = [_]u32{ @bitCast(@as(f32, 1.0)), @bitCast(@as(f32, 0.0)), @bitCast(@as(f32, 0.5)), @bitCast(@as(f32, 1.0)) };
-    const px = (try tlbPixel(&wroteToTlb(conf, &words)))[0];
+    const px = packRgba((try tlbPixel(&wroteToTlb(conf, &words)))[0]);
     try testing.expectEqual(@as(u32, 0xff), px & 0xff);
     try testing.expectEqual(@as(u32, 128), (px >> 16) & 0xff);
     try testing.expectEqual(@as(u32, 0xff), px >> 24);
@@ -1857,7 +1886,7 @@ test "a half-transparent colour over another lands halfway between them" {
     // alpha that has gone up rather than being replaced.
     const src = 0x8000_00ff; // red, alpha 0x80
     const dst = 0xffff_0000; // opaque blue
-    const got = try colorToWrite(.{ .blend = overBlend() }, src, dst);
+    const got = try colorToWriteWord(.{ .blend = overBlend() }, src, dst);
 
     const r = got & 0xff;
     const b = (got >> 16) & 0xff;
@@ -1874,8 +1903,8 @@ test "a colour that is fully one way or the other is left alone by the blend" {
     // The two ends of the same blend, which is the cheapest check that the factors are not
     // swapped: an opaque colour replaces what is there, and a clear one changes nothing.
     const dst = 0xff00_8040;
-    try testing.expectEqual(@as(u32, 0xff20_4080), try colorToWrite(.{ .blend = overBlend() }, 0xff20_4080, dst));
-    const clear = try colorToWrite(.{ .blend = overBlend() }, 0x0020_4080, dst);
+    try testing.expectEqual(@as(u32, 0xff20_4080), try colorToWriteWord(.{ .blend = overBlend() }, 0xff20_4080, dst));
+    const clear = try colorToWriteWord(.{ .blend = overBlend() }, 0x0020_4080, dst);
     try testing.expectEqual(@as(u32, 0x8040), clear & 0xffff);
 }
 
@@ -1889,7 +1918,7 @@ test "the modes that are arithmetic on the pair each do their own arithmetic" {
             b.cfg.color_dst = .one;
             b.cfg.alpha_src = .one;
             b.cfg.alpha_dst = .one;
-            return colorToWrite(.{ .blend = b }, 0xff40_4040, 0xff80_8080);
+            return colorToWriteWord(.{ .blend = b }, 0xff40_4040, 0xff80_8080);
         }
     };
     // Both factors one, so each mode shows itself plainly: 0x40 and 0x80 added, subtracted each
@@ -1918,7 +1947,7 @@ test "min and max ignore the factors rather than applying them first" {
     b.cfg.color_dst = .zero;
     b.cfg.alpha_src = .zero;
     b.cfg.alpha_dst = .zero;
-    try testing.expectEqual(@as(u32, 0x40), try colorToWrite(.{ .blend = b }, 0xff40_4040, 0xff80_8080) & 0xff);
+    try testing.expectEqual(@as(u32, 0x40), try colorToWriteWord(.{ .blend = b }, 0xff40_4040, 0xff80_8080) & 0xff);
 }
 
 test "a factor that names the constant colour reads the constant colour" {
@@ -1927,14 +1956,14 @@ test "a factor that names the constant colour reads the constant colour" {
     b.cfg.color_dst = .zero;
     b.constant = .{ 0.5, 0.0, 0.0, 1.0 };
     // Red times a half; green times nothing, because the constant's green is nothing.
-    const got = try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0);
+    const got = try colorToWriteWord(.{ .blend = b }, 0xffff_ffff, 0);
     try testing.expectEqual(@as(u32, 0x80), got & 0xff);
     try testing.expectEqual(@as(u32, 0), (got >> 8) & 0xff);
 
     // And its alpha separately, which is a different channel of the same packet.
     b.cfg.color_src = .const_alpha;
     b.constant = .{ 0.0, 0.0, 0.0, 0.5 };
-    try testing.expectEqual(@as(u32, 0x80), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
+    try testing.expectEqual(@as(u32, 0x80), try colorToWriteWord(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
 }
 
 test "saturating alpha fades as the pixel underneath fills up" {
@@ -1943,11 +1972,11 @@ test "saturating alpha fades as the pixel underneath fills up" {
     var b = overBlend();
     b.cfg.color_src = .src_alpha_saturate;
     b.cfg.color_dst = .one;
-    try testing.expectEqual(@as(u32, 0xff), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), try colorToWriteWord(.{ .blend = b }, 0xffff_ffff, 0) & 0xff);
     // Half full underneath leaves a hair under half, since 0x80 of 0xff is a hair over a half.
-    const half = try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0x8000_0000) & 0xff;
+    const half = try colorToWriteWord(.{ .blend = b }, 0xffff_ffff, 0x8000_0000) & 0xff;
     try testing.expect(half >= 0x7e and half <= 0x80);
-    try testing.expectEqual(@as(u32, 0), try colorToWrite(.{ .blend = b }, 0xffff_ffff, 0xff00_0000) & 0xff);
+    try testing.expectEqual(@as(u32, 0), try colorToWriteWord(.{ .blend = b }, 0xffff_ffff, 0xff00_0000) & 0xff);
 }
 
 test "the write mask keeps the channels it names, and it is the opposite way round" {
@@ -1956,7 +1985,7 @@ test "the write mask keeps the channels it names, and it is the opposite way rou
     const src = 0xffff_ffff;
     const dst = 0x1020_3040;
     // Blue and alpha kept, red and green written.
-    const got = try colorToWrite(.{ .write_mask = 0b1100 }, src, dst);
+    const got = try colorToWriteWord(.{ .write_mask = 0b1100 }, src, dst);
     try testing.expectEqual(@as(u32, 0xff), got & 0xff);
     try testing.expectEqual(@as(u32, 0xff), (got >> 8) & 0xff);
     try testing.expectEqual(@as(u32, 0x20), (got >> 16) & 0xff);
@@ -1964,9 +1993,9 @@ test "the write mask keeps the channels it names, and it is the opposite way rou
 
     // All four kept leaves the pixel exactly as it was: a draw with nothing to write writes
     // nothing, rather than a rounded version of what was there.
-    try testing.expectEqual(dst, try colorToWrite(.{ .write_mask = 0b1111 }, src, dst));
+    try testing.expectEqual(dst, try colorToWriteWord(.{ .write_mask = 0b1111 }, src, dst));
     // And none kept is the ordinary case, which must not go through the rounding either.
-    try testing.expectEqual(src, try colorToWrite(.{ .write_mask = 0 }, src, dst));
+    try testing.expectEqual(src, try colorToWriteWord(.{ .write_mask = 0 }, src, dst));
 }
 
 test "a masked channel is taken back after the blend, not before it" {
@@ -1978,7 +2007,7 @@ test "a masked channel is taken back after the blend, not before it" {
     b.cfg.color_dst = .zero;
     // Red is masked off, so the pixel keeps its own red -- but green is blended against the
     // destination's green, which the mask has nothing to do with.
-    const got = try colorToWrite(.{ .blend = b, .write_mask = 0b0001 }, 0xffff_ffff, 0xff00_8040);
+    const got = try colorToWriteWord(.{ .blend = b, .write_mask = 0b0001 }, 0xffff_ffff, 0xff00_8040);
     try testing.expectEqual(@as(u32, 0x40), got & 0xff);
     try testing.expectEqual(@as(u32, 0x80), (got >> 8) & 0xff);
 }
@@ -1996,7 +2025,7 @@ test "alpha is blended by its own mode, not the colour's" {
     b.cfg.alpha_src = .zero;
     b.cfg.alpha_dst = .zero;
 
-    const got = try colorToWrite(.{ .blend = b }, 0x4040_4040, 0x8080_8080);
+    const got = try colorToWriteWord(.{ .blend = b }, 0x4040_4040, 0x8080_8080);
     try testing.expectEqual(@as(u32, 0xc0), got & 0xff);
     try testing.expectEqual(@as(u32, 0x80), got >> 24);
 }
@@ -2345,7 +2374,8 @@ test "a one-pixel point at a whole coordinate paints one pixel" {
 
 fn countPainted(tile: *const Tile) u32 {
     var n: u32 = 0;
-    for (tile.color[0 .. tile.width * tile.height]) |px| {
+    for (0..tile.width * tile.height) |pi| {
+        const px = tile.wordAt(pi);
         if (px != 0) n += 1;
     }
     return n;
@@ -2488,7 +2518,7 @@ test "a store resolves a pixel's samples to their mean" {
     tile.clear(0xff00_0000, 1.0, 0);
     // Three samples white and one left black: three quarters of the way to white, which is the
     // gradient a multisampled edge is made of.
-    for (0..3) |s| tile.color[tile.index(5, 5, @intCast(s))] = 0xffff_ffff;
+    for (0..3) |s| tile.setWordAt(tile.index(5, 5, @intCast(s)), 0xffff_ffff);
     const px = tile.resolved(5, 5);
     try testing.expectEqual(@as(u32, 0xbf), px & 0xff);
     try testing.expectEqual(@as(u32, 0xbf), (px >> 8) & 0xff);
@@ -2559,8 +2589,8 @@ test "the sample mask keeps a multisampled draw out of the samples it names" {
         .sample_mask = 0b0011,
     });
     // Two samples of four, so halfway to white even well inside the triangle.
-    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.color[tile.index(2, 2, 0)]);
-    try testing.expectEqual(@as(u32, 0xff00_0000), tile.color[tile.index(2, 2, 2)]);
+    try testing.expectEqual(@as(u32, 0xffff_ffff), tile.wordAt(tile.index(2, 2, 0)));
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.wordAt(tile.index(2, 2, 2)));
     try testing.expect(tile.resolved(2, 2) & 0xff > 0x7d and tile.resolved(2, 2) & 0xff < 0x82);
 
     // A mask of nothing draws nothing, which is how a frame turns a draw off.
@@ -2617,7 +2647,7 @@ test "each sample of a multisampled pixel has its own depth" {
         var seen_near = false;
         var seen_far = false;
         for (0..ms_samples) |s| {
-            const px = tile.color[tile.index(@intCast(x), 1, @intCast(s))];
+            const px = tile.wordAt(tile.index(@intCast(x), 1, @intCast(s)));
             if (px == 0xffff_0000) seen_near = true;
             if (px == 0xff00_00ff) seen_far = true;
         }
@@ -2794,7 +2824,7 @@ test "a fragment the shader throws away leaves the stencil as it was" {
     var counted: u32 = 0;
     for (0..20) |y| for (0..20) |x| {
         const i = tile.index(@intCast(x), @intCast(y), 0);
-        if (tile.color[i] != 0xff00_0000) drawn += 1;
+        if (tile.wordAt(i) != 0xff00_0000) drawn += 1;
         if (tile.stencil[i] != 3) counted += 1;
     };
     try testing.expect(drawn > 0);
@@ -2901,7 +2931,7 @@ test "a clip window keeps a draw inside its rectangle" {
     var none: Tile = .{};
     none.clear(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &none, v0, v1, v2, .{});
-    try testing.expectEqualSlices(u32, &none.color, &whole.color);
+    for (0..none.color.len) |i| try testing.expectEqual(none.wordAt(i), whole.wordAt(i));
 }
 
 test "a clip window is measured in the frame, not in the tile" {

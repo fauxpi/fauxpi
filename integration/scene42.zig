@@ -62,11 +62,15 @@ pub const tile_alloc_size: u32 = 0x4000;
 pub const tile_state: u32 = 0x8000;
 /// The frame itself, which the tile store writes and the test reads back.
 pub const target: u32 = 0x10000;
+/// How much room the frame is given: sixteen bytes a pixel, which is what `rgba32f` takes, rather
+/// than the four a displayed frame takes. A store writes as many bytes a pixel as its format says,
+/// so a target sized for four would have the widest formats writing over whatever came next.
+pub const target_size: u32 = width * height * 16;
 /// Where a shader under test writes its answers. A fragment shader can reach memory through the
 /// texture unit, so a test of the instruction set has somewhere exact to put a result: a colour
 /// is four bytes of half float by the time it reaches the frame, which is no use for checking
 /// what an integer operation worked out, and a word written here comes back bit for bit.
-pub const scratch: u32 = target + width * height * 4;
+pub const scratch: u32 = target + target_size;
 pub const scratch_size: u32 = 0x1000;
 pub const scratch_words: u32 = scratch_size / 4;
 /// Room for a texture a test builds and the unit's two records, which have to be aligned: the
