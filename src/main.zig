@@ -2067,7 +2067,8 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
     //
     // DHCP is the address being granted, which takes four messages and so proves UDP in both
     // directions: the server parsed what was sent, which a wrong length or checksum would have
-    // stopped. REPORTED is the report itself leaving as a datagram.
+    // stopped. REPORTED is the report itself leaving as a datagram. ROUTER repeating the address
+    // whose MAC the ARP reply gave is the two halves agreeing about the same gateway.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
         \\BRDG_ASB=62726467
@@ -2086,6 +2087,8 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         \\IDENT0_AGAIN=04443356
         \\ARP_REPLY=52:55:0a:00:02:02
         \\DHCP=10.0.2.15
+        \\MASK=255.255.255.0
+        \\ROUTER=10.0.2.2
         \\REPORTED
         \\END
         \\

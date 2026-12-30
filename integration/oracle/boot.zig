@@ -246,14 +246,27 @@ fn arpForGateway() void {
 /// Gets an address and sends everything said so far to whoever is listening. This is the point of
 /// the image: on the real board nothing above has been seen by anyone until this works.
 fn reportHome() void {
-    const ip = net.dhcpAcquire(spin_limit) orelse {
+    const lease = net.dhcpAcquire(spin_limit) orelse {
         puts("TIMEOUT=dhcp\n");
         return;
     };
     puts("DHCP=");
-    putDotted(ip);
+    putDotted(lease.ip);
     putc('\n');
-    net.sendUdp(ip, net.broadcast_ip, report_port, report_port, log[0..log_len]);
+    // Said out loud because on the real board these are the first facts about the network nobody
+    // chose: whatever the user's own router handed out, which is worth seeing before anything is
+    // read into a report that does not arrive.
+    if (lease.mask) |mask| {
+        puts("MASK=");
+        putDotted(mask);
+        putc('\n');
+    }
+    if (lease.router) |router| {
+        puts("ROUTER=");
+        putDotted(router);
+        putc('\n');
+    }
+    net.sendUdp(lease.ip, net.broadcast_ip, report_port, report_port, log[0..log_len]);
     puts("REPORTED\n");
 }
 

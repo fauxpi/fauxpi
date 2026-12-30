@@ -10,12 +10,12 @@
 //! The UDP checksum is sent as zero, which IPv4 permits and says means "not computed". The IPv4
 //! header checksum is not optional and is worked out here.
 //!
-//! DHCP is written out rather than taken from Dazzle's `dhcp.zig`, which does the same job and
-//! would otherwise have been reused: that file lives in a repository with no licence stated, and
-//! copying it into an MIT one is not a decision to make quietly. Only the client half is wanted
-//! and it is short.
+//! The DHCP itself is Dazzle's, in `dhcp.zig` beside this file: it does the job already, needs no
+//! allocator and makes no system calls, which is what a freestanding image requires. This file
+//! only carries its messages and reads its replies.
 
 const wire = @import("wire.zig");
+const dhcp = @import("dhcp.zig");
 
 pub const broadcast_mac: [6]u8 = @splat(0xff);
 pub const broadcast_ip: [4]u8 = @splat(0xff);
@@ -102,123 +102,55 @@ pub fn udpPayload(got: []const u8, port: u16) ?[]const u8 {
     return got[udp_at + 8 .. end];
 }
 
-pub const dhcp_client_port = 68;
-pub const dhcp_server_port = 67;
+pub const dhcp_client_port = dhcp.client_port;
+pub const dhcp_server_port = dhcp.server_port;
 
-const DISCOVER = 1;
-const OFFER = 2;
-const REQUEST = 3;
-const ACK = 5;
+/// What the network granted, beyond the address: enough to talk to something that is not on this
+/// segment, once there is a reason to.
+pub const Lease = struct {
+    ip: [4]u8,
+    mask: ?[4]u8,
+    router: ?[4]u8,
+};
 
-/// A DHCP message is a fixed 236-byte front followed by a cookie and then options, and the parts
-/// that matter are `yiaddr`, which is the address being handed out, and option 53, which says
-/// what kind of message it is.
-const dhcp_yiaddr = 16;
-const dhcp_cookie = 236;
-const dhcp_options = 240;
+var dhcp_out: [dhcp.max_message_size]u8 = undefined;
 
-var dhcp_buf: [548]u8 = undefined;
-
-/// Builds a DISCOVER or a REQUEST. The broadcast flag is set because a machine with no address
-/// yet cannot be reached by a unicast reply, which is the whole difficulty DHCP is arranged
-/// around.
-fn buildDhcp(kind: u8, xid: u32, requested: ?[4]u8, server: ?[4]u8) []const u8 {
-    @memset(&dhcp_buf, 0);
-    dhcp_buf[0] = 1; // a request, from client to server
-    dhcp_buf[1] = 1; // Ethernet
-    dhcp_buf[2] = 6; // six bytes of it
-    dhcp_buf[4] = @truncate(xid >> 24);
-    dhcp_buf[5] = @truncate(xid >> 16);
-    dhcp_buf[6] = @truncate(xid >> 8);
-    dhcp_buf[7] = @truncate(xid);
-    dhcp_buf[10] = 0x80; // broadcast the reply
-    @memcpy(dhcp_buf[28..34], &wire.mac);
-    dhcp_buf[dhcp_cookie] = 0x63;
-    dhcp_buf[dhcp_cookie + 1] = 0x82;
-    dhcp_buf[dhcp_cookie + 2] = 0x53;
-    dhcp_buf[dhcp_cookie + 3] = 0x63;
-
-    var at: usize = dhcp_options;
-    dhcp_buf[at] = 53; // message type
-    dhcp_buf[at + 1] = 1;
-    dhcp_buf[at + 2] = kind;
-    at += 3;
-    if (requested) |ip| {
-        dhcp_buf[at] = 50; // the address being asked for
-        dhcp_buf[at + 1] = 4;
-        @memcpy(dhcp_buf[at + 2 ..][0..4], &ip);
-        at += 6;
-    }
-    if (server) |ip| {
-        dhcp_buf[at] = 54; // which server is being answered
-        dhcp_buf[at + 1] = 4;
-        @memcpy(dhcp_buf[at + 2 ..][0..4], &ip);
-        at += 6;
-    }
-    dhcp_buf[at] = 255; // end of options
-    at += 1;
-    return dhcp_buf[0..at];
-}
-
-/// The message type and offered address out of a reply, if it is one and is ours.
-fn parseDhcp(msg: []const u8, xid: u32) ?struct { kind: u8, yiaddr: [4]u8, server: [4]u8 } {
-    if (msg.len < dhcp_options) return null;
-    if (msg[0] != 2) return null; // not a reply
-    const got_xid = (@as(u32, msg[4]) << 24) | (@as(u32, msg[5]) << 16) |
-        (@as(u32, msg[6]) << 8) | msg[7];
-    if (got_xid != xid) return null;
-    if (msg[dhcp_cookie] != 0x63 or msg[dhcp_cookie + 1] != 0x82) return null;
-
-    var kind: u8 = 0;
-    var server: [4]u8 = @splat(0);
-    var at: usize = dhcp_options;
-    while (at < msg.len and msg[at] != 255) {
-        if (msg[at] == 0) {
-            at += 1;
-            continue;
-        }
-        if (at + 2 > msg.len) break;
-        const len = msg[at + 1];
-        const body = at + 2;
-        if (body + len > msg.len) break;
-        switch (msg[at]) {
-            53 => if (len >= 1) {
-                kind = msg[body];
-            },
-            54 => if (len >= 4) {
-                @memcpy(&server, msg[body..][0..4]);
-            },
-            else => {},
-        }
-        at = body + len;
-    }
-    if (kind == 0) return null;
-    var yiaddr: [4]u8 = undefined;
-    @memcpy(&yiaddr, msg[dhcp_yiaddr..][0..4]);
-    return .{ .kind = kind, .yiaddr = yiaddr, .server = server };
-}
-
-/// Asks for an address and waits for one, the full four-message exchange. Returns what was
-/// granted, or nothing if the network never answered.
-pub fn dhcpAcquire(spin_limit: u32) ?[4]u8 {
+/// Asks for an address and waits for one: the four messages RFC 2131 wants, DISCOVER and REQUEST
+/// out, OFFER and ACK back. Returns nothing if the network never answered.
+pub fn dhcpAcquire(spin_limit: u32) ?Lease {
     const xid: u32 = 0xfa_11_c0_de;
     var buf: [1536]u8 = undefined;
 
-    sendUdp(@splat(0), broadcast_ip, dhcp_client_port, dhcp_server_port, buildDhcp(DISCOVER, xid, null, null));
+    sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, dhcp.build(&dhcp_out, .{
+        .type = .discover,
+        .xid = xid,
+        .mac = wire.mac,
+    }));
 
-    var offered: ?[4]u8 = null;
-    var server: [4]u8 = @splat(0);
+    var offered = false;
     var spins: u32 = 0;
     while (spins < spin_limit) : (spins += 1) {
         const got = wire.recv(&buf) orelse continue;
-        const payload = udpPayload(got, dhcp_client_port) orelse continue;
-        const reply = parseDhcp(payload, xid) orelse continue;
-        if (reply.kind == OFFER and offered == null) {
-            offered = reply.yiaddr;
-            server = reply.server;
-            sendUdp(@splat(0), broadcast_ip, dhcp_client_port, dhcp_server_port, buildDhcp(REQUEST, xid, reply.yiaddr, reply.server));
-        } else if (reply.kind == ACK) {
-            return reply.yiaddr;
+        const payload = udpPayload(got, dhcp.client_port) orelse continue;
+        const reply = dhcp.parse(payload, wire.mac) orelse continue;
+        if (reply.xid != xid) continue;
+        switch (reply.type) {
+            .offer => if (!offered) {
+                offered = true;
+                sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, dhcp.build(&dhcp_out, .{
+                    .type = .request,
+                    .xid = xid,
+                    .mac = wire.mac,
+                    .requested_ip = reply.yiaddr,
+                    .server_id = reply.server_id,
+                }));
+            },
+            .ack => return .{
+                .ip = reply.yiaddr,
+                .mask = reply.subnet_mask,
+                .router = reply.router,
+            },
+            else => {},
         }
     }
     return null;
