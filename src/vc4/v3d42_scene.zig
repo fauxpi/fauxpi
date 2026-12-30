@@ -463,6 +463,10 @@ pub const Stencil = struct {
 pub const Options = struct {
     /// The fragment shader to run, or null for the flat one that writes `color`.
     fs_code: ?[]const qpu.Inst = null,
+    /// The vertex and coordinate shaders to run, or null for the pass-through pair. A frame whose
+    /// vertex stage will not run is the shape every blank picture from this core has taken, so
+    /// being able to build one is worth the field.
+    vs_code: ?[]const qpu.Inst = null,
     /// Its uniform stream. The flat shader's four colour channels are written for it, so this is
     /// for a shader of the test's own: addresses to store answers at, values to compute with.
     fs_uniforms: []const u32 = &.{},
@@ -571,8 +575,13 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         b.put32(at + 12, @bitCast(@as(f32, 1.0)));
     }
 
-    b.program(vs, passThroughShader(&code));
-    b.program(cs, passThroughShader(&code));
+    if (opts.vs_code) |given| {
+        b.program(vs, given);
+        b.program(cs, given);
+    } else {
+        b.program(vs, passThroughShader(&code));
+        b.program(cs, passThroughShader(&code));
+    }
     if (opts.fs_code) |given| {
         b.program(fs, given);
         for (opts.fs_uniforms, 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);

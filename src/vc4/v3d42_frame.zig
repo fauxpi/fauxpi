@@ -426,9 +426,37 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
 
 /// What a frame is writing to, and what it is clearing to: the render list's own state, which
 /// its packets set as it is walked.
+/// What a frame left undrawn, and why.
+///
+/// None of these is an error: each is a draw or a primitive the renderer could not carry out and
+/// stepped over, which is the right thing to do -- the rest of the frame is still worth drawing.
+/// What was wrong was doing it in silence. A frame whose every primitive is stepped over comes
+/// back holding exactly what the clear left in it, and that is indistinguishable, from outside,
+/// from a shell that drew nothing at all.
+const Dropped = struct {
+    /// Draws whose fragment shader could not be read: longer than this will hold, or not ending
+    /// in a thread switch this recognises.
+    no_fragment_program: usize = 0,
+    /// Primitives whose vertices could not be read, the attribute records disagreeing with what
+    /// the draw asked for.
+    no_vertices: usize = 0,
+    /// Primitives whose vertex or coordinate shader would not run, which is an instruction or a
+    /// lookup the simulator does not implement.
+    shader_refused: usize = 0,
+    /// The first such refusal, which is the one worth naming: the rest are usually it again.
+    first_refusal: ?[]const u8 = null,
+
+    fn any(self: Dropped) bool {
+        return self.no_fragment_program > 0 or self.no_vertices > 0 or self.shader_refused > 0;
+    }
+};
+
 const RenderState = struct {
     width: u32 = 0,
     height: u32 = 0,
+    /// What this frame could not draw. Counted as the tiles are walked and reported once the
+    /// frame is done, so one frame says one thing however many tiles repeat it.
+    dropped: Dropped = .{},
     /// How many tiles a supertile is across and down. The frame says so in its supertile
     /// configuration; one tile is what a driver asks for until a frame grows big enough to need
     /// more supertiles than the chip will walk, so that is where this starts.
@@ -604,7 +632,31 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         },
         else => {},
     };
+    if (state.dropped.any()) sayDropped(state.dropped, bin.draws_dropped);
     return tiles_drawn;
+}
+
+/// Which of a frame's work was stepped over, said once for each shape of it.
+///
+/// A renderer that steps over what it cannot do is right to; a renderer that does so in silence
+/// is how three separate faults in this core came to be found only by dumping a blank picture and
+/// guessing. A shell whose every primitive is stepped over gets a frame holding exactly its own
+/// clear colour, reports a full first frame, and has no way to know otherwise.
+var said_dropped = false;
+
+fn sayDropped(d: Dropped, draws_dropped: usize) void {
+    if (said_dropped) return;
+    said_dropped = true;
+    std.log.warn("the V3D drew a frame with work left out: {d} draws had no fragment shader this could read, {d} primitives had no vertices, {d} were refused by the shader simulator{s}{s}. A frame with all of its work left out holds exactly what the clear left in it", .{
+        d.no_fragment_program,
+        d.no_vertices,
+        d.shader_refused,
+        if (d.first_refusal != null) ", the first of them " else "",
+        d.first_refusal orelse "",
+    });
+    if (draws_dropped > 0) {
+        std.log.warn("and {d} draws past the {d} this holds were never seen at all", .{ draws_dropped, max_draws });
+    }
 }
 
 pub fn tilesAcross(width: u32, extent: u32) u32 {
@@ -733,7 +785,7 @@ fn readLoad(state: *RenderState, s: anytype) void {
     state.load_height = s.height;
 }
 
-fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
+fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *RenderState) Error!void {
     var program_buf: [max_program]qpu.Inst = undefined;
     var fs_buf: [max_program]qpu.Inst = undefined;
     var vpm_buf: [max_vpm]sim.Vec = undefined;
@@ -749,7 +801,10 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
 
     for (bin.list()) |d| {
         const rec = record.readRecord(m, d.shader_record);
-        const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse continue;
+        const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse {
+            state.dropped.no_fragment_program += 1;
+            continue;
+        };
         const fs_uniforms = readUniforms(m, rec.fragment.uniforms, &fs_unif_buf);
 
         // One primitive at a time. A batch of sixteen lanes would shade five whole triangles and
@@ -762,7 +817,10 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
         if (corners == 0) continue;
         const prims = primitiveCount(d);
         for (0..prims) |p| {
-            const verts = primitiveVertices(m, d, @intCast(p), corners) orelse continue;
+            const verts = primitiveVertices(m, d, @intCast(p), corners) orelse {
+                state.dropped.no_vertices += 1;
+                continue;
+            };
             draw_mod.shadeBatch(
                 m,
                 rec,
@@ -774,7 +832,11 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 &vpm_buf,
                 &unif_buf,
                 &shaded,
-            ) catch continue;
+            ) catch |err| {
+                state.dropped.shader_refused += 1;
+                if (state.dropped.first_refusal == null) state.dropped.first_refusal = @errorName(err);
+                continue;
+            };
 
             // The shader wrote positions about the middle of the viewport; the chip puts that
             // middle where the packet says. Doing it here, before anything reads a position,
@@ -2255,6 +2317,40 @@ test "each target format packs the channels the way that format arranges them" {
         // pixel wrong and the edge moves.
         try testing.expectEqual(c.want_clear, f.narrowPixel(4, 20, c.format));
     }
+}
+
+test "a frame whose vertex shader will not run keeps its clear, and counts what it left out" {
+    // The shape every blank picture from this core has taken. A vertex stage the simulator cannot
+    // run makes each primitive be stepped over, and a frame with all of its primitives stepped
+    // over holds exactly what the clear left in it -- which from outside is a GPU that works and a
+    // shell that drew nothing.
+    //
+    // `vadd` is decoded by `qpu42.zig` and not implemented by `qpu42_sim.zig`, so it stands here
+    // for whatever a real shell uses that this does not yet do.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    var code: [8]qpu.Inst = undefined;
+    code[0] = qpu.encode(.{
+        .op_add = .vadd,
+        .add_waddr = qpu.W.vpm,
+        .add_magic = true,
+        .op_mul = .nop,
+    }).?;
+    code[1] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_add = .nop, .op_mul = .nop }).?;
+    code[2] = qpu.encode(.{ .op_add = .nop, .op_mul = .nop }).?;
+    code[3] = qpu.encode(.{ .op_add = .nop, .op_mul = .nop }).?;
+
+    try f.draw(&wide_triangle, drawn, clear, .{ .vs_code = code[0..4] });
+
+    // The frame still arrives, and every tile still stores: it is the drawing that is missing,
+    // not the frame. Were the whole list abandoned instead, nothing would be stored at all.
+    try testing.expectEqual(clear, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(100, 100));
+    try testing.expect(f.pixel(20, 20) != drawn);
 }
 
 test "a frame comes out of memory as pixels" {
