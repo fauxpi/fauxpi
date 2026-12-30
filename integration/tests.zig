@@ -121,6 +121,8 @@ pub const linux64 = [_]Test{
     .{ .name = "v3d42_frame", .about = "V3D 4.2 features: the clip window, which a draw may not write outside, and a multisampled frame, whose tiles are half as wide and whose store folds four samples into each pixel; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_texture", .about = "V3D 4.2 features: an ASTC texture read through the core, whose block says for itself how its pixels are arranged: the block shapes a format number names, and where the block next door sits; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_compute", .about = "V3D 4.2 features: a compute job through the dispatcher, which no frame goes near: the seven registers that are the whole of it, and each invocation being told which work group it is; needs a board with a VideoCore VI" },
+    .{ .name = "v3d42_tile_list", .about = "V3D 4.2 features: a frame whose per-tile work sits in a generic tile list the render list runs for each tile of each supertile, with a load of the tile buffer inside it; needs a board with a VideoCore VI" },
+    .{ .name = "v3d42_indexed", .about = "V3D 4.2 features: a draw that names its vertices through an index buffer rather than counting through the array: both index widths and an offset into the buffer; needs a board with a VideoCore VI" },
     .{ .name = "linux_kms64", .about = "a modeset on a VideoCore VI: a dumb buffer shown on the socket a monitor is in, which is what puts a picture up; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },

@@ -187,6 +187,8 @@ const tests = [_]Test{
     .{ .name = "v3d42_frame", .run = v3d42Frame },
     .{ .name = "v3d42_texture", .run = v3d42Texture },
     .{ .name = "v3d42_compute", .run = v3d42Compute },
+    .{ .name = "v3d42_tile_list", .run = v3d42TileList },
+    .{ .name = "v3d42_indexed", .run = v3d42Indexed },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -757,6 +759,162 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// A draw that names its vertices instead of counting through them, which is what a mesh does
+/// so that the triangles meeting at a corner can share it.
+///
+/// Every case draws the same triangle out of the same four vertices, and the first of the four is
+/// a corner far outside the frame: a draw that ignored the indices and took the first three
+/// vertices in order would put nothing where the triangle belongs, so the picture says whether
+/// the indices were read rather than merely whether something was drawn.
+fn v3d42Indexed(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    // Vertex nought is the decoy. The other three are the triangle the tests above use, so the
+    // pixels inside and outside it are the same ones.
+    const verts = [4][2]i32{ .{ -400, -400 }, .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 } };
+
+    const Case = struct {
+        what: []const u8,
+        i16s: ?[]const u16 = null,
+        i8s: ?[]const u8 = null,
+        offset: u32 = 0,
+    };
+    const cases = [_]Case{
+        .{ .what = "sixteen-bit indices", .i16s = &.{ 1, 2, 3 } },
+        // The same three indices with three decoys in front of them. A draw that ignored the
+        // offset would read the decoys and draw a triangle of the far corner three times over.
+        .{ .what = "an index offset past three decoys", .i16s = &.{ 0, 0, 0, 1, 2, 3 }, .offset = 6 },
+        // Byte-wide indices, where the three fit in three bytes. Read as pairs they would be
+        // 0x0201 and whatever followed, which names vertices that are not there.
+        .{ .what = "eight-bit indices", .i8s = &.{ 1, 2, 3 } },
+    };
+
+    for (cases, 0..) |c, i| {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &verts, drawn, clear, .{
+            .index16 = c.i16s,
+            .index8 = c.i8s,
+            .index_offset = c.offset,
+        }));
+
+        // Inside the triangle the indices name, and outside it. The first says the right vertices
+        // were read; the second says a decoy did not stretch the triangle over the whole frame.
+        expectPixel(&f, 20, 20, drawn, c.what);
+        expectPixel(&f, 100, 100, clear, c.what);
+        // And a corner of it, which a draw reading the indices in the wrong order would miss:
+        // a triangle of (8,8), (120,8) and (8,120) reaches almost to (115, 10).
+        expectPixel(&f, 110, 12, drawn, c.what);
+        r.add("indexed_case", i);
+    }
+}
+
+/// A frame built the way a real driver builds one: the per-tile work in a *generic tile list*
+/// that the render list runs once for each tile of each supertile, with a load of the tile buffer
+/// inside it.
+///
+/// Where the load sits is the whole point. The chip runs the sub-list for a tile before that
+/// tile's primitives are drawn, so a load belongs between the implicit coordinates and the
+/// branch; a load in the render list proper would arrive after the tile had been drawn and wipe
+/// the drawing out. A model that acted on one there would pass a test that only ever loaded an
+/// empty frame.
+fn v3d42TileList(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const loaded: u32 = 0xff11_2233;
+
+    // A pixel the triangle covers, and one in each of the four tiles that it does not, so that a
+    // load reaching only the first tile shows up as well as one reaching none. The triangle has
+    // corners at (8,8), (120,8) and (8,120), so a pixel is outside it if x or y is under eight or
+    // if x + y is over 128 -- which is why the three far points are so far out: inside a 64-pixel
+    // tile there is not much of the frame left over.
+    const inside = [2]u32{ 20, 20 };
+    const outside = [4][2]u32{
+        .{ 4, 4 }, // tile (0,0), left of the triangle's own left edge
+        .{ 115, 20 }, // tile (1,0), past the hypotenuse
+        .{ 50, 100 }, // tile (0,1), the same
+        .{ 100, 100 }, // tile (1,1), well past it
+    };
+
+    // With a load: what the triangle did not cover is what was in memory, not the clear colour.
+    {
+        f.reset();
+        for (0..scene42.width * scene42.height) |i| {
+            std.mem.writeInt(u32, f.buf[scene42.load_src + @as(u32, @intCast(i)) * 4 ..][0..4], loaded, .little);
+        }
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{ .load = true }));
+
+        for (outside) |at| {
+            const got = f.pixel(at[0], at[1]);
+            if (got == clear) {
+                fail("at {d},{d} the frame is the clear colour: the tile was never loaded", .{ at[0], at[1] });
+            }
+            if (got != loaded) {
+                fail("at {d},{d} the frame holds 0x{x:0>8}, where the loaded 0x{x:0>8} was asked for", .{ at[0], at[1], got, loaded });
+            }
+        }
+        // And the drawing still happened: a load that ran after the primitives instead of before
+        // them would leave the loaded colour here too.
+        const over = f.pixel(inside[0], inside[1]);
+        if (over != drawn) {
+            fail("at {d},{d} the frame holds 0x{x:0>8}, where the drawn 0x{x:0>8} was asked for: the load came after the drawing", .{ inside[0], inside[1], over, drawn });
+        }
+        r.add("tile_list_load", 1);
+    }
+
+    // A clear inside the tile list, after the load. The two are in a fixed order on the chip --
+    // the loads come first and the clear after them -- so the clear wins and the loaded colour
+    // is gone again. A model that cleared before loading would leave the loaded colour here.
+    {
+        f.reset();
+        for (0..scene42.width * scene42.height) |i| {
+            std.mem.writeInt(u32, f.buf[scene42.load_src + @as(u32, @intCast(i)) * 4 ..][0..4], loaded, .little);
+        }
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{
+            .load = true,
+            .clear_in_tile_list = true,
+        }));
+
+        for (outside) |at| {
+            const got = f.pixel(at[0], at[1]);
+            if (got == loaded) {
+                fail("at {d},{d} the loaded colour survived a clear that comes after the load", .{ at[0], at[1] });
+            }
+            if (got != clear) {
+                fail("at {d},{d} the frame holds 0x{x:0>8}, where the clear colour 0x{x:0>8} was asked for", .{ at[0], at[1], got, clear });
+            }
+        }
+        expectPixel(&f, inside[0], inside[1], drawn, "a cleared tile list still draws");
+        r.add("tile_list_clear", 1);
+    }
+
+    // The same frame with no load, which is what says the colour above came from the load and
+    // not from the tile list's mere shape.
+    {
+        f.reset();
+        for (0..scene42.width * scene42.height) |i| {
+            std.mem.writeInt(u32, f.buf[scene42.load_src + @as(u32, @intCast(i)) * 4 ..][0..4], loaded, .little);
+        }
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{}));
+
+        const got = f.pixel(outside[0][0], outside[0][1]);
+        if (got != clear) {
+            fail("with no load at all, {d},{d} holds 0x{x:0>8} where the clear colour 0x{x:0>8} was asked for", .{
+                outside[0][0], outside[0][1], got, clear,
+            });
+        }
+        r.add("tile_list_no_load", 1);
     }
 }
 

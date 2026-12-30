@@ -39,6 +39,11 @@ pub const height: u32 = down * tile_size;
 /// and the test can say what it expects.
 pub const bcl: u32 = 0x0000;
 pub const rcl: u32 = 0x0400;
+/// The *generic tile list*: the sub-list the core runs once for each tile of each supertile. A
+/// frame that loads the tile buffer has to be built this way, because a load belongs inside that
+/// sub-list -- between the implicit coordinates and the branch into the tile's own primitives --
+/// and a load in the render list proper would arrive after the tile had already been drawn.
+pub const tile_list: u32 = rcl + 0x200;
 pub const rec: u32 = 0x0c00;
 pub const vs: u32 = 0x0e00;
 pub const cs: u32 = 0x1000;
@@ -46,6 +51,8 @@ pub const fs: u32 = 0x1200;
 pub const vs_unif: u32 = 0x1400;
 pub const fs_unif: u32 = 0x1500;
 pub const attrs: u32 = 0x1600;
+/// The index buffer, for a draw that names its vertices rather than counting through them.
+pub const indices: u32 = attrs + 0x400;
 /// The binner writes its per-tile lists here, and the core keeps its tile state beside them.
 pub const tile_alloc: u32 = 0x2000;
 pub const tile_alloc_size: u32 = 0x4000;
@@ -65,7 +72,11 @@ pub const tex_state: u32 = scratch + scratch_size;
 pub const sampler_state: u32 = tex_state + 0x40;
 pub const texels: u32 = tex_state + 0x100;
 pub const texels_size: u32 = 0x4000;
-pub const buffer_size: u32 = texels + texels_size;
+/// A whole frame's worth of pixels for a test that loads the tile buffer from memory. It is the
+/// same shape as the target, since the load reads each tile out of its own place in a raster
+/// image exactly as the store writes one into it.
+pub const load_src: u32 = texels + texels_size;
+pub const buffer_size: u32 = load_src + width * height * 4;
 
 /// A frame being written into a buffer. `base` is the address the core sees that buffer at, which
 /// the driver chose and which nothing here may assume anything about.
@@ -423,6 +434,21 @@ pub const Options = struct {
     /// says so, and the store is told to turn the four samples back into one pixel. The tiles
     /// are half as wide and half as tall as well, so the frame takes four times as many of them.
     multisample: bool = false,
+    /// The indices of the vertices to draw, or null to count through the array in order. A draw
+    /// given these reads the vertex at each index rather than the vertex at each position, which
+    /// is how a mesh shares a vertex between the triangles that meet at it.
+    index16: ?[]const u16 = null,
+    index8: ?[]const u8 = null,
+    /// Bytes into the index buffer that the first index sits at. A driver packs several draws'
+    /// indices into one buffer and tells each where its own begin.
+    index_offset: u32 = 0,
+    /// Load each tile from `load_src` before drawing into it. This changes the render list's
+    /// whole shape: the per-tile work moves into a generic tile list, which is where the chip
+    /// expects a load, and the render list walks supertiles instead of naming tiles itself.
+    load: bool = false,
+    /// Clear the tile buffer inside the tile list, after the loads are over. A frame that does
+    /// both says which of the two the chip ends up with: the clear comes second and wins.
+    clear_in_tile_list: bool = false,
 };
 
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
@@ -540,9 +566,38 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         p = b.op(p, .line_width);
     }
 
-    b.field(p, 0, 8, opts.prim);
-    b.field(p, 8, 32, verts.len);
-    p = b.op(p, .vertex_array_prims);
+    if (opts.index16 != null or opts.index8 != null) {
+        var count: u32 = 0;
+        if (opts.index16) |list| {
+            for (list, 0..) |ix, i| {
+                std.mem.writeInt(u16, buf[indices + @as(u32, @intCast(i)) * 2 ..][0..2], ix, .little);
+            }
+            count = @intCast(list.len);
+        } else if (opts.index8) |list| {
+            for (list, 0..) |ix, i| buf[indices + i] = ix;
+            count = @intCast(list.len);
+        }
+        b.field(p, 0, 32, base + indices);
+        b.field(p, 32, 32, 0x400);
+        p = b.op(p, .index_buffer_setup);
+
+        // The mode has only six bits in this packet: the index's width takes the two above it,
+        // which a draw counting its own vertices has no need of. The length is the number of
+        // indices read, not of vertices in the array.
+        const stride: u32 = if (opts.index16 != null) 2 else 1;
+        b.field(p, 0, 6, opts.prim);
+        b.field(p, 6, 2, if (opts.index16 != null)
+            @backingInt(cl.IndexType.sixteen)
+        else
+            @backingInt(cl.IndexType.eight));
+        b.field(p, 8, 31, count - opts.index_offset / stride);
+        b.field(p, 40, 32, opts.index_offset);
+        p = b.op(p, .indexed_prim_list);
+    } else {
+        b.field(p, 0, 8, opts.prim);
+        b.field(p, 8, 32, verts.len);
+        p = b.op(p, .vertex_array_prims);
+    }
     const bcl_end = b.op(p, .halt);
 
     // The render list: the frame's size again, the colour to clear to, and then every tile in
@@ -559,22 +614,57 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     b.field(p, 8, 32, clear);
     p = b.op(p, .tile_rendering_mode_cfg);
 
-    const rows = if (opts.multisample) height / ms_tile_size else down;
-    const cols = if (opts.multisample) width / ms_tile_size else across;
-    for (0..rows) |row| {
-        for (0..cols) |col| {
-            b.field(p, 0, 12, @intCast(col));
-            b.field(p, 12, 12, @intCast(row));
-            p = b.op(p, .tile_coordinates);
-
-            b.field(p, 0, 4, 0); // colour buffer zero
-            b.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+    const store = struct {
+        fn emit(bb: Builder, at: u32, ms: bool) u32 {
+            bb.field(at, 0, 4, 0); // colour buffer zero
+            bb.field(at, 4, 3, @backingInt(cl.MemoryFormat.raster));
             // Four samples a pixel are folded back into one on the way out, which is what a
             // frame that multisampled only to smooth its edges asks for.
-            if (opts.multisample) b.field(p, 10, 2, @backingInt(cl.DecimateMode.four_x));
-            b.field(p, 28, 20, width * 4); // the stride, in bytes a row
-            b.field(p, 64, 32, base + target);
-            p = b.op(p, .store_tile_buffer_general);
+            if (ms) bb.field(at, 10, 2, @backingInt(cl.DecimateMode.four_x));
+            bb.field(at, 28, 20, width * 4); // the stride, in bytes a row
+            bb.field(at, 64, 32, bb.base + target);
+            return bb.op(at, .store_tile_buffer_general);
+        }
+    }.emit;
+
+    if (opts.load) {
+        // The sub-list the core runs for each tile: the implicit coordinates it was given, this
+        // tile's load, the branch into its own primitives, and the store that ends it. The order
+        // is the chip's, not a choice -- the load has to be over before the drawing starts.
+        var t = tile_list;
+        t = b.op(t, .tile_coordinates_implicit);
+        b.field(t, 0, 4, 0); // colour buffer zero
+        b.field(t, 4, 3, @backingInt(cl.MemoryFormat.raster));
+        b.field(t, 12, 6, 0); // RGBA8
+        b.field(t, 28, 20, width * 4);
+        b.field(t, 64, 32, base + load_src);
+        t = b.op(t, .load_tile_buffer_general);
+        t = b.op(t, .end_of_loads);
+        if (opts.clear_in_tile_list) t = b.op(t, .clear_tile_buffers);
+        t = b.op(t, .branch_to_implicit_tile_list);
+        t = store(b, t, opts.multisample);
+        t = b.op(t, .end_of_tile_marker);
+        const tile_list_end = b.op(t, .return_from_sub_list);
+
+        b.field(p, 0, 32, base + tile_list);
+        b.field(p, 32, 32, base + tile_list_end);
+        p = b.op(p, .start_address_of_generic_tile_list);
+
+        // One supertile is four tiles across and down, which covers this frame whole; the core
+        // skips the ones that fall outside it.
+        b.field(p, 0, 8, 0);
+        b.field(p, 8, 8, 0);
+        p = b.op(p, .supertile_coordinates);
+    } else {
+        const rows = if (opts.multisample) height / ms_tile_size else down;
+        const cols = if (opts.multisample) width / ms_tile_size else across;
+        for (0..rows) |row| {
+            for (0..cols) |col| {
+                b.field(p, 0, 12, @intCast(col));
+                b.field(p, 12, 12, @intCast(row));
+                p = b.op(p, .tile_coordinates);
+                p = store(b, p, opts.multisample);
+            }
         }
     }
     const rcl_end = b.op(p, .end_of_rendering);
