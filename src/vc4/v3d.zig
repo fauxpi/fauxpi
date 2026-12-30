@@ -59,6 +59,14 @@ pub const V3d = struct {
         clip_scale_y: f32 = 0,
         z_scale: f32 = 1,
         z_offset: f32 = 0,
+        /// The near and far planes, as window depth, from the Z min and max clipping planes
+        /// packet. The clipper cuts at these as well as at the near plane and the guard band,
+        /// and it can say so in clip space because it works the window depth out itself: a
+        /// window depth of `z/w * z_scale + z_offset` is at least `z_min` exactly when
+        /// `z * z_scale + w * (z_offset - z_min)` is at least nought, W being positive by the
+        /// time the near plane has had its say.
+        z_min: f32 = 0,
+        z_max: f32 = 1,
         /// How wide lines are drawn, in pixels (LINE_WIDTH).
         line_width: f32 = 1,
         /// How wide points are drawn, in pixels (POINT_SIZE), unless the vertex shader says.
@@ -332,6 +340,8 @@ pub const V3d = struct {
     cur_clip_scale_y: f32 = 0,
     cur_z_scale: f32 = 1,
     cur_z_offset: f32 = 0,
+    cur_z_min: f32 = 0,
+    cur_z_max: f32 = 1,
     cur_line_width: f32 = 1,
     cur_point_size: f32 = 1,
     /// The mode of the shader state last given, and VG's fragment shader.
@@ -470,6 +480,8 @@ pub const V3d = struct {
         self.cur_clip_scale_y = 0;
         self.cur_z_scale = 1;
         self.cur_z_offset = 0;
+        self.cur_z_min = 0;
+        self.cur_z_max = 1;
         self.cur_line_width = 1;
         self.cur_point_size = 1;
         self.multisample_bin = false;
@@ -955,6 +967,8 @@ pub const V3d = struct {
                             .clip_scale_y = self.cur_clip_scale_y,
                             .z_scale = self.cur_z_scale,
                             .z_offset = self.cur_z_offset,
+                            .z_min = self.cur_z_min,
+                            .z_max = self.cur_z_max,
                             .line_width = self.cur_line_width,
                             .point_size = self.cur_point_size,
                         }) catch {};
@@ -988,6 +1002,8 @@ pub const V3d = struct {
                             .clip_scale_y = self.cur_clip_scale_y,
                             .z_scale = self.cur_z_scale,
                             .z_offset = self.cur_z_offset,
+                            .z_min = self.cur_z_min,
+                            .z_max = self.cur_z_max,
                             .line_width = self.cur_line_width,
                             .point_size = self.cur_point_size,
                         }) catch {};
@@ -1102,7 +1118,12 @@ pub const V3d = struct {
                     self.cur_vp_y = @as(f32, @floatFromInt(vy)) / 16.0;
                     pc += 5;
                 },
-                104 => pc += 9, // Z_CLIPPING
+                104 => { // Z_CLIPPING (9 bytes): the near plane, then the far one
+                    if (pc + 9 > ram.len) break;
+                    self.cur_z_min = @bitCast(std.mem.readInt(u32, ram[pc + 1 ..][0..4], .little));
+                    self.cur_z_max = @bitCast(std.mem.readInt(u32, ram[pc + 5 ..][0..4], .little));
+                    pc += 9;
+                },
                 105 => { // CLIPPER_XY_SCALING (9 bytes): x and y, in 16ths of a pixel
                     if (pc + 9 > ram.len) break;
                     self.cur_clip_scale_x = @bitCast(std.mem.readInt(u32, ram[pc + 1 ..][0..4], .little));
@@ -1207,6 +1228,8 @@ pub const V3d = struct {
             .clip_scale_y = self.cur_clip_scale_y,
             .z_scale = self.cur_z_scale,
             .z_offset = self.cur_z_offset,
+            .z_min = self.cur_z_min,
+            .z_max = self.cur_z_max,
             .line_width = self.cur_line_width,
             .point_size = self.cur_point_size,
         }) catch {};
@@ -1851,17 +1874,26 @@ pub const V3d = struct {
     /// How far from the viewport offset the clipper keeps screen coordinates, in 16ths of a pixel:
     /// the guard band (a pixel within the 16 bits of 12.4 fixed point they are written in).
     const guard_band: f32 = 2047 * 16;
-    /// The most triangles the clipper cuts one into (with up to 8 corners, cut by 5 planes).
-    pub const max_clipped = 6;
+    /// The most triangles the clipper cuts one into (with up to 10 corners, cut by 7 planes).
+    pub const max_clipped = 8;
 
     /// Whether the clipper cuts a triangle whose corners have clip coordinates `c`: one is behind
-    /// the near plane, or outside the guard band (where its screen coordinates wrap around).
+    /// the near plane, outside the guard band (where its screen coordinates wrap around), or past
+    /// the near or far plane in depth.
+    ///
+    /// The planes are asked rather than repeated here. Written out by hand this said the same
+    /// thing twice, and the two could drift: a plane added to the clipper and not to the test
+    /// would never be cut at, because a triangle that needs only that plane would be handed on
+    /// whole. Asking `clipPlanes` means a plane cannot be added to one and not the other.
     fn needsClip(draw: DrawCall, c: [3]ClipVertex) bool {
         for (c) |v| {
             // Without a coordinate shader's, drawn as the vertex shader puts it.
             if (std.math.isNan(v.w)) return false;
-            if (!(v.w >= clip_min_w)) return true;
-            if (@abs(v.x * draw.clip_scale_x) > guard_band * v.w or @abs(v.y * draw.clip_scale_y) > guard_band * v.w) return true;
+            const p: @Vector(4, f32) = .{ v.x, v.y, v.z, v.w };
+            for (clipPlanes(draw)) |pl| {
+                const normal: @Vector(4, f32) = pl[0..4].*;
+                if (!(@reduce(.Add, p * normal) + pl[4] >= 0)) return true;
+            }
         }
         return false;
     }
@@ -1878,8 +1910,8 @@ pub const V3d = struct {
         // A corner: its clip coordinates (x, y, z, w), varyings (not divided by W), and which of
         // the triangle's it is, if it is one.
         const Corner = struct { c: @Vector(4, f32), raw: [16]f32, orig: ?u2 };
-        var poly: [9]Corner = undefined;
-        var next: [9]Corner = undefined;
+        var poly: [11]Corner = undefined;
+        var next: [11]Corner = undefined;
         var n: usize = 3;
         for (0..3) |i| {
             poly[i] = .{ .c = .{ c[i].x, c[i].y, c[i].z, c[i].w }, .raw = @splat(0), .orig = @intCast(i) };
@@ -1909,7 +1941,7 @@ pub const V3d = struct {
             if (n < 3) return 0;
             @memcpy(poly[0..n], next[0..n]);
         }
-        var shaded: [9]ShadedVertex = undefined;
+        var shaded: [11]ShadedVertex = undefined;
         for (poly[0..n], shaded[0..n]) |corner, *v| {
             v.* = if (corner.orig) |i| verts[i] else clippedVertex(draw, corner.c, &corner.raw, n_var);
         }
@@ -1918,7 +1950,14 @@ pub const V3d = struct {
     }
 
     /// The planes the clipper cuts at, each as (x, y, z, w, 1) dotted with it: >= 0 is kept.
-    fn clipPlanes(draw: DrawCall) [5][5]f32 {
+    ///
+    /// The near plane comes first so that the rest are cut against a polygon whose W is already
+    /// positive -- which the last two rely on, being the depth planes written in clip space. A
+    /// window depth of `z/w * z_scale + z_offset` is at least `z_min` exactly when
+    /// `z * z_scale + w * (z_offset - z_min)` is at least nought, and at most `z_max` exactly when
+    /// `-z * z_scale + w * (z_max - z_offset)` is; multiplying through by W only keeps the sense
+    /// of the comparison while W is positive.
+    fn clipPlanes(draw: DrawCall) [7][5]f32 {
         const g = guard_band;
         return .{
             .{ 0, 0, 0, 1, -clip_min_w },
@@ -1926,6 +1965,8 @@ pub const V3d = struct {
             .{ draw.clip_scale_x, 0, 0, g, 0 },
             .{ 0, -draw.clip_scale_y, 0, g, 0 },
             .{ 0, draw.clip_scale_y, 0, g, 0 },
+            .{ 0, 0, draw.z_scale, draw.z_offset - draw.z_min, 0 },
+            .{ 0, 0, -draw.z_scale, draw.z_max - draw.z_offset, 0 },
         };
     }
 
@@ -4575,6 +4616,8 @@ pub const V3d = struct {
             .clip_scale_y = self.cur_clip_scale_y,
             .z_scale = self.cur_z_scale,
             .z_offset = self.cur_z_offset,
+            .z_min = self.cur_z_min,
+            .z_max = self.cur_z_max,
             .line_width = self.cur_line_width,
             .point_size = self.cur_point_size,
         };
@@ -4668,7 +4711,7 @@ pub const V3d = struct {
                     draw.config_b2 = ram[pc + 3];
                     pc += 4;
                 },
-                97, 101, 104 => pc += if (op == 104) 9 else 5,
+                97, 101 => pc += 5,
                 98 => {
                     draw.point_size = @bitCast(word(ram, pc + 1));
                     pc += 5;
@@ -4694,13 +4737,20 @@ pub const V3d = struct {
                     draw.vp_y = @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(w >> 16)))))) / 16.0;
                     pc += 5;
                 },
-                105, 106 => {
-                    if (op == 105) {
-                        draw.clip_scale_x = @bitCast(word(ram, pc + 1));
-                        draw.clip_scale_y = @bitCast(word(ram, pc + 5));
-                    } else {
-                        draw.z_scale = @bitCast(word(ram, pc + 1));
-                        draw.z_offset = @bitCast(word(ram, pc + 5));
+                104, 105, 106 => {
+                    switch (op) {
+                        104 => {
+                            draw.z_min = @bitCast(word(ram, pc + 1));
+                            draw.z_max = @bitCast(word(ram, pc + 5));
+                        },
+                        105 => {
+                            draw.clip_scale_x = @bitCast(word(ram, pc + 1));
+                            draw.clip_scale_y = @bitCast(word(ram, pc + 5));
+                        },
+                        else => {
+                            draw.z_scale = @bitCast(word(ram, pc + 1));
+                            draw.z_offset = @bitCast(word(ram, pc + 5));
+                        },
                     }
                     pc += 9;
                 },
@@ -6712,6 +6762,114 @@ test "V3D clips triangles behind the eye at the near plane, as the Pi's clipper 
     try std.testing.expect(kept >= 2);
     try std.testing.expect(inAnyPiece(pieces[0..n], 32, 40));
     try std.testing.expect(!inAnyPiece(pieces[0..n], 32, 10));
+}
+
+test "V3D clips triangles at the near and far planes in depth" {
+    // The clipper's five planes were the near plane and the four of the guard band, so a triangle
+    // past the far plane in depth was handed on whole and drawn. Its packet was stepped over
+    // without being read, so the planes themselves were not even known.
+    //
+    // With a scale and offset of a half, a clip Z of one is a window depth of one and a clip Z of
+    // minus one is nought, which is the range a driver asks for when it asks for the whole of it.
+    const draw: V3d.DrawCall = .{
+        .vp_x = 32,
+        .vp_y = 32,
+        .clip_scale_x = 32 * 16,
+        .clip_scale_y = 32 * 16,
+        .z_scale = 0.5,
+        .z_offset = 0.5,
+        .z_min = 0,
+        .z_max = 1,
+    };
+
+    // Wholly past the far plane: a clip Z of two over a W of one is a window depth of one and a
+    // half, so nothing of it is left.
+    {
+        const c = [3]V3d.ClipVertex{
+            .{ .x = -0.5, .y = -0.5, .z = 2, .w = 1 },
+            .{ .x = 0.5, .y = -0.5, .z = 2, .w = 1 },
+            .{ .x = 0, .y = 0.5, .z = 2, .w = 1 },
+        };
+        const verts = [3]V3d.ShadedVertex{ shadedAt(draw, c[0], 0), shadedAt(draw, c[1], 1), shadedAt(draw, c[2], 2) };
+        var pieces: [V3d.max_clipped][3]V3d.ShadedVertex = undefined;
+        try std.testing.expectEqual(@as(usize, 0), V3d.clipTriangle(draw, verts, c, 1, &pieces));
+    }
+
+    // And behind the near plane in depth, which is the other end of the same range.
+    {
+        const c = [3]V3d.ClipVertex{
+            .{ .x = -0.5, .y = -0.5, .z = -2, .w = 1 },
+            .{ .x = 0.5, .y = -0.5, .z = -2, .w = 1 },
+            .{ .x = 0, .y = 0.5, .z = -2, .w = 1 },
+        };
+        const verts = [3]V3d.ShadedVertex{ shadedAt(draw, c[0], 0), shadedAt(draw, c[1], 1), shadedAt(draw, c[2], 2) };
+        var pieces: [V3d.max_clipped][3]V3d.ShadedVertex = undefined;
+        try std.testing.expectEqual(@as(usize, 0), V3d.clipTriangle(draw, verts, c, 1, &pieces));
+    }
+
+    // Inside the range, the same shape is handed on whole and not cut at all.
+    {
+        const c = [3]V3d.ClipVertex{
+            .{ .x = -0.5, .y = -0.5, .z = 0, .w = 1 },
+            .{ .x = 0.5, .y = -0.5, .z = 0, .w = 1 },
+            .{ .x = 0, .y = 0.5, .z = 0, .w = 1 },
+        };
+        const verts = [3]V3d.ShadedVertex{ shadedAt(draw, c[0], 0), shadedAt(draw, c[1], 1), shadedAt(draw, c[2], 2) };
+        var pieces: [V3d.max_clipped][3]V3d.ShadedVertex = undefined;
+        try std.testing.expectEqual(@as(usize, 1), V3d.clipTriangle(draw, verts, c, 1, &pieces));
+    }
+
+    // Inside the range but at a negative clip Z, which is where the offset earns its place. A
+    // clip Z of minus a half is a window depth of a quarter: inside, and kept. Taking the plane to
+    // be the clip Z alone -- forgetting that the offset moves nought in window depth to minus one
+    // in clip depth -- would cut this away, and every value further from the plane agrees with the
+    // right answer, so only a shape near the boundary tells them apart.
+    {
+        const c = [3]V3d.ClipVertex{
+            .{ .x = -0.5, .y = -0.5, .z = -0.5, .w = 1 },
+            .{ .x = 0.5, .y = -0.5, .z = -0.5, .w = 1 },
+            .{ .x = 0, .y = 0.5, .z = -0.5, .w = 1 },
+        };
+        const verts = [3]V3d.ShadedVertex{ shadedAt(draw, c[0], 0), shadedAt(draw, c[1], 1), shadedAt(draw, c[2], 2) };
+        var pieces: [V3d.max_clipped][3]V3d.ShadedVertex = undefined;
+        try std.testing.expectEqual(@as(usize, 1), V3d.clipTriangle(draw, verts, c, 1, &pieces));
+    }
+}
+
+test "V3D cuts a triangle that crosses the far plane, keeping the near side of it" {
+    // Cutting rather than dropping: a triangle running from inside the range to past the far plane
+    // is drawn for the part that is inside, and the corners the clipper makes sit on the plane.
+    const draw: V3d.DrawCall = .{
+        .vp_x = 32,
+        .vp_y = 32,
+        .clip_scale_x = 32 * 16,
+        .clip_scale_y = 32 * 16,
+        .z_scale = 0.5,
+        .z_offset = 0.5,
+        .z_min = 0,
+        .z_max = 1,
+    };
+    const c = [3]V3d.ClipVertex{
+        .{ .x = -0.5, .y = -0.5, .z = 0, .w = 1 },
+        .{ .x = 0.5, .y = -0.5, .z = 0, .w = 1 },
+        // Past the far plane: a window depth of one and a half.
+        .{ .x = 0, .y = 0.5, .z = 2, .w = 1 },
+    };
+    const verts = [3]V3d.ShadedVertex{ shadedAt(draw, c[0], 0), shadedAt(draw, c[1], 1), shadedAt(draw, c[2], 2) };
+    var pieces: [V3d.max_clipped][3]V3d.ShadedVertex = undefined;
+    const n = V3d.clipTriangle(draw, verts, c, 1, &pieces);
+
+    // Something is left, and every corner of it is inside the range.
+    try std.testing.expect(n >= 1);
+    for (pieces[0..n]) |t| for (t) |v| {
+        try std.testing.expect(v.z >= -0.0001 and v.z <= 1.0001);
+    };
+    // The two corners that were inside are kept as the shader left them.
+    var kept: usize = 0;
+    for (pieces[0..n]) |t| for (t) |v| {
+        if (std.meta.eql(v, verts[0]) or std.meta.eql(v, verts[1])) kept += 1;
+    };
+    try std.testing.expect(kept >= 2);
 }
 
 test "V3D clips triangles past the guard band to it, their varyings interpolated in clip space" {
