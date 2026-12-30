@@ -2008,6 +2008,43 @@ test "a frame the guest builder describes is drawn without a guest" {
     try testing.expectEqual(clear, f.pixel(100, 100));
 }
 
+/// The same flat colour, written after the shader has locked the scoreboard the way a driver does
+/// before it touches the tile buffer: two thread switches in a row, then their two delay slots.
+///
+/// Mesa emits that pair to mean "this is the last thread section" and says so where it emits it;
+/// the Pi's own shell emits it before every tile-buffer read. It is not an ending, and a model
+/// that reads it as one keeps everything up to the lock and silently loses the colour.
+fn lockingFlatShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
+    buf[2] = qpu.nop();
+    buf[3] = qpu.nop();
+    const body = scene42.flatShader(buf[4..]);
+    return buf[0 .. 4 + body.len];
+}
+
+test "a shader that locks the scoreboard before it draws is not cut short at the lock" {
+    // The lock's second switch has two idle instructions after it, which is also the shape of the
+    // sequence that ends a program. Ending there keeps the texture lookups and the interpolation,
+    // which all run before the lock, and throws away the colour write that comes after it -- so
+    // the frame comes back holding exactly its clear, with nothing refused and nothing dropped.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    var code: [64]qpu.Inst = undefined;
+    const locking = lockingFlatShader(&code);
+    var unifs: [4]u32 = undefined;
+    for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
+
+    try f.draw(&wide_triangle, drawn, clear, .{ .fs_code = locking, .fs_uniforms = &unifs });
+
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(120, 120));
+}
+
 /// A fragment shader that blends the way a driver does when it turns the fixed-function blender
 /// off: it reads the colour already in the tile buffer and writes it back. Four channels of half
 /// float come back as two words, so it reads two and returns both.

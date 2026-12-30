@@ -226,12 +226,34 @@ pub fn programLength(m: *mmu.Mmu, addr: u32, limit: usize) usize {
         // off the end of what the table maps ends here rather than reading on into nothing.
         const d = qpu.decode(word) orelse return i;
         if (d != .alu or !d.alu.sig.thrsw) continue;
+        // Two thread switches in a row are how a shader asks for its last thread section, which
+        // is what locks the scoreboard on this chip -- Mesa emits the pair for exactly that and
+        // says so. They are not the end of the program: the two instructions after them are the
+        // pair's delay slots, and the shader carries on past them, which for a driver that blends
+        // in its own code is where the colour is worked out and written.
+        //
+        // Reading the pair as an ending truncates the shader at the lock. Everything before it
+        // still runs, so the texture lookups all happen and look healthy, and the write that
+        // would have put a colour in the tile buffer is simply never reached -- a frame that
+        // keeps its clear with nothing refused and nothing dropped to say why.
+        if (isThrsw(m, addr, i + 1)) {
+            i += 3;
+            continue;
+        }
         // A thread switch in the middle of a shader yields to the other thread and carries
         // work; the one that ends a shader is followed by two instructions that do nothing.
         if (i + 2 >= limit) return limit;
         if (isIdle(m, addr, i + 1) and isIdle(m, addr, i + 2)) return i + 3;
     }
     return limit;
+}
+
+/// Whether the instruction at `index` carries a thread switch, which decides whether a switch is
+/// one of a pair rather than the one that ends the program.
+fn isThrsw(m: *mmu.Mmu, addr: u32, index: usize) bool {
+    const word = m.read64(addr +% @as(u32, @intCast(index * 8)));
+    const d = qpu.decode(word) orelse return false;
+    return d == .alu and d.alu.sig.thrsw;
 }
 
 fn isIdle(m: *mmu.Mmu, addr: u32, index: usize) bool {
