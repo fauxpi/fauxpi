@@ -1150,6 +1150,115 @@ fn etcTexture(base: u32, w: u32, h: u32) TextureState {
     };
 }
 
+test "a background-sized ETC1 texture is sampled, not only read texel by texel" {
+    // What a real shell asks for and the tests above never did. The ETC1 tests reach the decoder
+    // through `texelAt`, which builds a level of its own; a shader reaches it through `sampleAt`,
+    // which goes by `levelLayout` and the sampler. Those are two descriptions of the same
+    // arrangement, and nothing held them to each other -- a texture that reads perfectly one way
+    // could be refused or misplaced the other, which on a screen is a picture that never arrives.
+    //
+    // A hundred and twenty-eight pixels square is the size a background is: thirty-two blocks
+    // across, the first ETC size laid out in full UIF rather than ublinear, so the placement this
+    // checks is the one a smaller texture never reaches.
+    const ram = try testing.allocator.alloc(u8, 0x8000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+
+    // Every block individual mode, table 0, all pixel bits zero, so every pixel takes the first
+    // modifier of +2 and a half's channel is its nibble times seventeen plus two.
+    //
+    // Each block's number is spread over all three channels -- fifteen values apiece, so three
+    // thousand blocks apart before two of them agree. A single channel would give only fifteen,
+    // and a lookup landing on the wrong block would as often as not land on one wearing the same
+    // colour: the test would pass through a misplacement rather than catch it.
+    var by: u32 = 0;
+    while (by < 32) : (by += 1) {
+        var bx: u32 = 0;
+        while (bx < 32) : (bx += 1) {
+            const n = blockNibbles(bx, by);
+            const off = uifBlockOffset(bx, by);
+            ram[base + off] = n[0] << 4;
+            ram[base + off + 1] = n[1] << 4;
+            ram[base + off + 2] = n[2] << 4;
+            @memset(ram[base + off + 3 ..][0..5], 0);
+        }
+    }
+
+    const tex: TextureState = .{
+        .base = base,
+        .width = 128,
+        .height = 128,
+        .format = .rgb8_etc2,
+        .swizzle = .{ .red, .green, .blue, .one },
+        .level_0_strictly_uif = true,
+    };
+    // The filters a shell actually sets: linear both ways, which is every driver's default and not
+    // the nearest the other tests use.
+    const samp: SamplerState = .{ .mag_nearest = false, .min_nearest = false };
+
+    // Pixels spread over the grid, each the top-left of its block so that a linear lookup landing
+    // exactly on a texel centre takes that texel and no neighbour.
+    //
+    // Thirty-two blocks across is four UIF blocks across, so the whole image is a single
+    // four-column group and the arithmetic that moves one group past another never engages at
+    // this size -- the test above it covers that. What these reach is the placement inside a
+    // group: which microtile of a UIF block, and which block of the column as it runs down.
+    // Among them, two that pick the microtiles apart: the block at (5, 0) is in the right-hand
+    // microtile of its UIF block and the top row of it, and the one at (0, 2) is in the left-hand
+    // microtile and the bottom row. A point in neither half or in both cannot tell the two offsets
+    // apart, because sixty-four and a hundred and twenty-eight add to the same thing either way.
+    for ([_][2]u32{ .{ 0, 0 }, .{ 4, 0 }, .{ 20, 0 }, .{ 0, 8 }, .{ 32, 0 }, .{ 0, 4 }, .{ 0, 16 }, .{ 124, 124 } }) |at| {
+        const x = at[0];
+        const y = at[1];
+        const s_norm = (@as(f32, @floatFromInt(x)) + 0.5) / 128.0;
+        const t_norm = (@as(f32, @floatFromInt(y)) + 0.5) / 128.0;
+        const got = try sample(&m, tex, samp, s_norm, t_norm, false, null);
+
+        // What the block at that position says, worked out from where this test put it rather
+        // than from either path under test. All three channels, because all three together are
+        // what name the block.
+        const n = blockNibbles(x / 4, y / 4);
+        for (0..3) |c| {
+            const want: f32 = @as(f32, @floatFromInt(@as(u32, n[c]) * 17 + 2)) / 255.0;
+            try testing.expectEqual(want, got[c]);
+        }
+
+        // And the same pixel the way the other ETC tests read it, so the two paths are held to
+        // each other and not each to itself.
+        const direct = try texelAt(&m, tex, x, y);
+        for (0..3) |c| try testing.expectEqual(direct[c], got[c]);
+    }
+}
+
+/// A block's number as three nibbles, one a channel, so that every block of a thirty-two by
+/// thirty-two grid wears a colour of its own.
+fn blockNibbles(bx: u32, by: u32) [3]u8 {
+    const i = by * 32 + bx;
+    return .{
+        @intCast(i % 15 + 1),
+        @intCast(i / 15 % 15 + 1),
+        @intCast(i / 225 % 15 + 1),
+    };
+}
+
+/// Where block `bx`, `by` of a 128-by-128 ETC1 texture sits, worked out from the arrangement
+/// rather than by calling the code that is under test: UIF blocks of eight by four blocks, in
+/// groups of four columns that run the full height before the next group begins.
+fn uifBlockOffset(bx: u32, by: u32) u32 {
+    const ub_x = bx / 8;
+    const ub_y = by / 4;
+    const in_x = bx % 8;
+    const in_y = by % 4;
+    // Thirty-two block rows over four to a UIF block is eight of them down.
+    const id = (ub_x / 4) * (8 * 4) + ub_y * 4 + ub_x % 4;
+    // Inside a UIF block: four microtiles of four by two blocks, the right one 64 bytes on and
+    // the lower one 128.
+    const in_block = (if (in_y >= 2) @as(u32, 128) else 0) + (if (in_x >= 4) @as(u32, 64) else 0);
+    return id * 256 + in_block + (in_x % 4) * 8 + (in_y % 2) * 32;
+}
+
 test "an ETC1 block's two halves get their own base colour" {
     // Worked through by hand from the block's own bits rather than from this decoder. Individual
     // mode, table 0, every pixel's two bits zero so every one takes the first modifier, +2:
