@@ -2046,6 +2046,157 @@ test "a render list that branches into a sub-list to store comes back to finish 
     try testing.expectEqual(clear, f.pixel(100, 100));
 }
 
+/// How many pixels of column `x` carry `colour`, for the line cases: a widened line is measured
+/// by how tall its column is, not by where its ends fall.
+fn columnCount(f: *const HostFrame, x: u32, colour: u32) u32 {
+    var n: u32 = 0;
+    for (0..scene42.height) |y| {
+        if (f.pixel(x, @intCast(y)) == colour) n += 1;
+    }
+    return n;
+}
+
+test "a widened line is measured along the axis its rule names" {
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const w: u32 = 8;
+    // Forty-five degrees, and far enough inside the frame that a widened line stays in it.
+    const diagonal = [2][2]i32{ .{ 20, 20 }, .{ 100, 100 } };
+
+    // Across whichever axis the line runs along less: the column is exactly the width.
+    f.reset();
+    try f.draw(&diagonal, drawn, clear, .{
+        .prim = 1,
+        .line_width = @floatFromInt(w),
+        .cfg = .{ .line_rasterization = 0 },
+    });
+    try testing.expectEqual(w, columnCount(&f, 60, drawn));
+
+    // Square to the line: the same width measured the other way, so the column is taller by root
+    // two -- eleven and a third, which lands on eleven or twelve however the edges fall.
+    f.reset();
+    try f.draw(&diagonal, drawn, clear, .{
+        .prim = 1,
+        .line_width = @floatFromInt(w),
+        .cfg = .{ .line_rasterization = 1 },
+    });
+    const perp = columnCount(&f, 60, drawn);
+    try testing.expect(perp >= 11 and perp <= 12);
+}
+
+test "a flat line is the same either way, having no diagonal to argue over" {
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const w: u32 = 8;
+    const flat = [2][2]i32{ .{ 20, 60 }, .{ 100, 60 } };
+
+    var counts: [2]u32 = undefined;
+    for ([2]u2{ 0, 1 }, 0..) |mode, i| {
+        f.reset();
+        try f.draw(&flat, drawn, clear, .{
+            .prim = 1,
+            .line_width = @floatFromInt(w),
+            .cfg = .{ .line_rasterization = mode },
+        });
+        counts[i] = columnCount(&f, 60, drawn);
+    }
+    try testing.expectEqual(counts[0], counts[1]);
+    try testing.expectEqual(w, counts[0]);
+}
+
+test "a draw that names its vertices reads the ones it named" {
+    // What a mesh does, so that triangles meeting at a corner can share it. Vertex nought is a
+    // decoy far outside the frame: a draw that ignored the indices and took the first three in
+    // order would put nothing where the triangle belongs, so the picture says whether the indices
+    // were read and not merely whether something was drawn.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const verts = [4][2]i32{ .{ -400, -400 }, .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 } };
+
+    const Case = struct { i16s: ?[]const u16 = null, i8s: ?[]const u8 = null, offset: u32 = 0 };
+    for ([_]Case{
+        .{ .i16s = &.{ 1, 2, 3 } },
+        // The same three with three decoys in front. A draw that ignored the offset would read
+        // the decoys and draw the far corner three times over.
+        .{ .i16s = &.{ 0, 0, 0, 1, 2, 3 }, .offset = 6 },
+        // Byte-wide indices. Read as pairs they would be 0x0201 and whatever followed, naming
+        // vertices that are not there.
+        .{ .i8s = &.{ 1, 2, 3 } },
+    }) |c| {
+        f.reset();
+        try f.draw(&verts, drawn, clear, .{
+            .index16 = c.i16s,
+            .index8 = c.i8s,
+            .index_offset = c.offset,
+        });
+        // Inside the triangle the indices name, and outside it: the first says the right vertices
+        // were read, the second that a decoy did not stretch it over the whole frame.
+        try testing.expectEqual(drawn, f.pixel(20, 20));
+        try testing.expectEqual(clear, f.pixel(100, 100));
+        // And a corner a draw reading them out of order would miss.
+        try testing.expectEqual(drawn, f.pixel(110, 12));
+    }
+}
+
+/// Fills the area a tile load reads from, so that what a loaded tile holds can be told from both
+/// the clear colour and from nothing at all.
+fn fillLoadSource(f: *HostFrame, colour: u32) void {
+    for (0..scene42.width * scene42.height) |i| {
+        std.mem.writeInt(u32, f.buf[scene42.load_src + @as(u32, @intCast(i)) * 4 ..][0..4], colour, .little);
+    }
+}
+
+test "a tile list loads before it draws, and a clear inside it still wins" {
+    // The per-tile work in a generic tile list, which the render list runs once for each tile.
+    // Where the load sits is the whole point: the chip runs the sub-list before that tile's
+    // primitives, so a load belongs between the implicit coordinates and the branch. A load in
+    // the render list proper would arrive after the tile was drawn and wipe the drawing out.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const loaded: u32 = 0xff11_2233;
+
+    // A pixel the triangle covers, and one in each of the four tiles it does not, so a load
+    // reaching only the first tile shows up as well as one reaching none.
+    const inside = [2]u32{ 20, 20 };
+    const outside = [4][2]u32{ .{ 4, 4 }, .{ 115, 20 }, .{ 50, 100 }, .{ 100, 100 } };
+
+    // With a load: what the triangle did not cover is what was in memory.
+    f.reset();
+    fillLoadSource(&f, loaded);
+    try f.draw(&wide_triangle, drawn, clear, .{ .load = true });
+    for (outside) |at| try testing.expectEqual(loaded, f.pixel(at[0], at[1]));
+    // And the drawing still happened: a load running after the primitives would leave the loaded
+    // colour here too.
+    try testing.expectEqual(drawn, f.pixel(inside[0], inside[1]));
+
+    // A clear inside the tile list, after the load. The two are in a fixed order on the chip --
+    // loads first, clear after -- so the clear wins and the loaded colour is gone again.
+    f.reset();
+    fillLoadSource(&f, loaded);
+    try f.draw(&wide_triangle, drawn, clear, .{ .load = true, .clear_in_tile_list = true });
+    for (outside) |at| try testing.expectEqual(clear, f.pixel(at[0], at[1]));
+    try testing.expectEqual(drawn, f.pixel(inside[0], inside[1]));
+
+    // And with no load at all, which says the colour above came from the load and not from the
+    // tile list's mere shape.
+    f.reset();
+    fillLoadSource(&f, loaded);
+    try f.draw(&wide_triangle, drawn, clear, .{});
+    try testing.expectEqual(clear, f.pixel(outside[0][0], outside[0][1]));
+}
+
 test "a frame comes out of memory as pixels" {
     // The whole thing, end to end: a guest's own control lists, its own shaders, its own vertex
     // data, and a triangle in the target buffer afterwards. This is the claim the rest of the
