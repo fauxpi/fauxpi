@@ -242,8 +242,18 @@ pub fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
             .op_mul = .nop,
         }).?;
     }
+    // A fragment shader starts outside its last thread section and has to enter it before it
+    // touches the tile buffer, which is what locks the scoreboard: two thread switches in a row
+    // and their two delay slots. Every driver's fragment shader does this, and one that wrote the
+    // tile buffer without it would be asking the chip for a shape it is not meant to be given --
+    // its ending would not be an ending, and the chip would read on past the program.
+    const thrsw = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
+    buf[4] = thrsw;
+    buf[5] = thrsw;
+    buf[6] = qpu.nop();
+    buf[7] = qpu.nop();
     for (0..2) |i| {
-        buf[4 + i] = qpu.encode(.{
+        buf[8 + i] = qpu.encode(.{
             .op_add = .vfpack,
             .add_a = .{ .mux = .a },
             .raddr_a = @intCast(10 + i * 2),
@@ -254,7 +264,7 @@ pub fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
             .op_mul = .nop,
         }).?;
     }
-    return buf[0..6];
+    return buf[0..10];
 }
 
 /// The same colour, written the way a driver that shades each sample writes it: to `tlbu` rather
@@ -471,6 +481,12 @@ pub const Stencil = struct {
 pub const Options = struct {
     /// The fragment shader to run, or null for the flat one that writes `color`.
     fs_code: ?[]const qpu.Inst = null,
+    /// An instruction to write just past the fragment shader's program, where the next shader's
+    /// code sits on a real machine. Shaders are not length-delimited: the chip runs until the
+    /// thread ends, so what follows a program is harmless only while the program ends where it
+    /// says it does. A test buffer is zeroed and zero does not decode, which hides a scan that
+    /// runs on; this puts something decodable there, as a reused slot would hold.
+    fs_after: ?qpu.Inst = null,
     /// The vertex and coordinate shaders to run, or null for the pass-through pair. A frame whose
     /// vertex stage will not run is the shape every blank picture from this core has taken, so
     /// being able to build one is worth the field.
@@ -596,12 +612,22 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         b.program(vs, passThroughShader(&code));
         b.program(cs, passThroughShader(&code));
     }
+    var fs_len: usize = 0;
     if (opts.fs_code) |given| {
         b.program(fs, given);
+        fs_len = given.len;
         for (opts.fs_uniforms, 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);
     } else {
-        b.program(fs, flatShader(&code));
+        const flat = flatShader(&code);
+        b.program(fs, flat);
+        fs_len = flat.len;
         for (colorUniforms(color), 0..) |w, i| b.put32(fs_unif + @as(u32, @intCast(i)) * 4, w);
+    }
+    // Past the program and its three terminating instructions, which is where the next one would
+    // begin.
+    if (opts.fs_after) |inst| {
+        const at = fs + (@as(u32, @intCast(fs_len)) + 3) * 8;
+        std.mem.writeInt(u64, b.buf[at..][0..8], inst, .little);
     }
 
     // The bin list: how big the frame is, which record to shade with, and one draw of three

@@ -2101,19 +2101,45 @@ test "a shader that waits for a texture before it draws still reaches its colour
     try testing.expectEqual(@as(usize, 0), f.dropped.no_color_written);
 }
 
-/// The same flat colour, written after the shader has locked the scoreboard the way a driver does
-/// before it touches the tile buffer: two thread switches in a row, then their two delay slots.
-///
-/// Mesa emits that pair to mean "this is the last thread section" and says so where it emits it;
-/// the Pi's own shell emits it before every tile-buffer read. It is not an ending, and a model
-/// that reads it as one keeps everything up to the lock and silently loses the colour.
-fn lockingFlatShader(buf: []qpu.Inst) []const qpu.Inst {
-    buf[0] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
-    buf[1] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
-    buf[2] = qpu.nop();
-    buf[3] = qpu.nop();
-    const body = scene42.flatShader(buf[4..]);
-    return buf[0 .. 4 + body.len];
+test "what sits after a shader's program is not part of it" {
+    // Shaders are not length-delimited in memory, so where a program ends is worked out rather
+    // than given, and a slot holds whatever shader was there before. Reading one instruction too
+    // far is not a small error: the next program's instructions are run as if they belonged to
+    // this one.
+    //
+    // Every test here before this one was blind to that. The buffer is zeroed, zero does not
+    // decode, and a scan that ran past the end stopped immediately and harmlessly -- so the
+    // overrun that cost six captures on real hardware could not be reproduced in this harness at
+    // all. The instruction below is what a reused slot would hold.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    var code: [64]qpu.Inst = undefined;
+    var unifs: [4]u32 = undefined;
+    for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
+
+    // `vadd` is decoded and not implemented, so running it refuses the shader. A scan that stops
+    // where it should never reads it, and the colour arrives; one that runs on refuses every
+    // fragment and the triangle disappears.
+    const next_program = qpu.encode(.{
+        .op_add = .vadd,
+        .add_waddr = qpu.W.vpm,
+        .add_magic = true,
+        .op_mul = .nop,
+    }).?;
+
+    try f.draw(&wide_triangle, drawn, clear, .{
+        .fs_code = scene42.flatShader(&code),
+        .fs_uniforms = &unifs,
+        .fs_after = next_program,
+    });
+
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(120, 120));
+    try testing.expectEqual(@as(usize, 0), f.dropped.no_color_written);
 }
 
 test "a shader that locks the scoreboard before it draws is not cut short at the lock" {
@@ -2128,11 +2154,11 @@ test "a shader that locks the scoreboard before it draws is not cut short at the
     const clear: u32 = 0xff80_1008;
 
     var code: [64]qpu.Inst = undefined;
-    const locking = lockingFlatShader(&code);
     var unifs: [4]u32 = undefined;
     for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
 
-    try f.draw(&wide_triangle, drawn, clear, .{ .fs_code = locking, .fs_uniforms = &unifs });
+    // The ordinary flat shader, which locks before it writes because a driver's does.
+    try f.draw(&wide_triangle, drawn, clear, .{ .fs_code = scene42.flatShader(&code), .fs_uniforms = &unifs });
 
     try testing.expectEqual(drawn, f.pixel(20, 20));
     try testing.expectEqual(clear, f.pixel(120, 120));
