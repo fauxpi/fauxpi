@@ -186,6 +186,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_fixed", .run = v3d42Fixed },
     .{ .name = "v3d42_frame", .run = v3d42Frame },
     .{ .name = "v3d42_texture", .run = v3d42Texture },
+    .{ .name = "v3d42_compute", .run = v3d42Compute },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -474,6 +475,23 @@ const Frame = struct {
     fn answerAddr(self: *const Frame, slot: u32) u32 {
         return self.base + scene42.scratch + slot * 4;
     }
+
+    /// Runs a compute job and waits for it. Nothing about this goes through a control list: the
+    /// seven words are the dispatcher's own registers, and the driver writing the first of them
+    /// is what starts the job.
+    fn dispatch(self: *Frame, cfg: [7]u32) void {
+        var handle = self.handle;
+        var sub: V3dSubmitCsd = .{
+            .cfg = cfg,
+            .bo_handles = @intFromPtr(&handle),
+            .bo_handle_count = 1,
+        };
+        must(ioctl(self.fd, drmIowr(0x47, V3dSubmitCsd), &sub), "V3D_SUBMIT_CSD");
+        var wait: V3dWaitBo = .{ .handle = self.handle, .timeout_ns = 1_000_000_000 };
+        const e = ioctl(self.fd, drmIowr(0x41, V3dWaitBo), &wait);
+        if (e == .TIME) fail("the core never finished the compute job it was given", .{});
+        must(e, "V3D_WAIT_BO");
+    }
 };
 
 /// A triangle covering most of the frame, for the tests that care about what a shader computed
@@ -740,6 +758,99 @@ fn v3d42Tmu(p: Params, r: *Result) void {
         }
         r.add("tmu_case", i);
     }
+}
+
+/// A compute job: the dispatcher, which is the one part of the core a frame never goes near. No
+/// control list, no tile, nothing to rasterise -- the driver writes seven registers and the only
+/// thing the shader produces is what it writes to memory.
+///
+/// What is worth checking from a guest, as against the unit tests that already cover the
+/// grouping arithmetic, is that the kernel's own compute path reaches the model at all and that
+/// each invocation is told which work group it is. A dispatcher that handed every lane work
+/// group zero would run the right number of invocations on the wrong data, which is the shape of
+/// fault a single-group test cannot see.
+fn v3d42Compute(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+    var code: [32]scene42.qpu.Inst = undefined;
+
+    // One work group that writes a word. If the seven registers do not reach the dispatcher, or
+    // the shader is not found where the fifth of them says, nothing is written at all.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20); // where to write
+        sh.uniform(21); // what to write
+        sh.store(20, 21);
+        writeProgram(&f, sh.done(), &.{ f.answerAddr(0), 0xc0de_0001 });
+
+        f.dispatch(computeConfig(&f, 1));
+        if (f.answer(0) != 0xc0de_0001) {
+            fail("a single work group wrote 0x{x:0>8} where 0xc0de0001 was asked for: the dispatcher ran nothing", .{f.answer(0)});
+        }
+        r.add("compute_single", 1);
+    }
+
+    // Four work groups, each writing to the slot its own index names. The work group's x index
+    // arrives in the first payload word, which the shader finds in register file slot nought.
+    {
+        f.reset();
+        var sh: scene42.Shader = .{ .code = &code };
+        sh.uniform(20); // the first slot's address
+        sh.uniform(21); // what to write
+        sh.uniform(22); // two, to turn an index into a byte offset
+        sh.op2(.shl, 23, 0, 22);
+        sh.op2(.add, 24, 20, 23);
+        sh.store(24, 21);
+        writeProgram(&f, sh.done(), &.{ f.answerAddr(0), 0xc0de_0002, 2 });
+
+        f.dispatch(computeConfig(&f, 4));
+        for (0..4) |i| {
+            if (f.answer(@intCast(i)) != 0xc0de_0002) {
+                fail("work group {d} of four wrote 0x{x:0>8} where 0xc0de0002 was asked for: either it never ran or it was told it was a different group", .{
+                    i, f.answer(@intCast(i)),
+                });
+            }
+        }
+        // And nothing past the four, which is what says the dispatch stopped where it was told
+        // to rather than running on into whatever the grouping arithmetic worked out.
+        if (f.answer(4) != 0) {
+            fail("a fifth work group wrote 0x{x:0>8}, where four were dispatched", .{f.answer(4)});
+        }
+        r.add("compute_groups", 4);
+    }
+}
+
+/// Puts a compute shader and its uniforms where `computeConfig` says they are. A program ends at
+/// the first word that is not an instruction, and `reset` has left zeros everywhere, so there is
+/// nothing to terminate it with.
+fn writeProgram(f: *Frame, program: []const scene42.qpu.Inst, uniforms: []const u32) void {
+    for (program, 0..) |inst, i| {
+        std.mem.writeInt(u64, f.buf[scene42.cs + @as(u32, @intCast(i)) * 8 ..][0..8], inst, .little);
+    }
+    for (uniforms, 0..) |w, i| {
+        std.mem.writeInt(u32, f.buf[scene42.vs_unif + @as(u32, @intCast(i)) * 4 ..][0..4], w, .little);
+    }
+}
+
+/// The seven registers for a dispatch of `groups` work groups of one invocation each, one group
+/// to a supergroup. The counts sit in the top halves of the first three words and the offsets in
+/// the bottom; a count of nought in any dimension is no work at all, so the unused two are one.
+fn computeConfig(f: *const Frame, groups: u32) [7]u32 {
+    return .{
+        groups << 16,
+        1 << 16,
+        1 << 16,
+        // A work group of one invocation, one work group to a supergroup, and one batch to a
+        // supergroup -- which the field counts from zero. The top field is the last supergroup's
+        // own number, so one less than there are.
+        1 | (1 << 8) | (0 << 12) | ((groups - 1) << 20),
+        // The number of batches, also counted from zero: one group of one invocation is one.
+        groups - 1,
+        f.base + scene42.cs,
+        f.base + scene42.vs_unif,
+    };
 }
 
 /// An ASTC texture read through the core, which is the one compressed format whose block says
@@ -1760,6 +1871,22 @@ pub const V3dMmapBo = extern struct {
 
 /// A job for the binner and the renderer: where each one's control list starts and ends, the tile
 /// memory between them, and the buffers the job reads or writes, which is what a wait waits on.
+/// `drm_v3d_submit_csd`: a compute job, which is seven configuration words and nothing else --
+/// no control list, no tile, nothing to rasterise. `cfg[5]` is where the shader is and `cfg[6]`
+/// where its uniforms are; the rest say how many work groups there are and how they are grouped.
+pub const V3dSubmitCsd = extern struct {
+    cfg: [7]u32,
+    coef: [4]u32 = @splat(0),
+    bo_handles: u64 = 0,
+    bo_handle_count: u32 = 0,
+    in_sync: u32 = 0,
+    out_sync: u32 = 0,
+    perfmon_id: u32 = 0,
+    extensions: u64 = 0,
+    flags: u32 = 0,
+    pad: u32 = 0,
+};
+
 pub const V3dSubmitCl = extern struct {
     bcl_start: u32,
     bcl_end: u32,
