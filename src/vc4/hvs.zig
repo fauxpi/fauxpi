@@ -916,67 +916,51 @@ pub const Hvs = struct {
         var planes_seen: usize = 0;
         var found: ?[2]i32 = null;
 
-        while (idx + 7 <= DLIST_WORDS and planes_seen < 32) {
-            const ctl0 = self.dlist[idx];
-            if ((ctl0 & SCALER_CTL0_END) != 0) break;
-            const entry_words: usize = (ctl0 >> 24) & 0x3f;
-            if (entry_words < 7 or idx + entry_words > DLIST_WORDS) break;
-
-            if ((ctl0 & SCALER_CTL0_VALID) != 0) {
-                const unity = (ctl0 & SCALER_CTL0_UNITY) != 0;
-                const tiling: u2 = @truncate((ctl0 >> 20) & 3);
-                const pos0 = self.dlist[idx + 1];
-                const dst_x: u32 = pos0 & 0xfff;
-                const dst_y: u32 = (pos0 >> 12) & 0xfff;
-
-                const pos2_idx = if (unity) idx + 2 else idx + 3;
-                const pos2 = self.dlist[pos2_idx];
-                const src_w: u32 = pos2 & 0xfff;
-                const raw_h16: u32 = (pos2 >> 16) & 0xfff;
-                const src_h: u32 = if (raw_h16 != 0) raw_h16 else ((pos2 >> 12) & 0xfff);
-
-                const ptr0_idx = if (unity) idx + 4 else idx + 5;
-                if (unity and tiling == 0 and src_w > 0 and src_w <= 32 and src_h > 0 and src_h <= 32 and ptr0_idx + 2 < DLIST_WORDS) {
-                    const ptr0 = self.dlist[ptr0_idx] & vc_bus.ramMask(ram.len);
-                    const pitch0 = self.dlist[ptr0_idx + 2] & 0xffff;
-                    if (pitch0 == 128) {
-                        const bo_base = ptr0 & ~@as(u32, 0xfff);
-                        const off_in_bo = ptr0 & 0xfff;
-                        const src_x: i32 = @intCast((off_in_bo % 128) / 4);
-                        const src_y: i32 = @intCast(off_in_bo / 128);
-                        const plane_x: i32 = @as(i32, @intCast(dst_x)) - src_x;
-                        const plane_y: i32 = @as(i32, @intCast(dst_y)) - src_y;
-
-                        if (bo_base + 4096 <= ram.len) {
-                            const px_arrow = std.mem.readInt(u32, ram[bo_base + (2 * 32 + 1) * 4 ..][0..4], .little);
-                            const px_hand = std.mem.readInt(u32, ram[bo_base + (3 * 32 + 9) * 4 ..][0..4], .little);
-                            if ((px_arrow >> 24) != 0 and (px_hand >> 24) == 0) {
-                                found = .{ plane_x + 1, plane_y + 1 };
-                            } else if ((px_hand >> 24) != 0 and (px_arrow >> 24) == 0) {
-                                found = .{ plane_x + 9, plane_y + 2 };
-                            } else {
-                                var any_alpha = false;
-                                for (0..32 * 32) |px_i| {
-                                    const px_val = std.mem.readInt(u32, ram[bo_base + px_i * 4 ..][0..4], .little);
-                                    if ((px_val >> 24) != 0) {
-                                        any_alpha = true;
-                                        break;
-                                    }
-                                }
-                                if (any_alpha) {
-                                    found = .{ plane_x + 16, plane_y + 16 };
-                                }
-                            }
-                        } else {
-                            found = .{ plane_x + 1, plane_y + 1 };
-                        }
-                    }
+        // Read with the same decoder the compositing uses: a VideoCore VI writes a plane's
+        // position, size and unity bit in different places from a VideoCore IV's, and a second
+        // reading of its own only has to miss one of those to put the pointer somewhere else.
+        while (planes_seen < 32) {
+            const e = self.planeEntry(idx) orelse break;
+            const ptr0_idx = e.ptr0_idx;
+            if (e.tiling == 0 and e.src_w > 0 and e.src_w <= 64 and e.src_h > 0 and e.src_h <= 64 and
+                e.dst_w == e.src_w and e.dst_h == e.src_h and ptr0_idx + 2 < DLIST_WORDS)
+            {
+                const ptr0 = self.dlist[ptr0_idx] & vc_bus.ramMask(ram.len);
+                const pitch0 = self.dlist[ptr0_idx + 2] & 0xffff;
+                if (pitch0 == e.src_w * 4) {
+                    const bo_base = ptr0 & ~@as(u32, 0xfff);
+                    const off_in_bo = ptr0 & 0xfff;
+                    const src_x: i32 = @intCast((off_in_bo % pitch0) / 4);
+                    const src_y: i32 = @intCast(off_in_bo / pitch0);
+                    const plane_x: i32 = @as(i32, @intCast(e.dst_x)) - src_x;
+                    const plane_y: i32 = @as(i32, @intCast(e.dst_y)) - src_y;
+                    found = hotspotOf(ram, bo_base, e.src_w, plane_x, plane_y);
                 }
-                planes_seen += 1;
             }
-            idx += entry_words;
+            planes_seen += 1;
+            idx += e.words;
         }
         return found;
+    }
+
+    /// Where in a cursor this size the pointer itself is, read off the picture: a shell draws an
+    /// arrow with its tip in the corner, a pointing hand with its finger tip a little in, and
+    /// anything else around its middle, and the plane says where the picture goes rather than
+    /// where the pointer is.
+    fn hotspotOf(ram: []const u8, bo_base: u32, side: u32, plane_x: i32, plane_y: i32) [2]i32 {
+        const bytes = side * side * 4;
+        if (bo_base + bytes > ram.len) return .{ plane_x + 1, plane_y + 1 };
+        const at = struct {
+            fn px(r: []const u8, base: u32, stride: u32, x: u32, y: u32) u32 {
+                return std.mem.readInt(u32, r[base + (y * stride + x) * 4 ..][0..4], .little);
+            }
+        };
+        const arrow = at.px(ram, bo_base, side, 1, 2);
+        const hand = at.px(ram, bo_base, side, 9, 3);
+        if ((arrow >> 24) != 0 and (hand >> 24) == 0) return .{ plane_x + 1, plane_y + 1 };
+        if ((hand >> 24) != 0 and (arrow >> 24) == 0) return .{ plane_x + 9, plane_y + 2 };
+        const half: i32 = @intCast(side / 2);
+        return .{ plane_x + half, plane_y + half };
     }
 };
 
@@ -1402,4 +1386,42 @@ test "HVS feeds DSI from the channel the DSP3 mux picks, once enabled, and not H
     // Muxed off
     hvs.write32(0x00, (1 << 31) | (3 << Hvs.SCALER_DISPCTRL_DSP3_MUX_SHIFT));
     try std.testing.expect(!hvs.isActive(.dsi));
+}
+
+test "a Pi 4's cursor is found where that chip writes its plane, not where the older one did" {
+    // The pointer is driven to where the user points by sending a mouse the difference between
+    // the two, so where the cursor plane sits is the only way the chip can say where the guest
+    // put it. Read with a VideoCore IV's layout, a VideoCore VI's position comes out of the
+    // wrong bits and the cursor is not recognised at all, leaving the pointer to drift.
+    var hvs = Hvs{ .gen5 = true };
+    var ram: [8192]u8 = @splat(0);
+
+    // A 32x32 arrow, opaque where this reads an arrow's shoulder and clear where a hand's
+    // finger would be, in a buffer of its own as a cursor gets
+    const cursor_bo: u32 = 0x1000;
+    std.mem.writeInt(u32, ram[cursor_bo + (2 * 32 + 1) * 4 ..][0..4], 0xffff_ffff, .little);
+
+    // Its tip is to go at (700, 500), so the plane holding it goes one pixel up and left
+    const base = Hvs.DLIST_OFFSET_2711;
+    hvs.write32(base + 16 * 4, Hvs.SCALER_CTL0_VALID | Hvs.SCALER5_CTL0_UNITY | (8 << 24) | 7);
+    hvs.write32(base + 17 * 4, (499 << 16) | 699); // x at bit 0, y at bit 16
+    hvs.write32(base + 18 * 4, (1 << 30) | (0xfff << 4));
+    hvs.write32(base + 19 * 4, (32 << 16) | 32);
+    hvs.write32(base + 20 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 21 * 4, 0xc000_0000 | cursor_bo);
+    hvs.write32(base + 22 * 4, 0xc0c0c0c0);
+    hvs.write32(base + 23 * 4, 128); // 32 pixels of four bytes to the row
+    hvs.write32(base + 24 * 4, Hvs.SCALER_CTL0_END);
+    hvs.write32(0x0024, 16);
+
+    try std.testing.expectEqual(@as(?[2]i32, .{ 700, 500 }), hvs.getCursorHotspot(&ram));
+
+    // The same words on a VideoCore IV are not this plane: its unity bit is elsewhere, and so
+    // is the y it would read
+    var older = Hvs{};
+    older.dlist = hvs.dlist;
+    older.displist = hvs.displist;
+    older.displact = hvs.displact;
+    const on_older = older.getCursorHotspot(&ram);
+    try std.testing.expect(on_older == null or on_older.?[1] != 500);
 }
