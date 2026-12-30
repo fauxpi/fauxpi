@@ -2197,6 +2197,66 @@ test "a tile list loads before it draws, and a clear inside it still wins" {
     try testing.expectEqual(clear, f.pixel(outside[0][0], outside[0][1]));
 }
 
+test "each target format packs the channels the way that format arranges them" {
+    // A colour whose channels are all different and none symmetrical, so a format packing them in
+    // the wrong order cannot come out right by accident.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff80_4020;
+    const red: u32 = 0x20;
+    const green: u32 = 0x40;
+    const blue: u32 = 0x80;
+    const alpha: u32 = 0xff;
+
+    const cleared: u32 = 0xff10_3050;
+    const clear_red: u32 = 0x50;
+    const clear_green: u32 = 0x30;
+    const clear_blue: u32 = 0x10;
+    const clear_alpha: u32 = 0xff;
+
+    const Case = struct { format: u6, want: u32, want_clear: u32 };
+    for ([_]Case{
+        .{
+            .format = 7, // bgr565
+            .want = (blue >> 3) | (green >> 2) << 5 | (red >> 3) << 11,
+            .want_clear = (clear_blue >> 3) | (clear_green >> 2) << 5 | (clear_red >> 3) << 11,
+        },
+        .{
+            .format = 4, // abgr1555
+            .want = (alpha >> 7) | (blue >> 3) << 1 | (green >> 3) << 6 | (red >> 3) << 11,
+            .want_clear = (clear_alpha >> 7) | (clear_blue >> 3) << 1 | (clear_green >> 3) << 6 | (clear_red >> 3) << 11,
+        },
+        .{
+            .format = 6, // abgr4444
+            .want = (alpha >> 4) | (blue >> 4) << 4 | (green >> 4) << 8 | (red >> 4) << 12,
+            .want_clear = (clear_alpha >> 4) | (clear_blue >> 4) << 4 | (clear_green >> 4) << 8 | (clear_red >> 4) << 12,
+        },
+        .{
+            .format = 45, // rgba5551
+            .want = (red >> 3) | (green >> 3) << 5 | (blue >> 3) << 10 | (alpha >> 7) << 15,
+            .want_clear = (clear_red >> 3) | (clear_green >> 3) << 5 | (clear_blue >> 3) << 10 | (clear_alpha >> 7) << 15,
+        },
+        .{ .format = 29, .want = red | green << 8, .want_clear = clear_red | clear_green << 8 }, // rg8
+        .{ .format = 30, .want = red, .want_clear = clear_red }, // r8
+        // And the four-byte form the other cases use, so that a model storing every format as
+        // this one fails the cases above rather than this one failing alone.
+        .{ .format = 27, .want = drawn, .want_clear = cleared }, // rgba8
+    }) |c| {
+        f.reset();
+        try f.draw(&wide_triangle, drawn, cleared, .{ .output_format = c.format });
+
+        try testing.expectEqual(c.want, f.narrowPixel(10, 20, c.format));
+
+        // Checking one pixel of a frame that is all one colour would say nothing about how far
+        // apart the pixels are: every offset lands on the same colour, so a store writing four
+        // bytes where it should write two reads back correct. The triangle's left edge is at x
+        // equal to eight, so a pixel just outside it pins the spacing down -- get the bytes a
+        // pixel wrong and the edge moves.
+        try testing.expectEqual(c.want_clear, f.narrowPixel(4, 20, c.format));
+    }
+}
+
 test "a frame comes out of memory as pixels" {
     // The whole thing, end to end: a guest's own control lists, its own shaders, its own vertex
     // data, and a triangle in the target buffer afterwards. This is the claim the rest of the
