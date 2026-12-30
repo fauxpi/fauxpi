@@ -1243,6 +1243,22 @@ const Keyboard = struct {
                 // (A Raspberry Pi's keyboard is its display's; or a UART's console's, shown)
                 const shown = sh.shownTab();
                 const to_guest = shown != null and shown.? == .display;
+                // Copying out of the console, and picking all of it to copy. Ctrl+C is the
+                // guest's, as it is in a terminal, so these take Shift as a terminal's do.
+                if (k.pressed and k.ctrl and k.shift and !to_guest) {
+                    switch (k.key) {
+                        .c => {
+                            n.ui.copyText(sh.serial().selectedText());
+                            return true;
+                        },
+                        .a => {
+                            sh.serial().selectAll();
+                            n.ui.needs_frame = true;
+                            return true;
+                        },
+                        else => {},
+                    }
+                }
                 if (!to_guest and (sh.status.board_model.isMicrocontroller() or (shown != null and shown.? == .port))) {
                     // To its serial console, as a terminal sends keys
                     if (!k.pressed or k.isModifier() or !sh.serialTypable()) return true;
@@ -1674,8 +1690,37 @@ const ConsoleArea = struct {
         paintSerialConsole(&c, self.shell, n, Theme.fromKete(n.theme()));
     }
 
+    pub fn cursor(_: *const ConsoleArea, _: *WidgetNode, _: Point) ?kete.PointerCursor {
+        return .text;
+    }
+
     pub fn event(self: *const ConsoleArea, n: *WidgetNode, e: kete.Event) bool {
         const sh = self.shell;
+        switch (e) {
+            .press => |pr| {
+                if (pr.button != .left) return false;
+                const at = consoleOffsetAt(sh, n, pr.pos);
+                sh.serial().sel_a = at;
+                sh.serial().sel_b = at;
+                sh.serial().selecting = true;
+                n.ui.needs_frame = true;
+                return true;
+            },
+            .motion => |pos| {
+                if (!sh.serial().selecting) return false;
+                sh.serial().sel_b = consoleOffsetAt(sh, n, pos);
+                n.ui.needs_frame = true;
+                return true;
+            },
+            .release => |rl| {
+                if (!sh.serial().selecting) return false;
+                if (rl.pos[0] >= 0) sh.serial().sel_b = consoleOffsetAt(sh, n, rl.pos);
+                sh.serial().selecting = false;
+                n.ui.needs_frame = true;
+                return true;
+            },
+            else => {},
+        }
         const sc = switch (e) {
             .scroll => |sc| sc,
             else => return false,
@@ -1692,6 +1737,40 @@ const serial_line_h: f32 = 20;
 /// Round the console's panel, and round its text in it.
 const console_pad: f32 = 16;
 const console_inset: f32 = 10;
+
+/// Where in the console's text the point `pos` is, for a selection to start or end there: the
+/// nearest place between two characters, so that dragging past the end of a line takes the whole
+/// of it rather than stopping at the last character the pointer was over.
+fn consoleOffsetAt(sh: *Shell, n: *WidgetNode, pos: Point) usize {
+    const sc = sh.serial();
+    var buf: [256][]const u8 = undefined;
+    const fit = consoleFit(n.size.h);
+    const lines = sc.lastLines(buf[0..@min(fit, buf.len)]);
+    if (lines.len == 0) return 0;
+
+    const inner_x = console_pad + console_inset;
+    const inner_y = console_pad + console_inset;
+    // Which line the pointer is on, held to the ones there are: above the first is its start and
+    // below the last is its end, which is what a drag off either end should take.
+    const row_f = @floor((pos[1] - inner_y) / serial_line_h);
+    if (row_f < 0) return sc.offsetOf(lines[0], 0);
+    const row: usize = @intFromFloat(row_f);
+    if (row >= lines.len) return sc.offsetOf(lines[lines.len - 1], lines[lines.len - 1].len);
+    const line = lines[row];
+
+    // And where along it: the gap nearest the pointer, counting a character as crossed once the
+    // pointer is past its middle
+    var i: usize = 0;
+    while (i < line.len) {
+        var next = i + 1;
+        while (next < line.len and (line[next] & 0xc0) == 0x80) next += 1;
+        const before = inner_x + canvas_mod.measure(&sh.font, serial_text_size, line[0..i]);
+        const after = inner_x + canvas_mod.measure(&sh.font, serial_text_size, line[0..next]);
+        if (pos[0] < (before + after) / 2) return sc.offsetOf(line, i);
+        i = next;
+    }
+    return sc.offsetOf(line, line.len);
+}
 
 /// How many lines the console shows, in an area `h` tall.
 fn consoleFit(h: f32) usize {
@@ -1719,6 +1798,23 @@ fn paintSerialConsole(c: *Canvas, sh: *Shell, n: *WidgetNode, theme: Theme) void
     var y = inner.y + serial_text_size;
     const sc = sh.serial();
     for (lines, 0..) |line, i| {
+        // Behind the text, what of this line is selected. A line ending inside the selection is
+        // shown taking the new line with it, so that several selected lines read as a block.
+        if (sc.selection()) |sel| {
+            const from = sc.offsetOf(line, 0);
+            const to = from + line.len;
+            if (sel[1] > from and sel[0] <= to) {
+                const a = @max(sel[0], from) - from;
+                const b = @min(sel[1], to) - from;
+                const x0 = inner.x + canvas_mod.measure(c.font, serial_text_size, line[0..a]);
+                var x1 = inner.x + canvas_mod.measure(c.font, serial_text_size, line[0..b]);
+                if (sel[1] > to) x1 += serial_text_size * 0.3;
+                c.fillRect(
+                    .{ .x = x0, .y = y - serial_text_size, .w = @max(x1 - x0, 1), .h = serial_line_h - 2 },
+                    theme.primary.withAlpha(0.35),
+                );
+            }
+        }
         // What was printed, and (greyed out) what was typed: a run of each at a time
         var end = inner.x;
         var at: usize = 0;
@@ -4392,4 +4488,67 @@ test "the Add Device dialog asks nothing that has only one answer" {
     pi.frame();
     try testing.expect(TestWindow.findText(pi.ui.root.?, "Bluetooth LE Keyboard") != null);
     try testing.expect(TestWindow.findText(pi.ui.root.?, "Bus") == null);
+}
+
+test "the console's text can be picked out with the pointer and copied" {
+    // Without this there is no way to get an error message out of the boot log and into a bug
+    // report: it is painted text, so a terminal's own selection is not there to fall back on.
+    const tw = try TestWindow.create(1280, 1100);
+    defer tw.destroy();
+    tw.shell.sheet_open = false;
+    tw.shell.setSerialAvailable(.{ true, false, false, false, false, false, false });
+    // No new line at the end, so that the last line has text in it: dragging past the bottom
+    // of one that is empty would land in the same place whether it went to the end or not
+    tw.shell.serialPrinted(.uart0, "alpha\nbravo\ncharlie");
+    tw.frame();
+    tw.shell.showAvailable(1);
+    tw.frame();
+    try testing.expectEqual(Shell.Tab{ .port = .uart0 }, tw.shell.shownTab().?);
+    const area = tw.find(ConsoleArea).?;
+    const sc = tw.shell.serial();
+
+    // Nothing picked out yet, so a copy would take the whole log
+    try testing.expectEqual(@as(?[2]usize, null), sc.selection());
+
+    // Drag from the start of the first line to three characters into the second
+    const o = area.position();
+    const x0 = o[0] + console_pad + console_inset;
+    const y0 = o[1] + console_pad + console_inset;
+    const to_x = x0 + canvas_mod.measure(&tw.shell.font, serial_text_size, "bra");
+    tw.ui.pointerMotion(.{ x0, y0 + serial_line_h * 0.5 });
+    tw.ui.pointerButton(.{ x0, y0 + serial_line_h * 0.5 }, .left, true);
+    tw.ui.pointerMotion(.{ to_x, y0 + serial_line_h * 1.5 });
+    tw.ui.pointerButton(.{ to_x, y0 + serial_line_h * 1.5 }, .left, false);
+    tw.frame();
+    try testing.expectEqualStrings("alpha\nbra", sc.selectedText());
+
+    // Three quarters of the way across a character takes it: the gap picked is the nearer one,
+    // not the one before whatever the pointer happens to be over
+    const bra = canvas_mod.measure(&tw.shell.font, serial_text_size, "bra");
+    const brav = canvas_mod.measure(&tw.shell.font, serial_text_size, "brav");
+    const past_v = x0 + bra + (brav - bra) * 0.75;
+    tw.ui.pointerMotion(.{ x0, y0 + serial_line_h * 0.5 });
+    tw.ui.pointerButton(.{ x0, y0 + serial_line_h * 0.5 }, .left, true);
+    tw.ui.pointerMotion(.{ past_v, y0 + serial_line_h * 1.5 });
+    tw.ui.pointerButton(.{ past_v, y0 + serial_line_h * 1.5 }, .left, false);
+    tw.frame();
+    try testing.expectEqualStrings("alpha\nbrav", sc.selectedText());
+
+    // And a quarter of the way across it does not: the character the pointer is barely into is
+    // left out, rather than taken as soon as the pointer touches it
+    const into_v = x0 + bra + (brav - bra) * 0.25;
+    tw.ui.pointerMotion(.{ x0, y0 + serial_line_h * 0.5 });
+    tw.ui.pointerButton(.{ x0, y0 + serial_line_h * 0.5 }, .left, true);
+    tw.ui.pointerMotion(.{ into_v, y0 + serial_line_h * 1.5 });
+    tw.ui.pointerButton(.{ into_v, y0 + serial_line_h * 1.5 }, .left, false);
+    tw.frame();
+    try testing.expectEqualStrings("alpha\nbra", sc.selectedText());
+
+    // Dragging past the bottom takes to the end rather than stopping where the text does
+    tw.ui.pointerMotion(.{ x0, y0 + serial_line_h * 0.5 });
+    tw.ui.pointerButton(.{ x0, y0 + serial_line_h * 0.5 }, .left, true);
+    tw.ui.pointerMotion(.{ x0 + 4000, y0 + serial_line_h * 40 });
+    tw.ui.pointerButton(.{ x0 + 4000, y0 + serial_line_h * 40 }, .left, false);
+    tw.frame();
+    try testing.expectEqualStrings("alpha\nbravo\ncharlie", sc.selectedText());
 }
