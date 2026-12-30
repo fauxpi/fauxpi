@@ -2039,7 +2039,7 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
-        .max_steps = 40_000_000,
+        .max_steps = 60_000_000,
         .observed = &observed,
     });
 
@@ -2064,6 +2064,10 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
     // answer back through the receive one, with no kernel between. It is here because a board
     // with no serial console the user can reach has to say what it found over Ethernet, and a
     // driver that only appears to send is the failure that would waste a trip to the hardware.
+    //
+    // DHCP is the address being granted, which takes four messages and so proves UDP in both
+    // directions: the server parsed what was sent, which a wrong length or checksum would have
+    // stopped. REPORTED is the report itself leaving as a datagram.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
         \\BRDG_ASB=62726467
@@ -2081,6 +2085,8 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         \\GRAFX_BACK=000000ff
         \\IDENT0_AGAIN=04443356
         \\ARP_REPLY=52:55:0a:00:02:02
+        \\DHCP=10.0.2.15
+        \\REPORTED
         \\END
         \\
     , observed.uart_tx[0..observed.uart_tx_len]);

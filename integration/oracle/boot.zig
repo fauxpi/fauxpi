@@ -30,6 +30,7 @@
 //! for the coherency a control list will need, the GPU reading through its own MMU.
 
 const genet = @import("genet.zig");
+const net = @import("net.zig");
 
 const uart: u32 = 0xfe20_1000;
 const v3d_hub: u32 = 0xfec0_0000;
@@ -63,6 +64,10 @@ const ASB_ACK: u32 = 1 << 1;
 /// How many times a poll may go round before it gives up. Large enough that a working chip is
 /// never called slow, small enough that a dead one is reported in a moment rather than hanging.
 const spin_limit: u32 = 1_000_000;
+
+/// Where the report is sent. Nothing claims this port; it is simply one to listen on, and the
+/// user picks it up with a packet capture or anything that will read a datagram.
+const report_port: u16 = 9000;
 
 const Reg = struct { name: []const u8, at: u32 };
 const idents = [_]Reg{
@@ -110,7 +115,17 @@ fn mmio(at: u32) *volatile u32 {
     return @ptrFromInt(at);
 }
 
+// Everything written to the serial port is kept, so that the same report can go out over the
+// wire. The board the oracle is really for has no serial console the user can reach, so the
+// copy is the one that matters there and the port is only for running it here.
+var log: [2048]u8 = undefined;
+var log_len: usize = 0;
+
 fn putc(c: u8) void {
+    if (log_len < log.len) {
+        log[log_len] = c;
+        log_len += 1;
+    }
     const fr = mmio(uart + 0x18);
     while (fr.* & (1 << 5) != 0) {} // TXFF: wait for room
     mmio(uart).* = c;
@@ -228,6 +243,33 @@ fn arpForGateway() void {
     puts("TIMEOUT=arp\n");
 }
 
+/// Gets an address and sends everything said so far to whoever is listening. This is the point of
+/// the image: on the real board nothing above has been seen by anyone until this works.
+fn reportHome() void {
+    const ip = net.dhcpAcquire(spin_limit) orelse {
+        puts("TIMEOUT=dhcp\n");
+        return;
+    };
+    puts("DHCP=");
+    putDotted(ip);
+    putc('\n');
+    net.sendUdp(ip, net.broadcast_ip, report_port, report_port, log[0..log_len]);
+    puts("REPORTED\n");
+}
+
+fn putDotted(ip: [4]u8) void {
+    for (ip, 0..) |b, i| {
+        if (i != 0) putc('.');
+        putDec(b);
+    }
+}
+
+fn putDec(v: u8) void {
+    if (v >= 100) putc('0' + v / 100);
+    if (v >= 10) putc('0' + (v / 10) % 10);
+    putc('0' + v % 10);
+}
+
 fn putHex8(v: u8) void {
     const digits = "0123456789abcdef";
     putc(digits[v >> 4]);
@@ -262,6 +304,7 @@ export fn main() callconv(.c) void {
     // smallest thing that can fail for a real reason.
     genet.init();
     arpForGateway();
+    reportHome();
 
     puts("END\n");
 }
