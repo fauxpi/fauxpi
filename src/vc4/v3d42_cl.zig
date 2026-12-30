@@ -533,6 +533,10 @@ pub const Decoded = union(enum) {
     clipper_z_scale_and_offset: struct { scale: f32, offset: f32 },
     tile_coordinates: struct { column: u12, row: u12 },
     supertile_coordinates: struct { column: u8, row: u8 },
+    /// How big a supertile is, which the frame chooses rather than the chip fixing: a driver
+    /// starts at one tile and only grows it when the frame would need more supertiles than the
+    /// chip walks.
+    supertile_cfg: struct { width: u32, height: u32, frame_w: u32, frame_h: u32 },
     branch_to_sub_list: struct { address: u32 },
     start_address_of_generic_tile_list: struct { start: u32, end: u32 },
     multicore_tile_list_set_base: struct { address: u32 },
@@ -797,6 +801,16 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
             .column = @truncate(bits(body, 0, 8)),
             .row = @truncate(bits(body, 8, 8)),
         } },
+        .multicore_rendering_supertile_cfg => return .{
+            .supertile_cfg = .{
+                // Both sizes are written one less than they are, so the one-tile supertile a frame
+                // this size asks for is a zero on the wire
+                .width = @as(u32, @truncate(bits(body, 0, 8))) + 1,
+                .height = @as(u32, @truncate(bits(body, 8, 8))) + 1,
+                .frame_w = @truncate(bits(body, 16, 8)),
+                .frame_h = @truncate(bits(body, 24, 8)),
+            },
+        },
         .branch_to_sub_list, .branch, .branch_to_auto_chained_sub_list => return .{
             .branch_to_sub_list = .{ .address = @truncate(bits(body, 0, 32)) },
         },

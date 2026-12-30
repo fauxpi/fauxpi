@@ -372,6 +372,11 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
 const RenderState = struct {
     width: u32 = 0,
     height: u32 = 0,
+    /// How many tiles a supertile is across and down. The frame says so in its supertile
+    /// configuration; one tile is what a driver asks for until a frame grows big enough to need
+    /// more supertiles than the chip will walk, so that is where this starts.
+    supertile_w: u32 = 1,
+    supertile_h: u32 = 1,
     clear_color: u32 = 0,
     clear_z: f32 = 1.0,
     clear_stencil: u8 = 0,
@@ -480,13 +485,17 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         },
         // A supertile is a block of tiles the chip walks together. Each of its tiles is drawn in
         // turn, which is what the implicit tile list inside it would have done.
+        .supertile_cfg => |c| {
+            state.supertile_w = @max(c.width, 1);
+            state.supertile_h = @max(c.height, 1);
+        },
         .supertile_coordinates => |s| {
             const across = tilesAcross(state.width, tileExtent(&state));
             const down = tilesDown(state.height, tileExtent(&state));
-            for (0..supertile_tiles) |dy| {
-                for (0..supertile_tiles) |dx| {
-                    const col = @as(u32, s.column) * supertile_tiles + @as(u32, @intCast(dx));
-                    const row = @as(u32, s.row) * supertile_tiles + @as(u32, @intCast(dy));
+            for (0..state.supertile_h) |dy| {
+                for (0..state.supertile_w) |dx| {
+                    const col = @as(u32, s.column) * state.supertile_w + @as(u32, @intCast(dx));
+                    const row = @as(u32, s.row) * state.supertile_h + @as(u32, @intCast(dy));
                     if (col >= across or row >= down) continue;
                     try renderTile(m, &tile, &state, bin, @intCast(col), @intCast(row));
                     tile_valid = true;
@@ -511,10 +520,6 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
     };
     return tiles_drawn;
 }
-
-/// How many tiles a supertile is across and down. The chip lets a frame choose, but one of this
-/// size is what a driver picks for a single-sampled frame on a BCM2711.
-const supertile_tiles = 4;
 
 pub fn tilesAcross(width: u32, extent: u32) u32 {
     return (width + extent - 1) / extent;
@@ -3558,6 +3563,13 @@ test "a tile list is run again for every tile of the frame, not once for the fra
     s.field(r, 0, 32, Scene.tile_list);
     s.field(r, 32, 32, tile_list_end);
     r = s.op(r, .start_address_of_generic_tile_list);
+    // One supertile two tiles each way, so the single supertile below is the whole frame. Both
+    // sizes go on the wire one less than they are.
+    s.field(r, 0, 8, 1); // supertile width in tiles, less one
+    s.field(r, 8, 8, 1); // supertile height in tiles, less one
+    s.field(r, 16, 8, 1); // frame width in supertiles
+    s.field(r, 24, 8, 1); // frame height in supertiles
+    r = s.op(r, .multicore_rendering_supertile_cfg);
     r = s.op(r, .supertile_coordinates);
     const rcl_end = s.op(r, .end_of_rendering);
 
@@ -3572,6 +3584,65 @@ test "a tile list is run again for every tile of the frame, not once for the fra
             @as(u32, 0xff00_ff00),
             std.mem.readInt(u32, ram[off..][0..4], .little),
         );
+    }
+}
+
+test "a supertile is one tile unless the frame says otherwise, so each one is named in turn" {
+    // What a driver asks for: it starts at one tile and only grows the supertile when a frame
+    // would need more of them than the chip walks. A model that assumed a bigger one would draw
+    // four tiles for every one named and run off the end of the frame, leaving the tiles those
+    // runaway supertiles should have covered at the clear colour.
+    var ram: [0x40000]u8 = @splat(0);
+    const s = buildScene(&ram, 0xff00_ff00, .{ .{ 0, 0 }, .{ 256, 0 }, .{ 0, 256 } });
+    var m: mmu.Mmu = .{ .ram = &ram };
+
+    var p = binListHead(s, 2, 2);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    @memset(ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+    @memset(ram[Scene.tile_list .. Scene.tile_list + 0x100], 0);
+    const stride = tile_size * 2 * 4;
+    var t = Scene.tile_list;
+    t = s.op(t, .tile_coordinates_implicit);
+    t = s.op(t, .end_of_loads);
+    t = s.op(t, .branch_to_implicit_tile_list);
+    s.field(t, 28, 20, stride);
+    s.field(t, 64, 32, Scene.target);
+    t = s.op(t, .store_tile_buffer_general);
+    t = s.op(t, .end_of_tile_marker);
+    const tile_list_end = s.op(t, .return_from_sub_list);
+
+    var r = Scene.rcl;
+    s.field(r, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(r, 4, 4, 1);
+    s.field(r, 8, 16, tile_size * 2);
+    s.field(r, 24, 16, tile_size * 2);
+    r = s.op(r, .tile_rendering_mode_cfg);
+    s.field(r, 0, 32, Scene.tile_list);
+    s.field(r, 32, 32, tile_list_end);
+    r = s.op(r, .start_address_of_generic_tile_list);
+    // No supertile configuration at all, and only the last tile of the frame named: a driver
+    // that redraws part of a window sends just the supertiles that part covers, so the ones it
+    // leaves out are the measure of whether a supertile is the size it should be
+    s.field(r, 0, 8, 1); // supertile column
+    s.field(r, 8, 8, 1); // supertile row
+    r = s.op(r, .supertile_coordinates);
+    const rcl_end = s.op(r, .end_of_rendering);
+
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    // The one tile it names. Four tiles to a supertile would put this one's tiles at columns
+    // four to seven of a frame two wide, so the frame would come out untouched
+    try testing.expectEqual(@as(usize, 1), try runRender(&m, Scene.rcl, rcl_end, &bin));
+
+    // Drawn in the bottom right, where that tile is, and nowhere else
+    const far = Scene.target + tile_size * stride + tile_size * 4;
+    try testing.expectEqual(@as(u32, 0xff00_ff00), std.mem.readInt(u32, ram[far..][0..4], .little));
+    for ([_][2]u32{ .{ 0, 0 }, .{ tile_size, 0 }, .{ 0, tile_size } }) |at| {
+        const off = Scene.target + at[1] * stride + at[0] * 4;
+        try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[off..][0..4], .little));
     }
 }
 
