@@ -66,6 +66,7 @@ pub const Draw = struct {
     /// It travels with the draw rather than being read again at render time, because the frame
     /// may have moved the window on between the two.
     clip: ?draw_mod.ClipWindow = null,
+    depth_range: [2]f32 = .{ 0.0, 1.0 },
     /// Where the middle of the viewport sat, in 256ths of a pixel, when this draw was binned. A
     /// shader works out a position about that middle and the chip adds this, so a draw whose
     /// viewport is not at the frame's own origin lands in the wrong place without it.
@@ -295,6 +296,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     // No clip window until a packet sends one, which is not the same as a window of nothing: a
     // frame that has sent none may write anywhere.
     var current_clip: ?draw_mod.ClipWindow = null;
+    var current_depth_range: [2]f32 = .{ 0.0, 1.0 };
     // No offset until a packet sends one, which is the same as a viewport at the frame's origin.
     var current_viewport: [2]i32 = .{ 0, 0 };
     var current_attributes: u5 = 0;
@@ -336,6 +338,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
             .width = window.width,
             .height = window.height,
         },
+        .clipper_z_min_max_clipping_planes => |z| current_depth_range = .{ z.min, z.max },
         .cfg_bits => |c| current_cfg = c,
         .depth_offset => |o| current_depth_offset = o,
         .sample_state => |ss| current_sample_mask = ss.mask,
@@ -359,6 +362,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .clip = current_clip,
+                .depth_range = current_depth_range,
                 .viewport = current_viewport,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
@@ -398,6 +402,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .blend = currentBlend(current_blend_on and current_cfg.blend, current_blend_cfg, current_constant),
                 .write_mask = current_write_mask,
                 .clip = current_clip,
+                .depth_range = current_depth_range,
                 .viewport = current_viewport,
                 .point_size = current_point_size,
                 .line_width = current_line_width,
@@ -784,6 +789,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
                     .code_addr = rec.fragment.code,
                     .clip = d.clip,
+                    .depth_range = d.depth_range,
                     .blend = d.blend,
                     .write_mask = d.write_mask,
                     .depth_func = d.cfg.depth_test_function,

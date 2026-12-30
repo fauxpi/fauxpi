@@ -594,6 +594,10 @@ pub const Decoded = union(enum) {
     /// within one -- because the fraction alone cannot go negative, and a viewport may begin left
     /// of the frame. They are added up here, nothing downstream having any use for the halves.
     viewport_offset: struct { x: i32, y: i32 },
+    /// The near and far planes, in window depth rather than clip depth: the clipper works these
+    /// out for itself from the clip-space Z, but what they are compared against is the same depth
+    /// the shader writes, so a model that has the shader's depth already needs nothing else.
+    clipper_z_min_max_clipping_planes: struct { min: f32, max: f32 },
     clipper_xy_scaling: struct { x: f32, y: f32 },
     clipper_z_scale_and_offset: struct { scale: f32, offset: f32 },
     tile_coordinates: struct { column: u12, row: u12 },
@@ -925,6 +929,10 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
                 .y = coarse_y * 16384 + @as(i32, @intCast(bits(body, 32, 22))),
             } };
         },
+        .clipper_z_min_max_clipping_planes => return .{ .clipper_z_min_max_clipping_planes = .{
+            .min = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))),
+            .max = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
+        } },
         .clipper_xy_scaling => return .{ .clipper_xy_scaling = .{
             .x = @bitCast(@as(u32, @truncate(bits(body, 0, 32)))),
             .y = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
@@ -1247,6 +1255,10 @@ test "the packets a frame is made of read back as what was written" {
     b.field(32, 16, 640);
     b.field(48, 16, 480);
 
+    b.op(.clipper_z_min_max_clipping_planes);
+    b.field(0, 32, @as(u32, @bitCast(@as(f32, 0.25))));
+    b.field(32, 32, @as(u32, @bitCast(@as(f32, 0.75))));
+
     b.op(.clipper_xy_scaling);
     b.field(0, 32, @as(u32, @bitCast(@as(f32, 640.0 * 8.0))));
     b.field(32, 32, @as(u32, @bitCast(@as(f32, -480.0 * 8.0))));
@@ -1273,6 +1285,10 @@ test "the packets a frame is made of read back as what was written" {
     const clip = (try w.next()).?.clip_window;
     try testing.expectEqual(@as(u16, 640), clip.width);
     try testing.expectEqual(@as(u16, 480), clip.height);
+
+    const planes = (try w.next()).?.clipper_z_min_max_clipping_planes;
+    try testing.expectEqual(@as(f32, 0.25), planes.min);
+    try testing.expectEqual(@as(f32, 0.75), planes.max);
 
     const scale = (try w.next()).?.clipper_xy_scaling;
     try testing.expectEqual(@as(f32, 5120.0), scale.x);

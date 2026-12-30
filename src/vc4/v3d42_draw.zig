@@ -905,6 +905,15 @@ pub const RasterOptions = struct {
     /// come to the same thing, but a frame that has never sent one is the state a core starts
     /// in, which is not something this has to invent a rectangle for.
     clip: ?ClipWindow = null,
+    /// The near and far planes, as window depth. The chip clips a primitive against these before
+    /// it is rasterised; a sample whose depth falls outside them is exactly a sample the clipped
+    /// primitive would not have covered, and the depth is interpolated the same way whether the
+    /// primitive was cut or not, so discarding the sample here leaves the same picture as cutting
+    /// the triangle would. What it does not model is the clip in X and Y: the guardband is wider
+    /// than the clip window, so a primitive cut against it loses nothing that would have shown.
+    ///
+    /// A frame that never sends the packet gets the range the driver would have asked for.
+    depth_range: [2]f32 = .{ 0.0, 1.0 },
     /// Where the fragment shader's own program sits in the core's address space. A branch that
     /// names an absolute target is naming an address there, so without this a shader that takes
     /// one goes nowhere: the vertex stages have always passed it, and this stage had not.
@@ -1278,8 +1287,21 @@ const Batch = struct {
         if (self.depth_offset == 0) return z;
         // Clamped back into the range, because a depth outside it is not a depth: the buffer
         // holds what is between the near and far planes and nothing else, and an offset pushed
-        // far enough would otherwise send a fragment behind everything or in front of it.
-        return @min(1.0, @max(0.0, z + self.depth_offset));
+        // far enough would otherwise send a fragment behind everything or in front of it. The
+        // planes are the frame's own, not nought and one, since a driver may hand the viewport a
+        // shallower range than the whole of it.
+        const lo = @min(self.opts.depth_range[0], self.opts.depth_range[1]);
+        const hi = @max(self.opts.depth_range[0], self.opts.depth_range[1]);
+        return @min(hi, @max(lo, z + self.depth_offset));
+    }
+
+    /// Whether a sample at depth `z` is inside the near and far planes. The offset has already
+    /// been applied and clamped by then, so this catches the primitive the clipper would have
+    /// cut rather than one an offset pushed out.
+    fn insidePlanes(self: *const Batch, z: f32) bool {
+        const lo = @min(self.opts.depth_range[0], self.opts.depth_range[1]);
+        const hi = @max(self.opts.depth_range[0], self.opts.depth_range[1]);
+        return z >= lo and z <= hi;
     }
 
     /// Adds a two-by-two quad of pixels, if the triangle covers any of them. All four go in,
@@ -1355,6 +1377,10 @@ const Batch = struct {
             const b = self.weightsAt(fx + off[0], fy + off[1]) orelse continue;
             const i = self.tile.index(x, y, @intCast(s));
             const z = self.depthAt(b);
+            // Outside the near or far plane the clipper would have cut this away, so there is
+            // nothing here to test or to write -- not even a stencil operation, since the sample
+            // was never part of the primitive.
+            if (!self.insidePlanes(z)) continue;
 
             // Stencil first, then depth, and each failure has its own operation. A sample
             // settled here never reaches the shader, so its operation is applied now; the one
@@ -1651,6 +1677,89 @@ test "a varying is interpolated against W, not across the screen" {
     // that is the constant term the shader adds, so it cannot drift
     try testing.expectApproxEqAbs(@as(f32, 0.25), channelOf(deep_tile.at(0, 0), 0), 0.05);
     try testing.expectApproxEqAbs(@as(f32, 0.25), channelOf(flat_tile.at(0, 0), 0), 0.05);
+}
+
+test "a primitive outside the near or far plane is not drawn at all" {
+    // The clipper cuts a primitive against the two planes before anything is rasterised, so a
+    // triangle wholly beyond one of them covers nothing -- not "fails the depth test", which is a
+    // different thing a frame can turn off. A model that only ever tested against the buffer
+    // would draw this one, since an empty buffer at one lets anything nearer through.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const red = colorUniforms(0xff00_0000);
+
+    for ([_]f32{ 1.5, -0.5 }) |beyond| {
+        var tile: Tile = .{};
+        tile.clearWord(0, 1.0, 0);
+        const a: ShadedVertex = .{ .pos = pack(0, 0), .z = beyond };
+        const b: ShadedVertex = .{ .pos = pack(40, 0), .z = beyond };
+        const c: ShadedVertex = .{ .pos = pack(0, 40), .z = beyond };
+        // The test turned off as well, so that nothing but the planes can be keeping it out.
+        try rasterizeTriangle(fs, &red, null, &tile, a, b, c, .{ .depth_func = .always });
+        try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
+    }
+
+    // And inside them the same triangle draws, so the check above is about where it sits and not
+    // about the frame being unable to draw at all.
+    var tile: Tile = .{};
+    tile.clearWord(0, 1.0, 0);
+    const a: ShadedVertex = .{ .pos = pack(0, 0), .z = 0.5 };
+    const b: ShadedVertex = .{ .pos = pack(40, 0), .z = 0.5 };
+    const c: ShadedVertex = .{ .pos = pack(0, 40), .z = 0.5 };
+    try rasterizeTriangle(fs, &red, null, &tile, a, b, c, .{ .depth_func = .always });
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(4, 4));
+}
+
+test "a primitive crossing a plane is drawn on the near side of it and not the far" {
+    // The half that matters: cutting a triangle against a plane leaves the part inside, so a
+    // triangle that runs from inside to outside is drawn for part of its length. A model that
+    // threw away a primitive with any vertex outside would lose the part that should show.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const red = colorUniforms(0xff00_0000);
+    var tile: Tile = .{};
+    tile.clearWord(0, 1.0, 0);
+
+    // Depth runs from nought at the left edge to two at the right, so it passes the far plane
+    // half way across.
+    const a: ShadedVertex = .{ .pos = pack(0, 0), .z = 0.0 };
+    const b: ShadedVertex = .{ .pos = pack(40, 0), .z = 2.0 };
+    const c: ShadedVertex = .{ .pos = pack(0, 40), .z = 0.0 };
+    try rasterizeTriangle(fs, &red, null, &tile, a, b, c, .{ .depth_func = .always });
+
+    // Near the left edge, inside: drawn. Past half way, outside: not.
+    try testing.expectEqual(@as(u32, 0xff00_0000), tile.at(2, 2));
+    try testing.expectEqual(@as(u32, 0), tile.at(30, 2));
+}
+
+test "the planes a frame sends are the ones the clipper uses" {
+    // A driver may hand the viewport a shallower range than the whole of it, and then a depth
+    // nought and one would have let through is outside the frame's own planes. A model with the
+    // range written in would draw a primitive the chip clips away.
+    var buf: [8]qpu.Inst = undefined;
+    const fs = flatShader(&buf);
+    const red = colorUniforms(0xff00_0000);
+
+    var tile: Tile = .{};
+    tile.clearWord(0, 1.0, 0);
+    const a: ShadedVertex = .{ .pos = pack(0, 0), .z = 0.75 };
+    const b: ShadedVertex = .{ .pos = pack(40, 0), .z = 0.75 };
+    const c: ShadedVertex = .{ .pos = pack(0, 40), .z = 0.75 };
+    try rasterizeTriangle(fs, &red, null, &tile, a, b, c, .{
+        .depth_func = .always,
+        .depth_range = .{ 0.0, 0.5 },
+    });
+    try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
+
+    // The planes the other way up, which is what a driver sends for a reversed depth range: the
+    // same range, so the same primitive is still outside it.
+    var flipped: Tile = .{};
+    flipped.clearWord(0, 1.0, 0);
+    try rasterizeTriangle(fs, &red, null, &flipped, a, b, c, .{
+        .depth_func = .always,
+        .depth_range = .{ 0.5, 0.0 },
+    });
+    try testing.expectEqual(@as(u32, 0), flipped.at(4, 4));
 }
 
 test "a fragment behind what is already drawn is thrown away" {
