@@ -798,6 +798,11 @@ pub const RasterOptions = struct {
     depth_func: cl.CompareFunc = .less,
     /// Whether a fragment that passes writes its depth back.
     depth_update: bool = true,
+    /// How far to shift this primitive's depth before testing and writing it, or null to shift it
+    /// not at all. Both the Cfg Bits switch and the Depth Offset packet have to have arrived: a
+    /// driver sends the packet once and turns the switch on and off around the draws that want
+    /// it, so a model that went by the packet alone would offset every later draw in the frame.
+    depth_offset: ?cl.DepthOffset = null,
     /// Which facings are drawn, and which winding is the front. Neither drawn is how a driver
     /// discards the rasteriser's output; both is no culling at all.
     draw_forward: bool = true,
@@ -1068,6 +1073,7 @@ pub fn rasterizeTriangle(
         .v = .{ v0, v1, v2 },
         .sign = sign,
         .area = area,
+        .depth_offset = if (opts.depth_offset) |o| depthOffsetOf(o, v0, v1, v2) else 0,
         .opts = opts,
         .memory = memory,
         // The stencil follows the primitive's own facing, which is settled here once for the
@@ -1095,6 +1101,39 @@ pub fn rasterizeTriangle(
     try batch.flush(fs_program, fs_uniforms);
 }
 
+/// How far a triangle's depth is shifted, by the rule the chip and OpenGL share: the factor
+/// multiplies the steepest the depth changes across a pixel, and the units multiply the smallest
+/// step the depth buffer has.
+///
+/// The slope is the larger of the two partial derivatives rather than their length. That is the
+/// approximation the specification allows and the hardware takes, and it is the generous one: a
+/// surface seen almost edge on is pushed further than its true gradient asks for, which is what a
+/// decal on a steep wall needs if it is not to sink into it.
+///
+/// A degenerate triangle has no plane and so no slope. Its offset is the units alone, which costs
+/// nothing to work out and keeps the arithmetic away from a division by nought.
+fn depthOffsetOf(o: cl.DepthOffset, v0: ShadedVertex, v1: ShadedVertex, v2: ShadedVertex) f32 {
+    // Two to the minus twenty-fourth: the step of a 24-bit depth buffer, which is the step this
+    // chip counts the units in whatever the buffer it is drawing into really holds.
+    const step: f32 = 1.0 / @as(f32, 1 << 24);
+
+    const twice_area = (v1.x() - v0.x()) * (v2.y() - v0.y()) - (v2.x() - v0.x()) * (v1.y() - v0.y());
+    var slope: f32 = 0;
+    if (twice_area != 0) {
+        const dzdx = ((v1.z - v0.z) * (v2.y() - v0.y()) - (v2.z - v0.z) * (v1.y() - v0.y())) / twice_area;
+        const dzdy = ((v2.z - v0.z) * (v1.x() - v0.x()) - (v1.z - v0.z) * (v2.x() - v0.x())) / twice_area;
+        slope = @max(@abs(dzdx), @abs(dzdy));
+    }
+
+    const offset = o.factor * slope + o.units * step;
+    // The limit caps the offset on whichever side it is itself: a driver that wants no cap sends
+    // nought, and one that has not thought about it may send a NaN, which compares false against
+    // both of these and so caps nothing either.
+    if (o.limit > 0) return @min(offset, o.limit);
+    if (o.limit < 0) return @max(offset, o.limit);
+    return offset;
+}
+
 fn clampToTile(coord: f32, size: u32) u32 {
     if (coord <= 0) return 0;
     const c: u32 = @intFromFloat(coord);
@@ -1113,6 +1152,9 @@ const Batch = struct {
     shares: [3]bool = @splat(true),
     /// The stencil test this triangle's facing asked for, if any.
     stencil: ?cl.StencilCfg = null,
+    /// What this triangle's depth offset works out to. It is one number for the whole triangle
+    /// because the steepest slope it is built from is a property of the plane, not of a pixel.
+    depth_offset: f32 = 0,
 
     memory: ?*mmu.Mmu = null,
 
@@ -1159,7 +1201,12 @@ const Batch = struct {
     }
 
     fn depthAt(self: *const Batch, b: [3]f32) f32 {
-        return b[0] * self.v[0].z + b[1] * self.v[1].z + b[2] * self.v[2].z;
+        const z = b[0] * self.v[0].z + b[1] * self.v[1].z + b[2] * self.v[2].z;
+        if (self.depth_offset == 0) return z;
+        // Clamped back into the range, because a depth outside it is not a depth: the buffer
+        // holds what is between the near and far planes and nothing else, and an offset pushed
+        // far enough would otherwise send a fragment behind everything or in front of it.
+        return @min(1.0, @max(0.0, z + self.depth_offset));
     }
 
     /// Adds a two-by-two quad of pixels, if the triangle covers any of them. All four go in,
@@ -1923,6 +1970,56 @@ test "alpha is blended by its own mode, not the colour's" {
 /// read back out of the packed word, so the position has to go in through the same packing.
 fn vertexAt(px: f32, py: f32) ShadedVertex {
     return .{ .pos = packXy(px, py) };
+}
+
+test "a depth offset is the slope times a factor plus the buffer's own step times the units" {
+    // A vertex at a depth, so that a triangle has a plane to take a slope from.
+    const at = struct {
+        fn v(px: f32, py: f32, z: f32) ShadedVertex {
+            var out = vertexAt(px, py);
+            out.z = z;
+            return out;
+        }
+    }.v;
+
+    // Two to the minus twenty-fourth is the step the units are counted in: the 24-bit buffer's,
+    // whatever the buffer being drawn into really holds. Mesa is what settles that -- it scales
+    // the units it sends by 256 for a 16-bit buffer, which only works out against this step.
+    //
+    // Written out rather than taken from the source, so that this holds the constant down: a test
+    // that said `1.0 / (1 << 24)` as well would agree with the model however the model was wrong.
+    const step: f32 = 0.000000059604644775390625;
+    try testing.expectEqual(step, 1.0 / @as(f32, 1 << 24));
+
+    // Flat: no slope at all, so the factor buys nothing and the units are the whole of it.
+    const flat = [3]ShadedVertex{ at(0, 0, 0.5), at(10, 0, 0.5), at(0, 10, 0.5) };
+    try testing.expectEqual(@as(f32, 0), depthOffsetOf(.{ .factor = 100, .units = 0, .limit = 0 }, flat[0], flat[1], flat[2]));
+    try testing.expectEqual(2 * step, depthOffsetOf(.{ .factor = 100, .units = 2, .limit = 0 }, flat[0], flat[1], flat[2]));
+
+    // Sloped: the depth climbs by a tenth over ten pixels of x and not at all over y, so the
+    // steepest slope is a hundredth and a factor of one buys exactly that.
+    const sloped = [3]ShadedVertex{ at(0, 0, 0.5), at(10, 0, 0.6), at(0, 10, 0.5) };
+    const slope = depthOffsetOf(.{ .factor = 1, .units = 0, .limit = 0 }, sloped[0], sloped[1], sloped[2]);
+    try testing.expectApproxEqAbs(@as(f32, 0.01), slope, 1e-6);
+    // And the two halves add rather than one replacing the other.
+    const both = depthOffsetOf(.{ .factor = 1, .units = 1, .limit = 0 }, sloped[0], sloped[1], sloped[2]);
+    try testing.expectApproxEqAbs(0.01 + step, both, 1e-6);
+
+    // The steeper of the two directions is what counts, not their length: a slope in y alone
+    // reads the same as the same slope in x.
+    const steep_y = [3]ShadedVertex{ at(0, 0, 0.5), at(10, 0, 0.5), at(0, 10, 0.6) };
+    try testing.expectApproxEqAbs(@as(f32, 0.01), depthOffsetOf(.{ .factor = 1, .units = 0, .limit = 0 }, steep_y[0], steep_y[1], steep_y[2]), 1e-6);
+
+    // A positive limit caps from above and a negative one from below; nought caps nothing, which
+    // is what a driver that does not use the limit sends.
+    try testing.expectApproxEqAbs(@as(f32, 0.005), depthOffsetOf(.{ .factor = 1, .units = 0, .limit = 0.005 }, sloped[0], sloped[1], sloped[2]), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.01), depthOffsetOf(.{ .factor = 1, .units = 0, .limit = 0.02 }, sloped[0], sloped[1], sloped[2]), 1e-6);
+    const pushed_back = depthOffsetOf(.{ .factor = -1, .units = 0, .limit = -0.005 }, sloped[0], sloped[1], sloped[2]);
+    try testing.expectApproxEqAbs(@as(f32, -0.005), pushed_back, 1e-6);
+
+    // A degenerate triangle has no plane, so no slope to scale -- and no division by nought.
+    const degenerate = [3]ShadedVertex{ at(5, 5, 0.5), at(5, 5, 0.5), at(5, 5, 0.5) };
+    try testing.expectEqual(step, depthOffsetOf(.{ .factor = 1000, .units = 1, .limit = 0 }, degenerate[0], degenerate[1], degenerate[2]));
 }
 
 const Bounds = struct { x0: f32, y0: f32, x1: f32, y1: f32 };

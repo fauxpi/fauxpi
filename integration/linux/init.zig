@@ -189,6 +189,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_compute", .run = v3d42Compute },
     .{ .name = "v3d42_tile_list", .run = v3d42TileList },
     .{ .name = "v3d42_indexed", .run = v3d42Indexed },
+    .{ .name = "v3d42_raster", .run = v3d42Raster },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -759,6 +760,84 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// The three pieces of rasteriser state that a frame sets and a renderer has to act on: the
+/// depth offset, wireframe, and a render list that reaches its stores through a branch.
+///
+/// All three were packets this model read and then ignored, which is the worst shape a gap takes:
+/// a driver sends them, nothing complains, and the picture is wrong in a way that looks like a
+/// bug somewhere else. So each case here is chosen so that ignoring the state gives a different
+/// picture rather than no picture.
+fn v3d42Raster(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    // The depth offset. The triangle's own vertices sit at a depth of a half, and the buffer is
+    // cleared to exactly that, so a `less` test refuses the fragment: an offset towards the
+    // viewer is the only thing that can let it through.
+    {
+        const Case = struct { what: []const u8, on: bool, units: f32, drawn: bool };
+        for ([_]Case{
+            // The packet without the switch does nothing, however large: a driver leaves the
+            // packet in place and turns the switch on around the draws that want it.
+            .{ .what = "an offset packet with the switch off", .on = false, .units = -200000, .drawn = false },
+            .{ .what = "the switch on with nothing to offset by", .on = true, .units = 0, .drawn = false },
+            .{ .what = "an offset towards the viewer", .on = true, .units = -100000, .drawn = true },
+            .{ .what = "an offset away from the viewer", .on = true, .units = 100000, .drawn = false },
+        }) |c| {
+            f.reset();
+            f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{
+                .cfg = .{ .depth_test = 1, .z_updates = true, .depth_offset = c.on },
+                .depth_offset = .{ .units = c.units },
+                .clear_depth = 0.5,
+            }));
+            expectPixel(&f, 20, 20, if (c.drawn) drawn else clear, c.what);
+        }
+        r.add("depth_offset", 1);
+    }
+
+    // Wireframe. The triangle is drawn twice, once each way, and what tells them apart is the
+    // hole in the middle -- a model that ignored the bit draws a solid triangle both times.
+    {
+        for ([_]bool{ false, true }) |wireframe| {
+            f.reset();
+            f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{
+                .cfg = .{ .wireframe = wireframe },
+                .line_width = 3,
+            }));
+            const what = if (wireframe) "a wireframe triangle" else "a solid triangle";
+            // An edge belongs to the triangle either way.
+            expectPixel(&f, 60, 8, drawn, what);
+            // Well inside, where three-pixel edges do not reach.
+            expectPixel(&f, 30, 30, if (wireframe) clear else drawn, what);
+        }
+        r.add("wireframe", 1);
+    }
+
+    // A render list that branches into a sub-list for each tile's store and returns from it. If
+    // the branch went nowhere the frame stores nothing; if the return went astray the first tile
+    // stores and the rest do not, so every tile is checked.
+    {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{
+            .store_via_branch = true,
+        }));
+        for ([4][2]u32{ .{ 20, 20 }, .{ 100, 20 }, .{ 20, 100 }, .{ 100, 100 } }) |at| {
+            const got = f.pixel(at[0], at[1]);
+            if (got == 0) {
+                fail("the tile holding {d},{d} stored nothing: its branch or its return went astray", .{ at[0], at[1] });
+            }
+        }
+        // And what it stored is the picture, not merely something.
+        expectPixel(&f, 20, 20, drawn, "a store reached through a branch");
+        expectPixel(&f, 100, 100, clear, "a store reached through a branch");
+        r.add("store_via_branch", 1);
     }
 }
 

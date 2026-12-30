@@ -44,6 +44,9 @@ pub const rcl: u32 = 0x0400;
 /// sub-list -- between the implicit coordinates and the branch into the tile's own primitives --
 /// and a load in the render list proper would arrive after the tile had already been drawn.
 pub const tile_list: u32 = rcl + 0x200;
+/// A block the render list branches into and returns from, for a frame that puts its stores in a
+/// sub-list rather than writing them out tile by tile.
+pub const sub_list: u32 = rcl + 0x300;
 pub const rec: u32 = 0x0c00;
 pub const vs: u32 = 0x0e00;
 pub const cs: u32 = 0x1000;
@@ -378,6 +381,11 @@ pub const Cfg = struct {
     /// is multisampled -- without it the four samples all sit at the centre and stand or fall
     /// together, which gives back the hard edges the samples were meant to soften.
     oversample: u2 = 0,
+    /// The switch for the depth offset. The amount comes from its own packet, so a frame needs
+    /// both: this is what a driver turns on and off around the draws that want it.
+    depth_offset: bool = false,
+    /// Draw a triangle as its three edges rather than filled.
+    wireframe: bool = false,
 };
 
 /// What a `blend_cfg` packet says. Zero and one are the first two factors, and add is the first
@@ -449,6 +457,16 @@ pub const Options = struct {
     /// Clear the tile buffer inside the tile list, after the loads are over. A frame that does
     /// both says which of the two the chip ends up with: the clear comes second and wins.
     clear_in_tile_list: bool = false,
+    /// How much to shift a primitive's depth by, as the factor on its steepest slope and the
+    /// units of the depth buffer's own smallest step. The switch in `cfg` has to be on as well.
+    depth_offset: ?struct { factor: f32 = 0, units: f32 = 0, limit: f32 = 0 } = null,
+    /// What the depth buffer is cleared to, where that is not the far plane. A frame that means
+    /// to test against a depth has to put one there first.
+    clear_depth: ?f32 = null,
+    /// Put each tile's store in a sub-list the render list branches into, rather than in the
+    /// render list itself. What this exercises is the branch and the return that undoes it: a
+    /// frame whose return went astray stores its first tile and loses the rest.
+    store_via_branch: bool = false,
 };
 
 /// Builds the whole frame: one triangle in `color` over a background of `clear`.
@@ -508,6 +526,14 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     b.field(p, 5, 27, (base + rec) >> 5);
     p = b.op(p, .gl_shader_state);
 
+    if (opts.depth_offset) |o| {
+        // Both halves are f187: the top sixteen bits of an ordinary float, which is what the
+        // chip reads a scale factor as.
+        b.field(p, 0, 16, @as(u32, @bitCast(o.factor)) >> 16);
+        b.field(p, 16, 16, @as(u32, @bitCast(o.units)) >> 16);
+        b.field(p, 32, 32, @as(u32, @bitCast(o.limit)));
+        p = b.op(p, .depth_offset);
+    }
     if (opts.cfg) |c| {
         if (c.forward_facing) b.field(p, 0, 1, 1);
         if (c.reverse_facing) b.field(p, 1, 1, 1);
@@ -518,6 +544,8 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         if (c.blend) b.field(p, 19, 1, 1);
         if (c.point_fill) b.field(p, 20, 1, 1);
         if (c.oversample != 0) b.field(p, 6, 2, c.oversample);
+        if (c.depth_offset) b.field(p, 3, 1, 1);
+        if (c.wireframe) b.field(p, 11, 1, 1);
         p = b.op(p, .cfg_bits);
     }
     if (opts.blend) |bl| {
@@ -614,6 +642,12 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     b.field(p, 8, 32, clear);
     p = b.op(p, .tile_rendering_mode_cfg);
 
+    if (opts.clear_depth) |z| {
+        b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.zs_clear_values));
+        b.field(p, 16, 32, @as(u32, @bitCast(z)));
+        p = b.op(p, .tile_rendering_mode_cfg);
+    }
+
     const store = struct {
         fn emit(bb: Builder, at: u32, ms: bool) u32 {
             bb.field(at, 0, 4, 0); // colour buffer zero
@@ -656,6 +690,13 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         b.field(p, 8, 8, 0);
         p = b.op(p, .supertile_coordinates);
     } else {
+        // The store, either written out for each tile or written once in a sub-list that each
+        // tile branches into. The chip stores whichever tile was named last, so one shared store
+        // serves them all: what the branch has to get right is coming back for the next one.
+        if (opts.store_via_branch) {
+            const after = store(b, sub_list, opts.multisample);
+            _ = b.op(after, .return_from_sub_list);
+        }
         const rows = if (opts.multisample) height / ms_tile_size else down;
         const cols = if (opts.multisample) width / ms_tile_size else across;
         for (0..rows) |row| {
@@ -663,7 +704,12 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
                 b.field(p, 0, 12, @intCast(col));
                 b.field(p, 12, 12, @intCast(row));
                 p = b.op(p, .tile_coordinates);
-                p = store(b, p, opts.multisample);
+                if (opts.store_via_branch) {
+                    b.field(p, 0, 32, base + sub_list);
+                    p = b.op(p, .branch_to_sub_list);
+                } else {
+                    p = store(b, p, opts.multisample);
+                }
             }
         }
     }

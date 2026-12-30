@@ -79,6 +79,9 @@ pub const Draw = struct {
     /// master switches for blending and stencil -- the Cfg Bits packet in force when the draw
     /// was recorded.
     cfg: cl.CfgBits = cl.CfgBits.default,
+    /// The depth offset this draw was given, already decided by the Cfg Bits switch: null where
+    /// the switch is off, whatever packet the frame sent earlier.
+    depth_offset: ?cl.DepthOffset = null,
     /// Which of a multisampled pixel's samples this draw writes, from Sample State.
     sample_mask: u4 = 0xf,
     /// The stencil test each facing was given, or null where the master switch in Cfg Bits is
@@ -176,18 +179,29 @@ fn primitiveVertices(m: *mmu.Mmu, d: Draw, p: u32, corners: u8) ?[3]u32 {
     return out;
 }
 
+/// What a primitive is rasterised as: the triangles, and whether they have a facing of their own.
+const Rasterised = struct {
+    count: usize = 0,
+    /// A point or a line has no facing: the quad it was widened into winds whichever way its ends
+    /// happened to fall, and the chip takes all of them as front facing. A wireframe triangle has
+    /// none either, for the same reason -- but its facing has already been judged, on the triangle
+    /// it came from, before it was taken apart.
+    has_facing: bool = true,
+};
+
 /// The triangles primitive `p` of a draw is rasterised as, written into `out`, and how many of
 /// them there are.
 ///
-/// A triangle is itself. A point becomes a square and a line a quad, because the chip has one
-/// rasteriser and it rasterises triangles: a model that left them as they came would draw a point
-/// and a line as nothing at all.
+/// A triangle is itself, unless the frame asked for wireframe, when it becomes its three edges.
+/// A point becomes a square and a line a quad, because the chip has one rasteriser and it
+/// rasterises triangles: a model that left them as they came would draw a point and a line as
+/// nothing at all.
 fn primitiveTriangles(
     d: Draw,
     disable_implicit: bool,
     shaded: []const draw_mod.ShadedVertex,
-    out: *[2][3]draw_mod.ShadedVertex,
-) usize {
+    out: *[max_primitive_triangles][3]draw_mod.ShadedVertex,
+) Rasterised {
     const prim = cl.primitiveOf(d.mode);
     const shift = draw_mod.implicitVaryings(prim, disable_implicit);
     switch (prim) {
@@ -195,20 +209,48 @@ fn primitiveTriangles(
             // A shader that writes each point's own size overrides the list's, which is what the
             // record's flag is for: a draw of stars all one size needs neither.
             const size = shaded[0].point_size orelse d.point_size;
-            out.* = draw_mod.pointTriangles(shaded[0], size, shift) orelse return 0;
-            return 2;
+            const pair = draw_mod.pointTriangles(shaded[0], size, shift) orelse return .{};
+            out[0] = pair[0];
+            out[1] = pair[1];
+            return .{ .count = 2, .has_facing = false };
         },
         .lines, .line_loop, .line_strip => {
-            out.* = draw_mod.lineTriangles(shaded[0], shaded[1], d.line_width, shift) orelse return 0;
-            return 2;
+            const pair = draw_mod.lineTriangles(shaded[0], shaded[1], d.line_width, shift) orelse return .{};
+            out[0] = pair[0];
+            out[1] = pair[1];
+            return .{ .count = 2, .has_facing = false };
         },
         .triangles, .triangle_strip, .triangle_fan => {
-            out[0] = .{ shaded[0], shaded[1], shaded[2] };
-            return 1;
+            if (!d.cfg.wireframe) {
+                out[0] = .{ shaded[0], shaded[1], shaded[2] };
+                return .{ .count = 1 };
+            }
+
+            // The culling happens here rather than in the rasteriser, because by the time the
+            // edges reach it there is no triangle left to judge: three quads wound however their
+            // ends fell. A frame that culled back faces and drew them in wireframe anyway would
+            // show the inside of everything.
+            const cw = draw_mod.isClockwise(shaded[0], shaded[1], shaded[2]);
+            const forward = cw == d.cfg.clockwise;
+            if (!(if (forward) d.cfg.forward_facing else d.cfg.reverse_facing)) return .{};
+
+            // Each edge is a line of the frame's own width, which is what the chip draws a
+            // wireframe with -- there is no separate wireframe width.
+            var n: usize = 0;
+            for ([3][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 0 } }) |e| {
+                const pair = draw_mod.lineTriangles(shaded[e[0]], shaded[e[1]], d.line_width, shift) orelse continue;
+                out[n] = pair[0];
+                out[n + 1] = pair[1];
+                n += 2;
+            }
+            return .{ .count = n, .has_facing = false };
         },
-        _ => return 0,
+        _ => return .{},
     }
 }
+
+/// The most triangles one primitive turns into: a wireframe triangle's three edges, two apiece.
+const max_primitive_triangles = 6;
 
 /// What the bin list said about the frame.
 pub const BinResult = struct {
@@ -259,6 +301,10 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
     var current_point_size: f32 = 1;
     var current_line_width: f32 = 1;
     var current_cfg: cl.CfgBits = cl.CfgBits.default;
+    // No offset until a packet gives one. The switch in Cfg Bits is separate, so a frame that
+    // turns it on without having sent a packet offsets by nothing, which is what the chip's own
+    // registers do at the start of a frame.
+    var current_depth_offset: cl.DepthOffset = .{ .factor = 0, .units = 0, .limit = 0 };
     // Every sample written, until a Sample State packet narrows it.
     var current_sample_mask: u4 = 0xf;
     // No stencil test for either facing, until a packet gives one. A driver whose facings agree
@@ -291,6 +337,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
             .height = window.height,
         },
         .cfg_bits => |c| current_cfg = c,
+        .depth_offset => |o| current_depth_offset = o,
         .sample_state => |ss| current_sample_mask = ss.mask,
         .stencil_cfg => |st| {
             if (st.front) current_stencil_front = st;
@@ -316,6 +363,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
+                .depth_offset = if (current_cfg.depth_offset) current_depth_offset else null,
                 .sample_mask = current_sample_mask,
                 // The master switch in Cfg Bits decides whether the packets count at all, the
                 // same way blending needs both its switch and its mask.
@@ -354,6 +402,7 @@ pub fn runBin(m: *mmu.Mmu, start: u32, end: u32) Error!BinResult {
                 .point_size = current_point_size,
                 .line_width = current_line_width,
                 .cfg = current_cfg,
+                .depth_offset = if (current_cfg.depth_offset) current_depth_offset else null,
                 .sample_mask = current_sample_mask,
                 // The master switch in Cfg Bits decides whether the packets count at all, the
                 // same way blending needs both its switch and its mask.
@@ -698,9 +747,9 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                 v.pos[1] +%= d.viewport[1];
             }
 
-            var tris: [2][3]draw_mod.ShadedVertex = undefined;
-            const n = primitiveTriangles(d, rec.disable_implicit_point_line_varyings, shaded[0..corners], &tris);
-            for (tris[0..n]) |t| {
+            var tris: [max_primitive_triangles][3]draw_mod.ShadedVertex = undefined;
+            const as = primitiveTriangles(d, rec.disable_implicit_point_line_varyings, shaded[0..corners], &tris);
+            for (tris[0..as.count]) |t| {
                 const span = draw_mod.tileSpan(t[0], t[1], t[2], extent, extent, across, down);
                 if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
@@ -710,12 +759,11 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const Rende
                     .write_mask = d.write_mask,
                     .depth_func = d.cfg.depth_test_function,
                     .depth_update = d.cfg.z_updates,
+                    .depth_offset = d.depth_offset,
                     .draw_forward = d.cfg.forward_facing,
                     .draw_reverse = d.cfg.reverse_facing,
                     .front_is_clockwise = d.cfg.clockwise,
-                    // A point or a line has no facing of its own: the quad it was widened into
-                    // winds whichever way its ends happened to fall.
-                    .has_facing = corners == 3,
+                    .has_facing = as.has_facing,
                     .samples = tile.samples,
                     // The tile buffer is multisampled by the rendering mode configuration and
                     // the rasteriser is oversampled by Cfg Bits. Both, and a draw's edges come
@@ -1259,6 +1307,194 @@ test "a frame with no load starts at the clear colour" {
     const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
     _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
     try testing.expectEqual(clear, pixelAt(ram, 50, 50, 1));
+}
+
+/// A one-tile render list that clears the colour and the depth to what it is given. The depth
+/// matters to the depth-offset test, which turns on the fact that a fragment at exactly the
+/// depth already there fails a `less` test and one nudged in front of it passes.
+fn clearingRenderList(s: Scene, clear: u32, clear_z: f32) u32 {
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, tile_size);
+    s.field(p, 24, 16, tile_size);
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 32, clear);
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.zs_clear_values));
+    s.field(p, 16, 32, @as(u32, @bitCast(clear_z)));
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 12, 0);
+    s.field(p, 12, 12, 0);
+    p = s.op(p, .tile_coordinates);
+    s.field(p, 0, 4, 0);
+    s.field(p, 4, 3, @backingInt(cl.MemoryFormat.raster));
+    s.field(p, 28, 20, tile_size * 4);
+    s.field(p, 64, 32, Scene.target);
+    p = s.op(p, .store_tile_buffer_general);
+    return s.op(p, .end_of_rendering);
+}
+
+test "a depth offset decides a fight between a fragment and the depth already there" {
+    // The arithmetic has its own test; this is about whether the offset reaches the depth test at
+    // all, and whether the switch in Cfg Bits is what turns it on. The triangle sits at exactly
+    // the depth the tile was cleared to, so a `less` test refuses it -- and an offset towards the
+    // viewer is the only thing that can let it through.
+    const colour: u32 = 0xff33_6699;
+    const clear: u32 = 0xff00_0000;
+
+    const Case = struct { offset_on: bool, units: f32, drawn: bool };
+    for ([_]Case{
+        // No switch, so the packet is ignored however big the offset in it: a driver sends one
+        // packet and turns the switch on and off around the draws that want it.
+        .{ .offset_on = false, .units = -200000, .drawn = false },
+        // The switch on but nothing to offset by: the fragment still ties and still loses.
+        .{ .offset_on = true, .units = 0, .drawn = false },
+        // Towards the viewer, by a hundred thousand of the buffer's own steps.
+        .{ .offset_on = true, .units = -100000, .drawn = true },
+        // And away from it, which cannot help a fragment that was already losing.
+        .{ .offset_on = true, .units = 100000, .drawn = false },
+    }) |c| {
+        const ram = try testing.allocator.alloc(u8, 0x20000);
+        defer testing.allocator.free(ram);
+        @memset(ram, 0);
+        const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 54, 4 }, .{ 4, 54 } });
+        var m: mmu.Mmu = .{ .ram = ram };
+
+        var p = binListHead(s, 1, 1);
+        s.field(p, 0, 16, @as(u32, @bitCast(@as(f32, 0))) >> 16); // factor: no slope to scale
+        s.field(p, 16, 16, @as(u32, @bitCast(c.units)) >> 16);
+        s.field(p, 32, 32, 0); // no limit
+        p = s.op(p, .depth_offset);
+        p = cfgBits(s, p, .{
+            .forward_facing = true,
+            .reverse_facing = true,
+            .clockwise = true,
+            .depth_offset = c.offset_on,
+            .line_rasterization = .diamond_exit,
+            .oversample = 0,
+            .wireframe = false,
+            .depth_test_function = .less,
+            .z_updates = true,
+            .early_z = false,
+            .early_z_updates = false,
+            .stencil = false,
+            .blend = false,
+            .point_fill = false,
+            .provoking_vertex = false,
+        });
+        s.field(p, 0, 8, 4);
+        s.field(p, 8, 32, 3);
+        p = s.op(p, .vertex_array_prims);
+        _ = s.op(p, .halt);
+
+        // Cleared to the very depth the triangle's own vertices carry.
+        const rcl_end = clearingRenderList(s, clear, 0.5);
+        const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+        _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+        try testing.expectEqual(if (c.drawn) colour else clear, pixelAt(ram, 20, 20, 1));
+    }
+}
+
+test "a wireframe triangle is its three edges and nothing between them" {
+    // The chip has one rasteriser, so a wireframe triangle is taken apart into lines the same way
+    // a line is taken apart into triangles. What says it happened is the hole in the middle: a
+    // model that ignored the bit draws a solid triangle, which passes every other test here.
+    const colour: u32 = 0xff33_6699;
+    const clear: u32 = 0xff00_0000;
+
+    for ([_]bool{ false, true }) |wireframe| {
+        const ram = try testing.allocator.alloc(u8, 0x20000);
+        defer testing.allocator.free(ram);
+        @memset(ram, 0);
+        const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 54, 4 }, .{ 4, 54 } });
+        var m: mmu.Mmu = .{ .ram = ram };
+
+        var p = binListHead(s, 1, 1);
+        s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 3))));
+        p = s.op(p, .line_width);
+        p = cfgBits(s, p, .{
+            .forward_facing = true,
+            .reverse_facing = true,
+            .clockwise = true,
+            .depth_offset = false,
+            .line_rasterization = .diamond_exit,
+            .oversample = 0,
+            .wireframe = wireframe,
+            .depth_test_function = .always,
+            .z_updates = false,
+            .early_z = false,
+            .early_z_updates = false,
+            .stencil = false,
+            .blend = false,
+            .point_fill = false,
+            .provoking_vertex = false,
+        });
+        s.field(p, 0, 8, 4);
+        s.field(p, 8, 32, 3);
+        p = s.op(p, .vertex_array_prims);
+        _ = s.op(p, .halt);
+
+        const rcl_end = clearingRenderList(s, clear, 1.0);
+        const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+        _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+        // On the top edge and on the left one, the colour either way: wireframe or not, an edge
+        // of a triangle is part of it.
+        try testing.expectEqual(colour, pixelAt(ram, 25, 4, 1));
+        try testing.expectEqual(colour, pixelAt(ram, 4, 25, 1));
+        // Well inside, where the three-pixel edges do not reach: filled when the triangle is
+        // solid, the clear colour when it is a wireframe.
+        try testing.expectEqual(if (wireframe) clear else colour, pixelAt(ram, 18, 18, 1));
+    }
+}
+
+test "a wireframe triangle is still culled by the facing of the triangle it came from" {
+    // Once the edges are quads there is no winding left to judge, so the culling has to happen
+    // before the triangle is taken apart. A model that left it to the rasteriser would draw the
+    // inside of everything in wireframe, since a quad's own winding says nothing.
+    const clear: u32 = 0xff00_0000;
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const s = buildScene(ram, 0xff33_6699, .{ .{ 4, 4 }, .{ 54, 4 }, .{ 4, 54 } });
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 32, @as(u32, @bitCast(@as(f32, 3))));
+    p = s.op(p, .line_width);
+    p = cfgBits(s, p, .{
+        // Neither facing drawn, which is how a driver throws a draw away outright.
+        .forward_facing = false,
+        .reverse_facing = false,
+        .clockwise = true,
+        .depth_offset = false,
+        .line_rasterization = .diamond_exit,
+        .oversample = 0,
+        .wireframe = true,
+        .depth_test_function = .always,
+        .z_updates = false,
+        .early_z = false,
+        .early_z_updates = false,
+        .stencil = false,
+        .blend = false,
+        .point_fill = false,
+        .provoking_vertex = false,
+    });
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    const rcl_end = clearingRenderList(s, clear, 1.0);
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    // Not even the edges, which is the whole triangle gone.
+    try testing.expectEqual(clear, pixelAt(ram, 25, 4, 1));
+    try testing.expectEqual(clear, pixelAt(ram, 4, 25, 1));
 }
 
 test "a bin list says how big a frame is and what it holds" {

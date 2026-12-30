@@ -71,6 +71,7 @@ pub const Packet = enum(u8) {
     zero_all_non_perspective_flags = 99,
     point_size = 104,
     line_width = 105,
+    depth_offset = 106,
     clip_window = 107,
     viewport_offset = 108,
     clipper_z_min_max_clipping_planes = 109,
@@ -103,7 +104,7 @@ pub fn packetLength(code: u8) ?u8 {
         96, 124 => 4,
         15, 16, 17, 54, 64, 84, 87, 91, 92, 104, 105, 123 => 5,
         80 => 6,
-        20, 44, 86, 107, 108, 109, 110, 111, 120, 121, 122 => 9,
+        20, 44, 86, 106, 107, 108, 109, 110, 111, 120, 121, 122 => 9,
         32, 36 => 10,
         29, 30 => 13,
         else => null,
@@ -258,6 +259,14 @@ pub const IndexType = enum(u2) {
     thirty_two = 2,
     _,
 };
+
+/// A *f187*: the top sixteen bits of an ordinary 32-bit float, so a sign, all eight bits of
+/// exponent and seven of mantissa. Putting the bits back where they came from is the whole of
+/// reading one -- what it cost was the low sixteen bits of the mantissa, which is why a driver
+/// packs a scale factor this way and never a coordinate.
+pub fn f187(raw: u16) f32 {
+    return @bitCast(@as(u32, raw) << 16);
+}
 
 pub fn indexSize(t: IndexType) u32 {
     return switch (t) {
@@ -485,6 +494,26 @@ pub const BlendCfg = struct {
 /// on what a draw may read rather than a count of what it will: the chip faults on a read past
 /// it, which is the only thing standing between a draw with a wrong length and the memory after
 /// the buffer.
+/// How much a primitive's depth is shifted before it is tested and written, which is what stops
+/// two surfaces drawn in the same place from fighting over which is in front: a decal on a wall,
+/// or the shadow map that is compared against the geometry it was drawn from.
+///
+/// The offset is `factor` times the primitive's steepest depth slope plus `units` times the
+/// smallest depth the buffer can tell apart. On this chip that smallest depth is fixed, not taken
+/// from the buffer's own format -- Mesa scales the units it sends by 256 for a 16-bit buffer and
+/// leaves them alone otherwise, which only works out if the chip's own step is the 24-bit one, a
+/// two-to-the-minus-24th of the range.
+///
+/// `limit` caps the offset: positive clamps it from above, negative from below, and nought or a
+/// NaN means no cap at all. It is a whole 32-bit float, where the other two are the top half of
+/// one each -- a format with eight bits of exponent and seven of mantissa, which is coarse but
+/// covers the range, these being numbers a driver scales rather than accumulates.
+pub const DepthOffset = struct {
+    factor: f32,
+    units: f32,
+    limit: f32,
+};
+
 pub const IndexBufferSetup = struct {
     address: u32,
     size: u32,
@@ -504,6 +533,7 @@ pub const Decoded = union(enum) {
     vertex_array_prims: VertexArrayPrims,
     indexed_prim_list: IndexedPrimList,
     index_buffer_setup: IndexBufferSetup,
+    depth_offset: DepthOffset,
     blend_enables: struct { mask: u8 },
     blend_cfg: BlendCfg,
     /// The four channels of the constant colour a blend may ask for, as half floats.
@@ -549,7 +579,16 @@ pub const Error = error{
     UnknownPacket,
     /// A packet whose payload runs off the end of the list.
     Truncated,
+    /// Sub-lists nested deeper than the chip's own return stack goes, which is a list that could
+    /// not run on the metal either.
+    SubListTooDeep,
 };
+
+/// How many sub-lists a walk may be inside at once. The chip's return stack is finite, and a
+/// driver's lists nest one deep -- a render list into its generic tile list -- so this is roomier
+/// than anything real. What the chip's own limit is, this model does not know; what it does know
+/// is that a list nesting without end is malformed, and saying so beats walking forever.
+const sub_list_depth = 4;
 
 /// Steps through a control list a packet at a time.
 pub const Walker = struct {
@@ -563,6 +602,20 @@ pub const Walker = struct {
     /// Set once a Halt is read: a list ends at its halt, not at its last byte, because a driver
     /// may leave room after it for a list it has not written yet.
     halted: bool = false,
+    /// Where each sub-list the walk is inside should return to. A branch is followed here rather
+    /// than handed to the caller, so that every walk of a list follows one the same way.
+    ///
+    /// Following a branch gives up the bound on the walk, because a sub-list has no declared end:
+    /// the chip is told where one starts and nothing more, and what brings the walk back is the
+    /// return at the end of it. What stops a runaway walk instead is that a halt is opcode nought,
+    /// so a list that runs off into memory a driver has not written ends at the first zero byte.
+    returns: [sub_list_depth]Return = undefined,
+    depth: usize = 0,
+
+    const Return = struct { pos: u32, end: u32 };
+
+    /// The end of a walk that has followed a branch and so has none of its own.
+    const no_bound: u32 = std.math.maxInt(u32);
 
     pub fn init(m: *mmu.Mmu, start: u32, end: u32) Walker {
         return .{ .m = m, .pos = start, .end = end };
@@ -575,21 +628,51 @@ pub const Walker = struct {
     }
 
     /// Reads the next packet and moves on. Returns null at the end of the list or at its halt.
+    ///
+    /// A branch is taken here and not returned: the caller sees the packets of whatever list the
+    /// walk ends up in, which is what a list that branches means. A return the walk did not
+    /// branch into is handed over instead, because then it belongs to whoever started this walk
+    /// -- a generic tile list is entered by the renderer rather than by a branch, and its return
+    /// is how that list says it is finished.
     pub fn next(self: *Walker) Error!?Decoded {
-        const code = self.peek() orelse return null;
-        const len = packetLength(code) orelse return error.UnknownPacket;
-        if (self.pos + len > self.end) return error.Truncated;
-        // A packet's payload is twelve bytes at the most, so it is copied out whole rather than
-        // read field by field: the decoder below wants the bytes together, and gathering them
-        // here is the one place that has to know they may not be together in memory.
-        var body: [max_packet_length - 1]u8 = @splat(0);
-        self.m.readBytes(self.pos + 1, body[0 .. len - 1]);
-        self.pos += len;
-        if (code == @backingInt(Packet.halt)) {
-            self.halted = true;
-            return .{ .other = .halt };
+        while (true) {
+            const code = self.peek() orelse return null;
+            const len = packetLength(code) orelse return error.UnknownPacket;
+            if (self.pos + len > self.end) return error.Truncated;
+            // A packet's payload is twelve bytes at the most, so it is copied out whole rather
+            // than read field by field: the decoder below wants the bytes together, and gathering
+            // them here is the one place that has to know they may not be together in memory.
+            var body: [max_packet_length - 1]u8 = @splat(0);
+            self.m.readBytes(self.pos + 1, body[0 .. len - 1]);
+            self.pos += len;
+            if (code == @backingInt(Packet.halt)) {
+                self.halted = true;
+                return .{ .other = .halt };
+            }
+            const packet = try decodePacket(code, body[0 .. len - 1]);
+            switch (@as(Packet, @fromBackingInt(@intCast(code)))) {
+                // A plain branch replaces the rest of the list rather than nesting, so there is
+                // nothing to come back to and nothing pushed.
+                .branch => {
+                    self.pos = packet.branch_to_sub_list.address;
+                    self.end = no_bound;
+                },
+                .branch_to_sub_list, .branch_to_auto_chained_sub_list => {
+                    if (self.depth == sub_list_depth) return error.SubListTooDeep;
+                    self.returns[self.depth] = .{ .pos = self.pos, .end = self.end };
+                    self.depth += 1;
+                    self.pos = packet.branch_to_sub_list.address;
+                    self.end = no_bound;
+                },
+                .return_from_sub_list => {
+                    if (self.depth == 0) return packet;
+                    self.depth -= 1;
+                    self.pos = self.returns[self.depth].pos;
+                    self.end = self.returns[self.depth].end;
+                },
+                else => return packet,
+            }
         }
-        return try decodePacket(code, body[0 .. len - 1]);
     }
 };
 
@@ -711,6 +794,11 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
                 .index_offset = @truncate(bits(body, 40, 32)),
             },
         },
+        .depth_offset => return .{ .depth_offset = .{
+            .factor = f187(@truncate(bits(body, 0, 16))),
+            .units = f187(@truncate(bits(body, 16, 16))),
+            .limit = @bitCast(@as(u32, @truncate(bits(body, 32, 32)))),
+        } },
         .index_buffer_setup => return .{ .index_buffer_setup = .{
             .address = @truncate(bits(body, 0, 32)),
             .size = @truncate(bits(body, 32, 32)),
@@ -853,6 +941,12 @@ const Builder = struct {
         }
     }
 
+    /// Moves the cursor, so that a second list can be built in the same buffer at an address the
+    /// first one branches to.
+    fn seek(self: *Builder, pos: usize) void {
+        self.len = pos;
+    }
+
     /// A walk of what has been built, with the MMU off: a test's own offsets into the buffer are
     /// the addresses the walk reads. What a page table does with an address is
     /// `v3d42_mmu.zig`'s business and not this file's.
@@ -868,7 +962,11 @@ test "a packet's length is what moves the cursor to the next one" {
     // length is checked against a list built packet by packet, each with a distinct opcode
     // after it, and the walk has to find them all in order.
     var b: Builder = .{};
-    const codes = [_]u8{ 0, 1, 4, 5, 6, 7, 8, 13, 18, 19, 26, 27, 88, 97, 99, 125, 21, 25, 56, 71, 74, 83, 119, 126, 23, 96, 124, 15, 16, 17, 54, 64, 84, 87, 91, 92, 104, 105, 123, 20, 44, 86, 107, 108, 109, 110, 111, 120, 121, 122, 32, 36, 29, 30 };
+    // Every opcode but the three branches, which the walk follows rather than hands over: one
+    // here would send it to whatever address its empty payload named. Their lengths are held
+    // down by the branch tests below instead, and held down harder -- a branch whose length is
+    // wrong reads its address from the wrong bytes and lands somewhere else entirely.
+    const codes = [_]u8{ 0, 1, 4, 5, 6, 7, 8, 13, 18, 19, 26, 27, 88, 97, 99, 125, 21, 25, 56, 71, 74, 83, 119, 126, 23, 96, 124, 54, 64, 84, 87, 91, 92, 104, 105, 123, 20, 44, 86, 106, 107, 108, 109, 110, 111, 120, 121, 122, 32, 36, 29, 30 };
     var expected: [codes.len]u8 = undefined;
     var n: usize = 0;
     for (codes) |c| {
@@ -887,6 +985,117 @@ test "a packet's length is what moves the cursor to the next one" {
     }
     try testing.expectEqual(n, seen);
     try testing.expectEqual(b.len, w.pos);
+}
+
+test "a branch to a sub-list is followed, and the return comes back to the packet after it" {
+    // A sub-list is not a packet the caller sees: the walk goes into it and the packets it
+    // yields are the sub-list's, in among the ones around the branch. That is what a list
+    // branching means, and doing it here rather than in each walk is what makes a load inside a
+    // tile list and a load in the render list the same thing to whoever reads them.
+    const sub = 512;
+    var b: Builder = .{};
+    b.op(.nop);
+    b.op(.branch_to_sub_list);
+    b.field(0, 32, sub);
+    b.op(.flush);
+    b.op(.halt);
+    const main_end = b.len;
+
+    b.seek(sub);
+    b.op(.flush_all_state);
+    b.op(.return_from_sub_list);
+
+    var m: mmu.Mmu = undefined;
+    m = .{ .ram = &b.buf };
+    var w = Walker.init(&m, 0, @intCast(main_end));
+
+    // Nop, then the sub-list's one packet, then the packet after the branch, then the halt.
+    try testing.expectEqual(Packet.nop, (try w.next()).?.other);
+    try testing.expectEqual(Packet.flush_all_state, (try w.next()).?.other);
+    try testing.expectEqual(Packet.flush, (try w.next()).?.other);
+    try testing.expectEqual(Packet.halt, (try w.next()).?.other);
+    try testing.expect((try w.next()) == null);
+    // And the walk is back inside its own list, not left wherever the sub-list ended.
+    try testing.expectEqual(@as(usize, 0), w.depth);
+}
+
+test "a plain branch replaces the rest of a list rather than nesting inside it" {
+    // The difference between the two branches is the whole of why there are two: one comes back
+    // and one does not. A model that pushed a return for both would run the rest of a list a
+    // driver had finished with.
+    const sub = 512;
+    var b: Builder = .{};
+    b.op(.nop);
+    b.op(.branch);
+    b.field(0, 32, sub);
+    b.op(.flush); // after a plain branch, never read
+    b.op(.halt);
+    const main_end = b.len;
+
+    b.seek(sub);
+    b.op(.flush_all_state);
+    b.op(.halt);
+
+    var m: mmu.Mmu = undefined;
+    m = .{ .ram = &b.buf };
+    var w = Walker.init(&m, 0, @intCast(main_end));
+
+    try testing.expectEqual(Packet.nop, (try w.next()).?.other);
+    try testing.expectEqual(Packet.flush_all_state, (try w.next()).?.other);
+    try testing.expectEqual(Packet.halt, (try w.next()).?.other);
+    try testing.expect((try w.next()) == null);
+}
+
+test "a return the walk did not branch into belongs to whoever started the walk" {
+    // A generic tile list is entered by the renderer, not by a branch, and its return is how it
+    // says the tile is done. So a return with nothing on the stack is handed over rather than
+    // acted on -- a walker that swallowed it would run a tile list into whatever follows it.
+    var b: Builder = .{};
+    b.op(.nop);
+    b.op(.return_from_sub_list);
+    b.op(.flush);
+
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    try testing.expectEqual(Packet.nop, (try w.next()).?.other);
+    try testing.expectEqual(Packet.return_from_sub_list, (try w.next()).?.other);
+}
+
+test "sub-lists nested past the chip's own stack are refused rather than followed for ever" {
+    // A list that branches into itself is malformed, and the fault worth catching: walking it
+    // would never finish and would say nothing about why.
+    var b: Builder = .{};
+    b.op(.branch_to_sub_list);
+    b.field(0, 32, 0); // its own first packet
+    const main_end = b.len;
+
+    var m: mmu.Mmu = undefined;
+    m = .{ .ram = &b.buf };
+    var w = Walker.init(&m, 0, @intCast(main_end));
+    try testing.expectError(error.SubListTooDeep, w.next());
+}
+
+test "a depth offset is the top half of a float, and its limit a whole one" {
+    // The factor and the units are f187: a float with its low sixteen mantissa bits thrown away.
+    // Reading one as a whole float, or forgetting to shift it up, gives a number too small to
+    // see rather than an obvious wrong answer, so the exact bits matter here.
+    var b: Builder = .{};
+    b.op(.depth_offset);
+    b.field(0, 16, @as(u32, @bitCast(@as(f32, 2.5))) >> 16);
+    b.field(16, 16, @as(u32, @bitCast(@as(f32, -4.0))) >> 16);
+    b.field(32, 32, @as(u32, @bitCast(@as(f32, 0.125))));
+
+    var m: mmu.Mmu = undefined;
+    var w = b.walk(&m);
+    const o = (try w.next()).?.depth_offset;
+    try testing.expectEqual(@as(f32, 2.5), o.factor);
+    try testing.expectEqual(@as(f32, -4.0), o.units);
+    try testing.expectEqual(@as(f32, 0.125), o.limit);
+
+    // Both halves of the format, so that a reader built the wrong way round is caught: 1.0 is
+    // 0x3f800000, whose top half is 0x3f80.
+    try testing.expectEqual(@as(f32, 1.0), f187(0x3f80));
+    try testing.expectEqual(@as(f32, 0.0), f187(0));
 }
 
 test "one opcode is six packets, told apart by four bits at the bottom" {
