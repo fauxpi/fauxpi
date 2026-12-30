@@ -186,6 +186,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_fixed", .run = v3d42Fixed },
     .{ .name = "v3d42_frame", .run = v3d42Frame },
     .{ .name = "v3d42_texture", .run = v3d42Texture },
+    .{ .name = "v3d42_etc1", .run = v3d42Etc1 },
     .{ .name = "v3d42_compute", .run = v3d42Compute },
     .{ .name = "v3d42_tile_list", .run = v3d42TileList },
     .{ .name = "v3d42_indexed", .run = v3d42Indexed },
@@ -1508,6 +1509,138 @@ fn v3d42Texture(p: Params, r: *Result) void {
         }
         r.add("astc_case", i);
     }
+}
+
+/// A compressed picture the size a shell's background is, read through the unit the way a shell
+/// reads it. The texture tests above are all a few texels across, which is small enough to be
+/// kept in the lineartile arrangement, and they all ask for the nearest texel. A real background
+/// is wide enough to be kept in full UIF and is read with the filters blended, and neither of
+/// those had ever been through the guest -- so the whole of the arrangement a shell's pictures
+/// actually arrive in went unchecked from the guest's side.
+fn v3d42Etc1(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+    var code: [32]scene42.qpu.Inst = undefined;
+
+    // Eight colours, each channel either full or as near nought as an ETC1 block reaches. A block
+    // says which it is in its two base colours; every pixel takes the first modifier of plus two,
+    // so a nibble of fifteen saturates to 255 and one of nought comes out at 2.
+    //
+    // The words are what the shader hands back: two channels to a word as half floats, red then
+    // green and then blue then alpha. 0x3c00 is one and 0x2004 is two over 255 -- worked out
+    // away from the chip rather than by asking it, so this says what the answer should be rather
+    // than what the model happens to give.
+    const Hue = struct { nibbles: [3]u4, want0: u32, want1: u32 };
+    const hues = [8]Hue{
+        .{ .nibbles = .{ 0, 0, 0 }, .want0 = 0x2004_2004, .want1 = 0x3c00_2004 },
+        .{ .nibbles = .{ 15, 0, 0 }, .want0 = 0x2004_3c00, .want1 = 0x3c00_2004 },
+        .{ .nibbles = .{ 0, 15, 0 }, .want0 = 0x3c00_2004, .want1 = 0x3c00_2004 },
+        .{ .nibbles = .{ 0, 0, 15 }, .want0 = 0x2004_2004, .want1 = 0x3c00_3c00 },
+        .{ .nibbles = .{ 15, 15, 0 }, .want0 = 0x3c00_3c00, .want1 = 0x3c00_2004 },
+        .{ .nibbles = .{ 15, 0, 15 }, .want0 = 0x2004_3c00, .want1 = 0x3c00_3c00 },
+        .{ .nibbles = .{ 0, 15, 15 }, .want0 = 0x3c00_2004, .want1 = 0x3c00_3c00 },
+        .{ .nibbles = .{ 15, 15, 15 }, .want0 = 0x3c00_3c00, .want1 = 0x3c00_3c00 },
+    };
+
+    f.reset();
+    const b: scene42.Builder = .{ .buf = f.buf, .base = f.base };
+
+    // Thirty-two blocks square. Each one's colour comes from where it sits, by a step that is odd
+    // against both the eight-block width of a UIF block and the four-block height, so that a
+    // lookup landing on a neighbouring block, the next microtile or the next block row finds a
+    // different colour rather than the same one.
+    var by: u32 = 0;
+    while (by < 32) : (by += 1) {
+        var bx: u32 = 0;
+        while (bx < 32) : (bx += 1) {
+            const n = hues[(bx + by * 5) % 8].nibbles;
+            const at = scene42.texels + etc1UifOffset(bx, by);
+            // Individual mode, both halves the same colour, tables nought, no flip, and every
+            // pixel index clear.
+            f.buf[at + 0] = @as(u8, n[0]) << 4 | n[0];
+            f.buf[at + 1] = @as(u8, n[1]) << 4 | n[1];
+            f.buf[at + 2] = @as(u8, n[2]) << 4 | n[2];
+            @memset(f.buf[at + 3 ..][0..5], 0);
+        }
+    }
+
+    scene42.textureRecord(b, scene42.tex_state, .{
+        .base = f.base + scene42.texels,
+        .width = 128,
+        .height = 128,
+        .format = 32,
+        // What a shell asks for: the three colour channels as they are and alpha held at one,
+        // since a compressed RGB picture carries no alpha of its own.
+        .swizzle = .{ 2, 3, 4, 1 },
+        .level_0_strictly_uif = true,
+    });
+    // Blended both ways, which is every driver's default and what the tests above never set.
+    scene42.samplerRecord(b, scene42.sampler_state, .{
+        .mag_nearest = false,
+        .min_nearest = false,
+        .wrap_s = 1,
+        .wrap_t = 1,
+    });
+
+    // The top-left pixel of blocks spread over the grid: the first UIF block, the one beside it,
+    // the two that pick the microtiles of a UIF block apart, the next block row, the next group of
+    // four, and the far corner.
+    const at = [_][2]u32{ .{ 0, 0 }, .{ 1, 0 }, .{ 5, 0 }, .{ 0, 2 }, .{ 8, 0 }, .{ 0, 4 }, .{ 31, 31 } };
+    for (at, 0..) |blk, i| {
+        const x = blk[0] * 4;
+        const y = blk[1] * 4;
+        const hue = hues[(blk[0] + blk[1] * 5) % 8];
+
+        scene42.textureRecord(b, scene42.tex_state, .{
+            .base = f.base + scene42.texels,
+            .width = 128,
+            .height = 128,
+            .format = 32,
+            .swizzle = .{ 2, 3, 4, 1 },
+            .level_0_strictly_uif = true,
+        });
+
+        const p0 = (f.base + scene42.tex_state) | 2;
+        const p1 = f.base + scene42.sampler_state;
+        // Half a texel in, so a blended lookup sits on the texel's own centre and weighs the
+        // three beside it at nothing: the answer is that texel and not an average.
+        const s: f32 = (@as(f32, @floatFromInt(x)) + 0.5) / 128.0;
+        const t: f32 = (@as(f32, @floatFromInt(y)) + 0.5) / 128.0;
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = scene42.samplingShader(&code),
+            .fs_uniforms = &.{
+                @bitCast(s),
+                @bitCast(t),
+                p0,
+                p1,
+                f.answerAddr(0),
+                f.answerAddr(1),
+            },
+        }));
+
+        if (f.answer(0) != hue.want0 or f.answer(1) != hue.want1) {
+            fail("block ({d}, {d}): the unit answered 0x{x:0>8} 0x{x:0>8}, where 0x{x:0>8} 0x{x:0>8} was asked for", .{
+                blk[0], blk[1], f.answer(0), f.answer(1), hue.want0, hue.want1,
+            });
+        }
+        r.add("etc1_block", i);
+    }
+}
+
+/// Where a block of a 128-by-128 ETC1 picture sits in the UIF arrangement. Worked out here from
+/// the shape of it rather than by calling the model, so that the test says where the chip would
+/// look: UIF blocks of eight blocks by four, in groups of four columns that run the full height
+/// of the picture before the next group starts, and four microtiles inside each.
+fn etc1UifOffset(bx: u32, by: u32) u32 {
+    const ub_x = bx / 8;
+    const ub_y = by / 4;
+    const in_x = bx % 8;
+    const in_y = by % 4;
+    // Thirty-two block rows, four to a UIF block, is eight of them down the picture.
+    const id = (ub_x / 4) * (8 * 4) + ub_y * 4 + ub_x % 4;
+    const in_block = (if (in_y >= 2) @as(u32, 128) else 0) + (if (in_x >= 4) @as(u32, 64) else 0);
+    return id * 256 + in_block + (in_x % 4) * 8 + (in_y % 2) * 32;
 }
 
 /// The fixed-function state a frame carries: blending, the write mask, the depth and stencil

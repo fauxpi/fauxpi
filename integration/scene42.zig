@@ -270,6 +270,11 @@ pub const Texture = struct {
     swizzle: [4]u32 = .{ 2, 3, 4, 5 },
     base_level: u32 = 0,
     max_level: u32 = 0,
+    /// Set when something outside the 3D core reads level zero, which obliges the driver to keep
+    /// it in full UIF rather than the ublinear arrangement a narrow level would otherwise get.
+    /// A driver that shares its textures with the display sets this, so it is the arrangement a
+    /// real shell's pictures arrive in.
+    level_0_strictly_uif: bool = false,
 };
 
 pub fn textureRecord(b: Builder, at: u32, t: Texture) void {
@@ -284,6 +289,7 @@ pub fn textureRecord(b: Builder, at: u32, t: Texture) void {
     b.bits(at, 117, 3, t.swizzle[3]);
     b.bits(at, 120, 4, t.max_level);
     b.bits(at, 124, 4, t.base_level);
+    b.bits(at, 134, 1, @intFromBool(t.level_0_strictly_uif));
 }
 
 /// How a coordinate becomes a texel, which is the other record and a separate thing: the same
