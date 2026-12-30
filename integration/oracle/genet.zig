@@ -69,6 +69,13 @@ const rx_count: u32 = 8;
 const tx_ring: u32 = 16;
 const rx_ring: u32 = 0;
 
+/// How many times to ask for a frame before giving up. Large, because asking costs two register
+/// reads: the controller has either already put a frame in memory or it has not. The Pi 3's link
+/// sets this three orders of magnitude lower, each of its polls being a USB transfer rather than a
+/// load, and getting the two the same way round is not optional -- too few here and the guest
+/// gives up inside a single pass of the simulator, before a frame can be handed over at all.
+pub const recv_limit: u32 = 1_000_000;
+
 pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x0a, 0xc1 };
 
 fn reg(off: u32) *volatile u32 {
@@ -94,7 +101,9 @@ fn poke(at: u32, i: u32, v: u8) void {
 /// Brings the MAC up: its address, a ring at each end, a buffer behind every receive descriptor,
 /// and then both directions enabled. Nothing here waits on the PHY -- the link is the board's
 /// business and a frame queued before it is up is simply sent late.
-pub fn init() void {
+/// Always succeeds: the MAC is in the chip and needs no bus walked to reach it. The answer is a
+/// bool only so that both boards' links look the same from above, where a Pi 3's USB can fail.
+pub fn init() bool {
     reg(UMAC_CMD).* = 0;
     reg(SYS_RBUF_FLUSH_CTRL).* = 0;
 
@@ -121,6 +130,7 @@ pub fn init() void {
     }
 
     reg(UMAC_CMD).* = CMD_TX_EN | CMD_RX_EN;
+    return true;
 }
 
 /// Puts one frame on the wire. `body` is the Ethernet frame itself; the status block in front of

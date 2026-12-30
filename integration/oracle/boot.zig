@@ -29,10 +29,17 @@
 //! read and no cache can answer it from a stale line -- right for these words, and no help at all
 //! for the coherency a control list will need, the GPU reading through its own MMU.
 
+const board = @import("board.zig");
+const uart = @import("uart.zig");
+const mailbox = @import("mailbox.zig");
 const wire = @import("wire.zig");
 const net = @import("net.zig");
 
-const uart: u32 = 0xfe20_1000;
+const putc = uart.putc;
+const puts = uart.puts;
+const putHex = uart.putHex;
+const report = uart.report;
+
 const v3d_hub: u32 = 0xfec0_0000;
 const v3d_core0: u32 = v3d_hub + 0x4000;
 
@@ -64,6 +71,11 @@ const ASB_ACK: u32 = 1 << 1;
 /// How many times a poll may go round before it gives up. Large enough that a working chip is
 /// never called slow, small enough that a dead one is reported in a moment rather than hanging.
 const spin_limit: u32 = 1_000_000;
+
+/// How many times to ask the link for a frame before giving up, which the link decides: a GENET
+/// poll is two register reads and a USB one is a transfer, so the two budgets differ by three
+/// orders of magnitude and neither number serves the other board.
+const recv_limit: u32 = wire.recv_limit;
 
 /// Where the report is sent. Nothing claims this port; it is simply one to listen on, and the
 /// user picks it up with a packet capture or anything that will read a datagram.
@@ -113,42 +125,6 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
 
 fn mmio(at: u32) *volatile u32 {
     return @ptrFromInt(at);
-}
-
-// Everything written to the serial port is kept, so that the same report can go out over the
-// wire. The board the oracle is really for has no serial console the user can reach, so the
-// copy is the one that matters there and the port is only for running it here.
-var log: [2048]u8 = undefined;
-var log_len: usize = 0;
-
-fn putc(c: u8) void {
-    if (log_len < log.len) {
-        log[log_len] = c;
-        log_len += 1;
-    }
-    const fr = mmio(uart + 0x18);
-    while (fr.* & (1 << 5) != 0) {} // TXFF: wait for room
-    mmio(uart).* = c;
-}
-
-fn puts(s: []const u8) void {
-    for (s) |c| putc(c);
-}
-
-fn putHex(v: u32) void {
-    const digits = "0123456789abcdef";
-    var i: u5 = 8;
-    while (i > 0) {
-        i -= 1;
-        putc(digits[(v >> (@as(u5, i) * 4)) & 0xf]);
-    }
-}
-
-fn report(name: []const u8, v: u32) void {
-    puts(name);
-    putc('=');
-    putHex(v);
-    putc('\n');
 }
 
 /// Waits for `mask` to read back as `want` under it, and says so if it never does. Returns
@@ -228,13 +204,13 @@ fn arpForGateway() void {
 
     var buf: [1536]u8 = undefined;
     var spins: u32 = 0;
-    while (spins < spin_limit) : (spins += 1) {
+    while (spins < recv_limit) : (spins += 1) {
         const got = wire.recv(&buf) orelse continue;
         if (got.len >= 42 and got[12] == 0x08 and got[13] == 0x06 and got[21] == 0x02) {
             puts("ARP_REPLY=");
             for (got[22..28], 0..) |b, i| {
                 if (i != 0) putc(':');
-                putHex8(b);
+                uart.putHex8(b);
             }
             putc('\n');
             return;
@@ -246,7 +222,7 @@ fn arpForGateway() void {
 /// Gets an address and sends everything said so far to whoever is listening. This is the point of
 /// the image: on the real board nothing above has been seen by anyone until this works.
 fn reportHome() void {
-    const lease = net.dhcpAcquire(spin_limit) orelse {
+    const lease = net.dhcpAcquire(recv_limit) orelse {
         puts("TIMEOUT=dhcp\n");
         return;
     };
@@ -266,32 +242,39 @@ fn reportHome() void {
         putDotted(router);
         putc('\n');
     }
-    net.sendUdp(lease.ip, net.broadcast_ip, report_port, report_port, log[0..log_len]);
+    net.sendUdp(lease.ip, net.broadcast_ip, report_port, report_port, uart.log());
     puts("REPORTED\n");
 }
 
 fn putDotted(ip: [4]u8) void {
     for (ip, 0..) |b, i| {
         if (i != 0) putc('.');
-        putDec(b);
+        uart.putDec(b);
     }
 }
 
-fn putDec(v: u8) void {
-    if (v >= 100) putc('0' + v / 100);
-    if (v >= 10) putc('0' + (v / 10) % 10);
-    putc('0' + v % 10);
+/// The Pi 3's GPU is a VideoCore IV: V3D 2.1, no hub, and three identity words rather than seven.
+/// Its power domain is not a register either -- on a BCM2837 the firmware owns it, so it is asked
+/// over the mailbox, which is the mirror image of the Pi 4 needing a register rather than the
+/// firmware. Both oracles therefore read a different GPU through a different power path, which is
+/// the reason for having both rather than trusting one.
+fn reportGpuIV() void {
+    const v3d: u32 = board.periph + 0xc0_0000;
+
+    // The measurement, as on a Pi 4: what the firmware left the domain in. Under FauxPi the
+    // mailbox answers without storing anything, so only hardware can make this interesting.
+    report("DOMAIN_BEFORE", mailbox.domainState(mailbox.domain_v3d) orelse 0xffff_ffff);
+    const powered = mailbox.setDomainState(mailbox.domain_v3d, 1);
+    if (!powered) puts("TIMEOUT=mailbox\n");
+    report("DOMAIN_AFTER", mailbox.domainState(mailbox.domain_v3d) orelse 0xffff_ffff);
+
+    report("V3D_IDENT0", mmio(v3d + 0x000).*);
+    report("V3D_IDENT1", mmio(v3d + 0x004).*);
+    report("V3D_IDENT2", mmio(v3d + 0x008).*);
 }
 
-fn putHex8(v: u8) void {
-    const digits = "0123456789abcdef";
-    putc(digits[v >> 4]);
-    putc(digits[v & 0xf]);
-}
-
-export fn main() callconv(.c) void {
-    puts("V3D-ORACLE\n");
-
+/// The Pi 4's half: a VideoCore VI behind a power domain this image drives itself.
+fn reportGpuVI() void {
     // What the firmware left behind. This is the measurement, not the setting: under FauxPi the
     // domain starts fully on, and whether a real board does is the thing nobody here knows.
     report("BRDG_ASB", mmio(asb_base + ASB_BRDG_ID).*);
@@ -311,13 +294,23 @@ export fn main() callconv(.c) void {
     powerUpV3d();
     report("GRAFX_BACK", mmio(pm_grafx).*);
     report("IDENT0_AGAIN", mmio(v3d_core0).*);
+}
+
+export fn main() callconv(.c) void {
+    puts("V3D-ORACLE\n");
+
+    switch (board.which) {
+        .pi4 => reportGpuVI(),
+        .pi3 => reportGpuIV(),
+    }
 
     // The way home. Under FauxPi the virtual network answers an ARP request for its gateway, so
     // one exchange shows both directions working without IP, UDP or DHCP above them -- the
     // smallest thing that can fail for a real reason.
-    wire.init();
-    arpForGateway();
-    reportHome();
+    if (wire.init()) {
+        arpForGateway();
+        reportHome();
+    }
 
     puts("END\n");
 }

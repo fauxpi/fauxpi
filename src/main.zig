@@ -2094,3 +2094,62 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         \\
     , observed.uart_tx[0..observed.uart_tx_len]);
 }
+
+test "a bare-metal guest on a Pi 3 reaches its GPU and its Ethernet over USB" {
+    const mkimage = @import("mkimage");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tree = try fdt.Tree.initEmpty(arena);
+    try tree.root.setStringProp(arena, "model", "Raspberry Pi 3 Model B Plus");
+
+    const card = try mkimage.build(arena, .{}, &.{
+        .{ .name = "config.txt", .data = "arm_64bit=1\nkernel=kernel8.img\nenable_uart=1\n" },
+        .{ .name = "kernel8.img", .data = @embedFile("v3d_oracle_kernel_pi3") },
+        .{ .name = "bcm2710-rpi-3-b-plus.dtb", .data = try tree.serialize(arena) },
+    });
+
+    var observed: RunObserved = .{};
+    try runSimulator(gpa, .empty, .{
+        .sd_image = card,
+        .board_model = .pi_3_b_plus,
+        .headless = true,
+        .power = true,
+        .clock = .instructions,
+        .sequential_cores = true,
+        .max_steps = 60_000_000,
+        .observed = &observed,
+    });
+
+    // The other half of the oracle, and a different machine in every respect that matters. The
+    // GPU is a VideoCore IV rather than a VI, so there are three identity words and no hub; the
+    // power domain belongs to the firmware rather than to a register, so it is asked for over the
+    // mailbox; and there is no MAC in the chip at all, so LAN_ID through REPORTED is a USB host
+    // stack -- root port, hub, the hub's port 1, the chip behind it -- carrying ARP and DHCP.
+    //
+    // LAN_ID is the load-bearing line. The hub would answer plausibly to a good deal, so reading
+    // the Ethernet chip's own identity is what says the control path reached the chip rather than
+    // stopping politely at the hub in front of it.
+    //
+    // DOMAIN_BEFORE reads as powered because FauxPi's mailbox answers every domain question that
+    // way and stores nothing. It is here for the same reason GRAFX_BEFORE is on the other board:
+    // on real hardware it is a measurement, and it is the one thing here the model cannot teach us.
+    try std.testing.expectEqualStrings(
+        \\V3D-ORACLE
+        \\DOMAIN_BEFORE=00000001
+        \\DOMAIN_AFTER=00000001
+        \\V3D_IDENT0=02443356
+        \\V3D_IDENT1=41101411
+        \\V3D_IDENT2=0000010f
+        \\LAN_ID=78000002
+        \\ARP_REPLY=52:55:0a:00:02:02
+        \\DHCP=10.0.2.15
+        \\MASK=255.255.255.0
+        \\ROUTER=10.0.2.2
+        \\REPORTED
+        \\END
+        \\
+    , observed.uart_tx[0..observed.uart_tx_len]);
+}

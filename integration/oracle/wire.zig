@@ -19,23 +19,38 @@
 //!     its report to a file and the card is read in a machine afterwards. That tests the same
 //!     registers and needs no USB stack, at the price of not being able to watch it live.
 //!
-//! So the Pi 3 path is deliberately not stubbed out here. A stub would compile and silently send
-//! nothing, which is the failure this whole image exists to avoid.
+//! The Pi 3 path is now written, in `dwc2.zig`, and it is the larger half of this image by some
+//! margin. Which is the answer to the question the earlier version of this note left open: the
+//! report comes back over the wire on both boards, so the GPU can be read on hardware and watched
+//! while it happens, rather than read off a card afterwards.
 
-const genet = @import("genet.zig");
+const board = @import("board.zig");
+
+/// A Pi 4 has its MAC in the chip; a Pi 3 reaches one over USB. Both answer the same three calls,
+/// so nothing above here changes between the two boards.
+const link = switch (board.which) {
+    .pi4 => @import("genet.zig"),
+    .pi3 => @import("dwc2.zig"),
+};
 
 /// The address the oracle sends from. A locally administered one would be more correct, but a
 /// Raspberry Pi's own prefix is what a network expects to see from a board like this.
-pub const mac = genet.mac;
+pub const mac = link.mac;
 
-pub fn init() void {
-    genet.init();
+/// How many times to ask this link for a frame before giving up. It belongs to the link because
+/// the cost of asking differs by three orders of magnitude between the two boards.
+pub const recv_limit = link.recv_limit;
+
+/// Whether the link came up at all. GENET needs nothing but its own registers; USB has a bus to
+/// walk first and can fail partway, so this answer is not always yes.
+pub fn init() bool {
+    return link.init();
 }
 
 pub fn send(frame: []const u8) void {
-    genet.send(frame);
+    link.send(frame);
 }
 
 pub fn recv(out: []u8) ?[]u8 {
-    return genet.recv(out);
+    return link.recv(out);
 }
