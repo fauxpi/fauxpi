@@ -841,6 +841,39 @@ fn storeBytesPerPixel(format: u6) ?u32 {
 /// ones -- because the tile buffer has nothing more to give them. Those want a wider tile buffer
 /// first, and that buffer is shared with the VideoCore IV, so it is not a change this file can
 /// make on its own.
+/// The colour a word holds, which is `colorWord` run backwards: what a load has to do, because a
+/// buffer being loaded was written in the format it is being loaded as.
+///
+/// The bits a narrow format threw away cannot come back, so a channel is spread over its whole
+/// range rather than left dark at the top -- five bits of red at full are white, not seven eighths
+/// of it. Repeating the top bits downwards is the usual way of it and the right one: it maps nought
+/// to nought and all ones to all ones, which a multiply by thirty-three over thirty-two does not.
+fn colorFromWord(format: u6, w: u32) u32 {
+    // Spreads an `n`-bit channel across eight by repeating its top bits into the gap.
+    const spread = struct {
+        fn to8(v: u32, comptime n: u5) u32 {
+            const shifted = v << (8 - n);
+            return shifted | (v >> @intCast(@as(u32, n) - (8 - @as(u32, n))));
+        }
+    }.to8;
+    const one = struct {
+        fn bit(v: u32) u32 {
+            return if (v != 0) 0xff else 0;
+        }
+    }.bit;
+    return switch (format) {
+        4 => one(w & 1) << 24 | spread(w >> 1 & 0x1f, 5) << 16 | spread(w >> 6 & 0x1f, 5) << 8 | spread(w >> 11 & 0x1f, 5),
+        6 => spread(w & 0xf, 4) << 24 | spread(w >> 4 & 0xf, 4) << 16 | spread(w >> 8 & 0xf, 4) << 8 | spread(w >> 12 & 0xf, 4),
+        7 => 0xff00_0000 | spread(w & 0x1f, 5) << 16 | spread(w >> 5 & 0x3f, 6) << 8 | spread(w >> 11 & 0x1f, 5),
+        45 => one(w >> 15 & 1) << 24 | spread(w >> 10 & 0x1f, 5) << 16 | spread(w >> 5 & 0x1f, 5) << 8 | spread(w & 0x1f, 5),
+        // The channels a format does not carry read back as a shader would see them: nothing in
+        // the colours it left out, and an opaque alpha.
+        29 => 0xff00_0000 | (w >> 8 & 0xff) << 8 | (w & 0xff),
+        30 => 0xff00_0000 | (w & 0xff),
+        else => w,
+    };
+}
+
 fn colorWord(format: u6, px: u32) u32 {
     const r = px & 0xff;
     const g = (px >> 8) & 0xff;
@@ -953,7 +986,9 @@ fn loadTile(m: *mmu.Mmu, tile: *Tile, state: *const RenderState) void {
                     if (state.load_buffer != 10) tile.depth[i] = d.z;
                     if (state.load_buffer != 9) tile.stencil[i] = d.stencil;
                 } else {
-                    tile.color[i] = loadSwizzle(w, state.load_rb_swap, state.load_channel_reverse);
+                    // Unpacked out of the format first and swizzled after, which is the store's
+                    // own order run backwards.
+                    tile.color[i] = loadSwizzle(colorFromWord(state.load_image_format, w), state.load_rb_swap, state.load_channel_reverse);
                 }
             }
         }
@@ -3615,6 +3650,36 @@ test "a store packs a colour the way its output format arranges the channels" {
     // rgba32f is still refused, and has to be: the tile buffer holds eight bits a channel, so
     // there is nothing for the other twenty-four to be made of.
     try testing.expectEqual(@as(u32, 0), try storedWordAt(ram, .{ .image_format = 9 }, 0));
+}
+
+test "a load reads a narrow format back the way the store wrote it" {
+    // The load and the store share one table of how many bytes a pixel each format takes, so a
+    // format the store learnt to write the load at once started reading that many bytes -- and
+    // handed them on as though they were an eight-bit colour. Two bytes of bgr565 read as red and
+    // green with no blue at all.
+    for ([_]u6{ 4, 6, 7, 45, 29, 30 }) |format| {
+        // A colour whose channels survive the trip: every one of them a value the narrowest field
+        // can hold exactly, so what comes back is what went in.
+        const px: u32 = 0xff00_00ff;
+        const word = colorWord(format, px);
+        const back = colorFromWord(format, word);
+        // Red at full and the rest dark, whatever the format kept of them.
+        try testing.expectEqual(@as(u32, 0xff), back & 0xff);
+        try testing.expectEqual(@as(u32, 0), back >> 8 & 0xff);
+        if (format != 29 and format != 30) {
+            try testing.expectEqual(@as(u32, 0), back >> 16 & 0xff);
+        }
+        // Alpha comes back opaque: either the format carried it, or it holds no alpha and a
+        // colour with none is opaque rather than invisible.
+        try testing.expectEqual(@as(u32, 0xff), back >> 24 & 0xff);
+    }
+
+    // And a channel at full stays at full rather than landing just short of it, which is what
+    // spreading the top bits downwards buys over a bare shift: five ones become eight.
+    try testing.expectEqual(@as(u32, 0xff), colorFromWord(7, colorWord(7, 0xffff_ffff)) >> 16 & 0xff);
+    try testing.expectEqual(@as(u32, 0xff), colorFromWord(6, colorWord(6, 0xffff_ffff)) & 0xff);
+    // A bare shift would give five bits of green as 0xf8; the spread makes it white.
+    try testing.expectEqual(@as(u32, 0xff), colorFromWord(4, 0xffff) >> 8 & 0xff);
 }
 
 /// The shapes of one-tile frame the tests below need, so that each says what it is trying
