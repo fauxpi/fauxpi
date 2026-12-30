@@ -862,6 +862,14 @@ pub fn samplePosition(samples: u32, s: u32) [2]f32 {
 
 /// What a triangle needs besides its vertices to be drawn.
 pub const RasterOptions = struct {
+    /// Counted up each time a fragment shader runs to its end without writing a colour at all.
+    ///
+    /// Such a shader is not an error and not a refusal: it ran, it finished, and the tile buffer
+    /// keeps whatever the clear left there. That is also exactly what a shader cut short before
+    /// its colour write looks like from out here, which is how a truncated program hid behind a
+    /// frame that reported nothing wrong with it.
+    no_color_written: ?*usize = null,
+
     /// How a fragment's depth is compared with the depth already there. There is no separate
     /// switch: a frame that wants no test sends `always`, which is what the driver does, so a
     /// model that only ever tested one way would draw such a frame back to front.
@@ -1489,6 +1497,9 @@ const Batch = struct {
             .tlb_color_in = &tlb_in,
         };
         const result = try sim.run(program, &env);
+        if (result.tlb_len == 0) {
+            if (self.opts.no_color_written) |tally| tally.* += 1;
+        }
         if (result.tlb_len > 0) {
             const color = try tlbPixel(&result, self.tile.samples);
             for (0..self.count) |lane| {

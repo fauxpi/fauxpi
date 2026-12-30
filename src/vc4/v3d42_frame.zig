@@ -443,11 +443,17 @@ const Dropped = struct {
     /// Primitives whose vertex or coordinate shader would not run, which is an instruction or a
     /// lookup the simulator does not implement.
     shader_refused: usize = 0,
+    /// Batches of fragments whose shader ran to its end and wrote no colour at all. Not a
+    /// refusal and not an error: the shader finished, and the tile buffer keeps its clear. It is
+    /// also what a shader cut short before its colour write looks like, so a frame reporting this
+    /// over real geometry is saying that the picture is being decided somewhere it should not be.
+    no_color_written: usize = 0,
     /// The first such refusal, which is the one worth naming: the rest are usually it again.
     first_refusal: ?[]const u8 = null,
 
     fn any(self: Dropped) bool {
-        return self.no_fragment_program > 0 or self.no_vertices > 0 or self.shader_refused > 0;
+        return self.no_fragment_program > 0 or self.no_vertices > 0 or self.shader_refused > 0 or
+            self.no_color_written > 0;
     }
 };
 
@@ -537,6 +543,12 @@ fn sampleCount(state: *const RenderState) u32 {
 /// a list that visits no tiles leaves a frame untouched, and a frame that comes out black is
 /// otherwise indistinguishable from one that was cleared to black on purpose.
 pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error!usize {
+    var ignored: Dropped = .{};
+    return runRenderCounting(m, start, end, bin, &ignored);
+}
+
+/// The same, and says what the frame left out, so that a test can ask rather than read the log.
+pub fn runRenderCounting(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult, out_dropped: *Dropped) Error!usize {
     if (end < start) return 0;
     var w = cl.Walker.init(m, start, end);
     var state: RenderState = .{
@@ -632,6 +644,7 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         },
         else => {},
     };
+    out_dropped.* = state.dropped;
     if (state.dropped.any()) sayDropped(state.dropped, bin.draws_dropped);
     return tiles_drawn;
 }
@@ -647,12 +660,13 @@ var said_dropped = false;
 fn sayDropped(d: Dropped, draws_dropped: usize) void {
     if (said_dropped) return;
     said_dropped = true;
-    std.log.warn("the V3D drew a frame with work left out: {d} draws had no fragment shader this could read, {d} primitives had no vertices, {d} were refused by the shader simulator{s}{s}. A frame with all of its work left out holds exactly what the clear left in it", .{
+    std.log.warn("the V3D drew a frame with work left out: {d} draws had no fragment shader this could read, {d} primitives had no vertices, {d} were refused by the shader simulator{s}{s}, and {d} batches of fragments ran a shader that wrote no colour. A frame with all of its work left out holds exactly what the clear left in it", .{
         d.no_fragment_program,
         d.no_vertices,
         d.shader_refused,
         if (d.first_refusal != null) ", the first of them " else "",
         d.first_refusal orelse "",
+        d.no_color_written,
     });
     if (draws_dropped > 0) {
         std.log.warn("and {d} draws past the {d} this holds were never seen at all", .{ draws_dropped, max_draws });
@@ -852,6 +866,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *RenderState
                 const span = draw_mod.tileSpan(t[0], t[1], t[2], extent, extent, across, down);
                 if (col < span.x0 or col > span.x1 or row < span.y0 or row > span.y1) continue;
                 try draw_mod.rasterizeTriangle(fs, fs_uniforms, m, tile, t[0], t[1], t[2], .{
+                    .no_color_written = &state.dropped.no_color_written,
                     .code_addr = rec.fragment.code,
                     .clip = d.clip,
                     .depth_range = d.depth_range,
@@ -1923,6 +1938,8 @@ test "a draw takes the shader record most recently named" {
 /// the other, and both describe their frame in `scene42`'s words, so the two cannot drift apart.
 const HostFrame = struct {
     buf: []u8,
+    /// What the last frame drawn through this left out, for a test to assert on.
+    dropped: Dropped = .{},
     /// Where the lists sit in memory. Nought, so that an address the builder writes is also the
     /// offset it lives at -- which is what the model's memory wants, there being no kernel here to
     /// map one onto the other.
@@ -1947,7 +1964,7 @@ const HostFrame = struct {
         const bounds = scene42.buildWith(self.buf, base, verts, color, clear, opts);
         var m: mmu.Mmu = .{ .ram = self.buf };
         const bin = try runBin(&m, base + scene42.bcl, base + bounds.bcl_end);
-        _ = try runRender(&m, base + scene42.rcl, base + bounds.rcl_end, &bin);
+        _ = try runRenderCounting(&m, base + scene42.rcl, base + bounds.rcl_end, &bin, &self.dropped);
     }
 
     /// A word of the area the shaders under test write their answers to.
@@ -2006,6 +2023,45 @@ test "a frame the guest builder describes is drawn without a guest" {
     // Inside the triangle, and past its hypotenuse where the clear still shows.
     try testing.expectEqual(drawn, f.pixel(20, 20));
     try testing.expectEqual(clear, f.pixel(100, 100));
+}
+
+/// A shader that reads its uniforms, finishes, and writes no colour at all: the four loads of a
+/// flat shader without the two writes that would have put the colour in the tile buffer.
+fn silentShader(buf: []qpu.Inst) []const qpu.Inst {
+    for (0..4) |i| {
+        buf[i] = qpu.encode(.{
+            .sig = .{ .ldunifrf = true },
+            .sig_addr = @intCast(10 + i),
+            .sig_magic = false,
+            .op_mul = .nop,
+        }).?;
+    }
+    return buf[0..4];
+}
+
+test "a shader that writes no colour leaves the clear, and the frame counts it" {
+    // Neither an error nor a refusal: it ran and it finished. Nothing downstream can tell this
+    // apart from a shader cut short before its colour write, which is how a truncated program sat
+    // behind a frame that reported nothing wrong with it for six captures. Counting it is what
+    // makes the two distinguishable from a log.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const clear: u32 = 0xff80_1008;
+
+    var code: [64]qpu.Inst = undefined;
+    var unifs: [4]u32 = undefined;
+    for (scene42.colorUniforms(0xff20_4080), 0..) |w, i| unifs[i] = w;
+
+    try f.draw(&wide_triangle, 0, clear, .{ .fs_code = silentShader(&code), .fs_uniforms = &unifs });
+
+    // The triangle covered its pixels and the clear is still what they hold.
+    try testing.expectEqual(clear, f.pixel(20, 20));
+    try testing.expect(f.dropped.no_color_written > 0);
+    try testing.expect(f.dropped.any());
+    // And nothing was refused or stepped over: the shader did run.
+    try testing.expectEqual(@as(usize, 0), f.dropped.shader_refused);
+    try testing.expectEqual(@as(usize, 0), f.dropped.no_fragment_program);
 }
 
 /// The same flat colour, written after the shader has locked the scoreboard the way a driver does
