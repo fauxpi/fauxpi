@@ -739,9 +739,25 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const p0 = s.tmu.cfg[0];
     const p1 = s.tmu.cfg[1];
     // Both records are aligned, so the low bits of their addresses were free and the chip put
-    // flags in them: how many words come back, and whether a word is a channel or two.
-    const words: u8 = @truncate(p0 & 0xf);
+    // flags in them: which words come back, and whether a word is a channel or two.
+    //
+    // A mask of word enables, not a count of words. Four bits, one a word, and the words that
+    // come back are the enabled ones in order -- so the count is how many bits are set, and a
+    // mask with a gap in it packs down, the first word read being the lowest enabled one.
+    //
+    // Read as a count it is wrong in both directions. A four-channel lookup of a 32-bit texture
+    // sets all four bits, which as a count is fifteen: more words than a lookup can return, so
+    // the lookup is refused and the draw abandoned. A two-word lookup sets the low two bits,
+    // which as a count is three: one word too many, and the third reads past the end of a texel.
+    const word_enables: u4 = @truncate(p0 & 0xf);
     const wide = p1 & 1 != 0;
+    // How many words a lookup of this output type has to give: four when each word is a channel,
+    // two when a word holds a channel either side of its halfway mark. A driver never enables a
+    // word that does not exist, so the ones above are ignored rather than refused -- refusing a
+    // lookup the chip would answer is what abandons a draw.
+    const word_count: u3 = if (wide) 4 else 2;
+    const enabled: u4 = word_enables & @as(u4, @truncate((@as(u5, 1) << word_count) - 1));
+    const words: usize = @popCount(enabled);
     // Two different things are easy to confuse here. A `tmusf` is a texelFetch: its coordinates
     // are *integers*, counted in texels, because that is what the shader language hands it. The
     // unnormalized bit in parameter 1 says the coordinates are floats that are *not* scaled by
@@ -759,7 +775,9 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
     const cube = waddr == qpu.W.tmuscm;
     const state = tex.readTextureState(memory, p0 & ~@as(u32, 0xf));
     const sampler = tex.readSamplerState(memory, p1 & ~@as(u32, 0x7));
-    if (words == 0 or words > s.tmu.out.len) return error.Unimplemented;
+    // No word enabled at all is a lookup that asked for nothing: the driver never emits one, and
+    // reading it as a sample would hand the shader a word that was never fetched.
+    if (enabled == 0) return error.Unimplemented;
 
     // The third configuration word, where a shader asks for the lookups that are not a plain
     // sample. It is optional -- two words are a complete configuration -- so a lookup that sent
@@ -822,21 +840,27 @@ fn tmuLookup(s: *State, waddr: u6, coord_s: Vec) Error!void {
             .cube = cube,
         }, lod) catch
             return error.Unimplemented;
-        if (wide) {
-            // One channel a word, as a float: what a shader asked for when it set the output
-            // type, and what an integer or 32-bit float texture has to come back as.
-            for (0..words) |w| s.tmu.out[w][i] = u(texel[w]);
-        } else {
-            // Two channels a word, the earlier one in the low half -- the unit's own packing,
-            // and the reason a four-channel lookup costs two `ldtmu`s and not four.
-            for (0..words) |w| {
+        // The enabled words in order, packed down: an enabled word goes to the next place in the
+        // queue rather than to the place its own bit sits, because the shader reads the queue a
+        // word at a time and assigns them to the channels it asked for in the same order.
+        var n: usize = 0;
+        for (0..word_count) |w| {
+            if (enabled >> @intCast(w) & 1 == 0) continue;
+            s.tmu.out[n][i] = if (wide)
+                // One channel a word, as a float: what a shader asked for when it set the output
+                // type, and what an integer or 32-bit float texture has to come back as.
+                u(texel[w])
+            else blk: {
+                // Two channels a word, the earlier one in the low half -- the unit's own packing,
+                // and the reason a four-channel lookup costs two `ldtmu`s and not four.
                 const lo: u16 = @bitCast(@as(f16, @floatCast(texel[w * 2])));
                 const hi: u16 = @bitCast(@as(f16, @floatCast(texel[w * 2 + 1])));
-                s.tmu.out[w][i] = @as(u32, lo) | @as(u32, hi) << 16;
-            }
+                break :blk @as(u32, lo) | @as(u32, hi) << 16;
+            };
+            n += 1;
         }
     }
-    s.tmu.out_len = words;
+    s.tmu.out_len = @intCast(words);
     s.tmu.out_read = 0;
     // The queue is spent: the next lookup is configured afresh, which is why a shader sampling
     // twice writes the configuration twice.
@@ -1573,7 +1597,7 @@ test "a shader configures the texture unit, samples, and reads the words back" {
     var scene = TexScene.init();
     scene.texel(0, 0, 0xff00_00ff); // red, opaque
     var m = scene.memory();
-    const p0 = TexScene.state_addr | 2; // two words come back
+    const p0 = TexScene.state_addr | 3; // both words enabled
     const p1 = TexScene.sampler_addr; // channels packed two to a word
     var e: Env = .{ .uniforms = &.{ u(0.1), p0, p1 }, .memory = &m };
     const code = prog(9, .{
@@ -1611,7 +1635,7 @@ test "the coordinate written to T is the one the lookup uses" {
     var m = scene.memory();
     // A texelFetch: its coordinates are texels, so row one is written as one.
     var e: Env = .{
-        .uniforms = &.{ 0, 1, TexScene.state_addr | 2, TexScene.sampler_addr },
+        .uniforms = &.{ 0, 1, TexScene.state_addr | 3, TexScene.sampler_addr },
         .memory = &m,
     };
     const code = prog(8, .{
@@ -1638,7 +1662,7 @@ test "a thirty-two bit lookup gives a channel a word" {
     scene.texel(0, 0, 0x0000_00ff);
     var m = scene.memory();
     var e: Env = .{
-        .uniforms = &.{ u(0.1), TexScene.state_addr | 4, TexScene.sampler_addr | 1 },
+        .uniforms = &.{ u(0.1), TexScene.state_addr | 0xf, TexScene.sampler_addr | 1 },
         .memory = &m,
     };
     const code = prog(7, .{
@@ -1653,6 +1677,103 @@ test "a thirty-two bit lookup gives a channel a word" {
 
     const r = try run(&code, &e);
     try testing.expectEqual(@as(f32, 1.0), f(r.tlb[0][0]));
+}
+
+test "every word of a four-channel lookup comes back, rather than the lookup being refused" {
+    // The lookup a shell makes for a background and the one no test made: a 32-bit output type
+    // with all four channels wanted, which sets all four word enables. Read as a count of words
+    // that is fifteen -- more than a lookup can return -- so the unit refused it and the draw was
+    // abandoned, leaving the frame as the clear left it. Everything else rendered, because a
+    // two-word lookup's enables read as a count of three and three is small enough to pass.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0xff80_40ff);
+    var m = scene.memory();
+    var e: Env = .{
+        .uniforms = &.{ u(0.1), TexScene.state_addr | 0xf, TexScene.sampler_addr | 1 },
+        .memory = &m,
+    };
+    const code = prog(12, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    // Four words answered, one a channel, in the order the channels sit in. The texel is written
+    // as one word, so its bytes run red, green, blue, alpha from the low end: 0xff, 0x40, 0x80,
+    // 0xff.
+    try testing.expectEqual(@as(usize, 4), r.texture_words_read);
+    try testing.expectEqual(@as(f32, 1.0), f(r.vpmOut()[0][0]));
+    try testing.expectApproxEqAbs(@as(f32, 0x40) / 255.0, f(r.vpmOut()[1][0]), 0.004);
+    try testing.expectApproxEqAbs(@as(f32, 0x80) / 255.0, f(r.vpmOut()[2][0]), 0.004);
+    try testing.expectEqual(@as(f32, 1.0), f(r.vpmOut()[3][0]));
+}
+
+test "the words a lookup asks for are a mask, and an unasked-for one is skipped over" {
+    // The half a count cannot express: the enables name *which* words come back, so a mask with a
+    // gap in it answers fewer words, and the ones it answers pack down -- the first word read is
+    // the lowest enabled channel, not the lowest channel. A model that took the field as a count
+    // would answer the wrong channels here and the right number of them, which is the sort of
+    // wrongness that survives a test of how many words came back.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0xff80_40ff);
+    var m = scene.memory();
+    // Red and blue only: bits nought and two.
+    var e: Env = .{
+        .uniforms = &.{ u(0.1), TexScene.state_addr | 0x5, TexScene.sampler_addr | 1 },
+        .memory = &m,
+    };
+    const code = prog(8, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .r0 }, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    // Two words, red then blue: green was not asked for, so blue arrives second and not third.
+    // Blue is 0x80 in this texel and green is 0x40, so taking the field as a count -- which would
+    // answer red then green -- gives a plainly different number here.
+    try testing.expectEqual(@as(usize, 2), r.texture_words_read);
+    try testing.expectEqual(@as(f32, 1.0), f(r.vpmOut()[0][0]));
+    try testing.expectApproxEqAbs(@as(f32, 0x80) / 255.0, f(r.vpmOut()[1][0]), 0.004);
+}
+
+test "a lookup answers as many words as it enabled, and no more" {
+    // What the queue's length has to be: one word an enabled bit. A shader reads the queue a word
+    // at a time and knows how many to expect, so a queue left longer than the mask asked for
+    // would hand it a word that was never fetched -- the stale contents of a place in the queue.
+    var scene = TexScene.init();
+    scene.texel(0, 0, 0xff80_40ff);
+    var m = scene.memory();
+    // Red and blue: two words, so a third read is a read of nothing.
+    var e: Env = .{
+        .uniforms = &.{ u(0.1), TexScene.state_addr | 0x5, TexScene.sampler_addr | 1 },
+        .memory = &m,
+    };
+    const code = prog(7, .{
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 0, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 0, .mul_waddr = qpu.W.tmus, .mul_magic = true },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+        .{ .sig = .{ .ldtmu = true }, .sig_addr = qpu.W.r0, .sig_magic = true, .op_mul = .nop },
+    });
+    try testing.expectError(error.OutOfTextureData, run(&code, &e));
 }
 
 test "the unit refuses what it has not been told, and what it cannot read" {
@@ -1682,7 +1803,7 @@ test "the unit refuses what it has not been told, and what it cannot read" {
 
     // Sampling with no memory behind the unit at all.
     {
-        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr } };
+        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 3, TexScene.sampler_addr } };
         const code = prog(4, .{
             .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
             .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
@@ -1695,7 +1816,7 @@ test "the unit refuses what it has not been told, and what it cannot read" {
     // A second lookup on the first one's configuration: the queue is a FIFO the retiring write
     // consumes, which is why a shader that samples twice configures the unit twice.
     {
-        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
+        var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 3, TexScene.sampler_addr }, .memory = &m };
         const code = prog(5, .{
             .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
             .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
@@ -1714,7 +1835,7 @@ test "a cube lookup retires through its own write address and is answered" {
     // picture.
     var scene = TexScene.init();
     var m = scene.memory();
-    var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 2, TexScene.sampler_addr }, .memory = &m };
+    var e: Env = .{ .uniforms = &.{ TexScene.state_addr | 3, TexScene.sampler_addr }, .memory = &m };
     const code = prog(4, .{
         .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },
         .{ .sig = .{ .wrtmuc = true }, .op_mul = .nop },

@@ -765,7 +765,9 @@ fn v3d42Tmu(p: Params, r: *Result) void {
 
         // The low four bits of the first word say how many words come back; the second word's low
         // bits are flags this test leaves alone, the coordinates being the usual normalised ones.
-        const p0 = (f.base + scene42.tex_state) | 2;
+        // Both half-float words enabled: the field is a mask of which words come back,
+        // not a count of them.
+        const p0 = (f.base + scene42.tex_state) | 3;
         const p1 = f.base + scene42.sampler_state;
         f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = scene42.samplingShader(&code),
@@ -1488,7 +1490,9 @@ fn v3d42Texture(p: Params, r: *Result) void {
             .wrap_t = 1,
         });
 
-        const p0 = (f.base + scene42.tex_state) | 2;
+        // Both half-float words enabled: the field is a mask of which words come back,
+        // not a count of them.
+        const p0 = (f.base + scene42.tex_state) | 3;
         const p1 = f.base + scene42.sampler_state;
         f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
             .fs_code = scene42.samplingShader(&code),
@@ -1601,7 +1605,9 @@ fn v3d42Etc1(p: Params, r: *Result) void {
             .level_0_strictly_uif = true,
         });
 
-        const p0 = (f.base + scene42.tex_state) | 2;
+        // Both half-float words enabled: the field is a mask of which words come back,
+        // not a count of them.
+        const p0 = (f.base + scene42.tex_state) | 3;
         const p1 = f.base + scene42.sampler_state;
         // Half a texel in, so a blended lookup sits on the texel's own centre and weighs the
         // three beside it at nothing: the answer is that texel and not an average.

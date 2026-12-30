@@ -1445,7 +1445,8 @@ fn addTexture(s: Scene, texel: u32) void {
     // back, two channels apiece, which is the form the tile buffer takes and so needs nothing
     // done to it. Both are carried in the spare low bits of the records' own addresses.
     s.put32(Scene.fs_unif + 0, @bitCast(@as(f32, 0.1)));
-    s.put32(Scene.fs_unif + 4, Scene.tex_state | 2);
+    // Both half-float words enabled, the field being a mask of which words come back.
+    s.put32(Scene.fs_unif + 4, Scene.tex_state | 3);
     s.put32(Scene.fs_unif + 8, Scene.tex_sampler);
 
     var tex_buf: [16]qpu.Inst = undefined;
