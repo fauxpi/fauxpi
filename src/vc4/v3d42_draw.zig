@@ -1040,6 +1040,8 @@ const TlbConf = struct {
     const type_i32: u8 = 1 << 6;
     const type_depth_or_stencil: u8 = 2 << 6;
     const type_f16: u8 = 3 << 6;
+    /// Set to write the pixel's colour once, clear to write one sample's. A driver that is not
+    /// shading each sample of a multisampled frame separately sets it; one that is clears it.
     const per_pixel: u8 = 1 << 2;
     const f16_swap_hi_lo: u8 = 1 << 1;
     const f16_four_channels: u8 = 1 << 0;
@@ -1061,10 +1063,17 @@ const TlbConf = struct {
 /// per-sample form, and the unswapped half-float order. Mesa emits none of them for an ordinary
 /// colour, so none has ever been seen, and a channel order guessed wrong is a picture whose
 /// red and blue have traded places.
-fn tlbPixel(r: *const sim.Result) sim.Error![lanes]Rgba {
+fn tlbPixel(r: *const sim.Result, samples: u32) sim.Error![lanes]Rgba {
     const conf = r.tlb_conf;
     if (r.tlb_len == 0) return error.Unimplemented;
-    if (conf & TlbConf.per_pixel == 0) return error.Unimplemented;
+    // A write that names one sample rather than the pixel. Where a pixel holds one sample the two
+    // say the same thing, and the colour is taken as written; where it holds more, the shader
+    // would have to be run once a sample for the writes to be told apart, and this runs it once a
+    // pixel, so that is still refused rather than answered wrongly.
+    //
+    // Refusing it outright is what a frame cannot survive: the fragment is dropped, and a draw
+    // whose every fragment is dropped leaves the frame exactly as the clear left it.
+    if (conf & TlbConf.per_pixel == 0 and samples > 1) return error.Unimplemented;
 
     var channels: [4]sim.Vec = @splat(@as(sim.Vec, @splat(0)));
     var count: usize = 0;
@@ -1466,7 +1475,7 @@ const Batch = struct {
         };
         const result = try sim.run(program, &env);
         if (result.tlb_len > 0) {
-            const color = try tlbPixel(&result);
+            const color = try tlbPixel(&result, self.tile.samples);
             for (0..self.count) |lane| {
                 // A lane the write's condition kept out leaves its pixel as it was, which is
                 // what a discarded fragment needs: painting it black would be worse than not
@@ -1864,28 +1873,54 @@ test "four channels of half float become the pixel they describe" {
     // the earlier channel in the low half of each word. Red ends up in the low byte of the
     // pixel, which is where the target keeps it.
     const words = [_]u32{ halfPair(1.0, 0.0), halfPair(0.0, 1.0) };
-    const px = packRgba((try tlbPixel(&wroteToTlb(0xff, &words)))[0]);
+    const px = packRgba((try tlbPixel(&wroteToTlb(0xff, &words), 1))[0]);
     try testing.expectEqual(@as(u32, 0xff00_00ff), px);
 
     // A channel between the ends is scaled into the byte, not truncated to one end or the other.
     const half = [_]u32{ halfPair(0.5, 0.25), halfPair(0.0, 1.0) };
-    const mid = packRgba((try tlbPixel(&wroteToTlb(0xff, &half)))[0]);
+    const mid = packRgba((try tlbPixel(&wroteToTlb(0xff, &half), 1))[0]);
     try testing.expectEqual(@as(u32, 128), mid & 0xff);
     try testing.expectEqual(@as(u32, 64), (mid >> 8) & 0xff);
 
     // And one outside them is clamped rather than wrapping: a shader may write any number, and a
     // brightness of two is white, not black.
     const over = [_]u32{ halfPair(2.0, -1.0), halfPair(0.0, 1.0) };
-    const clamped = packRgba((try tlbPixel(&wroteToTlb(0xff, &over)))[0]);
+    const clamped = packRgba((try tlbPixel(&wroteToTlb(0xff, &over), 1))[0]);
     try testing.expectEqual(@as(u32, 0xff), clamped & 0xff);
     try testing.expectEqual(@as(u32, 0), (clamped >> 8) & 0xff);
+}
+
+test "a write naming one sample is answered where a pixel holds one sample" {
+    // The specifier a real shell sends, and the one the model turned away. Bit two set says the
+    // write is the pixel's colour; clear says it is one sample's, which is what a driver that is
+    // not shading each sample separately sends -- and where a pixel holds a single sample the two
+    // describe the same write.
+    //
+    // Refusing it is the worst way to be wrong about it. The fragment is dropped, every fragment
+    // of the draw with it, and the frame comes out exactly as the clear left it: a picture that
+    // never arrives, with nothing to say why.
+    const words = [_]u32{ halfPair(1.0, 0.0), halfPair(0.0, 1.0) };
+    const per_sample = 0xff & ~@as(u8, 1 << 2);
+    const px = packRgba((try tlbPixel(&wroteToTlb(per_sample, &words), 1))[0]);
+    try testing.expectEqual(@as(u32, 0xff00_00ff), px);
+
+    // The same write, said the other way, is the same colour: nothing about the specifier's other
+    // bits changes with it.
+    const whole = packRgba((try tlbPixel(&wroteToTlb(0xff, &words), 1))[0]);
+    try testing.expectEqual(whole, px);
+
+    // Where a pixel holds more than one sample the two part company, and running the shader once a
+    // pixel cannot tell the writes apart -- so that is refused rather than answered wrongly.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(per_sample, &words), 4));
+    // While a write naming the pixel is answered whatever the frame holds.
+    _ = try tlbPixel(&wroteToTlb(0xff, &words), 4);
 }
 
 test "a two-channel write leaves blue dark and alpha opaque" {
     // A shader writing fewer channels than the target has means the rest are absent, not black
     // all the way through: an absent alpha is one, or every such pixel would be invisible.
     const words = [_]u32{halfPair(1.0, 0.5)};
-    const px = packRgba((try tlbPixel(&wroteToTlb(0xff & ~@as(u8, 1), &words)))[0]);
+    const px = packRgba((try tlbPixel(&wroteToTlb(0xff & ~@as(u8, 1), &words), 1))[0]);
     try testing.expectEqual(@as(u32, 0xff), px & 0xff);
     try testing.expectEqual(@as(u32, 128), (px >> 8) & 0xff);
     try testing.expectEqual(@as(u32, 0), (px >> 16) & 0xff);
@@ -1897,26 +1932,28 @@ test "a float colour is a word a channel, as many as the specifier says" {
     // the specifier count them rather than choosing between two sizes.
     const conf: u8 = 0x38 | 0x04 | 3; // float, render target zero, per pixel, four channels
     const words = [_]u32{ @bitCast(@as(f32, 1.0)), @bitCast(@as(f32, 0.0)), @bitCast(@as(f32, 0.5)), @bitCast(@as(f32, 1.0)) };
-    const px = packRgba((try tlbPixel(&wroteToTlb(conf, &words)))[0]);
+    const px = packRgba((try tlbPixel(&wroteToTlb(conf, &words), 1))[0]);
     try testing.expectEqual(@as(u32, 0xff), px & 0xff);
     try testing.expectEqual(@as(u32, 128), (px >> 16) & 0xff);
     try testing.expectEqual(@as(u32, 0xff), px >> 24);
 
     // Too few words for what it claimed is refused, not padded with whatever was there.
-    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(conf, words[0..2])));
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(conf, words[0..2]), 1));
 }
 
 test "the colour forms this does not convert are refused, not guessed" {
     const words = [_]u32{ 0, 0 };
     // An integer target, whose channels are not floats at all.
-    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (1 << 6), &words)));
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (1 << 6), &words), 1));
     // A depth or stencil write, which is not a colour.
-    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (2 << 6), &words)));
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0x38 | 0x04 | (2 << 6), &words), 1));
     // The unswapped half-float order: Mesa never emits it, so which channel is in which half
     // has never been seen, and guessing trades red for blue.
-    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 2), &words)));
-    // And the per-sample form, which runs the shader once a sample and has no tile to go to here.
-    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 4), &words)));
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 2), &words), 1));
+    // And a write naming one sample of a pixel that holds several, which would need the shader run
+    // once a sample to tell the writes apart. Where a pixel holds one sample it is answered, that
+    // being the same write said another way -- the test above has it.
+    try testing.expectError(error.Unimplemented, tlbPixel(&wroteToTlb(0xff & ~@as(u8, 4), &words), 4));
 }
 
 /// A fragment shader that writes its colour only in the first lane of each batch, by comparing

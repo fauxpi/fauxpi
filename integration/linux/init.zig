@@ -1128,6 +1128,35 @@ fn v3d42Raster(p: Params, r: *Result) void {
         r.add("wireframe", 1);
     }
 
+    // How the shader says what its colour words mean. Every other test here leaves the specifier
+    // at the one the hardware starts with, by writing to `tlb`; a real shell writes to `tlbu` and
+    // pushes its own, and the one it pushes has the bit clear that says the write is the whole
+    // pixel's colour -- it names a single sample instead. Where a pixel holds one sample, as it
+    // does here, the two say the same thing and have to come out the same colour.
+    //
+    // A model that turned the specifier away instead dropped the fragment, and with every
+    // fragment of the draw dropped the frame came back exactly as the clear left it. So the
+    // check that bites is the drawn colour against the clear: `clear` here is what the failure
+    // looked like.
+    {
+        var code: [64]scene42.qpu.Inst = undefined;
+        const per_sample = scene42.flatShaderPerSample(&code);
+        var unifs: [5]u32 = undefined;
+        for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
+        unifs[4] = scene42.per_sample_conf;
+
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, clear, .{
+            .fs_code = per_sample,
+            .fs_uniforms = &unifs,
+        }));
+        expectPixel(&f, 20, 20, drawn, "a colour written for one sample of a single-sampled pixel");
+        // And outside the triangle the clear still shows, so the draw was a draw and not a frame
+        // painted over.
+        expectPixel(&f, 100, 100, clear, "a colour written for one sample of a single-sampled pixel");
+        r.add("tlb_per_sample", 1);
+    }
+
     // A render list that branches into a sub-list for each tile's store and returns from it. If
     // the branch went nowhere the frame stores nothing; if the return went astray the first tile
     // stores and the rest do not, so every tile is checked.

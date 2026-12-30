@@ -249,6 +249,38 @@ pub fn flatShader(buf: []qpu.Inst) []const qpu.Inst {
     return buf[0..6];
 }
 
+/// The same colour, written the way a driver that shades each sample writes it: to `tlbu` rather
+/// than `tlb`, with the specifier pushed from the uniform stream instead of left at the one the
+/// hardware starts with.
+///
+/// The specifier is the word a real shell sends, `0xfffffffb`. Its low byte is where the meaning
+/// is: four channels of half float, the earlier channel in the low half, render target zero -- and
+/// bit two clear, which says the write is one sample's colour rather than the whole pixel's. Where
+/// a pixel holds a single sample the two describe the same write.
+///
+/// Nothing else about the shader changes, so a frame drawn with this and one drawn with
+/// `flatShader` have to come out the same colour. The uniforms run colour first and the specifier
+/// last, because the specifier is read when the write happens and the colour before it.
+pub fn flatShaderPerSample(buf: []qpu.Inst) []const qpu.Inst {
+    const base = flatShader(buf);
+    // The last two instructions are the pair that writes the colour; the first of them takes the
+    // specifier with it, which is what sending it to `tlbu` means.
+    buf[base.len - 2] = qpu.encode(.{
+        .op_add = .vfpack,
+        .add_a = .{ .mux = .a },
+        .raddr_a = 10,
+        .add_b = .{ .mux = .b },
+        .raddr_b = 11,
+        .add_waddr = qpu.W.tlbu,
+        .add_magic = true,
+        .op_mul = .nop,
+    }).?;
+    return buf[0..base.len];
+}
+
+/// The specifier `flatShaderPerSample` pushes, to go last in the uniforms.
+pub const per_sample_conf: u32 = 0xfffffffb;
+
 /// How a texture is described to the unit. The offsets are the chip's own, from the table for
 /// the Texture Shader State record: a field written anywhere else is a field the model reads as
 /// something other than what this meant, which is the point of writing them out here rather than
@@ -353,7 +385,7 @@ fn fixed(v: i32) u32 {
 }
 
 /// The four channels of a packed colour, as a shader's uniforms carry them.
-fn colorUniforms(pixel: u32) [4]u32 {
+pub fn colorUniforms(pixel: u32) [4]u32 {
     var out: [4]u32 = undefined;
     for (&out, 0..) |*w, i| {
         const byte: u8 = @truncate(pixel >> @intCast(i * 8));
