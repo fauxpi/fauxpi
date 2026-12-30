@@ -978,8 +978,25 @@ fn printTable(runs: []const Run) void {
             continue;
         }
         printStages(r.profile);
+        // An instruction the CPU model could not decode ran as a nop, so the test may well have
+        // passed; what it computed is still suspect. It is said on every row that has one rather
+        // than left in the report for somebody to go looking for.
+        const undecoded = counterFromReport(r.profile, "undecoded_instructions");
+        if (undecoded > 0) std.debug.print("  UNDECODED {d}", .{undecoded});
         std.debug.print("\n", .{});
     }
+}
+
+/// One counter out of a FauxPi report, or nought when the report has none of that name.
+fn counterFromReport(profile: []const u8, name: []const u8) u64 {
+    var gpa_buf: [64 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&gpa_buf);
+    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), profile, .{}) catch return 0;
+    const counters = (parsed.value.object.get("counters") orelse return 0).object;
+    return switch (counters.get(name) orelse return 0) {
+        .integer => |i| if (i > 0) @intCast(i) else 0,
+        else => 0,
+    };
 }
 
 /// The three stages that took longest, from a FauxPi report.

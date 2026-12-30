@@ -1558,6 +1558,19 @@ pub fn Arm1176(comptime Bus: type) type {
         mmu: Mmu = .{},
         /// CP10/CP11 VFPv2 Floating-Point Coprocessor
         vfp: Vfp = .{},
+
+        /// How many instructions this core could not decode, and the first of them. An
+        /// instruction the model does not know is executed as a nop so that a guest carries on
+        /// -- stopping dead at the first unimplemented corner of the architecture would mean
+        /// booting nothing -- but a nop that says nothing is how a wrong answer gets blamed on
+        /// the thing being modelled instead of the model.
+        ///
+        /// A guest whose arithmetic comes back wrong is worth checking against this before
+        /// anything else: a vector divide that silently did nothing once cost a long hunt
+        /// through the GPU for a fault that was never there.
+        undecoded_count: u64 = 0,
+        undecoded_inst: u32 = 0,
+        undecoded_pc: u64 = 0,
         /// CP14 debug unit, for an ARM1176 or (in AArch32) a Cortex-A53
         debug: cp14.Arm1176Debug = .{},
         debug_v8: cp14.CortexA53Debug = .{},

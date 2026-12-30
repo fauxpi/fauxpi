@@ -2476,8 +2476,37 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                     }
                     return .{ .raw = inst, .op = @backingInt(A64Op.fp_simd) };
                 },
-                else => return .{ .raw = inst, .op = @backingInt(A64Op.nop) },
+                else => return .{ .raw = inst, .op = @backingInt(A64Op.nop), .imm = nop_undecoded },
             }
+        }
+
+        /// Marks a nop the decoder produced because nothing claimed the instruction, as against
+        /// one it produced because the instruction really does nothing -- a hint, a barrier, a
+        /// prefetch, a cache maintenance op, all of which a core without caches or memory
+        /// reordering is right to pass over. `imm` is otherwise unused for a nop.
+        ///
+        /// The decoder knows which of the two it made, so it records that rather than leaving the
+        /// execute path to guess from the encoding: a guess that called a kernel's barriers
+        /// unimplemented would report half a million of them a boot and teach everyone to ignore
+        /// the number.
+        pub const nop_undecoded: u64 = 1;
+
+        /// Takes note of an instruction the model does not implement. Only the first is kept:
+        /// what matters is that there was one and where, and a guest that meets one usually
+        /// meets it in a loop.
+        ///
+        /// `pc` is the instruction's own address. The program counter has already moved past it
+        /// by the time this is called, so a caller hands in where it was, not where it is --
+        /// an address pointing at the instruction after the fault sends a reader to the wrong
+        /// line of a disassembly, which is worse than no address at all.
+        fn noteUndecoded(cpu: *CpuType, inst: u32, pc: u64) void {
+            if (cpu.undecoded_count == 0) {
+                cpu.undecoded_inst = inst;
+                cpu.undecoded_pc = pc;
+            }
+            cpu.undecoded_count +%= 1;
+            // Also in the run's own report, so that a run says as much without being asked.
+            @import("../profile.zig").count(.undecoded_instructions, 1);
         }
 
         pub fn step64(cpu: *CpuType, bus: *Bus) void {
@@ -5569,7 +5598,10 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                             cpu.vfp.v[@as(u5, @truncate(d.rd))] = out128;
                         },
                         .fp_simd => executeFpSimd(cpu, inst),
-                        .nop => {},
+                        // A nop is either an instruction that really does nothing on the metal or
+                        // one no part of the decoder claimed. Only the second is counted: it is
+                        // the shape of fault that gets blamed on the thing being modelled.
+                        .nop => if (d.imm == nop_undecoded) noteUndecoded(cpu, inst, cpu.pc64 -% 4),
                         .jit_trace => {
                             const max_jit_first: usize = (batch_end - executed) + 1;
                             if (max_jit_first >= d.rd) {
@@ -8489,6 +8521,12 @@ pub fn Aarch64Exec(comptime CpuType: type, comptime Bus: type) type {
                 cpu.vfp.v[rd] = res & emask;
                 return;
             }
+
+            // Nothing above claimed it. Every path that does its work ends in a return, so
+            // reaching here means the lanes were left as they were -- which is the shape of fault
+            // that cost a long hunt elsewhere once, a vector divide that quietly did nothing and
+            // a frame that came out white because of it.
+            noteUndecoded(cpu, inst, cpu.pc64 -% 4);
         }
     };
 }
@@ -9540,6 +9578,98 @@ test "AArch64 superinstruction fusion (ADRP+ADD, ADRP+LDR, STP+MOV FP, CMP+B.con
     if (jit_mod.is_x86_64_linux) {
         const Exec = Aarch64Exec(Cpu, TestBus);
         try std.testing.expectEqual(Exec.A64Op.jit_trace, @as(Exec.A64Op, @fromBackingInt(@intCast(cpu.icache[page_idx * 1024 + ((0x1300 & 0xfff) >> 2)].op))));
+    }
+}
+
+test "an instruction the model cannot decode is counted, not passed over in silence" {
+    // An instruction this model does not implement runs as a nop, because a core that stopped
+    // dead at the first unimplemented corner would boot nothing. What it must not do is say
+    // nothing: a vector divide that quietly did nothing once sent a long hunt into the GPU after
+    // a fault that was never there, and the only clue was a colour arriving unscaled.
+    const arm1176 = @import("arm1176.zig");
+    const TestBus = struct {
+        ram: []u8,
+        pub fn hasPendingIrq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn hasPendingFiq(_: *const @This()) bool {
+            return false;
+        }
+        pub fn read32(self: *@This(), paddr: u32) u32 {
+            return std.mem.readInt(u32, self.ram[paddr..][0..4], .little);
+        }
+        pub fn write32(self: *@This(), paddr: u32, val: u32) void {
+            std.mem.writeInt(u32, self.ram[paddr..][0..4], val, .little);
+        }
+        pub fn read16(self: *@This(), paddr: u32) u16 {
+            return std.mem.readInt(u16, self.ram[paddr..][0..2], .little);
+        }
+        pub fn write16(self: *@This(), paddr: u32, val: u16) void {
+            std.mem.writeInt(u16, self.ram[paddr..][0..2], val, .little);
+        }
+        pub fn read8(self: *@This(), paddr: u32) u8 {
+            return self.ram[paddr];
+        }
+        pub fn write8(self: *@This(), paddr: u32, val: u8) void {
+            self.ram[paddr] = val;
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const ram = try allocator.alloc(u8, 128 * 1024);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+
+    var bus: TestBus = .{ .ram = ram };
+    const Cpu = arm1176.Arm1176(TestBus);
+    const Exec = Aarch64Exec(Cpu, TestBus);
+
+    // A program of ordinary arithmetic, which the model knows the whole of.
+    {
+        var cpu: Cpu = .{};
+        cpu.initReset64(0x1000, 0x3000);
+        const prog = [_]u32{
+            0xd2800067, // movz x7, #3
+            0x91005ce8, // add x8, x7, #23
+            0xd503201f, // nop
+            0xd503203f, // yield
+            0xd5033fbf, // dsb sy
+            0xd5033bbf, // dmb ish
+            0xd5033fdf, // isb
+            0xd50b7b20, // dc ivac, x0
+            0xf9800000, // prfm pldl1keep, [x0]
+            0xd503207f, // wfi
+        };
+        for (prog, 0..) |inst, i| std.mem.writeInt(u32, ram[0x1000 + i * 4 ..][0..4], inst, .little);
+        _ = Exec.runSteps64(&cpu, &bus, prog.len);
+        try std.testing.expectEqual(@as(u64, 26), cpu.x[8]);
+        // None of the hints, barriers, prefetches or cache maintenance is counted. They do
+        // nothing on a core with no caches and no memory reordering to speak of, and a count that
+        // included them would report half a million an ordinary boot and teach everyone to ignore
+        // the number.
+        try std.testing.expectEqual(@as(u64, 0), cpu.undecoded_count);
+    }
+
+    // The same, with one word that belongs to no class the decoder claims.
+    {
+        var cpu: Cpu = .{};
+        cpu.initReset64(0x2000, 0x3000);
+        const bad: u32 = 0x0000_0000; // the architecture's permanently undefined encoding
+        const prog = [_]u32{
+            0xd2800067, // movz x7, #3
+            bad,
+            0x91005ce8, // add x8, x7, #23
+            0xd503207f, // wfi
+        };
+        for (prog, 0..) |inst, i| std.mem.writeInt(u32, ram[0x2000 + i * 4 ..][0..4], inst, .little);
+        _ = Exec.runSteps64(&cpu, &bus, prog.len);
+
+        // Counted, with the word and where it was, and the guest carried on past it: the add
+        // after it ran.
+        try std.testing.expect(cpu.undecoded_count > 0);
+        try std.testing.expectEqual(bad, cpu.undecoded_inst);
+        try std.testing.expectEqual(@as(u64, 0x2004), cpu.undecoded_pc);
+        try std.testing.expectEqual(@as(u64, 26), cpu.x[8]);
     }
 }
 

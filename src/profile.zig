@@ -71,6 +71,11 @@ pub const Counter = enum {
     cpu_lines_points,
     cpu_near,
     cpu_guard_band,
+    /// Instructions the CPU model could not decode and ran as nops. Anything but nought here
+    /// means a guest executed something this model does not implement, and whatever it computed
+    /// afterwards is suspect -- so this is the first thing to look at when a guest's arithmetic
+    /// comes back wrong.
+    undecoded_instructions,
 };
 
 pub var enabled: bool = false;
