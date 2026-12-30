@@ -1578,6 +1578,17 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             }
         }
 
+        // A MAC fills memory on its own, whatever the cores are doing, so a guest that waits by
+        // reading its receive ring is as entitled to a frame as one that sleeps. Polling only
+        // when every core is idle is true of a guest with interrupts and a scheduler, and false
+        // of bare-metal code with neither: it polls, never idles, and would wait for ever.
+        if (!all_wfi) {
+            soc.usb.pollNetwork(soc.vc_ram);
+            soc.sdhci.wifi.pollNetwork();
+            soc.pollGenet();
+            soc.updateIrqs();
+        }
+
         if (all_wfi) {
             soc.usb.pollNetwork(soc.vc_ram);
             soc.sdhci.wifi.pollNetwork();
