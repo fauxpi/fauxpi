@@ -1,19 +1,15 @@
 const std = @import("std");
 
-/// The guest-side builder for a V3D 4.2 frame, with the model's own packet and record
-/// declarations behind it so that the two sides cannot disagree on what a packet is called.
+/// The builder for a V3D 4.2 frame, for a guest to describe one with. It sits beside the model
+/// and reaches the model's own packet and record declarations by name, so that the two sides
+/// cannot disagree on what a packet is called -- and so that a test on this side of the boundary
+/// can put the very same frame to the model without a guest at all.
 fn sceneForV3d42(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
-    const m = b.createModule(.{
-        .root_source_file = b.path("integration/scene42.zig"),
+    return b.createModule(.{
+        .root_source_file = b.path("src/vc4/v3d42_scene.zig"),
         .target = target,
         .optimize = .ReleaseFast,
     });
-    m.addImport("v3d42_format", b.createModule(.{
-        .root_source_file = b.path("src/vc4/v3d42_format.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-    }));
-    return m;
 }
 
 pub fn build(b: *std.Build) void {

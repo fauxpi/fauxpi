@@ -16,7 +16,7 @@
 //! directions and the frame comes out wrong.
 
 const std = @import("std");
-const fmt = @import("v3d42_format");
+const fmt = @import("v3d42_format.zig");
 /// The instruction encoding, handed on so that a test can build a shader without importing the
 /// model's own modules: what a guest needs is the format, not the core.
 pub const qpu = fmt.qpu;

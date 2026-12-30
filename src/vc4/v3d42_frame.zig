@@ -30,6 +30,9 @@ const record = @import("v3d42_shader.zig");
 const draw_mod = @import("v3d42_draw.zig");
 const mmu = @import("v3d42_mmu.zig");
 const texture = @import("v3d42_texture.zig");
+/// The frame builder a guest uses, so that a test here can describe a frame in the same words a
+/// guest test does rather than in a second builder of its own.
+const scene42 = @import("v3d42_scene.zig");
 
 pub const Tile = draw_mod.Tile;
 pub const tile_size = draw_mod.tile_size;
@@ -1842,6 +1845,96 @@ test "a draw takes the shader record most recently named" {
     try testing.expectEqual(second_record, bin.draws[1].shader_record);
     try testing.expectEqual(@as(u5, 1), bin.draws[0].attribute_count);
     try testing.expectEqual(@as(u5, 2), bin.draws[1].attribute_count);
+}
+
+/// A frame put to the model without a guest, built by the very builder the guest tests use.
+///
+/// The guest tests reach the core the long way round: boot Linux, open its card, ask the kernel's
+/// own driver for a buffer, and submit through its ioctl. That path is worth testing -- it is how
+/// a real driver drives this -- but it is worth testing *once*, because what it proves is that
+/// the driver binds and a frame gets through. What colour comes out of a given control list is the
+/// model's own business, and asking the model directly costs milliseconds where a boot costs
+/// tens of seconds.
+///
+/// So this mirrors the guest's `Frame`, method for method, over a plain array of memory: `reset`,
+/// `draw` where the guest submits, and `pixel`. A case written against one reads the same against
+/// the other, and both describe their frame in `scene42`'s words, so the two cannot drift apart.
+const HostFrame = struct {
+    ram: []u8,
+    /// Where the lists sit in memory. Nought, so that an address the builder writes is also the
+    /// offset it lives at -- which is what the model's memory wants, there being no kernel here to
+    /// map one onto the other.
+    const base: u32 = 0;
+
+    fn open(alloc: std.mem.Allocator) !HostFrame {
+        const ram = try alloc.alloc(u8, scene42.buffer_size);
+        @memset(ram, 0);
+        return .{ .ram = ram };
+    }
+
+    fn close(self: *HostFrame, alloc: std.mem.Allocator) void {
+        alloc.free(self.ram);
+    }
+
+    fn reset(self: *HostFrame) void {
+        @memset(self.ram, 0);
+    }
+
+    /// Builds the frame and runs it, binning then rendering, as a submission does.
+    fn draw(self: *HostFrame, verts: []const [2]i32, color: u32, clear: u32, opts: scene42.Options) !void {
+        const bounds = scene42.buildWith(self.ram, base, verts, color, clear, opts);
+        var m: mmu.Mmu = .{ .ram = self.ram };
+        const bin = try runBin(&m, base + scene42.bcl, base + bounds.bcl_end);
+        _ = try runRender(&m, base + scene42.rcl, base + bounds.rcl_end, &bin);
+    }
+
+    fn pixel(self: *const HostFrame, x: u32, y: u32) u32 {
+        const at = scene42.target + (y * scene42.width + x) * 4;
+        return std.mem.readInt(u32, self.ram[at..][0..4], .little);
+    }
+};
+
+test "a frame the guest builder describes is drawn without a guest" {
+    // The harness itself, before anything is asked of it: the same builder, the same frame, and a
+    // triangle where the triangle belongs. If this fails, every case built on it is meaningless.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    try f.draw(&.{ .{ 10, 10 }, .{ 110, 10 }, .{ 10, 110 } }, drawn, clear, .{});
+
+    // Inside the triangle, and past its hypotenuse where the clear still shows.
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(100, 100));
+}
+
+test "a colour written for one sample reaches the frame, without booting anything" {
+    // The case the guest test makes, made here: a shader that pushes the specifier a real shell
+    // pushes, whose bit two is clear because the write names one sample rather than the pixel.
+    //
+    // The guest version of this boots Linux and takes about twenty seconds. This is the same
+    // claim, against the same model, from the same builder, and it runs in the unit tests.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    var code: [64]qpu.Inst = undefined;
+    const per_sample = scene42.flatShaderPerSample(&code);
+    var unifs: [5]u32 = undefined;
+    for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
+    unifs[4] = scene42.per_sample_conf;
+
+    try f.draw(&.{ .{ 10, 10 }, .{ 110, 10 }, .{ 10, 110 } }, drawn, clear, .{
+        .fs_code = per_sample,
+        .fs_uniforms = &unifs,
+    });
+
+    // Refusing the specifier dropped every fragment, so the frame came back as the clear left it.
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(100, 100));
 }
 
 test "a frame comes out of memory as pixels" {
