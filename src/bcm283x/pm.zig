@@ -404,3 +404,29 @@ test "a Pi 4's RNG200 says it has warmed up and has words to give" {
     try std.testing.expectEqual(@as(u32, (4 << 24) | 0x40000), old.read32(0x04));
     try std.testing.expect(old.read32(0x08) != 0);
 }
+
+test "a halt and a reboot are told apart by the partition the guest asks to come back in" {
+    const PM = PowerManager;
+    const pw: u32 = 0x5a00_0000;
+    var pm: PowerManager = .{};
+
+    // Linux reboots by arming the watchdog with the partition left at 0, which is where the
+    // firmware is: the board comes back up
+    pm.write32(PM.PM_RSTS, pw | (pm.read32(PM.PM_RSTS) & ~PM.PM_RSTS_RASPBERRYPI_HALT));
+    pm.write32(PM.PM_WDOG, pw | 10);
+    pm.write32(PM.PM_RSTC, pw | (pm.read32(PM.PM_RSTC) & ~PM.PM_RSTC_WRCFG_MASK) | PM.PM_RSTC_WRCFG_FULL_RESET);
+    try std.testing.expect(!pm.isPowerOffHalt());
+    pm.advance(1_000_000);
+    try std.testing.expect(pm.reboot_requested);
+    try std.testing.expect(!pm.isPowerOffHalt());
+
+    // `poweroff` goes the same way but asks for partition 63, which does not exist: the board
+    // stops instead, and stays stopped
+    var off: PowerManager = .{};
+    off.write32(PM.PM_RSTS, pw | (off.read32(PM.PM_RSTS) & ~PM.PM_RSTS_RASPBERRYPI_HALT) | PM.PM_RSTS_RASPBERRYPI_HALT);
+    off.write32(PM.PM_WDOG, pw | 10);
+    off.write32(PM.PM_RSTC, pw | (off.read32(PM.PM_RSTC) & ~PM.PM_RSTC_WRCFG_MASK) | PM.PM_RSTC_WRCFG_FULL_RESET);
+    off.advance(1_000_000);
+    try std.testing.expect(off.reboot_requested);
+    try std.testing.expect(off.isPowerOffHalt());
+}

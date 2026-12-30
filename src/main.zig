@@ -1174,6 +1174,8 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
     var guest_boot_ns: u64 = 0;
     var strict_stopped = false;
     var boot_failed = false;
+    // Set when the guest asks to be powered off: it stays down until the power is cycled
+    var guest_halted = false;
 
     const initial_power = opts.power or opts.headless;
     profile.enabled = opts.profile_path != null;
@@ -1335,7 +1337,8 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             if (!w.status.power_connected) {
                 guest_booted = false;
                 boot_failed = false;
-            } else if (w.power_reconnected or (!guest_booted and !boot_failed and has_boot_media)) {
+                guest_halted = false;
+            } else if (w.power_reconnected or (!guest_booted and !boot_failed and !guest_halted and has_boot_media)) {
                 w.power_reconnected = false;
                 const active_qcow2: ?*qcow2.Qcow2Disk = if (w.status.sd_connected and w.board.activeSdCard() != null) &w.board.activeSdCard().?.disk else null;
                 const active_sd = if (w.status.sd_connected) sd_image_buf else null;
@@ -1403,7 +1406,22 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             }
             idle_rendered_booted = null;
         }
-        if (soc.pm.reboot_requested) break;
+        if (soc.pm.reboot_requested) {
+            // A guest that resets restarts the machine it is on, and the window it is in stays
+            // where it was: closing it would be closing the simulator because something inside
+            // it rebooted. A run with no window has nothing to go back to, so that one ends.
+            if (wl_win) |w| {
+                soc.pm.reboot_requested = false;
+                // Partition 63 is the halt a `poweroff` asks for: the board stops where it is
+                // and waits to be switched off and on again, rather than coming back up
+                guest_halted = soc.pm.isPowerOffHalt();
+                guest_booted = false;
+                boot_failed = false;
+                if (!guest_halted) w.power_reconnected = true;
+                continue;
+            }
+            break;
+        }
         if (stop_requested.load(.acquire)) break;
         if (opts.strict and soc.unsupportedHardwareUsed()) {
             std.debug.print("fauxpi: stopping (--strict): the guest used unemulated hardware (see warnings above)\n", .{});
