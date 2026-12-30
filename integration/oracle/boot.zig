@@ -29,6 +29,8 @@
 //! read and no cache can answer it from a stale line -- right for these words, and no help at all
 //! for the coherency a control list will need, the GPU reading through its own MMU.
 
+const genet = @import("genet.zig");
+
 const uart: u32 = 0xfe20_1000;
 const v3d_hub: u32 = 0xfec0_0000;
 const v3d_core0: u32 = v3d_hub + 0x4000;
@@ -187,6 +189,51 @@ fn powerDownV3d() void {
     _ = waitFor(m_at, ASB_ACK, ASB_ACK, "asb_v3d_m_stop");
 }
 
+/// Asks who holds 10.0.2.2 and reports the answer. An ARP request is the least a working MAC can
+/// be asked to do: broadcast, no addresses to have been given first, and a reply that can only
+/// have come back through the receive ring.
+fn arpForGateway() void {
+    var frame: [42]u8 = @splat(0);
+    @memset(frame[0..6], 0xff); // to everyone
+    @memcpy(frame[6..12], &genet.mac);
+    frame[12] = 0x08;
+    frame[13] = 0x06; // ARP
+    frame[14] = 0x00;
+    frame[15] = 0x01; // Ethernet
+    frame[16] = 0x08;
+    frame[17] = 0x00; // IPv4
+    frame[18] = 6;
+    frame[19] = 4;
+    frame[20] = 0x00;
+    frame[21] = 0x01; // request
+    @memcpy(frame[22..28], &genet.mac);
+    @memcpy(frame[28..32], &[4]u8{ 10, 0, 2, 15 });
+    @memcpy(frame[38..42], &[4]u8{ 10, 0, 2, 2 });
+    genet.send(&frame);
+
+    var buf: [1536]u8 = undefined;
+    var spins: u32 = 0;
+    while (spins < spin_limit) : (spins += 1) {
+        const got = genet.recv(&buf) orelse continue;
+        if (got.len >= 42 and got[12] == 0x08 and got[13] == 0x06 and got[21] == 0x02) {
+            puts("ARP_REPLY=");
+            for (got[22..28], 0..) |b, i| {
+                if (i != 0) putc(':');
+                putHex8(b);
+            }
+            putc('\n');
+            return;
+        }
+    }
+    puts("TIMEOUT=arp\n");
+}
+
+fn putHex8(v: u8) void {
+    const digits = "0123456789abcdef";
+    putc(digits[v >> 4]);
+    putc(digits[v & 0xf]);
+}
+
 export fn main() callconv(.c) void {
     puts("V3D-ORACLE\n");
 
@@ -209,6 +256,12 @@ export fn main() callconv(.c) void {
     powerUpV3d();
     report("GRAFX_BACK", mmio(pm_grafx).*);
     report("IDENT0_AGAIN", mmio(v3d_core0).*);
+
+    // The way home. Under FauxPi the virtual network answers an ARP request for its gateway, so
+    // one exchange shows both directions working without IP, UDP or DHCP above them -- the
+    // smallest thing that can fail for a real reason.
+    genet.init();
+    arpForGateway();
 
     puts("END\n");
 }
