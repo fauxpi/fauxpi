@@ -77,6 +77,12 @@ pub fn build(b: *std.Build) void {
     // The Pi 4 boot test's kernel, for the test that puts it on a card and boots a Pi 4 with it.
     const pi4_kernel = addPi4BootKernel(b);
     test_mod.addAnonymousImport("pi4_kernel", .{ .root_source_file = pi4_kernel.getOutput() });
+    // The hardware oracle's kernel, for the test that boots it on a 4b and reads back what the
+    // V3D says it is. The same image is what goes on a real board.
+    const v3d_oracle = addV3dOracleKernel(b);
+    test_mod.addAnonymousImport("v3d_oracle_kernel", .{ .root_source_file = v3d_oracle.getOutput() });
+    b.step("v3d-oracle", "Build the hardware oracle's kernel (zig-out/integration/oracle.img)")
+        .dependOn(&b.addInstallFile(v3d_oracle.getOutput(), "integration/oracle.img").step);
     b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/integration/kernel8.img)")
         .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "integration/kernel8.img").step);
 
@@ -117,6 +123,26 @@ fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
     });
     const guest = b.addExecutable(.{ .name = "fauxpi-pi4-boot", .root_module = mod });
     guest.setLinkerScript(b.path("integration/baremetal64/link.ld"));
+    guest.entry = .{ .symbol_name = "_start" };
+    return b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel8.img" });
+}
+
+/// The hardware oracle's guest (integration/oracle): a bare-metal `kernel8.img` for a BCM2711 that
+/// powers the V3D up and reports what it says it is. It is built the same way as the boot test's
+/// kernel because it is meant to run in the same two places -- here, and on a real board.
+fn addV3dOracleKernel(b: *std.Build) *std.Build.Step.ObjCopy {
+    const aarch64 = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a72 },
+    });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("integration/oracle/boot.zig"),
+        .target = aarch64,
+        .optimize = .ReleaseSmall,
+    });
+    const guest = b.addExecutable(.{ .name = "fauxpi-v3d-oracle", .root_module = mod });
+    guest.setLinkerScript(b.path("integration/oracle/link.ld"));
     guest.entry = .{ .symbol_name = "_start" };
     return b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel8.img" });
 }

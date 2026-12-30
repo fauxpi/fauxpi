@@ -93,7 +93,9 @@ const Cpu = arm1176.Arm1176(Bcm2835);
 /// it has no chip of its own to look at and no stdout it can watch: this is where what UART0
 /// sent is left for it.
 pub const RunObserved = struct {
-    uart_tx: [256]u8 = @splat(0),
+    /// Room for a guest that reports rather than answers: the oracle prints a line per register,
+    /// and a buffer that truncated it would turn a wrong value into a missing one.
+    uart_tx: [1024]u8 = @splat(0),
     uart_tx_len: usize = 0,
 };
 
@@ -2000,4 +2002,60 @@ test "a Pi 4 boots and takes its first interrupt" {
     // the 30 that `bcm2711.dtsi` gives the EL1 physical timer. 'WT' is what a Pi 4 said before
     // its timer line reached the GIC: it waited, and the tick a kernel schedules on never came.
     try std.testing.expectEqualStrings("WY\n", observed.uart_tx[0..observed.uart_tx_len]);
+}
+
+test "a bare-metal guest powers the V3D up and reads back what it is" {
+    const mkimage = @import("mkimage");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tree = try fdt.Tree.initEmpty(arena);
+    try tree.root.setStringProp(arena, "model", "Raspberry Pi 4 Model B");
+
+    const card = try mkimage.build(arena, .{}, &.{
+        .{ .name = "config.txt", .data = "arm_64bit=1\nkernel=kernel8.img\nenable_uart=1\n" },
+        .{ .name = "kernel8.img", .data = @embedFile("v3d_oracle_kernel") },
+        .{ .name = "bcm2711-rpi-4-b.dtb", .data = try tree.serialize(arena) },
+    });
+
+    var observed: RunObserved = .{};
+    try runSimulator(gpa, .empty, .{
+        .sd_image = card,
+        .board_model = .pi_4_b,
+        .headless = true,
+        .power = true,
+        .clock = .instructions,
+        .sequential_cores = true,
+        .max_steps = 8_000_000,
+        .observed = &observed,
+    });
+
+    // This keeps the oracle honest about the *model*, and nothing more. Every value below is
+    // one FauxPi chose, so a green run means the image still reads what the model still says --
+    // not that either agrees with a real chip. That comparison needs the same image on a board,
+    // which is the whole reason the image exists. What this catches is the image rotting away
+    // from the model while nobody is running it.
+    //
+    // GRAFX_BEFORE is the model's own reset value, every bit but MEMREP: FauxPi starts all three
+    // power domains on, where a real board's firmware may leave the graphics one off. That gap
+    // is deliberately visible here rather than papered over, and it is what the first run on
+    // hardware is for.
+    try std.testing.expectEqualStrings(
+        \\V3D-ORACLE
+        \\BRDG_ASB=62726467
+        \\BRDG_V3D=62726467
+        \\GRAFX_BEFORE=000000f7
+        \\GRAFX_AFTER=000000ff
+        \\CTL_IDENT0=04443356
+        \\CTL_IDENT1=10001422
+        \\CTL_IDENT2=00000000
+        \\HUB_IDENT0=04443356
+        \\HUB_IDENT1=000e1124
+        \\HUB_IDENT2=00000100
+        \\HUB_IDENT3=00000e00
+        \\END
+        \\
+    , observed.uart_tx[0..observed.uart_tx_len]);
 }
