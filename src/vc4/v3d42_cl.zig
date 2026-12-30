@@ -150,6 +150,41 @@ pub const TileBinningModeCfg = struct {
     number_of_render_targets: u4 = 1,
 };
 
+/// What one render target holds, from Tile Rendering Mode Cfg (Colour).
+///
+/// `internal_bpp` is the tile buffer's own width for this target, not the memory format's: nought
+/// is thirty-two bits a pixel, one sixty-four, two a hundred and twenty-eight. It is what decides
+/// how much of the clear value means anything, the whole value being `4 << internal_bpp` bytes.
+///
+/// `internal_type` says what those bits are: see `InternalType`. A target's memory format is a
+/// separate matter, named by the store -- the same eight-bit internal type serves every eight-bit
+/// format from `rgba8` down to `r8`.
+pub const RenderTarget = struct {
+    internal_bpp: u2 = 0,
+    internal_type: u4 = 2,
+    clamp: u2 = 0,
+};
+
+pub const RenderColor = struct {
+    targets: [4]RenderTarget = @splat(.{}),
+};
+
+/// What a render target's bits are, which says how to read the colour a frame clears it to. The
+/// integer forms are the ones a shader writes with an integer tile-buffer write, which this model
+/// refuses, so nothing can fill one correctly and the clear is left alone to match.
+pub const InternalType = enum(u4) {
+    i8 = 0,
+    u8 = 1,
+    unorm8 = 2,
+    i16 = 4,
+    u16 = 5,
+    f16 = 6,
+    i32 = 8,
+    u32 = 9,
+    f32 = 10,
+    _,
+};
+
 /// The common form of Tile Rendering Mode Cfg: the frame the renderer is to walk.
 pub const RenderCommon = struct {
     number_of_render_targets: u4,
@@ -524,8 +559,8 @@ pub const IndexBufferSetup = struct {
 pub const Decoded = union(enum) {
     tile_binning_mode_cfg: TileBinningModeCfg,
     render_common: RenderCommon,
-    render_color: struct { format: u32 },
-    render_clear_colors: struct { which: RenderModeCfg, value: u64 },
+    render_color: RenderColor,
+    render_clear_colors: struct { which: RenderModeCfg, target: u4, value: u64 },
     render_zs_clear: struct { z: f32, stencil: u8 },
     store_tile_buffer_general: TileBufferGeneral,
     load_tile_buffer_general: TileBufferGeneral,
@@ -736,17 +771,34 @@ fn decodePacket(code: u8, body: []const u8) Error!Decoded {
                     .double_buffer = bits(body, 43, 1) != 0,
                     .early_z_disable = bits(body, 46, 1) != 0,
                 } },
-                .color => .{ .render_color = .{ .format = @truncate(bits(body, 4, 32)) } },
+                .color => blk: {
+                    // Four targets, eight bits of description each, starting at bit 4.
+                    var rts: [4]RenderTarget = undefined;
+                    for (&rts, 0..) |*rt, i| {
+                        const at = 4 + i * 8;
+                        rt.* = .{
+                            .internal_bpp = @truncate(bits(body, @intCast(at), 2)),
+                            .internal_type = @truncate(bits(body, @intCast(at + 2), 4)),
+                            .clamp = @truncate(bits(body, @intCast(at + 6), 2)),
+                        };
+                    }
+                    break :blk .{ .render_color = .{ .targets = rts } };
+                },
                 .zs_clear_values => .{ .render_zs_clear = .{
                     .stencil = @truncate(bits(body, 8, 8)),
                     .z = @bitCast(@as(u32, @truncate(bits(body, 16, 32)))),
                 } },
                 // The clear colour arrives in three pieces because a 128-bit target has one that
-                // wide. The first piece holds the low thirty-two bits, which is the whole of it
-                // for an ordinary 32-bit target.
+                // wide: fifty-six bits in each of the first two and sixteen in the third, which
+                // is one bit more than a hundred and twenty-eight so that the pieces can be the
+                // same shape. Each piece names the target it belongs to.
+                //
+                // Part three carries the buffer's stride as well, which is why its colour is
+                // sixteen bits where the others hold fifty-six.
                 else => .{ .render_clear_colors = .{
                     .which = which,
-                    .value = bits(body, 8, 32),
+                    .target = @truncate(bits(body, 4, 4)),
+                    .value = if (which == .clear_colors_part3) bits(body, 8, 16) else bits(body, 8, 56),
                 } },
             };
         },

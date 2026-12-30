@@ -859,6 +859,53 @@ fn v3d42Wide(p: Params, r: *Result) void {
     if (f.pixel(20, 20) != drawn) {
         fail("rgba8 came back as 0x{x}, where 0x{x} was asked for", .{ f.pixel(20, 20), drawn });
     }
+
+    // Clearing a float target, which is the other half of being able to draw into one. The clear
+    // value is the tile buffer's own bits rather than an eight-bit colour, and it arrives in three
+    // pieces of fifty-six, fifty-six and sixteen bits -- so the second starts in the middle of a
+    // word. The numbers here are ones no eight-bit colour can hold: a model reading the value as a
+    // word, or taking each piece as a word of its own, gets none of them.
+    const want = [4]f32{ 8.0, -1.5, 0.25, 1.0 };
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{
+        .output_format = 9,
+        .target_type = .{ .internal_type = 10, .internal_bpp = 2 },
+        .clear_raw = .{
+            @bitCast(want[0]),
+            @bitCast(want[1]),
+            @bitCast(want[2]),
+            @bitCast(want[3]),
+        },
+    }));
+    // A pixel the triangle never reaches, so what is there is the clear and nothing else.
+    for (0..4) |c| {
+        const got: f32 = @bitCast(f.wideWord(100, 100, 9, @intCast(c)));
+        if (got != want[c]) {
+            fail("a float target cleared to {d} in channel {d} came back as {d}", .{ want[c], c, got });
+        }
+    }
+    r.add("clear_f32", 1);
+
+    // The same through half floats, where two channels share a word and all four fit in the two
+    // words part one and part two between them carry.
+    f.reset();
+    f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, drawn, 0, .{
+        .output_format = 9,
+        .target_type = .{ .internal_type = 6, .internal_bpp = 1 },
+        .clear_raw = .{
+            @as(u16, @bitCast(@as(f16, 8.0))) | @as(u32, @as(u16, @bitCast(@as(f16, -1.5)))) << 16,
+            @as(u16, @bitCast(@as(f16, 0.25))) | @as(u32, @as(u16, @bitCast(@as(f16, 1.0)))) << 16,
+            0,
+            0,
+        },
+    }));
+    for (0..4) |c| {
+        const got: f32 = @bitCast(f.wideWord(100, 100, 9, @intCast(c)));
+        if (got != want[c]) {
+            fail("a half-float target cleared to {d} in channel {d} came back as {d}", .{ want[c], c, got });
+        }
+    }
+    r.add("clear_f16", 1);
 }
 
 /// Storing a frame in a colour format narrower than four bytes a pixel, which a sixteen-bit

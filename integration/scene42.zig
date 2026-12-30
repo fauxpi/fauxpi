@@ -479,6 +479,13 @@ pub const Options = struct {
     /// twenty-seven rgba8, both four bytes a pixel; the narrower ones pack the same colour into
     /// two bytes or one, and the stride goes with them.
     output_format: u6 = 0,
+    /// What the render target holds, as Tile Rendering Mode Cfg (Colour) says: the internal type
+    /// and the internal width, nought being thirty-two bits a pixel. These decide how the clear
+    /// value below is read, so a float target wants type ten and width two.
+    target_type: ?struct { internal_type: u4, internal_bpp: u2 } = null,
+    /// The clear value as the chip's own bits, for a target whose clear is wider than a word or
+    /// is not an eight-bit colour at all. Given, it replaces the `clear` argument.
+    clear_raw: ?[4]u32 = null,
 };
 
 /// How many bytes a pixel the store writes for `output_format`, which a test reading the frame
@@ -661,9 +668,30 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
     if (opts.multisample) b.field(p, 42, 1, 1);
     p = b.op(p, .tile_rendering_mode_cfg);
 
+    if (opts.target_type) |t| {
+        b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.color));
+        b.field(p, 4, 2, t.internal_bpp);
+        b.field(p, 6, 4, t.internal_type);
+        p = b.op(p, .tile_rendering_mode_cfg);
+    }
+
+    // The clear value in its three pieces: fifty-six bits, fifty-six bits and sixteen, so the
+    // second begins in the middle of a word rather than at one.
+    const raw: u128 = if (opts.clear_raw) |r|
+        @as(u128, r[0]) | @as(u128, r[1]) << 32 | @as(u128, r[2]) << 64 | @as(u128, r[3]) << 96
+    else
+        clear;
     b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
-    b.field(p, 8, 32, clear);
+    b.field(p, 8, 56, @truncate(raw));
     p = b.op(p, .tile_rendering_mode_cfg);
+    if (opts.clear_raw != null) {
+        b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part2));
+        b.field(p, 8, 56, @truncate(raw >> 56));
+        p = b.op(p, .tile_rendering_mode_cfg);
+        b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part3));
+        b.field(p, 8, 16, @truncate(raw >> 112));
+        p = b.op(p, .tile_rendering_mode_cfg);
+    }
 
     if (opts.clear_depth) |z| {
         b.field(p, 0, 4, @backingInt(cl.RenderModeCfg.zs_clear_values));

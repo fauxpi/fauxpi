@@ -426,15 +426,19 @@ const RenderState = struct {
     /// more supertiles than the chip will walk, so that is where this starts.
     supertile_w: u32 = 1,
     supertile_h: u32 = 1,
-    /// The clear colour, as Tile Rendering Mode Cfg (Clear Colours Part 1) carries it.
+    /// The colour a frame clears its render target to, as the three Clear Colours packets carry
+    /// it: a hundred and twenty-eight bits, of which `4 << internal_bpp` bytes mean anything.
     ///
-    /// Parts 2 and 3 carry the rest of a clear value wider than a word, and nothing reads them,
-    /// so a frame clearing a float or ten-bit target to anything but an ordinary colour clears it
-    /// to the wrong one -- the word is read as eight bits a channel whatever the target holds.
-    /// Black and the ordinary colours come out right, which is what nearly every frame clears to.
-    /// Doing better needs the per-target internal format out of Tile Rendering Mode Cfg (Colour),
-    /// which the decoder hands over as `render_color` and nothing yet reads.
-    clear_color: u32 = 0,
+    /// These are the bits of the tile buffer itself, not of the format the store writes, so what
+    /// they mean depends on the target's internal type and nothing else. An eight-bit target's
+    /// clear is one word of red, green, blue and alpha; a half-float target's is four half floats
+    /// over two words; a float target's is four whole ones. A frame clearing a float target to
+    /// something outside nought and one is asking for exactly that, and gets it.
+    clear_color: [4]u32 = @splat(0),
+    /// Render target zero's internal type and width, from Tile Rendering Mode Cfg (Colour). The
+    /// default is the eight-bit unorm every ordinary frame uses, so a frame that never sends the
+    /// packet is cleared the way it always was.
+    target: cl.RenderTarget = .{},
     clear_z: f32 = 1.0,
     clear_stencil: u8 = 0,
     store_address: u32 = 0,
@@ -514,11 +518,28 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
             state.height = c.height_in_pixels;
             state.multisample = c.multisample;
         },
-        // The clear colour arrives in pieces, the first of which holds the colour a
-        // single-sampled 32-bit target is cleared to.
-        .render_clear_colors => |c| {
-            if (c.which == .clear_colors_part1) state.clear_color = @truncate(c.value);
+        // The clear colour arrives in pieces, each naming the target it is for. Only target zero
+        // is drawn into here, so the others are read past rather than stored over it.
+        .render_clear_colors => |c| if (c.target == 0) {
+            switch (c.which) {
+                // Fifty-six bits apiece, so the second piece starts in the middle of a word: the
+                // low twenty-four bits of word one are the top of part one's fifty-six.
+                .clear_colors_part1 => {
+                    state.clear_color[0] = @truncate(c.value);
+                    state.clear_color[1] = (state.clear_color[1] & 0xff00_0000) | @as(u32, @truncate(c.value >> 32));
+                },
+                .clear_colors_part2 => {
+                    state.clear_color[1] = (state.clear_color[1] & 0x00ff_ffff) | @as(u32, @truncate(c.value << 24));
+                    state.clear_color[2] = @truncate(c.value >> 8);
+                    state.clear_color[3] = (state.clear_color[3] & 0xffff_0000) | @as(u32, @truncate(c.value >> 40));
+                },
+                .clear_colors_part3 => {
+                    state.clear_color[3] = (state.clear_color[3] & 0x0000_ffff) | @as(u32, @truncate(c.value << 16));
+                },
+                else => {},
+            }
         },
+        .render_color => |c| state.target = c.targets[0],
         .render_zs_clear => |c| {
             state.clear_z = c.z;
             state.clear_stencil = c.stencil;
@@ -569,7 +590,7 @@ pub fn runRender(m: *mmu.Mmu, start: u32, end: u32, bin: *const BinResult) Error
         .other => |p| switch (p) {
             // Clearing is also what beginning a tile does, a tile being drawn from nothing every
             // time; this is for a list that clears before it names a tile.
-            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z, state.clear_stencil),
+            .clear_tile_buffers => tile.clear(clearColor(state.target, state.clear_color), state.clear_z, state.clear_stencil),
             .end_of_rendering => break,
             else => {},
         },
@@ -606,7 +627,7 @@ fn beginTile(
         .height = extent,
         .samples = sampleCount(state),
     };
-    tile.clear(state.clear_color, state.clear_z, state.clear_stencil);
+    tile.clear(clearColor(state.target, state.clear_color), state.clear_z, state.clear_stencil);
 }
 
 /// Draws one tile of a frame: clears it, then does for it whatever the frame says a tile is.
@@ -660,7 +681,7 @@ fn runTileList(m: *mmu.Mmu, tile: *Tile, state: *RenderState, bin: *const BinRes
             // which is how a frame split across several cores says whose lists these are; a
             // single core has one set and a driver leaves the field at zero, so it is not read.
             .branch_to_implicit_tile_list => try drawInto(m, tile, bin, state),
-            .clear_tile_buffers => tile.clear(state.clear_color, state.clear_z, state.clear_stencil),
+            .clear_tile_buffers => tile.clear(clearColor(state.target, state.clear_color), state.clear_z, state.clear_stencil),
             // The list ends at either of these: the marker says the tile is done and the return
             // hands the walk back to the render list, which is where it came from.
             .end_of_tile_marker, .return_from_sub_list => return,
@@ -942,6 +963,30 @@ fn colorBits(format: u6, c: draw_mod.Rgba) [4]u32 {
 /// ones -- because the tile buffer has nothing more to give them. Those want a wider tile buffer
 /// first, and that buffer is shared with the VideoCore IV, so it is not a change this file can
 /// make on its own.
+/// The colour a frame clears its target to, out of the raw clear bits and the target's own type.
+///
+/// Mesa packs this value with `get_hw_clear_color`, and every case below is one of its arms: an
+/// eight-bit target takes `R8G8B8A8_UNORM`, a half-float one `R16G16B16A16_FLOAT`, a float one the
+/// four floats as they are. The width comes from `internal_bpp` the same way -- `4 << bpp` bytes,
+/// so a word, two or four.
+///
+/// The integer types are left as an eight-bit colour rather than read as integers. A shader cannot
+/// fill an integer target in this model -- an integer tile-buffer write is refused -- so a clear
+/// read exactly would be the only correct thing in a target that can hold nothing else correct,
+/// which is a worse lie than the plain one.
+fn clearColor(rt: cl.RenderTarget, raw: [4]u32) draw_mod.Rgba {
+    const half = struct {
+        fn of(v: u32) f32 {
+            return @floatCast(@as(f16, @bitCast(@as(u16, @truncate(v)))));
+        }
+    }.of;
+    return switch (@as(cl.InternalType, @fromBackingInt(@intCast(rt.internal_type)))) {
+        .f16 => .{ half(raw[0]), half(raw[0] >> 16), half(raw[1]), half(raw[1] >> 16) },
+        .f32 => .{ @bitCast(raw[0]), @bitCast(raw[1]), @bitCast(raw[2]), @bitCast(raw[3]) },
+        else => draw_mod.unpackRgba(raw[0]),
+    };
+}
+
 /// The colour some words hold, which is `colorBits` run backwards.
 ///
 /// A float channel comes back exactly; a narrow one cannot, because the bits it dropped are gone.
@@ -3835,6 +3880,105 @@ test "a store packs a colour the way its output format arranges the channels" {
     // Red to within the half float it came through, which is a count or two of a thousand.
     const want_r10: u32 = @intFromFloat(@as(f32, @floatCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r)) / 255.0)))) * 1023.0 + 0.5);
     try testing.expectEqual(want_r10, wide & 0x3ff);
+}
+
+/// A render list that clears a target of `internal_type` and `internal_bpp` to the raw clear bits
+/// `raw`, stores it as `spec`, and draws nothing: the clear colour is the whole picture.
+fn clearedAs(ram: []u8, rt_type: u4, rt_bpp: u2, raw: [4]u32, spec: StoreSpec) !void {
+    @memset(ram, 0);
+    const s: Scene = .{ .ram = ram };
+    var m: mmu.Mmu = .{ .ram = ram };
+    @memset(ram[Scene.rcl .. Scene.rcl + 0x400], 0);
+
+    var p = Scene.rcl;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.common));
+    s.field(p, 4, 4, 1);
+    s.field(p, 8, 16, tile_size);
+    s.field(p, 24, 16, tile_size);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    // What the target holds, which is what says how to read the clear value below it.
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.color));
+    s.field(p, 4, 2, rt_bpp);
+    s.field(p, 6, 4, rt_type);
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    // The clear value in its three pieces: fifty-six bits, fifty-six bits and sixteen. The second
+    // piece starts in the middle of a word, which is the thing most easily got wrong.
+    const whole: u128 = @as(u128, raw[0]) | @as(u128, raw[1]) << 32 | @as(u128, raw[2]) << 64 | @as(u128, raw[3]) << 96;
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part1));
+    s.field(p, 8, 56, @truncate(whole));
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part2));
+    s.field(p, 8, 56, @truncate(whole >> 56));
+    p = s.op(p, .tile_rendering_mode_cfg);
+    s.field(p, 0, 4, @backingInt(cl.RenderModeCfg.clear_colors_part3));
+    s.field(p, 8, 16, @truncate(whole >> 112));
+    p = s.op(p, .tile_rendering_mode_cfg);
+
+    s.field(p, 0, 12, 0);
+    s.field(p, 12, 12, 0);
+    p = s.op(p, .tile_coordinates);
+    p = s.op(p, .clear_tile_buffers);
+
+    s.field(p, 0, 4, spec.buffer);
+    s.field(p, 4, 3, @backingInt(spec.memory_format));
+    s.field(p, 12, 6, spec.image_format);
+    s.field(p, 28, 20, spec.height_in_ub_or_stride);
+    s.field(p, 64, 32, Scene.target);
+    p = s.op(p, .store_tile_buffer_general);
+    const rcl_end = s.op(p, .end_of_rendering);
+
+    const bin: BinResult = .{ .width = tile_size, .height = tile_size, .multisample = false };
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+}
+
+test "a clear colour is read in the target's own type, and arrives in three pieces" {
+    // The clear value is the tile buffer's own bits, not the store format's, so what they mean
+    // depends on the target's internal type. An eight-bit target's clear is one word of channels;
+    // a float target's is four whole floats -- and a model reading the word either way would clear
+    // a float target to a colour made of its exponent.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    const stride: u32 = tile_size * 16;
+
+    // A float target cleared to numbers no eight-bit colour can hold: one of them above one, one
+    // below nought. Both come back exactly, which is the whole reason to clear a float target.
+    try clearedAs(ram, 10, 2, .{
+        @bitCast(@as(f32, 8.0)),
+        @bitCast(@as(f32, -1.5)),
+        @bitCast(@as(f32, 0.25)),
+        @bitCast(@as(f32, 1.0)),
+    }, .{ .image_format = 9, .height_in_ub_or_stride = stride });
+    const got = [4]f32{
+        @bitCast(std.mem.readInt(u32, ram[Scene.target + 0 ..][0..4], .little)),
+        @bitCast(std.mem.readInt(u32, ram[Scene.target + 4 ..][0..4], .little)),
+        @bitCast(std.mem.readInt(u32, ram[Scene.target + 8 ..][0..4], .little)),
+        @bitCast(std.mem.readInt(u32, ram[Scene.target + 12 ..][0..4], .little)),
+    };
+    try testing.expectEqual(@as(f32, 8.0), got[0]);
+    try testing.expectEqual(@as(f32, -1.5), got[1]);
+    try testing.expectEqual(@as(f32, 0.25), got[2]);
+    try testing.expectEqual(@as(f32, 1.0), got[3]);
+
+    // Blue and alpha live in words two and three, which only arrive if parts two and three were
+    // read and put where they belong. Word two in particular straddles the join: part two's bits
+    // start twenty-four into word one, so a piece taken as a word of its own lands eight bits out.
+    try testing.expect(got[2] != 0);
+    try testing.expect(got[3] != 0);
+
+    // A half-float target, where the same two words hold four channels rather than two.
+    const h8: u32 = @as(u16, @bitCast(@as(f16, 8.0)));
+    const hq: u32 = @as(u16, @bitCast(@as(f16, 0.25)));
+    try clearedAs(ram, 6, 1, .{ h8 | hq << 16, hq | h8 << 16, 0, 0 }, .{ .image_format = 9, .height_in_ub_or_stride = stride });
+    try testing.expectEqual(@as(f32, 8.0), @as(f32, @bitCast(std.mem.readInt(u32, ram[Scene.target + 0 ..][0..4], .little))));
+    try testing.expectEqual(@as(f32, 0.25), @as(f32, @bitCast(std.mem.readInt(u32, ram[Scene.target + 4 ..][0..4], .little))));
+    try testing.expectEqual(@as(f32, 8.0), @as(f32, @bitCast(std.mem.readInt(u32, ram[Scene.target + 12 ..][0..4], .little))));
+
+    // And the eight-bit target every ordinary frame uses, which is the case that worked before and
+    // has to go on working: one word, red in the low byte.
+    try clearedAs(ram, 2, 0, .{ 0xff80_4020, 0, 0, 0 }, .{ .image_format = 27, .height_in_ub_or_stride = tile_size * 4 });
+    try testing.expectEqual(@as(u32, 0xff80_4020), std.mem.readInt(u32, ram[Scene.target..][0..4], .little));
 }
 
 test "a load reads a narrow format back the way the store wrote it" {

@@ -771,10 +771,19 @@ pub const Tile = struct {
     /// reads back, which is how a shape drawn once becomes a mask for the next.
     stencil: [tile_size * tile_size]u8 = @splat(0),
 
-    pub fn clear(self: *Tile, color: u32, depth: f32, stencil: u8) void {
-        @memset(&self.color, unpackRgba(color));
+    /// Fills the tile with one colour, as `clear_tile_buffers` does. The colour comes in as
+    /// channels because the clear value a frame sends is in the target's own type, which may be
+    /// half floats or whole ones and need not sit inside nought and one.
+    pub fn clear(self: *Tile, color: Rgba, depth: f32, stencil: u8) void {
+        @memset(&self.color, color);
         @memset(&self.depth, depth);
         @memset(&self.stencil, stencil);
+    }
+
+    /// `clear` for a caller holding an eight-bit word, which is what an ordinary target's clear
+    /// value is and what every test here means by a colour.
+    pub fn clearWord(self: *Tile, px: u32, depth: f32, stencil: u8) void {
+        self.clear(unpackRgba(px), depth, stencil);
     }
 
     /// Where a pixel's sample `s` sits in the buffers: the samples of one pixel are together,
@@ -1555,7 +1564,7 @@ test "a triangle fills the pixels it covers and no others" {
     const unifs = colorUniforms(0xff00_ff00);
 
     var tile: Tile = .{};
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
 
     // A right triangle over the tile's top left corner
     try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(20, 0) }, .{ .pos = pack(0, 20) }, .{});
@@ -1578,7 +1587,7 @@ test "a triangle larger than one batch is drawn whole" {
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
 
     try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(63, 0) }, .{ .pos = pack(0, 63) }, .{});
 
@@ -1595,7 +1604,7 @@ test "a triangle larger than one batch is drawn whole" {
     // the only thing that ever runs the shader over them is the flush at the end -- which is the
     // one a rasteriser forgets, because every other batch flushed itself by being full.
     var small: Tile = .{};
-    small.clear(0, 1.0, 0);
+    small.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &small, .{ .pos = pack(10, 10) }, .{ .pos = pack(14, 10) }, .{ .pos = pack(10, 14) }, .{});
     try testing.expect(small.at(11, 11) != 0);
 }
@@ -1618,7 +1627,7 @@ test "a varying is interpolated against W, not across the screen" {
 
     // All at the same depth: the varying is a plain average of the weights
     var flat_tile: Tile = .{};
-    flat_tile.clear(0, 1.0, 0);
+    flat_tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &.{}, null, &flat_tile, v0, v1, v2, .{});
     const flat = channelOf(flat_tile.at(8, 8), 0);
 
@@ -1627,7 +1636,7 @@ test "a varying is interpolated against W, not across the screen" {
     v1.recip_w = 0.25;
     v2.recip_w = 0.25;
     var deep_tile: Tile = .{};
-    deep_tile.clear(0, 1.0, 0);
+    deep_tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &.{}, null, &deep_tile, v0, v1, v2, .{});
     const deep = channelOf(deep_tile.at(8, 8), 0);
 
@@ -1648,7 +1657,7 @@ test "a fragment behind what is already drawn is thrown away" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     var tile: Tile = .{};
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
 
     const near = colorUniforms(0xff00_0000);
     const far = colorUniforms(0xff00_00ff);
@@ -1686,7 +1695,7 @@ test "a triangle facing away is culled only when the frame asks" {
 
     // Wound the other way, so it faces away
     var tile: Tile = .{};
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_reverse = false, .front_is_clockwise = true });
     try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
 
@@ -1697,7 +1706,7 @@ test "a triangle facing away is culled only when the frame asks" {
     // And with culling off, either winding draws -- the sign of the edge functions following the
     // winding rather than being fixed
     var both: Tile = .{};
-    both.clear(0, 1.0, 0);
+    both.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &both, v0, v2, v1, .{});
     try testing.expectEqual(@as(u32, 0xffff_ffff), both.at(4, 4));
 }
@@ -1711,7 +1720,7 @@ test "a triangle is drawn where it is, not where the tile is" {
     const unifs = colorUniforms(0xffff_ffff);
 
     var tile: Tile = .{ .origin_x = 64, .origin_y = 64 };
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     // A triangle entirely inside the second tile across and down
     try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(70, 70) }, .{ .pos = pack(100, 70) }, .{ .pos = pack(70, 100) }, .{});
     try testing.expectEqual(@as(u32, 0xffff_ffff), tile.at(10, 10));
@@ -1719,7 +1728,7 @@ test "a triangle is drawn where it is, not where the tile is" {
 
     // And a triangle in the first tile touches this one not at all
     var elsewhere: Tile = .{ .origin_x = 64, .origin_y = 64 };
-    elsewhere.clear(0, 1.0, 0);
+    elsewhere.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &elsewhere, .{ .pos = pack(0, 0) }, .{ .pos = pack(30, 0) }, .{ .pos = pack(0, 30) }, .{});
     for (0..elsewhere.color.len) |i| try testing.expectEqual(@as(u32, 0), elsewhere.wordAt(i));
 }
@@ -1845,7 +1854,7 @@ test "a fragment whose write was conditioned out keeps the pixel it had" {
     const clear: u32 = 0x0000_00ff;
 
     var tile: Tile = .{};
-    tile.clear(clear, 1.0, 0);
+    tile.clearWord(clear, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &tile, .{ .pos = pack(0, 0) }, .{ .pos = pack(20, 0) }, .{ .pos = pack(0, 20) }, .{});
 
     var painted: usize = 0;
@@ -2334,7 +2343,7 @@ test "a pixel exactly on a shared edge belongs to one of the two triangles" {
     const d = vertexAt(10, 20);
 
     var tile: Tile = .{ .origin_x = 0, .origin_y = 0 };
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     var fs_buf: [16]qpu.Inst = undefined;
     const fs = flatShader(&fs_buf);
     const unifs = colorUniforms(0xffff_ffff);
@@ -2356,7 +2365,7 @@ test "a one-pixel point at a whole coordinate paints one pixel" {
     // The size the rule shows up at. A square half a pixel out from a whole coordinate has every
     // one of its edges on a pixel corner, so without a rule all four neighbours are covered.
     var tile: Tile = .{ .origin_x = 0, .origin_y = 0 };
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     var fs_buf: [16]qpu.Inst = undefined;
     const fs = flatShader(&fs_buf);
     const unifs = colorUniforms(0xffff_ffff);
@@ -2366,7 +2375,7 @@ test "a one-pixel point at a whole coordinate paints one pixel" {
     try testing.expectEqual(@as(u32, 1), countPainted(&tile));
 
     // Two pixels across is four pixels, which needs no rule at all: its edges fall between them.
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     const wider = pointTriangles(vertexAt(16, 16), 2, 0).?;
     for (wider) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{});
     try testing.expectEqual(@as(u32, 4), countPainted(&tile));
@@ -2407,7 +2416,7 @@ test "a frame that does not write depth leaves it for the next triangle to test 
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     var tile: Tile = .{};
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
 
     const near = colorUniforms(0xff00_0000);
     const far = colorUniforms(0xff00_00ff);
@@ -2429,7 +2438,7 @@ test "a frame that does not write depth leaves it for the next triangle to test 
     try testing.expectEqual(@as(u32, 0xff00_00ff), tile.at(4, 4));
 
     // With the writes on, the first triangle's depth stands and the second is thrown away.
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &near, null, &tile, a, b, c, .{});
     // Interpolated across the triangle, so near enough 0.2 rather than exactly it.
     try testing.expectApproxEqAbs(@as(f32, 0.2), tile.depth[4 * tile.width + 4], 1e-5);
@@ -2448,13 +2457,13 @@ test "which facings are drawn is two switches, not one" {
     const v2: ShadedVertex = .{ .pos = pack(0, 40) };
 
     var tile: Tile = .{};
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .draw_forward = false, .draw_reverse = false });
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_forward = false, .draw_reverse = false });
     try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
 
     // Only the facing away: the triangle wound the other way is the one that lands.
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{ .draw_forward = false });
     try testing.expectEqual(@as(u32, 0), tile.at(4, 4));
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v2, v1, .{ .draw_forward = false });
@@ -2471,7 +2480,7 @@ test "a point is drawn whichever way the quad it was widened into winds" {
     var tile: Tile = .{};
 
     for ([2]bool{ true, false }) |front_cw| {
-        tile.clear(0, 1.0, 0);
+        tile.clearWord(0, 1.0, 0);
         const quad = pointTriangles(vertexAt(20, 20), 6, 0).?;
         for (quad) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{
             .draw_reverse = false,
@@ -2483,7 +2492,7 @@ test "a point is drawn whichever way the quad it was widened into winds" {
 
     // Taken as a triangle instead, one of the two windings is culled -- which is the thing the
     // flag turns off.
-    tile.clear(0, 1.0, 0);
+    tile.clearWord(0, 1.0, 0);
     const quad = pointTriangles(vertexAt(20, 20), 6, 0).?;
     for (quad) |t| try rasterizeTriangle(fs, &unifs, null, &tile, t[0], t[1], t[2], .{
         .draw_forward = false,
@@ -2515,7 +2524,7 @@ test "the four samples of a pixel are a rotated grid, no two sharing a row or a 
 
 test "a store resolves a pixel's samples to their mean" {
     var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
     // Three samples white and one left black: three quarters of the way to white, which is the
     // gradient a multisampled edge is made of.
     for (0..3) |s| tile.setWordAt(tile.index(5, 5, @intCast(s)), 0xffff_ffff);
@@ -2528,7 +2537,7 @@ test "a store resolves a pixel's samples to their mean" {
 
     // A single-sampled pixel resolves to itself, with no arithmetic to get wrong.
     var plain: Tile = .{};
-    plain.clear(0xff12_3456, 1.0, 0);
+    plain.clearWord(0xff12_3456, 1.0, 0);
     try testing.expectEqual(@as(u32, 0xff12_3456), plain.resolved(5, 5));
 }
 
@@ -2539,7 +2548,7 @@ test "a multisampled edge covers some of a pixel's samples and not others" {
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
 
     // A triangle whose right edge is vertical, falling halfway through column ten: two of that
     // column's samples are to its left and two to its right.
@@ -2562,7 +2571,7 @@ test "a multisampled edge covers some of a pixel's samples and not others" {
     // Without the oversampling the same triangle writes all four samples of every pixel its
     // centre falls in, so no pixel comes out part way: that is the difference the bit makes.
     var flat: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    flat.clear(0xff00_0000, 1.0, 0);
+    flat.clearWord(0xff00_0000, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &flat, v0, v1, v2, .{
         .samples = ms_samples,
         .oversample = false,
@@ -2578,7 +2587,7 @@ test "the sample mask keeps a multisampled draw out of the samples it names" {
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
 
     const v0: ShadedVertex = .{ .pos = packXy(0, 0) };
     const v1: ShadedVertex = .{ .pos = packXy(20, 0) };
@@ -2594,7 +2603,7 @@ test "the sample mask keeps a multisampled draw out of the samples it names" {
     try testing.expect(tile.resolved(2, 2) & 0xff > 0x7d and tile.resolved(2, 2) & 0xff < 0x82);
 
     // A mask of nothing draws nothing, which is how a frame turns a draw off.
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &tile, v0, v1, v2, .{
         .samples = ms_samples,
         .oversample = true,
@@ -2605,7 +2614,7 @@ test "the sample mask keeps a multisampled draw out of the samples it names" {
     // And it is ignored for a single-sampled frame, which is what GL says and what the chip
     // does -- a model that applied it anyway would lose the draw altogether.
     var plain: Tile = .{};
-    plain.clear(0xff00_0000, 1.0, 0);
+    plain.clearWord(0xff00_0000, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &plain, v0, v1, v2, .{ .sample_mask = 0b1110 });
     try testing.expectEqual(@as(u32, 0xffff_ffff), plain.at(2, 2));
 }
@@ -2616,7 +2625,7 @@ test "each sample of a multisampled pixel has its own depth" {
     var buf: [8]qpu.Inst = undefined;
     const fs = flatShader(&buf);
     var tile: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
 
     // A flat triangle at 0.5 over the whole corner.
     const far = colorUniforms(0xff00_00ff);
@@ -2659,7 +2668,7 @@ test "each sample of a multisampled pixel has its own depth" {
     // sloping triangle leaves four different values in one pixel. Writing the centre's depth to
     // all four would leave nothing for the next draw's per-sample test to tell apart.
     var sloped: Tile = .{ .width = ms_tile_size, .height = ms_tile_size, .samples = ms_samples };
-    sloped.clear(0xff00_0000, 1.0, 0);
+    sloped.clearWord(0xff00_0000, 1.0, 0);
     try rasterizeTriangle(fs, &near, null, &sloped, d, e, f_, .{
         .samples = ms_samples,
         .oversample = true,
@@ -2746,7 +2755,7 @@ test "a fragment the stencil test rejects is not drawn, and the buffer still cha
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
-    tile.clear(0xff00_0000, 1.0, 7);
+    tile.clearWord(0xff00_0000, 1.0, 7);
 
     var st = stencilNoop();
     st.test_function = .never;
@@ -2772,7 +2781,7 @@ test "a fragment that passes the stencil and fails the depth gets the depth-fail
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
-    tile.clear(0xff00_0000, 0.5, 10);
+    tile.clearWord(0xff00_0000, 0.5, 10);
 
     var st = stencilNoop();
     st.test_function = .always;
@@ -2809,7 +2818,7 @@ test "a fragment the shader throws away leaves the stencil as it was" {
     const fs = discardingShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
-    tile.clear(0xff00_0000, 1.0, 3);
+    tile.clearWord(0xff00_0000, 1.0, 3);
 
     var st = stencilNoop();
     st.pass_op = .incr;
@@ -2840,7 +2849,7 @@ test "the stencil a triangle uses is the one its own facing was given" {
     const fs = flatShader(&buf);
     const unifs = colorUniforms(0xffff_ffff);
     var tile: Tile = .{};
-    tile.clear(0xff00_0000, 1.0, 100);
+    tile.clearWord(0xff00_0000, 1.0, 100);
 
     var front = stencilNoop();
     front.pass_op = .incr;
@@ -2912,7 +2921,7 @@ test "a clip window keeps a draw inside its rectangle" {
 
     // A window over the top-left corner of what the triangle covers.
     var clipped: Tile = .{};
-    clipped.clear(0, 1.0, 0);
+    clipped.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &clipped, v0, v1, v2, .{
         .clip = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
     });
@@ -2924,12 +2933,12 @@ test "a clip window keeps a draw inside its rectangle" {
     // A window naming the whole tile draws what no window at all draws, so that a window being
     // obeyed is not confused with a window throwing the draw away.
     var whole: Tile = .{};
-    whole.clear(0, 1.0, 0);
+    whole.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &whole, v0, v1, v2, .{
         .clip = .{ .x = 0, .y = 0, .width = tile_size, .height = tile_size },
     });
     var none: Tile = .{};
-    none.clear(0, 1.0, 0);
+    none.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &none, v0, v1, v2, .{});
     for (0..none.color.len) |i| try testing.expectEqual(none.wordAt(i), whole.wordAt(i));
 }
@@ -2947,7 +2956,7 @@ test "a clip window is measured in the frame, not in the tile" {
 
     // The window covers the whole of the tile at 64,64, so a draw there is untouched by it.
     var inside: Tile = .{ .origin_x = 64, .origin_y = 64 };
-    inside.clear(0, 1.0, 0);
+    inside.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &inside, v0, v1, v2, .{
         .clip = .{ .x = 64, .y = 64, .width = 64, .height = 64 },
     });
@@ -2955,7 +2964,7 @@ test "a clip window is measured in the frame, not in the tile" {
 
     // The same window written as if the tile began at the frame's origin excludes all of it.
     var outside: Tile = .{ .origin_x = 64, .origin_y = 64 };
-    outside.clear(0, 1.0, 0);
+    outside.clearWord(0, 1.0, 0);
     try rasterizeTriangle(fs, &unifs, null, &outside, v0, v1, v2, .{
         .clip = .{ .x = 0, .y = 0, .width = 64, .height = 64 },
     });
@@ -2988,7 +2997,7 @@ test "a lane standing in for a pixel off the tile does not count that pixel twic
 
     // Five by five: the quads at x=4 and y=4 each hang halfway off.
     var tile: Tile = .{ .width = 5, .height = 5 };
-    tile.clear(0xff00_0000, 1.0, 0);
+    tile.clearWord(0xff00_0000, 1.0, 0);
 
     var st = stencilNoop();
     st.pass_op = .incr;
