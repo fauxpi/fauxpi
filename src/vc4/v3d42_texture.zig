@@ -586,6 +586,22 @@ pub const SamplerState = struct {
     wrap_s: WrapMode = .repeat,
     wrap_t: WrapMode = .repeat,
     wrap_r: WrapMode = .repeat,
+    /// The range the level of detail is held inside, and a bias added to it before the clamp.
+    /// These belong to the sampler rather than to the lookup, so they apply to a level of detail
+    /// the shader gave as much as to one worked out from the derivatives.
+    ///
+    /// The clamp is not only about which level is read: the level of detail it leaves behind is
+    /// also what decides whether the lookup is magnifying, and so which of the two filters is
+    /// used. Mesa leans on exactly that -- for a texture it will not filter between levels it
+    /// clamps to a two-hundred-and-fifty-sixth rather than to nought, so that the level stays
+    /// fractionally above the base one and the chip still picks the minifying filter.
+    ///
+    /// Fifteen is as high as the field goes and is what the driver clamps to, so an unrestricted
+    /// sampler built by hand says fifteen. A record that leaves the field clear says nought,
+    /// which pins the lookup to the base level -- what a driver writes when there is only one.
+    min_lod: f32 = 0,
+    max_lod: f32 = 15,
+    bias: f32 = 0,
     border: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
@@ -596,6 +612,11 @@ pub fn readSamplerState(m: *mmu.Mmu, addr: u32) SamplerState {
         .mag_nearest = w0 & (1 << 0) != 0,
         .min_nearest = w0 & (1 << 1) != 0,
         .mip_nearest = w0 & (1 << 2) != 0,
+        // Both unsigned, four bits of whole number and eight of fraction.
+        .min_lod = @as(f32, @floatFromInt((w0 >> 8) & 0xfff)) / 256.0,
+        .max_lod = @as(f32, @floatFromInt((w0 >> 20) & 0xfff)) / 256.0,
+        // The bias is signed, eight bits each side of the point.
+        .bias = @as(f32, @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(w1)))))) / 256.0,
         .wrap_s = @fromBackingInt(@intCast(@as(u3, @truncate(w1 >> 16)))),
         .wrap_t = @fromBackingInt(@intCast(@as(u3, @truncate(w1 >> 19)))),
         .wrap_r = @fromBackingInt(@intCast(@as(u3, @truncate(w1 >> 22)))),
@@ -899,7 +920,11 @@ pub fn sampleAt(
     // level: there is nothing larger to go to.
     const base: u32 = tex.base_level;
     const top: u32 = @max(tex.max_level, tex.base_level);
-    const d = lod orelse 0.0;
+    // The level the sampler asks for, which is not quite the one it was given: the fixed bias is
+    // added and the result held inside the sampler's own range. An infinite level of detail would
+    // otherwise be turned into a whole number further down, which is not a thing a `u32` can hold.
+    const asked = (lod orelse 0.0) + samp.bias;
+    const d = @min(@max(if (std.math.isNan(asked)) 0.0 else asked, samp.min_lod), samp.max_lod);
     const magnifying = d <= 0.0;
     if (lod == null and top != base and !samp.min_nearest) return error.UnsupportedTexture;
 
@@ -1779,6 +1804,88 @@ test "an explicit level reads the level, which sits below the address the record
     const l1 = try sample(&m, tex, samp, 0, 0, true, 1.0);
     try testing.expectEqual(@as(f32, 0.0), l1[0]);
     try testing.expectEqual(@as(f32, 1.0), l1[1]);
+}
+
+test "the sampler's own range holds the level of detail inside it" {
+    // A driver that is not filtering between levels says so by pinning the range, not by leaving
+    // the level out of the lookup: the range belongs to the sampler, so it applies to a level the
+    // shader asked for as much as to one worked out from the derivatives. A model that read the
+    // asked-for level as it came would read a level the driver had ruled out.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    var tex: TextureState = .{ .base = 0x8000, .width = 32, .height = 32, .format = .rgba8 };
+    tex.max_level = 2;
+    const levels = levelLayout(tex.format, tex.width, tex.height, tex.max_level, true, false).?;
+    // Red at the start of level zero, green at level one, blue at level two.
+    std.mem.writeInt(u32, ram[tex.base..][0..4], 0x0000_00ff, .little);
+    std.mem.writeInt(u32, ram[tex.base - levels[1].below_base ..][0..4], 0x0000_ff00, .little);
+    std.mem.writeInt(u32, ram[tex.base - levels[2].below_base ..][0..4], 0x00ff_0000, .little);
+
+    // Asked for level two, held at one.
+    const held: SamplerState = .{ .max_lod = 1 };
+    const a = try sample(&m, tex, held, 0, 0, true, 2.0);
+    try testing.expectEqual(@as(f32, 1.0), a[1]);
+
+    // Asked for level zero, held at one from below, which is the other end of the same range.
+    const floored: SamplerState = .{ .min_lod = 1 };
+    const b = try sample(&m, tex, floored, 0, 0, true, 0.0);
+    try testing.expectEqual(@as(f32, 1.0), b[1]);
+
+    // And the bias, added before the range is applied: level zero asked for, level one read.
+    const biased: SamplerState = .{ .bias = 1.0 };
+    const c = try sample(&m, tex, biased, 0, 0, true, 0.0);
+    try testing.expectEqual(@as(f32, 1.0), c[1]);
+}
+
+test "the level left after the clamp is what decides which filter is used" {
+    // The subtle half of the range, and the reason a driver clamps to a two-hundred-and-fifty-
+    // sixth rather than to nought: the level of detail that survives the clamp is also what says
+    // whether the lookup is magnifying, and so which of the two filters the sampler uses. Clamped
+    // to nought the lookup magnifies and takes the magnifying filter; clamped a fraction above it
+    // the lookup still minifies, which is what a driver wants for a picture being shrunk even
+    // though there is only one level to read.
+    const ram = try testing.allocator.alloc(u8, 0x1000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    // Two texels side by side, black and white, so the nearest texel and the blend of the two
+    // are plainly different answers.
+    std.mem.writeInt(u32, ram[0x100..][0..4], 0x0000_0000, .little);
+    std.mem.writeInt(u32, ram[0x104..][0..4], 0x00ff_ffff, .little);
+    const tex: TextureState = .{ .base = 0x100, .width = 2, .height = 1, .format = .rgba8 };
+
+    // Nearest when magnifying, blended when minifying, which is the pair that tells them apart.
+    const samp: SamplerState = .{ .mag_nearest = true, .min_nearest = false, .max_lod = 0 };
+    // Right on the boundary between the two texels, where the blend is half and the nearest texel
+    // is the second one.
+    const at_nought = try sample(&m, tex, samp, 1.0, 0.5, true, 4.0);
+    try testing.expectEqual(@as(f32, 1.0), at_nought[0]);
+
+    var fractional = samp;
+    fractional.max_lod = 1.0 / 256.0;
+    const above = try sample(&m, tex, fractional, 1.0, 0.5, true, 4.0);
+    try testing.expectEqual(@as(f32, 0.5), above[0]);
+}
+
+test "the level of detail range and the bias are read from the sampler record" {
+    const ram = try testing.allocator.alloc(u8, 0x100);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+
+    // The smallest number each field can hold is a two-hundred-and-fifty-sixth, so a value is
+    // written as its whole part times 256. One and a half, three, and a bias of minus one, each
+    // a different number so that two fields read from one another's bits would say so.
+    std.mem.writeInt(u32, ram[0..4], (0x180 << 8) | (0x300 << 20), .little);
+    std.mem.writeInt(u32, ram[4..8], 0xff00, .little);
+    const samp = readSamplerState(&m, 0);
+    try testing.expectEqual(@as(f32, 1.5), samp.min_lod);
+    try testing.expectEqual(@as(f32, 3.0), samp.max_lod);
+    try testing.expectEqual(@as(f32, -1.0), samp.bias);
 }
 
 test "a level past the first is minified from a power-of-two padding, not from the image" {
