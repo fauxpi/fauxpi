@@ -119,6 +119,7 @@ pub const linux64 = [_]Test{
     .{ .name = "v3d42_tmu", .about = "V3D 4.2 features: the texture unit read through the core: the nearest texel and a blend of four, the wrap modes, and the two records written at the chip's own bit offsets; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_fixed", .about = "V3D 4.2 features: blending, the write mask, the depth and stencil tests, and points, lines and a triangle strip; needs a board with a VideoCore VI" },
     .{ .name = "v3d42_frame", .about = "V3D 4.2 features: the clip window, which a draw may not write outside, and a multisampled frame, whose tiles are half as wide and whose store folds four samples into each pixel; needs a board with a VideoCore VI" },
+    .{ .name = "v3d42_texture", .about = "V3D 4.2 features: an ASTC texture read through the core, whose block says for itself how its pixels are arranged: the block shapes a format number names, and where the block next door sits; needs a board with a VideoCore VI" },
     .{ .name = "linux_kms64", .about = "a modeset on a VideoCore VI: a dumb buffer shown on the socket a monitor is in, which is what puts a picture up; needs a board with one" },
     .{ .name = "linux_syscalls", .about = "system calls (200,000 getppid)" },
     .{ .name = "linux_pagefault", .about = "page faults (fresh memory touched a page at a time)" },

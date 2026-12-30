@@ -185,6 +185,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_tmu", .run = v3d42Tmu },
     .{ .name = "v3d42_fixed", .run = v3d42Fixed },
     .{ .name = "v3d42_frame", .run = v3d42Frame },
+    .{ .name = "v3d42_texture", .run = v3d42Texture },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -738,6 +739,121 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// An ASTC texture read through the core, which is the one compressed format whose block says
+/// for itself how its pixels are arranged. The decoding is checked against the reference decoder
+/// in `src/vc4/astc.zig`; what this checks is the path a guest actually drives -- a format number
+/// reaching the unit as the right block shape, sixteen bytes read for a block, the block next
+/// door found sixteen bytes on, and the colour coming back through the shader.
+///
+/// Every block here is a void extent, which is ASTC for "this whole block is one colour". That
+/// keeps the expected answer something a reader can check by eye rather than something only the
+/// decoder knows, and it leaves the thing being tested the addressing rather than the unpacking.
+fn v3d42Texture(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+    var code: [32]scene42.qpu.Inst = undefined;
+
+    const Case = struct {
+        what: []const u8,
+        format: u32,
+        width: u32,
+        height: u32,
+        s: f32,
+        t: f32,
+        color: [4]u8,
+        want0: u32,
+        want1: u32,
+    };
+    const red = [4]u8{ 0xff, 0x00, 0x00, 0xff };
+    const green = [4]u8{ 0x00, 0xff, 0x00, 0xff };
+    const blue = [4]u8{ 0x00, 0x00, 0xff, 0xff };
+    // Each colour is nought or 255 in every channel, which are exact as half floats: a value that
+    // had to be rounded would make this a test of rounding rather than of which block was read.
+    // A word comes back as red then green, and the next as blue then alpha.
+    const red_lo: u32 = 0x0000_3c00;
+    const red_hi: u32 = 0x3c00_0000;
+    const green_lo: u32 = 0x3c00_0000;
+    const green_hi: u32 = 0x3c00_0000;
+    const blue_lo: u32 = 0x0000_0000;
+    const blue_hi: u32 = 0x3c00_3c00;
+
+    const cases = [_]Case{
+        // One block covering the whole picture: the narrowest shape, and the one a driver reaches
+        // for first.
+        .{ .what = "a 4x4 block's colour", .format = 64, .width = 4, .height = 4, .s = 0.5, .t = 0.5, .color = red, .want0 = red_lo, .want1 = red_hi },
+        // Eight wide of 4x4 blocks is two blocks across, so a coordinate past the middle is in the
+        // second -- sixteen bytes on, which is where a sixteen-byte texel at (1, 0) sits. A unit
+        // that took the block size from somewhere else would read the first block for both.
+        .{ .what = "the first of two blocks side by side", .format = 64, .width = 8, .height = 4, .s = 0.125, .t = 0.5, .color = red, .want0 = red_lo, .want1 = red_hi },
+        .{ .what = "the second of two blocks side by side", .format = 64, .width = 8, .height = 4, .s = 0.625, .t = 0.5, .color = red, .want0 = green_lo, .want1 = green_hi },
+        // The widest shape there is. A 12x12 block covering a 12x12 picture puts every pixel in
+        // the one block, so a shape read as anything narrower would run off the end of it.
+        .{ .what = "a 12x12 block, the widest shape", .format = 77, .width = 12, .height = 12, .s = 0.75, .t = 0.75, .color = blue, .want0 = blue_lo, .want1 = blue_hi },
+        // And one of the oblong shapes, where the two dimensions differ: a decoder that used the
+        // width for both would find the wrong pixel inside the block and, worse, the wrong block.
+        .{ .what = "a 10x5 block, whose sides differ", .format = 72, .width = 10, .height = 5, .s = 0.5, .t = 0.5, .color = green, .want0 = green_lo, .want1 = green_hi },
+    };
+
+    for (cases, 0..) |c, i| {
+        f.reset();
+        const b: scene42.Builder = .{ .buf = f.buf, .base = f.base };
+
+        // Two void extent blocks, the second always a different colour from the first, so that
+        // reading the wrong block says so rather than giving the right answer for a wrong reason.
+        const colors = [2][4]u8{ c.color, if (std.mem.eql(u8, &c.color, &green)) red else green };
+        for (colors, 0..) |col, blk| {
+            const at = scene42.texels + @as(u32, @intCast(blk)) * 16;
+            // Bits 0 to 8 are the void extent's own pattern and bit 9 clear says LDR; bits 12 to
+            // 63 are the four extent coordinates, all ones for "no extent recorded"; and the
+            // colour sits in the top two words as UNORM16, of which the chip keeps the high byte.
+            const words = [4]u32{
+                0xffff_fdfc,
+                0xffff_ffff,
+                (@as(u32, col[1]) << 24) | (@as(u32, col[0]) << 8),
+                (@as(u32, col[3]) << 24) | (@as(u32, col[2]) << 8),
+            };
+            for (words, 0..) |w, k| {
+                std.mem.writeInt(u32, f.buf[at + @as(u32, @intCast(k)) * 4 ..][0..4], w, .little);
+            }
+        }
+
+        scene42.textureRecord(b, scene42.tex_state, .{
+            .base = f.base + scene42.texels,
+            .width = c.width,
+            .height = c.height,
+            .format = c.format,
+        });
+        scene42.samplerRecord(b, scene42.sampler_state, .{
+            .mag_nearest = true,
+            .min_nearest = true,
+            .wrap_s = 1,
+            .wrap_t = 1,
+        });
+
+        const p0 = (f.base + scene42.tex_state) | 2;
+        const p1 = f.base + scene42.sampler_state;
+        f.submit(scene42.buildWith(f.buf, f.base, &wide_triangle, 0xff20_4080, 0xff80_1008, .{
+            .fs_code = scene42.samplingShader(&code),
+            .fs_uniforms = &.{
+                @bitCast(c.s),
+                @bitCast(c.t),
+                p0,
+                p1,
+                f.answerAddr(0),
+                f.answerAddr(1),
+            },
+        }));
+
+        if (f.answer(0) != c.want0 or f.answer(1) != c.want1) {
+            fail("{s}: the unit answered 0x{x:0>8} 0x{x:0>8}, where 0x{x:0>8} 0x{x:0>8} was asked for", .{
+                c.what, f.answer(0), f.answer(1), c.want0, c.want1,
+            });
+        }
+        r.add("astc_case", i);
     }
 }
 
