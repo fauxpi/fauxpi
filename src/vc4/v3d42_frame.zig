@@ -392,6 +392,20 @@ const RenderState = struct {
     store_channel_reverse: bool = false,
     store_flip_y: bool = false,
     store_height: u32 = 0,
+    /// Where a load reads from, and how. It is kept apart from the store's because a tile list
+    /// may load an old picture from one place and store the new one somewhere else, each in its
+    /// own format: a model that shared the fields would have the first load settle where the
+    /// store went.
+    load_address: u32 = 0,
+    load_stride: u32 = 0,
+    load_buffer: u4 = 0,
+    load_height_in_ub: u32 = 0,
+    load_format: cl.MemoryFormat = .raster,
+    load_image_format: u6 = 0,
+    load_rb_swap: bool = false,
+    load_channel_reverse: bool = false,
+    load_flip_y: bool = false,
+    load_height: u32 = 0,
     /// Whether the tile buffer holds four samples a pixel. It decides the size of a tile as well
     /// as its depth, the buffer being the same memory either way.
     multisample: bool = false,
@@ -567,6 +581,12 @@ fn renderTile(
 fn runTileList(m: *mmu.Mmu, tile: *Tile, state: *RenderState, bin: *const BinResult) Error!void {
     var w = cl.Walker.init(m, state.tile_list_start, state.tile_list_end);
     while (try w.next()) |packet| switch (packet) {
+        .load_tile_buffer_general => |ld| {
+            readLoad(state, ld);
+            // A load with no address names a buffer without reading one, which is how a list
+            // settles the tile buffer's type before the drawing starts.
+            if (ld.address != 0) loadTile(m, tile, state);
+        },
         .store_tile_buffer_general => |st| {
             readStore(state, st);
             // A store with no address is how a frame throws a tile away; a driver emits one of
@@ -583,8 +603,8 @@ fn runTileList(m: *mmu.Mmu, tile: *Tile, state: *RenderState, bin: *const BinRes
             // hands the walk back to the render list, which is where it came from.
             .end_of_tile_marker, .return_from_sub_list => return,
             // The tile this list is running for is the one already begun, so the implicit
-            // coordinates ask for nothing. Everything else here -- the loads, the primitive
-            // format, the instance id -- this does not act on.
+            // coordinates ask for nothing. The primitive format and the instance id this does
+            // not act on.
             else => {},
         },
         else => {},
@@ -605,6 +625,21 @@ fn readStore(state: *RenderState, s: anytype) void {
     state.store_channel_reverse = s.channel_reverse;
     state.store_flip_y = s.flip_y;
     state.store_height = s.height;
+}
+
+/// The same for a load packet, which carries the identical fields the other way about: the one
+/// the chip calls the buffer to store is the buffer being loaded into.
+fn readLoad(state: *RenderState, s: anytype) void {
+    state.load_address = s.address;
+    state.load_stride = s.height_in_ub_or_stride;
+    state.load_height_in_ub = s.height_in_ub_or_stride;
+    state.load_buffer = s.buffer_to_store;
+    state.load_format = s.memory_format;
+    state.load_image_format = s.output_image_format;
+    state.load_rb_swap = s.r_b_swap;
+    state.load_channel_reverse = s.channel_reverse;
+    state.load_flip_y = s.flip_y;
+    state.load_height = s.height;
 }
 
 fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *const RenderState) Error!void {
@@ -740,6 +775,21 @@ fn storeBytesPerPixel(format: u6) ?u32 {
 /// zero and one in the tile buffer whatever it is in memory, so storing it is a conversion and
 /// not a copy -- and the formats disagree about where the stencil sits, which is the part a
 /// driver reading the buffer back cares about.
+/// What a stored depth-stencil word says, which is the inverse of the word the store wrote. A
+/// depth that went out as an integer comes back quantised, since that is what the buffer holds.
+fn zStencilFromWord(format: u6, w: u32) struct { z: f32, stencil: u8 } {
+    return switch (format) {
+        40 => .{ .z = @bitCast(w), .stencil = 0 },
+        41 => .{ .z = @as(f32, @floatFromInt(w & 0xff_ffff)) / 16777215.0, .stencil = 0 },
+        42 => .{ .z = @as(f32, @floatFromInt(w & 0xffff)) / 65535.0, .stencil = 0 },
+        43 => .{
+            .z = @as(f32, @floatFromInt(w & 0xff_ffff)) / 16777215.0,
+            .stencil = @truncate(w >> 24),
+        },
+        else => .{ .z = 1.0, .stencil = @truncate(w) },
+    };
+}
+
 fn zStencilWord(format: u6, depth: f32, stencil: u8) u32 {
     const z = std.math.clamp(depth, 0.0, 1.0);
     return switch (format) {
@@ -757,6 +807,13 @@ fn zStencilWord(format: u6, depth: f32, stencil: u8) u32 {
 /// shader left it, red in the low byte; these two bits say the buffer in memory names its
 /// channels in another order. Reverse turns the whole word around and the swap then exchanges
 /// the outer two, which is the order the chip applies them in.
+fn loadSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
+    const in = [4]u32{ px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff };
+    const unswapped: [4]u32 = if (rb_swap) .{ in[2], in[1], in[0], in[3] } else in;
+    const out: [4]u32 = if (reverse) .{ unswapped[3], unswapped[2], unswapped[1], unswapped[0] } else unswapped;
+    return out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24;
+}
+
 fn storeSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
     const in = [4]u32{ px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff };
     // Each step builds a fresh array: assigning a literal back into the one it was built from
@@ -764,6 +821,54 @@ fn storeSwizzle(px: u32, rb_swap: bool, reverse: bool) u32 {
     const ordered: [4]u32 = if (reverse) .{ in[3], in[2], in[1], in[0] } else in;
     const out: [4]u32 = if (rb_swap) .{ ordered[2], ordered[1], ordered[0], ordered[3] } else ordered;
     return out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24;
+}
+
+/// Brings a tile's worth of an existing picture out of memory and into the tile buffer, which is
+/// what a frame does when it is not starting from a clear: a partial redraw, or a pass that draws
+/// over what an earlier one left. Without it such a frame begins at the clear colour and throws
+/// away everything already there.
+///
+/// Every sample of a pixel takes the loaded word. A loaded picture has one colour a pixel, so
+/// there is nothing to spread across the samples, and a draw over the top sets whichever samples
+/// it covers.
+fn loadTile(m: *mmu.Mmu, tile: *Tile, state: *const RenderState) void {
+    if (state.load_buffer == 8) return;
+    const zs = state.load_buffer >= 9;
+    if (state.load_buffer > 11) return;
+    const cpp = storeBytesPerPixel(state.load_image_format) orelse return;
+    const tiling = storeTiling(state.load_format);
+    if (tiling == .raster and state.load_stride == 0) return;
+    const image_h = state.load_height_in_ub * texture.uifBlockHeight(cpp);
+
+    for (0..tile.height) |y| {
+        const fy = tile.origin_y + y;
+        if (fy >= state.height) break;
+        const dy = if (state.load_flip_y and state.load_height > 0)
+            state.load_height - 1 - @min(fy, state.load_height - 1)
+        else
+            fy;
+        for (0..tile.width) |x| {
+            const fx = tile.origin_x + x;
+            if (fx >= state.width) break;
+            const off = texture.pixelOffset(tiling, cpp, image_h, state.load_stride, @intCast(fx), @intCast(dy));
+            const w: u32 = switch (cpp) {
+                1 => m.read8(state.load_address +% off),
+                2 => m.read16(state.load_address +% off),
+                else => m.read32(state.load_address +% off),
+            };
+            const samples = @min(tile.samples, draw_mod.ms_samples);
+            for (0..samples) |sample| {
+                const i = tile.index(@intCast(x), @intCast(y), @intCast(sample));
+                if (zs) {
+                    const d = zStencilFromWord(state.load_image_format, w);
+                    if (state.load_buffer != 10) tile.depth[i] = d.z;
+                    if (state.load_buffer != 9) tile.stencil[i] = d.stencil;
+                } else {
+                    tile.color[i] = loadSwizzle(w, state.load_rb_swap, state.load_channel_reverse);
+                }
+            }
+        }
+    }
 }
 
 fn storeTile(m: *mmu.Mmu, tile: *const Tile, state: *const RenderState) void {
@@ -1085,6 +1190,70 @@ fn buildRenderList(s: Scene, across: u32, down: u32, clear: u32) u32 {
         }
     }
     return s.op(p, .end_of_rendering);
+}
+
+test "a loaded tile underlies what is drawn over it" {
+    // A frame that does not start from a clear loads what is already in memory. The chip's order
+    // within a tile list is the loads, then the branch that draws, then the stores -- so the
+    // picture loaded shows wherever the drawing does not cover, and the drawing shows where it
+    // does. The packet used to be read and dropped, which left such a frame starting at the
+    // clear colour with everything already there thrown away.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const colour: u32 = 0xffff_ffff;
+    const clear: u32 = 0xff00_0000;
+    const already: u32 = 0xff12_3456;
+    const s = buildScene(ram, colour, .{ .{ 4, 4 }, .{ 34, 4 }, .{ 4, 34 } });
+
+    // The picture already in memory, which the load is to bring back.
+    for (0..tile_size) |y| for (0..tile_size) |x| {
+        std.mem.writeInt(u32, ram[Scene.target + (y * tile_size + x) * 4 ..][0..4], already, .little);
+    };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    var m: mmu.Mmu = .{ .ram = ram };
+    const rcl_end = tileListRenderList(s, clear, .{ .load_at = Scene.target });
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+
+    // Under the triangle, what was drawn; outside it, what was loaded -- and nowhere the clear,
+    // which is the whole frame when a load is ignored.
+    try testing.expectEqual(colour, pixelAt(ram, 10, 10, 1));
+    try testing.expectEqual(already, pixelAt(ram, 50, 50, 1));
+    try testing.expect(already != clear);
+}
+
+test "a frame with no load starts at the clear colour" {
+    // The other half of it: the same frame without the load packet throws away what was in
+    // memory, which is what a frame that means to start afresh asks for. Without this the load
+    // being obeyed could not be told from a model that never cleared at all.
+    const ram = try testing.allocator.alloc(u8, 0x20000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    const clear: u32 = 0xff00_0000;
+    const already: u32 = 0xff12_3456;
+    const s = buildScene(ram, 0xffff_ffff, .{ .{ 4, 4 }, .{ 34, 4 }, .{ 4, 34 } });
+    for (0..tile_size) |y| for (0..tile_size) |x| {
+        std.mem.writeInt(u32, ram[Scene.target + (y * tile_size + x) * 4 ..][0..4], already, .little);
+    };
+
+    var p = binListHead(s, 1, 1);
+    s.field(p, 0, 8, 4);
+    s.field(p, 8, 32, 3);
+    p = s.op(p, .vertex_array_prims);
+    _ = s.op(p, .halt);
+
+    var m: mmu.Mmu = .{ .ram = ram };
+    const rcl_end = tileListRenderList(s, clear, .{});
+    const bin = try runBin(&m, Scene.bcl, Scene.bcl + 0x400);
+    _ = try runRender(&m, Scene.rcl, rcl_end, &bin);
+    try testing.expectEqual(clear, pixelAt(ram, 50, 50, 1));
 }
 
 test "a bin list says how big a frame is and what it holds" {
@@ -3162,6 +3331,9 @@ const TileListSpec = struct {
     /// Leave the tile list out, so the render list stands alone and the supertile's own store
     /// is what writes the tile.
     no_list: bool = false,
+    /// Where the list loads an existing picture from, before the end of its loads. Zero loads
+    /// nothing, which is what a frame starting from a clear does.
+    load_at: u32 = 0,
 };
 
 /// Builds a render list the way a driver builds one: the frame's size and clear colour, then a
@@ -3191,6 +3363,14 @@ fn tileListRenderList(s: Scene, clear: u32, spec: TileListSpec) u32 {
     // tile's own primitives, the store, and the marker and return that end it.
     var t = Scene.tile_list;
     t = s.op(t, .tile_coordinates_implicit);
+    if (spec.load_at != 0) {
+        s.field(t, 0, 4, 0); // render target 0
+        s.field(t, 4, 3, @backingInt(cl.MemoryFormat.raster));
+        s.field(t, 12, 6, 0); // RGBA8
+        s.field(t, 28, 20, stride);
+        s.field(t, 64, 32, spec.load_at);
+        t = s.op(t, .load_tile_buffer_general);
+    }
     t = s.op(t, .end_of_loads);
     if (spec.clear_first) t = s.op(t, .clear_tile_buffers);
     if (spec.with_branch) t = s.op(t, .branch_to_implicit_tile_list);
