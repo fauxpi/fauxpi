@@ -1,32 +1,69 @@
-//! A `kernel8.img` for the Pi 4 and Pi 400 (BCM2711) that asks the V3D what it is and says so on
-//! the PL011. It is the first step of a hardware oracle: the same image runs under FauxPi and on
-//! a real board, and what it prints can be compared word for word.
+//! A `kernel8.img` for the Pi 4 and Pi 400 (BCM2711) that powers the V3D up, asks it what it is,
+//! and says so on the PL011. It is the first step of a hardware oracle: the same image runs under
+//! FauxPi and on a real board, and what it prints can be compared word for word.
 //!
 //! The identity registers are the right place to start because they are the only part of the GPU
 //! whose correct value is a fact about the silicon rather than a conclusion about a driver. Every
 //! other check needs a control list, which needs the V3D MMU, which needs memory the GPU can
-//! reach; these six words need none of that, so a disagreement here is unambiguous.
+//! reach; these seven words need none of that, so a disagreement here is unambiguous.
 //!
-//! It prints one `KEY=VALUE` line per register and then `END`, so a reader can match lines rather
-//! than count them, and a line that never arrives is as informative as a wrong one.
+//! **The V3D does not answer until its power domain is on, and a kernel is handed a board whose
+//! firmware may have left it off.** On a BCM2711 that domain is not the firmware mailbox: the
+//! device tree puts V3D's `power-domains` on the `brcm,bcm2711-pm` block at `0x7e100000`, whose
+//! `GRAFX` register and AXI async bridges `drivers/pmdomain/bcm/bcm2835-power.c` drives directly.
+//! So this image drives them too, rather than asking the firmware.
+//!
+//! It prints the domain and both bridges **before and after** powering up, not only afterwards.
+//! What a real board leaves behind is the thing we do not know and cannot learn from the model,
+//! so the image reports it rather than asserting it: `GRAFX_BEFORE` is a measurement, and on
+//! hardware it is the first genuinely new fact this work produces.
+//!
+//! Every wait is bounded and failure is printed rather than spun on. An oracle that hangs tells
+//! you nothing and costs a power cycle; one that says `TIMEOUT` tells you where it stopped.
 //!
 //! Addresses are the ARM physical ones a BCM2711 presents, which is what the kernel's own
-//! `fec00000.v3d` node says: the V3D hub at `0xfec00000`, its core zero `0x4000` above that, and
-//! the PL011 at `0xfe201000`. Nothing here uses the device tree, so there is nothing to fall out
+//! `fec00000.v3d` node says. Nothing here reads the device tree, so there is nothing to fall out
 //! of step with.
 //!
-//! The MMU stays off. With it off, every access is Device-nGnRnE, so a register read is a register
-//! read and no cache can answer it from a stale line -- which is exactly what this image wants,
-//! and is also why it can say nothing yet about the coherency a control list will need.
+//! The MMU stays off. With it off every access is Device-nGnRnE, so a register read is a register
+//! read and no cache can answer it from a stale line -- right for these words, and no help at all
+//! for the coherency a control list will need, the GPU reading through its own MMU.
 
 const uart: u32 = 0xfe20_1000;
 const v3d_hub: u32 = 0xfec0_0000;
 const v3d_core0: u32 = v3d_hub + 0x4000;
 
-/// Where each word this image reports lives, and the name it is printed under. The names are the
-/// register names the model uses, so a difference can be looked up without a map.
+/// The power manager, and the graphics domain inside it that V3D sits in.
+const pm_base: u32 = 0xfe10_0000;
+const pm_grafx: u32 = pm_base + 0x10c;
+const pm_password: u32 = 0x5a00_0000;
+
+const PM_POWUP: u32 = 1 << 0;
+const PM_POWOK: u32 = 1 << 1;
+const PM_ISPOW: u32 = 1 << 2;
+const PM_MEMREP: u32 = 1 << 3;
+const PM_MRDONE: u32 = 1 << 4;
+const PM_ISFUNC: u32 = 1 << 5;
+const PM_V3DRSTN: u32 = 1 << 6;
+const PM_PERIRSTN: u32 = 1 << 7;
+
+/// The AXI async bridges. A BCM2711 has a second one beside the V3D, and V3D's own two bridge
+/// registers are taken from that one rather than from the first; the power driver refuses to
+/// probe unless both answer with "brdg".
+const asb_base: u32 = 0xfe00_a000;
+const asb_v3d_base: u32 = 0xfec1_1000;
+const ASB_BRDG_ID: u32 = 0x20;
+const ASB_V3D_S: u32 = 0x08;
+const ASB_V3D_M: u32 = 0x0c;
+const ASB_REQ_STOP: u32 = 1 << 0;
+const ASB_ACK: u32 = 1 << 1;
+
+/// How many times a poll may go round before it gives up. Large enough that a working chip is
+/// never called slow, small enough that a dead one is reported in a moment rather than hanging.
+const spin_limit: u32 = 1_000_000;
+
 const Reg = struct { name: []const u8, at: u32 };
-const regs = [_]Reg{
+const idents = [_]Reg{
     .{ .name = "CTL_IDENT0", .at = v3d_core0 + 0x0000 },
     .{ .name = "CTL_IDENT1", .at = v3d_core0 + 0x0004 },
     .{ .name = "CTL_IDENT2", .at = v3d_core0 + 0x0008 },
@@ -48,8 +85,8 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
         \\ eret
         \\
         \\1:
-        // Only the first core goes on; the other three park. The firmware releases all four at
-        // the same address, and four cores writing one UART would interleave their lines.
+        // Only the first core goes on; the firmware releases all four at one address, and four
+        // cores writing one UART would interleave their lines.
         \\ mrs x0, mpidr_el1
         \\ and x0, x0, #3
         \\ cbz x0, 3f
@@ -67,12 +104,14 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
     );
 }
 
+fn mmio(at: u32) *volatile u32 {
+    return @ptrFromInt(at);
+}
+
 fn putc(c: u8) void {
-    const dr: *volatile u32 = @ptrFromInt(uart);
-    const fr: *volatile u32 = @ptrFromInt(uart + 0x18);
-    // Wait for room in the transmit FIFO. TXFF is bit 5.
-    while (fr.* & (1 << 5) != 0) {}
-    dr.* = c;
+    const fr = mmio(uart + 0x18);
+    while (fr.* & (1 << 5) != 0) {} // TXFF: wait for room
+    mmio(uart).* = c;
 }
 
 fn puts(s: []const u8) void {
@@ -88,15 +127,62 @@ fn putHex(v: u32) void {
     }
 }
 
-export fn main() callconv(.c) void {
-    puts("V3D-IDENT\n");
-    for (regs) |r| {
-        const p: *volatile u32 = @ptrFromInt(r.at);
-        const v = p.*;
-        puts(r.name);
-        putc('=');
-        putHex(v);
-        putc('\n');
+fn report(name: []const u8, v: u32) void {
+    puts(name);
+    putc('=');
+    putHex(v);
+    putc('\n');
+}
+
+/// Waits for `mask` to read back as `want` under it, and says so if it never does. Returns
+/// whether the wait was satisfied, so a caller can carry on and still report the rest.
+fn waitFor(at: u32, mask: u32, want: u32, what: []const u8) bool {
+    var spins: u32 = 0;
+    while (spins < spin_limit) : (spins += 1) {
+        if (mmio(at).* & mask == want) return true;
     }
+    puts("TIMEOUT=");
+    puts(what);
+    putc('\n');
+    return false;
+}
+
+/// Lets a bridge pass traffic again, which is what the power driver does before it powers the
+/// domain behind it up.
+fn asbStart(at: u32, what: []const u8) bool {
+    const v = mmio(at).*;
+    mmio(at).* = pm_password | (v & ~ASB_REQ_STOP);
+    return waitFor(at, ASB_ACK, 0, what);
+}
+
+/// The graphics domain's power-up, in the order `bcm2835-power.c` does it: open the bridges,
+/// raise power and wait for it, repair the memory and wait for that, then take V3D out of reset.
+fn powerUpV3d() void {
+    _ = asbStart(asb_v3d_base + ASB_V3D_S, "asb_v3d_s");
+    _ = asbStart(asb_v3d_base + ASB_V3D_M, "asb_v3d_m");
+
+    mmio(pm_grafx).* = pm_password | PM_POWUP;
+    _ = waitFor(pm_grafx, PM_POWOK, PM_POWOK, "powok");
+
+    mmio(pm_grafx).* = pm_password | PM_POWUP | PM_ISPOW | PM_MEMREP;
+    _ = waitFor(pm_grafx, PM_MRDONE, PM_MRDONE, "mrdone");
+
+    mmio(pm_grafx).* = pm_password | PM_POWUP | PM_ISPOW | PM_MEMREP |
+        PM_MRDONE | PM_ISFUNC | PM_V3DRSTN | PM_PERIRSTN;
+}
+
+export fn main() callconv(.c) void {
+    puts("V3D-ORACLE\n");
+
+    // What the firmware left behind. This is the measurement, not the setting: under FauxPi the
+    // domain starts fully on, and whether a real board does is the thing nobody here knows.
+    report("BRDG_ASB", mmio(asb_base + ASB_BRDG_ID).*);
+    report("BRDG_V3D", mmio(asb_v3d_base + ASB_BRDG_ID).*);
+    report("GRAFX_BEFORE", mmio(pm_grafx).*);
+
+    powerUpV3d();
+    report("GRAFX_AFTER", mmio(pm_grafx).*);
+
+    for (idents) |r| report(r.name, mmio(r.at).*);
     puts("END\n");
 }
