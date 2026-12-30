@@ -1860,7 +1860,7 @@ test "a draw takes the shader record most recently named" {
 /// `draw` where the guest submits, and `pixel`. A case written against one reads the same against
 /// the other, and both describe their frame in `scene42`'s words, so the two cannot drift apart.
 const HostFrame = struct {
-    ram: []u8,
+    buf: []u8,
     /// Where the lists sit in memory. Nought, so that an address the builder writes is also the
     /// offset it lives at -- which is what the model's memory wants, there being no kernel here to
     /// map one onto the other.
@@ -1869,28 +1869,65 @@ const HostFrame = struct {
     fn open(alloc: std.mem.Allocator) !HostFrame {
         const ram = try alloc.alloc(u8, scene42.buffer_size);
         @memset(ram, 0);
-        return .{ .ram = ram };
+        return .{ .buf = ram };
     }
 
     fn close(self: *HostFrame, alloc: std.mem.Allocator) void {
-        alloc.free(self.ram);
+        alloc.free(self.buf);
     }
 
     fn reset(self: *HostFrame) void {
-        @memset(self.ram, 0);
+        @memset(self.buf, 0);
     }
 
     /// Builds the frame and runs it, binning then rendering, as a submission does.
     fn draw(self: *HostFrame, verts: []const [2]i32, color: u32, clear: u32, opts: scene42.Options) !void {
-        const bounds = scene42.buildWith(self.ram, base, verts, color, clear, opts);
-        var m: mmu.Mmu = .{ .ram = self.ram };
+        const bounds = scene42.buildWith(self.buf, base, verts, color, clear, opts);
+        var m: mmu.Mmu = .{ .ram = self.buf };
         const bin = try runBin(&m, base + scene42.bcl, base + bounds.bcl_end);
         _ = try runRender(&m, base + scene42.rcl, base + bounds.rcl_end, &bin);
     }
 
+    /// A word of the area the shaders under test write their answers to.
+    fn answer(self: *const HostFrame, slot: u32) u32 {
+        return std.mem.readInt(u32, self.buf[scene42.scratch + slot * 4 ..][0..4], .little);
+    }
+
+    fn setAnswer(self: *HostFrame, slot: u32, v: u32) void {
+        std.mem.writeInt(u32, self.buf[scene42.scratch + slot * 4 ..][0..4], v, .little);
+    }
+
+    /// The address the core sees a slot at, which is what a shader is handed to store through.
+    fn answerAddr(self: *const HostFrame, slot: u32) u32 {
+        // The lists sit at nought here, so a slot's address is its offset; the guest keeps the
+        // same method because there the kernel puts the buffer wherever it likes.
+        _ = self;
+        return base + scene42.scratch + slot * 4;
+    }
+
+    /// A pixel of a frame stored in a format narrower than four bytes, read at the width that
+    /// format really wrote. Reading two-byte pixels as words would pick up the pixel next door.
+    fn narrowPixel(self: *const HostFrame, x: u32, y: u32, format: u6) u32 {
+        const cpp = scene42.outputBytesPerPixel(format);
+        const at = scene42.target + (y * scene42.width + x) * cpp;
+        return switch (cpp) {
+            1 => self.buf[at],
+            2 => std.mem.readInt(u16, self.buf[at..][0..2], .little),
+            else => std.mem.readInt(u32, self.buf[at..][0..4], .little),
+        };
+    }
+
+    /// One word of a pixel stored in a format of more than four bytes, `k` counting words from
+    /// the pixel's start.
+    fn wideWord(self: *const HostFrame, x: u32, y: u32, format: u6, k: u32) u32 {
+        const cpp = scene42.outputBytesPerPixel(format);
+        const at = scene42.target + (y * scene42.width + x) * cpp + k * 4;
+        return std.mem.readInt(u32, self.buf[at..][0..4], .little);
+    }
+
     fn pixel(self: *const HostFrame, x: u32, y: u32) u32 {
         const at = scene42.target + (y * scene42.width + x) * 4;
-        return std.mem.readInt(u32, self.ram[at..][0..4], .little);
+        return std.mem.readInt(u32, self.buf[at..][0..4], .little);
     }
 };
 
@@ -1933,6 +1970,78 @@ test "a colour written for one sample reaches the frame, without booting anythin
     });
 
     // Refusing the specifier dropped every fragment, so the frame came back as the clear left it.
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(100, 100));
+}
+
+/// A triangle covering most of the frame, for cases that care about what was computed rather than
+/// where: a big triangle means a tile loop that cannot miss.
+const wide_triangle = [3][2]i32{ .{ 8, 8 }, .{ 120, 8 }, .{ 8, 120 } };
+
+test "a depth offset only moves a fragment when the draw asks it to" {
+    // The triangle's corners sit at a depth of a half and the buffer is cleared to exactly that,
+    // so a `less` test refuses the fragment: an offset towards the viewer is the only thing that
+    // lets it through, and the packet does nothing at all without the switch.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const Case = struct { on: bool, units: f32, drawn: bool };
+    for ([_]Case{
+        .{ .on = false, .units = -200000, .drawn = false },
+        .{ .on = true, .units = 0, .drawn = false },
+        .{ .on = true, .units = -100000, .drawn = true },
+        .{ .on = true, .units = 100000, .drawn = false },
+    }) |c| {
+        f.reset();
+        try f.draw(&wide_triangle, drawn, clear, .{
+            .cfg = .{ .depth_test = 1, .z_updates = true, .depth_offset = c.on },
+            .depth_offset = .{ .units = c.units },
+            .clear_depth = 0.5,
+        });
+        try testing.expectEqual(if (c.drawn) drawn else clear, f.pixel(20, 20));
+    }
+}
+
+test "a wireframe triangle is its edges, with the middle left alone" {
+    // The same triangle drawn both ways, and what tells them apart is the hole in the middle: a
+    // model that ignored the bit draws a solid triangle twice.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    for ([_]bool{ false, true }) |wireframe| {
+        f.reset();
+        try f.draw(&wide_triangle, drawn, clear, .{
+            .cfg = .{ .wireframe = wireframe },
+            .line_width = 3,
+        });
+        // An edge belongs to the triangle either way.
+        try testing.expectEqual(drawn, f.pixel(60, 8));
+        // Well inside, where three-pixel edges do not reach.
+        try testing.expectEqual(if (wireframe) clear else drawn, f.pixel(30, 30));
+    }
+}
+
+test "a render list that branches into a sub-list to store comes back to finish the rest" {
+    // If the branch went nowhere the frame stores nothing; if the return went astray the first
+    // tile stores and the rest do not, so every tile is looked at.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    try f.draw(&wide_triangle, drawn, clear, .{ .store_via_branch = true });
+
+    for ([4][2]u32{ .{ 20, 20 }, .{ 100, 20 }, .{ 20, 100 }, .{ 100, 100 } }) |at| {
+        if (f.pixel(at[0], at[1]) == 0) {
+            std.debug.print("the tile holding {d},{d} stored nothing\n", .{ at[0], at[1] });
+            return error.TestExpectedEqual;
+        }
+    }
+    // And what it stored is the picture, not merely something.
     try testing.expectEqual(drawn, f.pixel(20, 20));
     try testing.expectEqual(clear, f.pixel(100, 100));
 }
