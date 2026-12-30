@@ -95,7 +95,7 @@ const Cpu = arm1176.Arm1176(Bcm2835);
 pub const RunObserved = struct {
     /// Room for a guest that reports rather than answers: the oracle prints a line per register,
     /// and a buffer that truncated it would turn a wrong value into a missing one.
-    uart_tx: [1024]u8 = @splat(0),
+    uart_tx: [2048]u8 = @splat(0),
     uart_tx_len: usize = 0,
 };
 
@@ -2028,7 +2028,7 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
-        .max_steps = 8_000_000,
+        .max_steps = 12_000_000,
         .observed = &observed,
     });
 
@@ -2042,6 +2042,12 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
     // power domains on, where a real board's firmware may leave the graphics one off. That gap
     // is deliberately visible here rather than papered over, and it is what the first run on
     // hardware is for.
+    //
+    // The three lines after the idents are what give the power-up sequence something to prove.
+    // Everywhere this can be run today the domain is already on, so a sequence that powered
+    // nothing up would pass unnoticed; the guest therefore drops the domain itself first.
+    // GRAFX_OFF keeping only MRDONE is the domain actually down, and IDENT0_AGAIN is the V3D
+    // answering after being brought back.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
         \\BRDG_ASB=62726467
@@ -2055,6 +2061,9 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         \\HUB_IDENT1=000e1124
         \\HUB_IDENT2=00000100
         \\HUB_IDENT3=00000e00
+        \\GRAFX_OFF=00000010
+        \\GRAFX_BACK=000000ff
+        \\IDENT0_AGAIN=04443356
         \\END
         \\
     , observed.uart_tx[0..observed.uart_tx_len]);

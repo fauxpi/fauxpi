@@ -171,6 +171,22 @@ fn powerUpV3d() void {
         PM_MRDONE | PM_ISFUNC | PM_V3DRSTN | PM_PERIRSTN;
 }
 
+/// Closes the bridges and drops the domain, which is what the power driver does when nothing is
+/// using the GPU. The oracle does it to itself so that its power-up has something to undo: on a
+/// board that boots with the domain already on, and under FauxPi where it always is, a power-up
+/// that never powers anything up cannot be told from one that works.
+fn powerDownV3d() void {
+    mmio(pm_grafx).* = pm_password | PM_POWUP | PM_ISPOW | PM_MEMREP | PM_MRDONE | PM_ISFUNC;
+    mmio(pm_grafx).* = pm_password;
+
+    const s_at = asb_v3d_base + ASB_V3D_S;
+    const m_at = asb_v3d_base + ASB_V3D_M;
+    mmio(s_at).* = pm_password | ASB_REQ_STOP;
+    mmio(m_at).* = pm_password | ASB_REQ_STOP;
+    _ = waitFor(s_at, ASB_ACK, ASB_ACK, "asb_v3d_s_stop");
+    _ = waitFor(m_at, ASB_ACK, ASB_ACK, "asb_v3d_m_stop");
+}
+
 export fn main() callconv(.c) void {
     puts("V3D-ORACLE\n");
 
@@ -184,5 +200,15 @@ export fn main() callconv(.c) void {
     report("GRAFX_AFTER", mmio(pm_grafx).*);
 
     for (idents) |r| report(r.name, mmio(r.at).*);
+
+    // Last, so that a board which does not survive it has already told us everything else. The
+    // domain is dropped and raised again, which is the only way this image can show that its
+    // power-up does any work: everywhere we can run it today the domain is on before we start.
+    powerDownV3d();
+    report("GRAFX_OFF", mmio(pm_grafx).*);
+    powerUpV3d();
+    report("GRAFX_BACK", mmio(pm_grafx).*);
+    report("IDENT0_AGAIN", mmio(v3d_core0).*);
+
     puts("END\n");
 }
