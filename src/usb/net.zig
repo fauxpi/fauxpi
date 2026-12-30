@@ -294,6 +294,14 @@ pub const VirtualNetwork = struct {
         const ihl: usize = @as(usize, pkt[0] & 0x0f) * 4;
         if (version != 4 or ihl < 20 or pkt.len < ihl) return;
 
+        // A header whose checksum does not add up is dropped, as any real stack drops it. Taking
+        // it anyway is the kinder-than-hardware failure that costs the most later: a guest whose
+        // arithmetic is wrong is told nothing here and finds out on the wire, where there is
+        // nothing to debug it with. Summing a correct header, the checksum field included, gives
+        // zero. Nothing excuses the guest from it -- a chip offloads the protocol checksum above
+        // this header, never the header's own.
+        if (internetChecksum(pkt[0..ihl]) != 0) return;
+
         const total_len: usize = std.mem.readInt(u16, pkt[2..4], .big);
         if (total_len < ihl or total_len > pkt.len) return;
 
@@ -1113,6 +1121,7 @@ test "VirtualNetwork ARP, DHCP, ICMP Echo, and SNTP" {
     bootp[242] = 1; // DHCPDISCOVER
     bootp[243] = 255;
 
+    testIpv4Checksum(&dhcp_disc);
     net.handleTxFrame(&dhcp_disc);
     const offer_len = net.popRxFrame(&rx_buf).?;
     try std.testing.expect(offer_len > 280);
@@ -1134,6 +1143,7 @@ test "VirtualNetwork ARP, DHCP, ICMP Echo, and SNTP" {
     std.mem.writeInt(u16, sntp_pkt[38..40], 8 + 48, .big);
     sntp_pkt[42] = 0x23; // VN=4, Mode=3 (Client)
 
+    testIpv4Checksum(&sntp_pkt);
     net.handleTxFrame(&sntp_pkt);
     const sntp_len = net.popRxFrame(&rx_buf).?;
     try std.testing.expectEqual(@as(usize, 34 + 8 + 48), sntp_len);
@@ -1142,6 +1152,14 @@ test "VirtualNetwork ARP, DHCP, ICMP Echo, and SNTP" {
 
 /// Fills `frame` as an IPv4 packet from the guest to the gateway, of `proto` with `l4_len`
 /// bytes after the IP header
+/// Fills in an IPv4 header's checksum, over a frame that already holds the rest of the header.
+/// A guest computes this one itself -- a chip offloads the protocol checksum above the header,
+/// never the header's own -- so a fixture that leaves it out is not sending what a guest sends.
+fn testIpv4Checksum(frame: []u8) void {
+    std.mem.writeInt(u16, frame[24..26][0..2], 0, .big);
+    std.mem.writeInt(u16, frame[24..26][0..2], VirtualNetwork.internetChecksum(frame[14..34]), .big);
+}
+
 fn testGuestIpv4(frame: []u8, proto: u8, l4_len: usize) void {
     @memcpy(frame[0..6], &VirtualNetwork.GATEWAY_MAC);
     @memcpy(frame[6..12], &VirtualNetwork.DEFAULT_GUEST_MAC);
@@ -1152,6 +1170,7 @@ fn testGuestIpv4(frame: []u8, proto: u8, l4_len: usize) void {
     frame[23] = proto;
     @memcpy(frame[26..30], &VirtualNetwork.DEFAULT_GUEST_IP);
     @memcpy(frame[30..34], &VirtualNetwork.GATEWAY_IP);
+    testIpv4Checksum(frame);
 }
 
 /// Polls `net` until it has a frame for the guest, for up to two seconds
