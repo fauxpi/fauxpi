@@ -136,7 +136,7 @@ pub fn dispatch(m: *mmu.Mmu, c: Config) Result {
     if (total_wgs == 0 or c.num_batches == 0) return out;
 
     var code_buf: [max_program]qpu.Inst = undefined;
-    const code = record.readProgram(m, c.shader.code, &code_buf) orelse return out;
+    const code = record.readProgram(m, c.shader, &code_buf) orelse return out;
     var unif_buf: [max_uniforms]u32 = undefined;
     for (&unif_buf, 0..) |*w, i| w.* = m.read32(c.shader.uniforms +% @as(u32, @intCast(i * 4)));
 

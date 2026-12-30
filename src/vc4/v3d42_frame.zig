@@ -815,7 +815,7 @@ fn drawInto(m: *mmu.Mmu, tile: *Tile, bin: *const BinResult, state: *RenderState
 
     for (bin.list()) |d| {
         const rec = record.readRecord(m, d.shader_record);
-        const fs = record.readProgram(m, rec.fragment.code, &fs_buf) orelse {
+        const fs = record.readProgram(m, rec.fragment, &fs_buf) orelse {
             state.dropped.no_fragment_program += 1;
             continue;
         };
@@ -2062,6 +2062,43 @@ test "a shader that writes no colour leaves the clear, and the frame counts it" 
     // And nothing was refused or stepped over: the shader did run.
     try testing.expectEqual(@as(usize, 0), f.dropped.shader_refused);
     try testing.expectEqual(@as(usize, 0), f.dropped.no_fragment_program);
+}
+
+/// The same flat colour, written after the shader has first waited for a texture lookup the way a
+/// real driver does: a thread switch and two idle slots, written exactly as an ending is.
+fn waitingFlatShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
+    buf[1] = qpu.nop();
+    buf[2] = qpu.nop();
+    const body = scene42.flatShader(buf[3..]);
+    return buf[0 .. 3 + body.len];
+}
+
+test "a shader that waits for a texture before it draws still reaches its colour" {
+    // A fragment shader starts outside its last thread section, so a switch there is a wait and
+    // not an ending -- the chip goes on to run the rest. The wait is how a driver covers the
+    // latency of a lookup, so it sits before everything the shader does with what it read.
+    //
+    // This is the second way a shader was being cut in half, and the one the scoreboard lock's
+    // fix does not touch: there is no pair here, just a lone switch that looks exactly like the
+    // end of a program.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+
+    var code: [64]qpu.Inst = undefined;
+    const waiting = waitingFlatShader(&code);
+    var unifs: [4]u32 = undefined;
+    for (scene42.colorUniforms(drawn), 0..) |w, i| unifs[i] = w;
+
+    try f.draw(&wide_triangle, drawn, clear, .{ .fs_code = waiting, .fs_uniforms = &unifs });
+
+    try testing.expectEqual(drawn, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(120, 120));
+    // And the frame does not think it left anything out.
+    try testing.expectEqual(@as(usize, 0), f.dropped.no_color_written);
 }
 
 /// The same flat colour, written after the shader has locked the scoreboard the way a driver does

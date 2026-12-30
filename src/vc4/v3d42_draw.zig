@@ -165,7 +165,7 @@ pub fn shadeBatch(
         .coordinate => rec.coordinate,
         .vertex => rec.vertex,
     };
-    const program = record.readProgram(m, addr.code, program_buf) orelse return error.ShaderTooLong;
+    const program = record.readProgram(m, addr, program_buf) orelse return error.ShaderTooLong;
 
     const count = vertices.len;
     const vpm_words = loadVpm(m, shader_record_addr, attribute_count, stage, vertices, vpm_buf);
@@ -555,7 +555,7 @@ test "a coordinate shader writes the clip position and a vertex shader the depth
     // four and not from word zero
     const rec = record.readRecord(&m, Scene.rec_addr);
     var buf: [16]qpu.Inst = undefined;
-    const program = record.readProgram(&m, rec.coordinate.code, &buf).?;
+    const program = record.readProgram(&m, rec.coordinate, &buf).?;
     var env: sim.Env = .{ .vpm_in = vpm[0..6] };
     const result = try sim.run(program, &env);
     try testing.expectEqual(@as(usize, 6), result.vpm_out_len);

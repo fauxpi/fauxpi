@@ -218,7 +218,15 @@ fn byteOrShort(a: AttributeRecord, raw: u32, comptime bits: u5) u32 {
 /// thread switch and the two delay slots the switch takes to arrive, and a compiler fills those
 /// with nothing. Stop at the thread switch itself and the writes in its delay slots are lost --
 /// which for a fragment shader is the pixel.
-pub fn programLength(m: *mmu.Mmu, addr: u32, limit: usize) usize {
+pub fn programLength(m: *mmu.Mmu, addr: u32, limit: usize, start_in_final_section: bool) usize {
+    // Whether the thread is in its last section, which is the whole of what decides a switch's
+    // meaning: inside it a switch ends the program, outside it a switch yields and the shader
+    // carries on. The record says which a shader starts in, and it is not a detail the driver can
+    // leave out -- a vertex or coordinate shader has no switch but its end and so starts inside,
+    // while a fragment shader switches threads before it writes the tile buffer and so starts
+    // outside. Dazzle's own record comment records what happens to a fragment shader marked the
+    // other way: it drew nothing, or hung the GPU.
+    var in_final = start_in_final_section;
     var i: usize = 0;
     while (i < limit) : (i += 1) {
         const word = m.read64(addr +% @as(u32, @intCast(i * 8)));
@@ -226,51 +234,42 @@ pub fn programLength(m: *mmu.Mmu, addr: u32, limit: usize) usize {
         // off the end of what the table maps ends here rather than reading on into nothing.
         const d = qpu.decode(word) orelse return i;
         if (d != .alu or !d.alu.sig.thrsw) continue;
-        // Two thread switches in a row are how a shader asks for its last thread section, which
-        // is what locks the scoreboard on this chip -- Mesa emits the pair for exactly that and
-        // says so. They are not the end of the program: the two instructions after them are the
-        // pair's delay slots, and the shader carries on past them, which for a driver that blends
-        // in its own code is where the colour is worked out and written.
-        //
-        // Reading the pair as an ending truncates the shader at the lock. Everything before it
-        // still runs, so the texture lookups all happen and look healthy, and the write that
-        // would have put a colour in the tile buffer is simply never reached -- a frame that
-        // keeps its clear with nothing refused and nothing dropped to say why.
+        // Two switches in a row are how a shader asks to enter its last thread section, which is
+        // what locks the scoreboard on this chip. The pair is not an ending and the two
+        // instructions after it are its delay slots.
         if (isThrsw(m, addr, i + 1)) {
+            in_final = true;
             i += 3;
             continue;
         }
-        // A thread switch in the middle of a shader yields to the other thread and carries
-        // work; the one that ends a shader is followed by two instructions that do nothing.
+        // Outside the last section a switch yields, which is how a shader covers the latency of a
+        // texture lookup it has asked for. It is written exactly as an ending is -- a switch and
+        // two idle delay slots -- so nothing about the instructions themselves tells the two
+        // apart, and reading this one as an ending stops the shader at its first texture read,
+        // before it has worked out any colour to write.
+        if (!in_final) {
+            i += 2;
+            continue;
+        }
         if (i + 2 >= limit) return limit;
-        if (isIdle(m, addr, i + 1) and isIdle(m, addr, i + 2)) return i + 3;
+        return i + 3;
     }
     return limit;
 }
 
-/// Whether the instruction at `index` carries a thread switch, which decides whether a switch is
-/// one of a pair rather than the one that ends the program.
 fn isThrsw(m: *mmu.Mmu, addr: u32, index: usize) bool {
     const word = m.read64(addr +% @as(u32, @intCast(index * 8)));
     const d = qpu.decode(word) orelse return false;
     return d == .alu and d.alu.sig.thrsw;
 }
 
-fn isIdle(m: *mmu.Mmu, addr: u32, index: usize) bool {
-    const word = m.read64(addr +% @as(u32, @intCast(index * 8)));
-    const d = qpu.decode(word) orelse return false;
-    if (d != .alu) return false;
-    const a = d.alu;
-    return a.op_add == .nop and a.op_mul == .nop and std.meta.eql(a.sig, qpu.Sig{});
-}
-
 /// Reads the program at `addr` into `out`, returning the part of it that is the program; null if
 /// `out` is too small for it.
-pub fn readProgram(m: *mmu.Mmu, addr: u32, out: []qpu.Inst) ?[]const qpu.Inst {
-    const len = programLength(m, addr, out.len + 1);
+pub fn readProgram(m: *mmu.Mmu, addr: ShaderAddr, out: []qpu.Inst) ?[]const qpu.Inst {
+    const len = programLength(m, addr.code, out.len + 1, addr.start_in_final_thread_section);
     if (len > out.len) return null;
     for (out[0..len], 0..) |*inst, i| {
-        inst.* = m.read64(addr +% @as(u32, @intCast(i * 8)));
+        inst.* = m.read64(addr.code +% @as(u32, @intCast(i * 8)));
     }
     return out[0..len];
 }
@@ -394,12 +393,49 @@ test "a shader ends at its thread switch's delay slots, not at the switch" {
     };
     for (code, 0..) |inst, i| std.mem.writeInt(u64, ram[64 + i * 8 ..][0..8], inst, .little);
 
-    try testing.expectEqual(@as(usize, 4), programLength(&m, 64, 64));
+    try testing.expectEqual(@as(usize, 4), programLength(&m, 64, 64, true));
 
     var buf: [8]qpu.Inst = undefined;
-    const read = readProgram(&m, 64, &buf).?;
+    const read = readProgram(&m, .{
+        .code = 64,
+        .uniforms = 0,
+        .four_way_threadable = false,
+        .start_in_final_thread_section = true,
+        .propagate_nans = false,
+    }, &buf).?;
     try testing.expectEqual(@as(usize, 4), read.len);
     try testing.expectEqual(code[3], read[3]);
+}
+
+test "a fragment shader waits for its texture, locks, then ends, and all of it is the program" {
+    // The shape a real driver emits, and the reason the end cannot be recognised from the
+    // instructions alone: the wait and the ending are written identically, a switch and two idle
+    // slots. What tells them apart is which thread section the shader is in, and a fragment
+    // shader starts outside it. Reading the wait as the ending stops the shader at its first
+    // texture read, with no colour worked out and none written.
+    var ram: [512]u8 = @splat(0);
+    var m = flat(&ram);
+    const thrsw = qpu.encode(.{ .sig = .{ .thrsw = true }, .op_mul = .nop }).?;
+    const code = [_]qpu.Inst{
+        qpu.encode(.{ .sig = .{ .ldtmu = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop }).?,
+        thrsw, // waiting for that lookup, outside the last section
+        qpu.nop(),
+        qpu.nop(),
+        thrsw, // and the pair that enters the last section, locking the scoreboard
+        thrsw,
+        qpu.nop(),
+        qpu.nop(),
+        // the colour, which everything above exists to get to
+        qpu.encode(.{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlb, .mul_magic = true }).?,
+        thrsw, // and now an ending, being inside the last section
+        qpu.nop(),
+        qpu.nop(),
+        // What follows the program, which is not part of it
+        qpu.encode(.{ .op_add = .add, .add_waddr = 3, .add_magic = false, .op_mul = .nop }).?,
+    };
+    for (code, 0..) |inst, i| std.mem.writeInt(u64, ram[64 + i * 8 ..][0..8], inst, .little);
+
+    try testing.expectEqual(@as(usize, 12), programLength(&m, 64, 64, false));
 }
 
 test "a thread switch in the middle of a shader is not its end" {
@@ -418,5 +454,5 @@ test "a thread switch in the middle of a shader is not its end" {
         qpu.nop(),
     };
     for (code, 0..) |inst, i| std.mem.writeInt(u64, ram[64 + i * 8 ..][0..8], inst, .little);
-    try testing.expectEqual(@as(usize, 7), programLength(&m, 64, 64));
+    try testing.expectEqual(@as(usize, 7), programLength(&m, 64, 64, false));
 }
