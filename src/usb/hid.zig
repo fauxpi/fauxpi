@@ -664,7 +664,13 @@ pub const UsbHidComposite = struct {
             } else if (self.idle_vblanks >= 4) {
                 self.guest_x = pos[0];
                 self.guest_y = pos[1];
-                self.has_target = false;
+                // Stop chasing only once the cursor is where it is being sent. This runs every
+                // frame the pointer rests, and the report that moves the cursor is only made
+                // while there is a target to move it to, so clearing one that has not been
+                // reached clears it again on each frame that follows, before the report can be
+                // made: the pointer tracks until it is still for a moment and then never moves
+                // again.
+                if (pos[0] == self.target_x and pos[1] == self.target_y) self.has_target = false;
             }
         }
     }
@@ -1869,4 +1875,43 @@ test "the cursor plane is believed once it holds still, not while the guest is s
     const r = hid.popMouseReport().?;
     try std.testing.expectEqual(@as(i8, -46), @as(i8, @bitCast(r[1])));
     try std.testing.expectEqual(@as(i8, -81), @as(i8, @bitCast(r[2])));
+}
+
+test "a pointer that rests is still chased afterwards, not left where it stopped" {
+    // Anchoring the cursor to where the guest draws it runs on every frame the pointer rests,
+    // and the report that moves the cursor is only made while there is a target to move it to.
+    // Clearing a target that has not been reached therefore clears the next one too, on the
+    // frame before the report can be made, and every frame after that: the pointer tracks until
+    // it is still for a moment and then never moves again.
+    var hid = UsbHidComposite{};
+    hid.cursor_seen = true;
+    hid.idle_vblanks = 255;
+    hid.guest_x = 640;
+    hid.guest_y = 360;
+
+    // The pointer moves again after resting, and the guest still draws the cursor where it was
+    hid.setMouseTarget(400, 300);
+    hid.syncCursorFeedback(.{ 640, 360 });
+    try std.testing.expect(hid.has_target);
+
+    const r = hid.popMouseReport().?;
+    try std.testing.expectEqual(@as(i8, -127), @as(i8, @bitCast(r[1])));
+
+    // Level with the target across but not down is not there yet, so the chase goes on
+    hid.guest_x = 400;
+    hid.guest_y = 360;
+    hid.idle_vblanks = 255;
+    hid.syncCursorFeedback(.{ 400, 360 });
+    try std.testing.expect(hid.has_target);
+    const down = hid.popMouseReport().?;
+    try std.testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(down[1])));
+    try std.testing.expectEqual(@as(i8, -60), @as(i8, @bitCast(down[2])));
+
+    // Once the cursor is where it was sent, there is nothing left to chase
+    hid.guest_x = 400;
+    hid.guest_y = 300;
+    hid.idle_vblanks = 255;
+    hid.syncCursorFeedback(.{ 400, 300 });
+    try std.testing.expect(!hid.has_target);
+    try std.testing.expectEqual(@as(?[4]u8, null), hid.popMouseReport());
 }
