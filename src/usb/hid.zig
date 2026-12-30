@@ -186,6 +186,10 @@ pub const UsbHidComposite = struct {
     has_target: bool = false,
     cursor_seen: bool = false,
     idle_vblanks: u8 = 0,
+    // Where the cursor plane was last seen, and for how many frames running, so that the first
+    // sighting of it can be made to wait until it holds still.
+    settle_pos: ?[2]i32 = null,
+    settle_frames: u8 = 0,
 
     // Peripheral connection states on the USB Hub
     hub_connected: bool = true,
@@ -637,9 +641,26 @@ pub const UsbHidComposite = struct {
         }
         if (actual) |pos| {
             if (!self.cursor_seen) {
-                self.cursor_seen = true;
-                self.guest_x = pos[0];
-                self.guest_y = pos[1];
+                // A guest builds the cursor plane before it places it, so for its first frames
+                // the plane sits at the corner of the screen with the pointer nowhere near.
+                // Taken as the pointer's position, that lie is the difference between where the
+                // pointer really is and the corner, and it is sent to the guest as a mouse
+                // movement: the cursor shoots off to the far corner and stops against it, too
+                // far out for anything afterwards to pull it back. So wait for the plane to hold
+                // still, which it does as soon as the guest has put it where the pointer is.
+                if (self.settle_pos != null and
+                    self.settle_pos.?[0] == pos[0] and self.settle_pos.?[1] == pos[1])
+                {
+                    self.settle_frames +|= 1;
+                } else {
+                    self.settle_pos = pos;
+                    self.settle_frames = 1;
+                }
+                if (self.settle_frames >= 3) {
+                    self.cursor_seen = true;
+                    self.guest_x = pos[0];
+                    self.guest_y = pos[1];
+                }
             } else if (self.idle_vblanks >= 4) {
                 self.guest_x = pos[0];
                 self.guest_y = pos[1];
@@ -1690,8 +1711,11 @@ test "USB HID mouse target tracking and HVS hotspot sync" {
     try std.testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(r2[2])));
     try std.testing.expectEqual(@as(?[4]u8, null), hid.popMouseReport());
 
-    // Simulate HVS cursor plane appearing at (640, 360) after guest boot:
-    // syncCursorFeedback anchors guest_x/guest_y to (640, 360) so popMouseReport re-sends deltas to reach (400, 300).
+    // Simulate HVS cursor plane appearing at (640, 360) after guest boot, held still for the
+    // frames it takes to be believed: syncCursorFeedback then anchors guest_x/guest_y to
+    // (640, 360) so popMouseReport re-sends deltas to reach (400, 300).
+    hid.syncCursorFeedback(.{ 640, 360 });
+    hid.syncCursorFeedback(.{ 640, 360 });
     hid.syncCursorFeedback(.{ 640, 360 });
     try std.testing.expectEqual(@as(i32, 640), hid.guest_x);
     try std.testing.expectEqual(@as(i32, 360), hid.guest_y);
@@ -1815,4 +1839,34 @@ test "USB LAN9514 Ethernet presents an SMSC LAN9514 with vendor register access"
 
     // CDC class requests are not part of the LAN9514
     try std.testing.expect(!hid.handleTargetSetup(.eth, .{ 0x21, 0x43, 0x0e, 0x00, 0x00, 0x00, 0, 0x00 }));
+}
+
+test "the cursor plane is believed once it holds still, not while the guest is still building it" {
+    // A guest adds the cursor plane to its display list before it places it, so the plane sits
+    // at the corner for its first frames. Believed then, the corner is sent to the guest as the
+    // distance from the pointer to the corner, and the cursor goes to the far corner and stays
+    // against it. The numbers here are the ones from a real Pi 4 boot of Dazzle.
+    var hid = UsbHidComposite{};
+    hid.guest_x = 594;
+    hid.guest_y = 279;
+    hid.setMouseTarget(594, 279);
+    try std.testing.expectEqual(@as(?[4]u8, null), hid.popMouseReport());
+
+    // Two frames of the plane not yet placed, which is all a guest takes
+    hid.syncCursorFeedback(.{ 1, 1 });
+    hid.syncCursorFeedback(.{ 1, 1 });
+    try std.testing.expect(!hid.cursor_seen);
+    try std.testing.expectEqual(@as(?[4]u8, null), hid.popMouseReport());
+
+    // Then where the guest really put it, which is where the pointer is
+    hid.syncCursorFeedback(.{ 640, 360 });
+    hid.syncCursorFeedback(.{ 640, 360 });
+    hid.syncCursorFeedback(.{ 640, 360 });
+    try std.testing.expect(hid.cursor_seen);
+    try std.testing.expectEqual(@as(i32, 640), hid.guest_x);
+
+    // So the correction is the 46 pixels between the two, not the 593 that reach the corner
+    const r = hid.popMouseReport().?;
+    try std.testing.expectEqual(@as(i8, -46), @as(i8, @bitCast(r[1])));
+    try std.testing.expectEqual(@as(i8, -81), @as(i8, @bitCast(r[2])));
 }
