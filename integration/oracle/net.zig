@@ -15,7 +15,7 @@
 //! copying it into an MIT one is not a decision to make quietly. Only the client half is wanted
 //! and it is short.
 
-const genet = @import("genet.zig");
+const wire = @import("wire.zig");
 
 pub const broadcast_mac: [6]u8 = @splat(0xff);
 pub const broadcast_ip: [4]u8 = @splat(0xff);
@@ -56,7 +56,7 @@ pub fn sendUdp(src_ip: [4]u8, dst_ip: [4]u8, src_port: u16, dst_port: u16, paylo
     const data_at = udp_at + 8;
 
     @memcpy(frame[0..6], &broadcast_mac);
-    @memcpy(frame[6..12], &genet.mac);
+    @memcpy(frame[6..12], &wire.mac);
     put16(12, 0x0800);
 
     const udp_len: u16 = @intCast(8 + payload.len);
@@ -80,7 +80,7 @@ pub fn sendUdp(src_ip: [4]u8, dst_ip: [4]u8, src_port: u16, dst_port: u16, paylo
     put16(udp_at + 6, 0); // no checksum, which IPv4 allows
 
     @memcpy(frame[data_at..][0..payload.len], payload);
-    genet.send(frame[0 .. data_at + payload.len]);
+    wire.send(frame[0 .. data_at + payload.len]);
 }
 
 /// Where a received UDP payload starts, and how long it is, if the frame is one at all and is
@@ -132,7 +132,7 @@ fn buildDhcp(kind: u8, xid: u32, requested: ?[4]u8, server: ?[4]u8) []const u8 {
     dhcp_buf[6] = @truncate(xid >> 8);
     dhcp_buf[7] = @truncate(xid);
     dhcp_buf[10] = 0x80; // broadcast the reply
-    @memcpy(dhcp_buf[28..34], &genet.mac);
+    @memcpy(dhcp_buf[28..34], &wire.mac);
     dhcp_buf[dhcp_cookie] = 0x63;
     dhcp_buf[dhcp_cookie + 1] = 0x82;
     dhcp_buf[dhcp_cookie + 2] = 0x53;
@@ -210,7 +210,7 @@ pub fn dhcpAcquire(spin_limit: u32) ?[4]u8 {
     var server: [4]u8 = @splat(0);
     var spins: u32 = 0;
     while (spins < spin_limit) : (spins += 1) {
-        const got = genet.recv(&buf) orelse continue;
+        const got = wire.recv(&buf) orelse continue;
         const payload = udpPayload(got, dhcp_client_port) orelse continue;
         const reply = parseDhcp(payload, xid) orelse continue;
         if (reply.kind == OFFER and offered == null) {

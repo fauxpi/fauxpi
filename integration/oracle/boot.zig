@@ -29,7 +29,7 @@
 //! read and no cache can answer it from a stale line -- right for these words, and no help at all
 //! for the coherency a control list will need, the GPU reading through its own MMU.
 
-const genet = @import("genet.zig");
+const wire = @import("wire.zig");
 const net = @import("net.zig");
 
 const uart: u32 = 0xfe20_1000;
@@ -210,7 +210,7 @@ fn powerDownV3d() void {
 fn arpForGateway() void {
     var frame: [42]u8 = @splat(0);
     @memset(frame[0..6], 0xff); // to everyone
-    @memcpy(frame[6..12], &genet.mac);
+    @memcpy(frame[6..12], &wire.mac);
     frame[12] = 0x08;
     frame[13] = 0x06; // ARP
     frame[14] = 0x00;
@@ -221,15 +221,15 @@ fn arpForGateway() void {
     frame[19] = 4;
     frame[20] = 0x00;
     frame[21] = 0x01; // request
-    @memcpy(frame[22..28], &genet.mac);
+    @memcpy(frame[22..28], &wire.mac);
     @memcpy(frame[28..32], &[4]u8{ 10, 0, 2, 15 });
     @memcpy(frame[38..42], &[4]u8{ 10, 0, 2, 2 });
-    genet.send(&frame);
+    wire.send(&frame);
 
     var buf: [1536]u8 = undefined;
     var spins: u32 = 0;
     while (spins < spin_limit) : (spins += 1) {
-        const got = genet.recv(&buf) orelse continue;
+        const got = wire.recv(&buf) orelse continue;
         if (got.len >= 42 and got[12] == 0x08 and got[13] == 0x06 and got[21] == 0x02) {
             puts("ARP_REPLY=");
             for (got[22..28], 0..) |b, i| {
@@ -302,7 +302,7 @@ export fn main() callconv(.c) void {
     // The way home. Under FauxPi the virtual network answers an ARP request for its gateway, so
     // one exchange shows both directions working without IP, UDP or DHCP above them -- the
     // smallest thing that can fail for a real reason.
-    genet.init();
+    wire.init();
     arpForGateway();
     reportHome();
 
