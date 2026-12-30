@@ -1459,6 +1459,20 @@ const Batch = struct {
     fn flush(self: *Batch, program: []const qpu.Inst, uniforms: []align(1) const u32) sim.Error!void {
         if (self.count == 0) return;
         const n = @min(self.v[0].varying_count, max_varyings);
+        // What the tile buffer already holds at each lane's pixel, for a shader that blends by
+        // reading its destination rather than leaving the fixed-function unit to do it. Two
+        // words, because four channels of half float are read as two: red and green, then blue
+        // and alpha, the earlier channel in the low half.
+        //
+        // The first sample is the one read. A shader blending a multisampled pixel reads each
+        // sample in turn and this gives it the first every time, so that case is left refused
+        // in `tlbPixel` rather than answered wrongly here.
+        var tlb_in: [2]sim.Vec = .{ @splat(0), @splat(0) };
+        for (0..self.count) |lane| {
+            const d = self.tile.color[self.tile.index(self.px[lane], self.py[lane], 0)];
+            tlb_in[0][lane] = halfPair(d[0], d[1]);
+            tlb_in[1][lane] = halfPair(d[2], d[3]);
+        }
         var env: sim.Env = .{
             .uniforms = uniforms,
             .varyings = self.vary[0..n],
@@ -1472,6 +1486,7 @@ const Batch = struct {
             .ms_mask = self.coverageMask(),
             .code_addr = self.opts.code_addr,
             .memory = self.memory,
+            .tlb_color_in = &tlb_in,
         };
         const result = try sim.run(program, &env);
         if (result.tlb_len > 0) {

@@ -2008,6 +2008,44 @@ test "a frame the guest builder describes is drawn without a guest" {
     try testing.expectEqual(clear, f.pixel(100, 100));
 }
 
+/// A fragment shader that blends the way a driver does when it turns the fixed-function blender
+/// off: it reads the colour already in the tile buffer and writes it back. Four channels of half
+/// float come back as two words, so it reads two and returns both.
+///
+/// Writing the destination back unchanged is the one blend whose answer is known without knowing
+/// the shader's arithmetic: whatever was there has to still be there.
+fn destinationReadShader(buf: []qpu.Inst) []const qpu.Inst {
+    buf[0] = qpu.encode(.{ .sig = .{ .ldtlb = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop }).?;
+    buf[1] = qpu.encode(.{ .sig = .{ .ldtlb = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop }).?;
+    buf[2] = qpu.encode(.{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlb, .mul_magic = true }).?;
+    buf[3] = qpu.encode(.{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.tlb, .mul_magic = true }).?;
+    return buf[0..4];
+}
+
+test "a shader that blends by reading the tile buffer is given the colour that is there" {
+    // A driver need not use the blender: it can read its destination and work the blend out
+    // itself, which is what the Pi's own shell does. A frame that never tells the shader what the
+    // tile buffer holds hands it black, and every such blend comes out wrong while the frame
+    // itself looks perfectly healthy -- nothing is refused, nothing is dropped, every tile is
+    // drawn and stored.
+    //
+    // The clear's four channels are all different, so this also pins the order: red and green
+    // come back in the first word and blue and alpha in the second. A unit that answered the
+    // first word twice would put red and green where blue and alpha belong and the colour would
+    // come back 0x4080_4080 instead, which the breakage pass confirms.
+    var f = try HostFrame.open(testing.allocator);
+    defer f.close(testing.allocator);
+
+    const clear: u32 = 0xff20_4080;
+
+    var code: [64]qpu.Inst = undefined;
+    try f.draw(&wide_triangle, 0, clear, .{ .fs_code = destinationReadShader(&code) });
+
+    // Inside the triangle, where the shader ran, and outside it, where only the clear reached.
+    try testing.expectEqual(clear, f.pixel(20, 20));
+    try testing.expectEqual(clear, f.pixel(120, 120));
+}
+
 test "a colour written for one sample reaches the frame, without booting anything" {
     // The case the guest test makes, made here: a shader that pushes the specifier a real shell
     // pushes, whose bit two is clear because the write names one sample rather than the pixel.

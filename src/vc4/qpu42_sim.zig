@@ -118,8 +118,15 @@ pub const Env = struct {
     frag_z: Vec = splatF(0.0),
     /// The vertex data a coordinate or vertex shader reads, a word an entry.
     vpm_in: []const Vec = &.{},
-    /// What the tile buffer already holds, which a blending shader reads.
-    tlb_color_in: Vec = splat(0),
+    /// What the tile buffer already holds, which a blending shader reads: one entry a word, in
+    /// the order the loads answer. A shader blending four channels of half float reads two, red
+    /// and green in the first and blue and alpha in the second, the earlier channel in the low
+    /// half -- the same arrangement a write uses, which is no coincidence.
+    ///
+    /// Empty means a frame that supplies nothing, and a load then answers nought: a driver that
+    /// blends in the shader rather than in the fixed-function unit would read its destination as
+    /// black, which is why leaving this unset looks like a working GPU drawing the wrong picture.
+    tlb_color_in: []const Vec = &.{},
     /// Which samples each lane covers, as `msf` reports it.
     ms_mask: Vec = splat(0xf),
     /// Whether this is a compute shader, whose thread starts with the dispatcher's payload in
@@ -168,6 +175,8 @@ pub const Result = struct {
     /// How many plain memory accesses the unit made, which is what says a compute shader did
     /// anything at all.
     memory_loads: usize = 0,
+    /// How many words a shader read back out of the tile buffer.
+    tlb_loads: usize = 0,
     memory_stores: usize = 0,
     /// How many words the shader took from the uniform-address stream.
     unifa_words_read: usize = 0,
@@ -1222,7 +1231,23 @@ pub fn run(program: []const qpu.Inst, env: *const Env) Error!Result {
                     out.varyings_read += 1;
                 }
                 if (a.sig.ldtlb or a.sig.ldtlbu) {
-                    try writeResult(&s, a.sig_addr, a.sig_magic, env.tlb_color_in, 0xffff);
+                    // The unit answers the words in turn, so a shader reading red and green and
+                    // then blue and alpha gets two different words rather than the first one
+                    // twice. Past what the frame supplied the answer is nought.
+                    const word = if (s.out.tlb_loads < env.tlb_color_in.len)
+                        env.tlb_color_in[s.out.tlb_loads]
+                    else
+                        splat(0);
+                    s.out.tlb_loads += 1;
+                    // The `u` is the same `u` as in a write: the configuration comes from the
+                    // uniform stream, and a model that did not spend it would leave every later
+                    // uniform read one out of step.
+                    if (a.sig.ldtlbu) {
+                        if (s.uniform_idx >= env.uniforms.len) return error.OutOfUniforms;
+                        s.uniform_idx += 1;
+                        out.uniforms_read += 1;
+                    }
+                    try writeResult(&s, a.sig_addr, a.sig_magic, word, 0xffff);
                 }
                 if (a.sig.ldvpm) {
                     if (vpm_idx >= env.vpm_in.len) return error.OutOfVpm;
@@ -2017,6 +2042,59 @@ test "a tile-buffer write with configuration spends a uniform on it" {
     try testing.expectEqual(@as(u32, 0x2222_2222), r.vpmOut()[0][0]);
     // Three uniforms: the two the shader asked for and the one the write took.
     try testing.expectEqual(@as(usize, 3), r.uniforms_read);
+}
+
+test "a shader blending in its own code reads the colour the tile buffer already holds" {
+    // A driver need not use the fixed-function blender at all: it can turn blending off, read the
+    // destination into the shader and work out the result itself. Four channels of half float come
+    // back as two words, red and green and then blue and alpha, so the two reads have to answer
+    // two different words. Answering the first one twice puts red and green where blue and alpha
+    // belong -- a picture whose channels are shuffled rather than one that is missing.
+    var e: Env = .{ .tlb_color_in = &.{ splat(0xaaaa_bbbb), splat(0xcccc_dddd) } };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldtlb = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .sig = .{ .ldtlb = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0xaaaa_bbbb), r.tlb[0][0]);
+    try testing.expectEqual(@as(u32, 0xcccc_dddd), r.tlb[1][0]);
+    try testing.expectEqual(@as(usize, 2), r.tlb_loads);
+}
+
+test "a frame that supplies no destination reads it as nought, rather than refusing the draw" {
+    // Nothing in a frame has to supply one. A read that found no answer would have to refuse, and
+    // a refused fragment is a primitive silently gone from the picture; answering nought keeps the
+    // draw whole and leaves the wrongness where it can be seen.
+    var e: Env = .{};
+    const code = prog(2, .{
+        .{ .sig = .{ .ldtlb = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0), r.tlb[0][0]);
+}
+
+test "a tile-buffer read with configuration spends a uniform, as a write of one does" {
+    // The `u` is the same `u`: the specifier comes from the uniform stream. A model that read the
+    // colour without spending it would leave every later uniform one out of step -- the same fault
+    // as treating `tlbu` as `tlb` on the way out, and as hard to see from the picture alone.
+    var e: Env = .{ .uniforms = &.{ 0xffff_fffb, 0x2222_2222 }, .tlb_color_in = &.{splat(0x1111_1111)} };
+    const code = prog(4, .{
+        .{ .sig = .{ .ldtlbu = true }, .sig_addr = 1, .sig_magic = false, .op_mul = .nop },
+        // The uniform after it is the second, the read having taken the first.
+        .{ .sig = .{ .ldunifrf = true }, .sig_addr = 2, .sig_magic = false, .op_mul = .nop },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 1, .mul_waddr = qpu.W.tlb, .mul_magic = true },
+        .{ .op_add = .nop, .op_mul = .mov, .mul_a = .{ .mux = .a }, .raddr_a = 2, .mul_waddr = qpu.W.vpm, .mul_magic = true },
+    });
+
+    const r = try run(&code, &e);
+    try testing.expectEqual(@as(u32, 0x1111_1111), r.tlb[0][0]);
+    try testing.expectEqual(@as(u32, 0x2222_2222), r.vpmOut()[0][0]);
+    try testing.expectEqual(@as(usize, 2), r.uniforms_read);
 }
 
 test "a conditional colour write records which lanes drew" {
