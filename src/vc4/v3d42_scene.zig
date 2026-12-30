@@ -138,6 +138,14 @@ pub const Builder = struct {
     }
 };
 
+/// Four-way threadable and propagating NaNs, and starting in the final thread section: the vertex
+/// and coordinate shaders, whose only thread switch is the one that ends them.
+pub const shader_mode: u32 = 1 | 2 | 4;
+
+/// The same without the final-section bit: a fragment shader, which switches threads before it
+/// writes the tile buffer and so starts outside that section.
+pub const fs_mode: u32 = 1 | 4;
+
 /// A shader being written instruction by instruction. The tests build programs rather than
 /// quoting them as hexadecimal, so that what an instruction is meant to do is legible beside what
 /// it is being checked for.
@@ -554,11 +562,17 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
 
     // The shader record: where each stage's program and uniforms are. A vertex and a coordinate
     // shader that do the same thing is what a driver emits when there is nothing to transform.
-    b.put32(rec + 12, base + fs);
+    // The low three bits of a shader's address are its mode bits, and bit one says which thread
+    // section it starts in -- which is what decides whether a thread switch inside it ends the
+    // program or waits. A driver marks its vertex and coordinate shaders as starting in the final
+    // section, having no switch but their end, and its fragment shader as starting outside it,
+    // because that one switches threads before it writes the tile buffer. Writing none of them
+    // would describe every shader here as a fragment shader, which is not a shape a driver emits.
+    b.put32(rec + 12, (base + fs) | fs_mode);
     b.put32(rec + 16, base + fs_unif);
-    b.put32(rec + 20, base + vs);
+    b.put32(rec + 20, (base + vs) | shader_mode);
     b.put32(rec + 24, base + vs_unif);
-    b.put32(rec + 28, base + cs);
+    b.put32(rec + 28, (base + cs) | shader_mode);
     b.put32(rec + 32, base + vs_unif);
 
     // One attribute of three floats a vertex, all three read by both stages.
