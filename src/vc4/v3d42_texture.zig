@@ -25,8 +25,11 @@
 //! The decoding itself is shared with the VideoCore IV's texture unit, which reads the same
 //! blocks; only the addressing differs between the two cores.
 //!
-//! What is not here: ASTC and YUV. A lookup in one of those is refused rather than guessed at,
-//! which `qpu42_sim.zig` turns into the shader failing.
+//! **ASTC** is read too, in `astc.zig`, and it is the one format that does not fit the paragraph
+//! above: a block says for itself how its own pixels are arranged, so there is nothing to unpack
+//! until the mode at the bottom of it has been read. What is not here is YUV, and ASTC's HDR
+//! profile, which a VideoCore VI does not expose. A lookup in one of those is refused rather than
+//! guessed at, which `qpu42_sim.zig` turns into the shader failing.
 //!
 //! A level of detail the chip works out for itself is not decided here either, but it is no
 //! longer missing: it comes from the rate a coordinate changes at across a quad, and a single
@@ -36,6 +39,7 @@
 const std = @import("std");
 const mmu = @import("v3d42_mmu.zig");
 const texture = @import("texture.zig");
+const astc_mod = @import("astc.zig");
 
 pub const Error = error{UnsupportedTexture};
 
@@ -321,8 +325,45 @@ pub const DataFormat = enum(u7) {
     bc1 = 48,
     bc2 = 49,
     bc3 = 50,
+    astc_4x4 = 64,
+    astc_5x4 = 65,
+    astc_5x5 = 66,
+    astc_6x5 = 67,
+    astc_6x6 = 68,
+    astc_8x5 = 69,
+    astc_8x6 = 70,
+    astc_8x8 = 71,
+    astc_10x5 = 72,
+    astc_10x6 = 73,
+    astc_10x8 = 74,
+    astc_10x10 = 75,
+    astc_12x10 = 76,
+    astc_12x12 = 77,
     _,
 };
+
+/// The pixels one ASTC block covers, for a format that is one. Every shape is 128 bits, so a
+/// wider block is a coarser one and not a bigger one: a 12x12 texture is a sixth the size of a
+/// 4x4 one at the same dimensions.
+pub fn astcBlock(f: DataFormat) ?astc_mod.BlockSize {
+    return switch (f) {
+        .astc_4x4 => .{ .width = 4, .height = 4 },
+        .astc_5x4 => .{ .width = 5, .height = 4 },
+        .astc_5x5 => .{ .width = 5, .height = 5 },
+        .astc_6x5 => .{ .width = 6, .height = 5 },
+        .astc_6x6 => .{ .width = 6, .height = 6 },
+        .astc_8x5 => .{ .width = 8, .height = 5 },
+        .astc_8x6 => .{ .width = 8, .height = 6 },
+        .astc_8x8 => .{ .width = 8, .height = 8 },
+        .astc_10x5 => .{ .width = 10, .height = 5 },
+        .astc_10x6 => .{ .width = 10, .height = 6 },
+        .astc_10x8 => .{ .width = 10, .height = 8 },
+        .astc_10x10 => .{ .width = 10, .height = 10 },
+        .astc_12x10 => .{ .width = 12, .height = 10 },
+        .astc_12x12 => .{ .width = 12, .height = 12 },
+        else => null,
+    };
+}
 
 /// A compressed format stores a block of pixels where an ordinary one stores a pixel. The block's
 /// shape and size is what the arrangement is worked out against: a level is laid out as an image
@@ -339,7 +380,7 @@ pub fn blockOf(f: DataFormat) ?Block {
         // alpha. Which of the two comes first differs between the families, which is the only
         // thing a reader has to keep straight about them.
         .rgba8_etc2_eac, .rg11_eac, .signed_rg11_eac, .bc2, .bc3 => .{ .width = 4, .height = 4, .bytes = 16 },
-        else => null,
+        else => if (astcBlock(f)) |a| .{ .width = a.width, .height = a.height, .bytes = 16 } else null,
     };
 }
 
@@ -679,6 +720,11 @@ fn blockTexelAt(m: *mmu.Mmu, tex: TextureState, b: Block, level: Level, base: u3
             const c = texture.bc1(raw[8..16], px, py, true);
             break :blk .{ unorm(c[0], 8), unorm(c[1], 8), unorm(c[2], 8), unorm(texture.bc3Alpha(raw[0..8], px, py), 8) };
         },
+        // ASTC decides for itself how its block is cut up and how finely its colours and weights
+        // are quantised, so the unpacking needs the block's shape as well as its bytes.
+        .astc_4x4, .astc_5x4, .astc_5x5, .astc_6x5, .astc_6x6, .astc_8x5, .astc_8x6, .astc_8x8, .astc_10x5, .astc_10x6, .astc_10x8, .astc_10x10, .astc_12x10, .astc_12x12 => rgbaTexel(
+            astc_mod.texel(&raw, astcBlock(tex.format).?, px, py) orelse return error.UnsupportedTexture,
+        ),
         else => return error.UnsupportedTexture,
     };
     return if (tex.srgb) srgbToLinear(t) else t;
@@ -1295,6 +1341,100 @@ test "a block sits where a texel of its own size would sit" {
     try testing.expectEqual(@as(f32, 19.0 / 255.0), (try texelAt(&m, tex, 0, 0))[0]);
     try testing.expectEqual(@as(f32, 36.0 / 255.0), (try texelAt(&m, tex, 4, 0))[0]);
     try testing.expectEqual(@as(f32, 53.0 / 255.0), (try texelAt(&m, tex, 32, 0))[0]);
+}
+
+/// A void extent block: one colour over the whole block, which is the simplest thing an ASTC
+/// block can say and so what these tests use to check the wiring rather than the decoding. The
+/// nine low bits are the void extent's own pattern, bit 9 clear says LDR, the four extent
+/// coordinates are all ones ("no extent recorded"), and the colour sits in the top four words as
+/// UNORM16 -- of which the chip keeps the high byte.
+fn voidExtentBlock(r: u8, g: u8, b: u8, a: u8) [16]u8 {
+    return .{
+        0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x00, r,    0x00, g,    0x00, b,    0x00, a,
+    };
+}
+
+test "an ASTC texture is read through the texture unit, block shape and all" {
+    // The decoding itself is checked against the reference decoder in astc.zig; what is checked
+    // here is that a format number reaches it as the right block shape, that sixteen bytes are
+    // read for a block, and that the alpha an ASTC block carries comes through rather than being
+    // supplied by the record.
+    const ram = try testing.allocator.alloc(u8, 0x4000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..16], &voidExtentBlock(0x40, 0x80, 0xc0, 0xff));
+
+    const tex: TextureState = .{
+        .base = base,
+        .width = 8,
+        .height = 8,
+        .format = .astc_8x8,
+        .swizzle = .{ .red, .green, .blue, .alpha },
+    };
+    const t = try texelAt(&m, tex, 3, 5);
+    try testing.expectEqual(@as(f32, 0x40.0 / 255.0), t[0]);
+    try testing.expectEqual(@as(f32, 0x80.0 / 255.0), t[1]);
+    try testing.expectEqual(@as(f32, 0xc0.0 / 255.0), t[2]);
+    try testing.expectEqual(@as(f32, 1.0), t[3]);
+}
+
+test "an ASTC block covers the pixels its format says it does" {
+    // Every ASTC shape is 128 bits, so the block size is the only thing that says where one
+    // block ends and the next begins. A 12x12 texture read as 8x8 would find its second block
+    // four pixels early and the picture would shear.
+    // All fourteen, because the format number is the only thing that says which shape it is and
+    // one wrong entry would shear exactly one format's pictures.
+    const shapes = [_]struct { f: DataFormat, w: u32, h: u32 }{
+        .{ .f = .astc_4x4, .w = 4, .h = 4 },
+        .{ .f = .astc_5x4, .w = 5, .h = 4 },
+        .{ .f = .astc_5x5, .w = 5, .h = 5 },
+        .{ .f = .astc_6x5, .w = 6, .h = 5 },
+        .{ .f = .astc_6x6, .w = 6, .h = 6 },
+        .{ .f = .astc_8x5, .w = 8, .h = 5 },
+        .{ .f = .astc_8x6, .w = 8, .h = 6 },
+        .{ .f = .astc_8x8, .w = 8, .h = 8 },
+        .{ .f = .astc_10x5, .w = 10, .h = 5 },
+        .{ .f = .astc_10x6, .w = 10, .h = 6 },
+        .{ .f = .astc_10x8, .w = 10, .h = 8 },
+        .{ .f = .astc_10x10, .w = 10, .h = 10 },
+        .{ .f = .astc_12x10, .w = 12, .h = 10 },
+        .{ .f = .astc_12x12, .w = 12, .h = 12 },
+    };
+    for (shapes) |sh| {
+        try testing.expectEqual(sh.w, blockOf(sh.f).?.width);
+        try testing.expectEqual(sh.h, blockOf(sh.f).?.height);
+        // Sixteen bytes whichever shape it is: that is what makes a wide block a coarse one.
+        try testing.expectEqual(@as(u32, 16), blockOf(sh.f).?.bytes);
+        try testing.expectEqual(sh.w, astcBlock(sh.f).?.width);
+        try testing.expectEqual(sh.h, astcBlock(sh.f).?.height);
+    }
+    // And a format that is not ASTC has no ASTC shape, so nothing takes that path by accident.
+    try testing.expect(astcBlock(.rgba8) == null);
+    try testing.expect(astcBlock(.rgb8_etc2) == null);
+
+    // Two blocks side by side in memory, each a different colour, read through a texture that is
+    // two blocks wide. The second has to be found sixteen bytes on, which is where a sixteen-byte
+    // texel at (1, 0) sits.
+    const ram = try testing.allocator.alloc(u8, 0x4000);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    var m: mmu.Mmu = .{ .ram = ram };
+    const base: u32 = 0x1000;
+    @memcpy(ram[base..][0..16], &voidExtentBlock(0x11, 0, 0, 0xff));
+    @memcpy(ram[base + 16 ..][0..16], &voidExtentBlock(0x22, 0, 0, 0xff));
+
+    const tex: TextureState = .{
+        .base = base,
+        .width = 8,
+        .height = 4,
+        .format = .astc_4x4,
+        .swizzle = .{ .red, .green, .blue, .alpha },
+    };
+    try testing.expectEqual(@as(f32, 0x11.0 / 255.0), (try texelAt(&m, tex, 1, 1))[0]);
+    try testing.expectEqual(@as(f32, 0x22.0 / 255.0), (try texelAt(&m, tex, 5, 1))[0]);
 }
 
 test "a pixel's row inside its block is read the way ETC1 orders them" {
