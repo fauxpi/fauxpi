@@ -386,6 +386,10 @@ pub const Cfg = struct {
     depth_offset: bool = false,
     /// Draw a triangle as its three edges rather than filled.
     wireframe: bool = false,
+    /// Which direction a line's width is measured along: nought across whichever axis the line
+    /// runs along less, which is a line drawn plainly, and one square to the line itself, which
+    /// is what a driver asks for when the line is to be smoothed.
+    line_rasterization: u2 = 0,
 };
 
 /// What a `blend_cfg` packet says. Zero and one are the first two factors, and add is the first
@@ -546,6 +550,7 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         if (c.oversample != 0) b.field(p, 6, 2, c.oversample);
         if (c.depth_offset) b.field(p, 3, 1, 1);
         if (c.wireframe) b.field(p, 11, 1, 1);
+        if (c.line_rasterization != 0) b.field(p, 4, 2, c.line_rasterization);
         p = b.op(p, .cfg_bits);
     }
     if (opts.blend) |bl| {

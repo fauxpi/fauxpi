@@ -360,12 +360,31 @@ pub fn pointTriangles(v: ShadedVertex, size: f32, shift: u8) ?[2][3]ShadedVertex
     };
 }
 
-/// The two triangles a line from `a` to `b` is drawn as: a quad `width` pixels wide, widened
-/// across whichever axis the line runs along less, which is how a line without antialiasing is
-/// drawn. The first varying runs from zero at `a` to one at `b`.
+/// The two triangles a line from `a` to `b` is drawn as: a quad `width` pixels wide, widened the
+/// way `mode` says. The first varying runs from zero at `a` to one at `b`.
+///
+/// The two modes differ in which direction the width is measured along, and a diagonal line is
+/// where that shows. **Diamond exit** widens across whichever axis the line runs along less, so
+/// its quad has one pair of sides upright and the other flat, and its ends square up with the
+/// pixel grid rather than with the line. That is the rule for a line drawn without antialiasing,
+/// and it is what an OpenGL driver asks for unless line smoothing is on. **Perpendicular end
+/// caps** measures the width square to the line itself, so a diagonal line of a given width is
+/// genuinely that wide rather than that tall -- which costs more to rasterise and is what a
+/// driver asks for when the line is to be smoothed, or what Vulkan asks for by default.
+///
+/// One thing this does not model: a frame may not oversample the rasteriser and ask for diamond
+/// exit at once. Mesa makes sure of it on the way in rather than the chip refusing it, so there
+/// is nothing here for a model to act on, but a frame that did both would be asking for something
+/// the hardware does not do.
 ///
 /// None when the two ends are the same point, which has no direction to be widened across.
-pub fn lineTriangles(a: ShadedVertex, b: ShadedVertex, width: f32, shift: u8) ?[2][3]ShadedVertex {
+pub fn lineTriangles(
+    a: ShadedVertex,
+    b: ShadedVertex,
+    width: f32,
+    shift: u8,
+    mode: cl.LineRasterization,
+) ?[2][3]ShadedVertex {
     const ax = a.x();
     const ay = a.y();
     const bx = b.x();
@@ -375,9 +394,25 @@ pub fn lineTriangles(a: ShadedVertex, b: ShadedVertex, width: f32, shift: u8) ?[
     // A line is at least a pixel wide however thin the list asked for: a width of zero would
     // round to no pixels at all, and the chip draws the thinnest line it can instead.
     const half = @max(width, 1) * 0.5;
-    const steep = @abs(bx - ax) < @abs(by - ay);
-    const ox: f32 = if (steep) half else 0;
-    const oy: f32 = if (steep) 0 else half;
+    var ox: f32 = undefined;
+    var oy: f32 = undefined;
+    switch (mode) {
+        .perp_end_caps => {
+            // Square to the line, which needs the length to divide by -- the other mode needs no
+            // such thing, the axis it widens across being a whole pixel either way.
+            const dx = bx - ax;
+            const dy = by - ay;
+            const len = @sqrt(dx * dx + dy * dy);
+            ox = -dy / len * half;
+            oy = dx / len * half;
+        },
+        // Anything the chip does not define is the mode it starts a frame in.
+        .diamond_exit, _ => {
+            const steep = @abs(bx - ax) < @abs(by - ay);
+            ox = if (steep) half else 0;
+            oy = if (steep) 0 else half;
+        },
+    }
 
     var ends: [4]ShadedVertex = .{ a, b, b, a };
     const along = [4]f32{ 0, 1, 1, 0 };
@@ -2022,6 +2057,59 @@ test "a depth offset is the slope times a factor plus the buffer's own step time
     try testing.expectEqual(step, depthOffsetOf(.{ .factor = 1000, .units = 1, .limit = 0 }, degenerate[0], degenerate[1], degenerate[2]));
 }
 
+test "the two line modes measure a diagonal line's width in different directions" {
+    // A line at forty-five degrees is where the modes part company. Diamond exit widens straight
+    // down, so the quad is as tall as the width asked for; perpendicular end caps widens square
+    // to the line, so the quad is that wide and correspondingly taller -- by a factor of root
+    // two, this line's own slope. A model with one mode for both draws every smoothed line too
+    // thin, or every plain one too thick, and nothing says which.
+    const w: f32 = 8;
+    const a = vertexAt(10, 10);
+    const b = vertexAt(70, 70);
+
+    const diamond = lineTriangles(a, b, w, 0, .diamond_exit).?;
+    const perp = lineTriangles(a, b, w, 0, .perp_end_caps).?;
+
+    // The corners of each quad, as the two triangles share them.
+    const d_corners = [4]ShadedVertex{ diamond[0][0], diamond[0][1], diamond[0][2], diamond[1][2] };
+    const p_corners = [4]ShadedVertex{ perp[0][0], perp[0][1], perp[0][2], perp[1][2] };
+
+    // Diamond exit offsets each end straight down by half the width and no further, so its
+    // corners sit at the ends' own x.
+    for (d_corners) |c| {
+        try testing.expect(c.x() == 10 or c.x() == 70);
+    }
+    try testing.expectApproxEqAbs(@as(f32, w), boundsOf(&d_corners).y1 - boundsOf(&d_corners).y0 - 60, 0.01);
+
+    // Perpendicular end caps offsets square to the line, so no corner is at an end's x and the
+    // offset itself is root two over two of the half width in each direction.
+    const half_diag: f32 = 8 * 0.5 * 0.70710678;
+    try testing.expectApproxEqAbs(10 - half_diag, boundsOf(&p_corners).x0, 0.01);
+    try testing.expectApproxEqAbs(70 + half_diag, boundsOf(&p_corners).x1, 0.01);
+
+    // Both quads are centred on the same line, however they are widened.
+    for ([2][4]ShadedVertex{ d_corners, p_corners }) |corners| {
+        var cx: f32 = 0;
+        var cy: f32 = 0;
+        for (corners) |c| {
+            cx += c.x() / 4;
+            cy += c.y() / 4;
+        }
+        try testing.expectApproxEqAbs(@as(f32, 40), cx, 0.01);
+        try testing.expectApproxEqAbs(@as(f32, 40), cy, 0.01);
+    }
+
+    // An upright or a flat line has no diagonal to argue about, so the modes agree on it.
+    const flat_d = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), w, 0, .diamond_exit).?;
+    const flat_p = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), w, 0, .perp_end_caps).?;
+    for (flat_d, flat_p) |td, tp| {
+        for (td, tp) |vd, vp| {
+            try testing.expectApproxEqAbs(vd.x(), vp.x(), 0.01);
+            try testing.expectApproxEqAbs(vd.y(), vp.y(), 0.01);
+        }
+    }
+}
+
 const Bounds = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
 
 /// The rectangle a set of corners spans, in pixels.
@@ -2101,14 +2189,14 @@ test "a point's own coordinates run across it, and push the shader's varyings up
 test "a line is widened across whichever way it runs along less" {
     // A line that runs mostly sideways is made taller, not wider: widening it along its own
     // direction would lengthen it instead of thickening it.
-    const flat = lineTriangles(vertexAt(10, 50), vertexAt(70, 54), 4, 0).?;
+    const flat = lineTriangles(vertexAt(10, 50), vertexAt(70, 54), 4, 0, .diamond_exit).?;
     const fb = boundsOf(&[_]ShadedVertex{ flat[0][0], flat[0][1], flat[0][2], flat[1][2] });
     try testing.expectEqual(@as(f32, 10), fb.x0);
     try testing.expectEqual(@as(f32, 70), fb.x1);
     try testing.expectEqual(@as(f32, 48), fb.y0);
     try testing.expectEqual(@as(f32, 56), fb.y1);
 
-    const steep = lineTriangles(vertexAt(50, 10), vertexAt(54, 70), 4, 0).?;
+    const steep = lineTriangles(vertexAt(50, 10), vertexAt(54, 70), 4, 0, .diamond_exit).?;
     const sb = boundsOf(&[_]ShadedVertex{ steep[0][0], steep[0][1], steep[0][2], steep[1][2] });
     try testing.expectEqual(@as(f32, 48), sb.x0);
     try testing.expectEqual(@as(f32, 56), sb.x1);
@@ -2117,18 +2205,18 @@ test "a line is widened across whichever way it runs along less" {
 }
 
 test "a line is a pixel wide however thin the list asked for, and none with no length" {
-    const thin = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 0, 0).?;
+    const thin = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 0, 0, .diamond_exit).?;
     const b = boundsOf(&[_]ShadedVertex{ thin[0][0], thin[0][1], thin[0][2], thin[1][2] });
     try testing.expectEqual(@as(f32, 49.5), b.y0);
     try testing.expectEqual(@as(f32, 50.5), b.y1);
 
     // Two ends in the same place have no direction to be widened across, so there is no quad to
     // make of them -- a zero-length line is not a point.
-    try testing.expect(lineTriangles(vertexAt(10, 50), vertexAt(10, 50), 4, 0) == null);
+    try testing.expect(lineTriangles(vertexAt(10, 50), vertexAt(10, 50), 4, 0, .diamond_exit) == null);
 }
 
 test "a line's own varying runs from one end to the other" {
-    const quad = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 4, 1).?;
+    const quad = lineTriangles(vertexAt(10, 50), vertexAt(70, 50), 4, 1, .diamond_exit).?;
     for ([_]ShadedVertex{ quad[0][0], quad[0][1], quad[0][2], quad[1][2] }) |c| {
         try testing.expectEqual(@as(f32, if (c.x() == 10) 0 else 1), c.varyings[0]);
         try testing.expectEqual(@as(u8, 1), c.varying_count);

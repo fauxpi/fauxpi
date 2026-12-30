@@ -215,7 +215,7 @@ fn primitiveTriangles(
             return .{ .count = 2, .has_facing = false };
         },
         .lines, .line_loop, .line_strip => {
-            const pair = draw_mod.lineTriangles(shaded[0], shaded[1], d.line_width, shift) orelse return .{};
+            const pair = draw_mod.lineTriangles(shaded[0], shaded[1], d.line_width, shift, d.cfg.line_rasterization) orelse return .{};
             out[0] = pair[0];
             out[1] = pair[1];
             return .{ .count = 2, .has_facing = false };
@@ -238,7 +238,7 @@ fn primitiveTriangles(
             // wireframe with -- there is no separate wireframe width.
             var n: usize = 0;
             for ([3][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 0 } }) |e| {
-                const pair = draw_mod.lineTriangles(shaded[e[0]], shaded[e[1]], d.line_width, shift) orelse continue;
+                const pair = draw_mod.lineTriangles(shaded[e[0]], shaded[e[1]], d.line_width, shift, d.cfg.line_rasterization) orelse continue;
                 out[n] = pair[0];
                 out[n + 1] = pair[1];
                 n += 2;

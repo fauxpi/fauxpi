@@ -190,6 +190,7 @@ const tests = [_]Test{
     .{ .name = "v3d42_tile_list", .run = v3d42TileList },
     .{ .name = "v3d42_indexed", .run = v3d42Indexed },
     .{ .name = "v3d42_raster", .run = v3d42Raster },
+    .{ .name = "v3d42_lines", .run = v3d42Lines },
     .{ .name = "linux_kms64", .run = modeset64 },
     // Only a Pi 4 runs this one, its USB being the only USB behind a PCI Express link.
     .{ .name = "linux_usb_input", .run = usbInput },
@@ -760,6 +761,89 @@ fn v3d42Tmu(p: Params, r: *Result) void {
             });
         }
         r.add("tmu_case", i);
+    }
+}
+
+/// Which direction a line's width is measured along, which is the one piece of rasteriser state
+/// where both settings were already reachable and only one of them was right.
+///
+/// A line at forty-five degrees is the whole test. Widened straight down it is as tall as the
+/// width asked for; widened square to itself it is that wide and taller by the line's own slope,
+/// a factor of root two. So counting the pixels in one column says which rule was used, and the
+/// counts come from the geometry rather than from what the model happened to draw.
+fn v3d42Lines(p: Params, r: *Result) void {
+    _ = p;
+    var f = Frame.open();
+    defer f.close();
+
+    const drawn: u32 = 0xff20_4080;
+    const clear: u32 = 0xff80_1008;
+    const w: u32 = 8;
+    // Forty-five degrees, and far enough inside the frame that a widened line stays in it.
+    const diagonal = [2][2]i32{ .{ 20, 20 }, .{ 100, 100 } };
+
+    // How many pixels of column `x` the line covers.
+    const column = struct {
+        fn count(fr: *const Frame, x: u32, colour: u32) u32 {
+            var n: u32 = 0;
+            for (0..scene42.height) |y| {
+                if (fr.pixel(x, @intCast(y)) == colour) n += 1;
+            }
+            return n;
+        }
+    }.count;
+
+    // Across whichever axis the line runs along less: the column is exactly the width.
+    {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &diagonal, drawn, clear, .{
+            .prim = 1,
+            .line_width = @floatFromInt(w),
+            .cfg = .{ .line_rasterization = 0 },
+        }));
+        const n = column(&f, 60, drawn);
+        if (n != w) {
+            fail("widened across the shallower axis, column 60 holds {d} pixels of the line, where the width {d} was asked for", .{ n, w });
+        }
+        r.add("line_diamond_exit", n);
+    }
+
+    // Square to the line: the same width measured the other way, so the column is taller by root
+    // two -- eleven pixels and a third, which lands on eleven or twelve however the edges fall.
+    {
+        f.reset();
+        f.submit(scene42.buildWith(f.buf, f.base, &diagonal, drawn, clear, .{
+            .prim = 1,
+            .line_width = @floatFromInt(w),
+            .cfg = .{ .line_rasterization = 1 },
+        }));
+        const n = column(&f, 60, drawn);
+        if (n < 11 or n > 12) {
+            fail("widened square to the line, column 60 holds {d} pixels, where a width of {d} across a forty-five degree line asks for eleven or twelve", .{ n, w });
+        }
+        r.add("line_perp_end_caps", n);
+    }
+
+    // A flat line has no diagonal to argue about, so both rules draw it the same.
+    {
+        const flat = [2][2]i32{ .{ 20, 60 }, .{ 100, 60 } };
+        var counts: [2]u32 = undefined;
+        for ([2]u2{ 0, 1 }, 0..) |mode, i| {
+            f.reset();
+            f.submit(scene42.buildWith(f.buf, f.base, &flat, drawn, clear, .{
+                .prim = 1,
+                .line_width = @floatFromInt(w),
+                .cfg = .{ .line_rasterization = mode },
+            }));
+            counts[i] = column(&f, 60, drawn);
+        }
+        if (counts[0] != counts[1]) {
+            fail("a flat line came out {d} pixels tall one way and {d} the other, where it has no diagonal for the two rules to differ over", .{ counts[0], counts[1] });
+        }
+        if (counts[0] != w) {
+            fail("a flat line of width {d} came out {d} pixels tall", .{ w, counts[0] });
+        }
+        r.add("line_flat", counts[0]);
     }
 }
 
