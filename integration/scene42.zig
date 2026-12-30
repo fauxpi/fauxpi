@@ -684,8 +684,16 @@ pub fn buildWith(buf: []u8, base: u32, verts: []const [2]i32, color: u32, clear:
         b.field(p, 32, 32, base + tile_list_end);
         p = b.op(p, .start_address_of_generic_tile_list);
 
-        // One supertile is four tiles across and down, which covers this frame whole; the core
-        // skips the ones that fall outside it.
+        // How big a supertile is, which the frame chooses: one the size of the whole frame, so
+        // that the single supertile below covers every tile. Both sizes go on the wire one less
+        // than they are, and a frame that says nothing gets a supertile of one tile -- which
+        // would draw the first tile of this frame and leave the other three untouched.
+        b.field(p, 0, 8, across - 1);
+        b.field(p, 8, 8, down - 1);
+        b.field(p, 16, 8, 1); // the frame is one supertile across
+        b.field(p, 24, 8, 1); // and one down
+        p = b.op(p, .multicore_rendering_supertile_cfg);
+
         b.field(p, 0, 8, 0);
         b.field(p, 8, 8, 0);
         p = b.op(p, .supertile_coordinates);
