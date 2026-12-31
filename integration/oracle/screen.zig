@@ -197,6 +197,9 @@ fn request(want_w: u32, want_h: u32) bool {
     frame_at = bus & 0x3fff_ffff;
     pitch = word(get_pitch + 3).*;
     if (pitch == 0) pitch = width * 4;
+    // Every pixel is a 32-bit store at a multiple of the pitch, and with the MMU off a store that
+    // is not four-byte aligned is a fault rather than a slow store.
+    if (pitch % 4 != 0) return false;
     // The buffer has to actually hold the picture it describes. A pitch and a height that do not
     // fit in what was allocated would have this writing past the end of it, over whatever the
     // firmware keeps there.
@@ -266,6 +269,12 @@ fn clearRow(slot: u32) void {
 /// The sixteen glyphs, eight by eight, a byte to a scanline with the high bit at the left. Written
 /// out rather than taken from a font file: sixteen is few enough to author, and a font nobody can
 /// read the licence of has no business in a repository.
+/// A row of this is eight bytes, which a compiler will happily fetch in one instruction, and with
+/// the MMU off an eight-byte load from an address that is not a multiple of eight is a fault and
+/// not a slow load. Asking for the table to be aligned does not work -- LLVM emits it as a
+/// mergeable constant and drops the request, and it has landed six bytes off a multiple of eight
+/// in every build since the first. What keeps it safe is `strict_align`, which `boot.zig` refuses
+/// to build without: the compiler then splits every access it cannot prove aligned into bytes.
 const glyphs = [16][8]u8{
     .{ 0b00111100, 0b01100110, 0b01101110, 0b01110110, 0b01100110, 0b01100110, 0b00111100, 0 }, // 0
     .{ 0b00011000, 0b00111000, 0b00011000, 0b00011000, 0b00011000, 0b00011000, 0b01111110, 0 }, // 1

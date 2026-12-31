@@ -63,7 +63,23 @@
 //! buffers a GPU control list will need, which the GPU reads through its own MMU -- a client that
 //! gets that far will have to say so in what it writes.
 
+const std = @import("std");
+const builtin = @import("builtin");
 const board = @import("board.zig");
+// This image runs with the MMU off, and with no translation every access is Device-nGnRnE,
+// where an unaligned load is an alignment fault rather than two aligned loads behind the
+// scenes -- SCTLR_EL1.A has nothing to do with it. Without `strict_align` the compiler is free
+// to fetch eight bytes of a `[8]u8` at once, and it does: the font table landed six bytes off a
+// multiple of eight, a Pi 400 took a data abort at the first glyph it drew, and with no vectors
+// installed it stopped there -- a screen with a background, one block of a phase counter and not
+// a digit on it. No test here could fail on that, because a simulator serves an unaligned load
+// like any other and drew all thirteen rows. So the build refuses rather than the board.
+comptime {
+    if (!std.Target.aarch64.featureSetHas(builtin.cpu.features, .strict_align))
+        @compileError("the oracle runs with the MMU off, where an unaligned access faults: " ++
+            "build it with the strict_align feature, as build.zig does");
+}
+
 const uart = @import("uart.zig");
 const wire = @import("wire.zig");
 const net = @import("net.zig");

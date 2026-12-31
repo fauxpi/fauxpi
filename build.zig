@@ -155,6 +155,16 @@ fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
 fn addV3dOracleKernel(b: *std.Build, which: enum { pi4, pi3 }) *std.Build.Step.ObjCopy {
     // A Pi 4 is a Cortex-A72 and a Pi 3 an A53, which is also how the two boards' peripheral
     // bases and GPUs are told apart: one image cannot serve both, so there is one per board.
+    //
+    // `strict_align` is what makes it run in the second place. The image runs with the MMU off,
+    // and with no translation every access is Device-nGnRnE, where an unaligned load is an
+    // alignment fault rather than two aligned loads in a trenchcoat -- SCTLR_EL1.A does not come
+    // into it. Without this LLVM is free to fetch eight bytes of a `[8]u8` in one instruction,
+    // which it did: the font table landed six bytes off a multiple of eight, the board took a
+    // data abort at the first glyph it drew, and with no vectors installed it stopped there. On
+    // the screen that is a report with no digits in it, and under a simulator that allows
+    // unaligned access it is thirteen perfect rows. The feature makes the compiler split every
+    // access it cannot prove aligned, which is the only way an image with no MMU is safe.
     const aarch64 = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .freestanding,
@@ -162,6 +172,7 @@ fn addV3dOracleKernel(b: *std.Build, which: enum { pi4, pi3 }) *std.Build.Step.O
             .pi4 => &std.Target.aarch64.cpu.cortex_a72,
             .pi3 => &std.Target.aarch64.cpu.cortex_a53,
         } },
+        .cpu_features_add = std.Target.aarch64.featureSet(&.{.strict_align}),
     });
     const mod = b.createModule(.{
         .root_source_file = b.path("integration/oracle/boot.zig"),
