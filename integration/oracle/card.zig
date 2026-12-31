@@ -13,7 +13,7 @@
 //! `bootcode.bin` as well, and that pair reads `start.elf`. A board handed the other's firmware
 //! does not boot.
 //!
-//! `zig build v3d-oracle-card` writes both images. Each is a whole card rather than a set of files
+//! `zig build v3d-oracle` writes both images. Each is a whole card rather than a set of files
 //! to copy, so the Raspberry Pi Imager installs one under "Use custom" with nothing to assemble by
 //! hand -- and so does `dd`, for anyone who would rather. The board then boots in a second or two
 //! and broadcasts its report to UDP port 9000, where `tcpdump -i any -A udp port 9000` on any
