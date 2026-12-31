@@ -52,7 +52,12 @@ const UMAC_MAC0 = UMAC + 0x00c;
 const UMAC_MAC1 = UMAC + 0x010;
 const UMAC_MAX_FRAME_LEN = UMAC + 0x014;
 const UMAC_TX_FLUSH = UMAC + 0x334;
+const UMAC_MIB_CTRL = UMAC + 0x580;
 const UMAC_MDIO_CMD = UMAC + 0x614;
+/// The three counter blocks, held in reset and then let go. Both reference drivers do this before
+/// they touch anything else, and a counter block left in whatever state the firmware's own use of
+/// this controller left it in is not a thing worth inheriting.
+const MIB_RESET_ALL: u32 = 0b111;
 
 /// What the port is: an external gigabit PHY over RGMII, which is the only thing a Pi 4 has.
 /// `OOB_DISABLE` clear and `RGMII_MODE_EN` set are what join the MAC to it; `RGMII_LINK` is the
@@ -145,9 +150,20 @@ const DMA_PRIORITY_RING0: u32 = 1;
 /// Where the receive engine asks the other end to pause, and where it lets it go on again,
 /// counted in descriptors out of the two hundred and fifty-six the block holds.
 const DMA_FC_THRESH_LO: u32 = 5;
-const DMA_FC_THRESH_HI: u32 = 16;
+/// Where the receive engine asks the other end to stop, counted in descriptors. Both drivers
+/// write `TOTAL_DESC >> 4` because both give the ring every descriptor there is; a ring smaller
+/// than the threshold is a ring that is over its mark before it holds anything, so this is
+/// derived from the ring rather than copied as a number.
+const DMA_FC_THRESH_HI: u32 = rx_count >> 4;
 
 // A descriptor's length and status word.
+/// The bit that says a descriptor's buffer belongs to the chip rather than to this image. On the
+/// receive side it has to be set before the engine will put anything in the buffer, together with
+/// how much room is in it: a descriptor left at zero offers the chip nowhere to write and no space
+/// to write it, and the ring stays empty however well the link works. U-Boot's driver writes both
+/// for every receive descriptor; the kernel does not, which is the trap -- a driver with a whole
+/// subsystem around it can rely on what the last reset left behind, and an image like this cannot.
+const DESC_OWN: u32 = 0x8000;
 const DESC_EOP: u32 = 0x4000;
 const DESC_SOP: u32 = 0x2000;
 const DESC_TX_APPEND_CRC: u32 = 0x0040;
@@ -167,7 +183,11 @@ const RSB = 66;
 const tx_buf: u32 = 0x10_0000;
 const rx_bufs: u32 = 0x11_0000;
 const rx_stride: u32 = 0x800;
-const rx_count: u32 = 8;
+/// Every descriptor the block has, which is what both reference drivers give their one ring.
+/// A smaller ring is not obviously wrong and was not obviously right either: it put the receive
+/// engine's flow-control mark beyond the end of its own ring, and it is not a saving worth
+/// defending when the descriptors exist whether or not they are used.
+const rx_count: u32 = DESC_COUNT;
 
 /// A ring of our own making, spanning `rx_count` descriptors from the first, at each end.
 ///
@@ -263,10 +283,17 @@ pub fn linkUp() bool {
 pub fn init() bool {
     // The soft reset, held while the rest is written. `SYS_RBUF_FLUSH_CTRL` first: the driver
     // clears it before the reset because some parts come up with its reset bit set.
+    // U-Boot drives this register through a full cycle rather than writing a zero: bit 1 is the
+    // UniMAC's own reset on this part, and the firmware has used this controller before we get
+    // here. The kernel can skip it because the kernel is not the first thing to run.
+    reg(SYS_RBUF_FLUSH_CTRL).* = 1 << 1;
+    timer.delayUs(10);
     reg(SYS_RBUF_FLUSH_CTRL).* = 0;
     timer.delayUs(10);
     reg(UMAC_CMD).* = CMD_SW_RESET;
     timer.delayUs(2);
+    reg(UMAC_MIB_CTRL).* = MIB_RESET_ALL;
+    reg(UMAC_MIB_CTRL).* = 0;
 
     // A flush of the transmit side, in case the firmware left anything queued.
     reg(UMAC_TX_FLUSH).* = 1;
@@ -360,7 +387,7 @@ fn initDma() void {
     while (i < rx_count) : (i += 1) {
         desc(RDMA_DESC, i, 1).* = rx_bufs + i * rx_stride;
         desc(RDMA_DESC, i, 2).* = 0;
-        desc(RDMA_DESC, i, 0).* = 0;
+        desc(RDMA_DESC, i, 0).* = (rx_stride << DESC_LEN_SHIFT) | DESC_OWN;
     }
 
     reg(RDMA_REGS + DMA_RING_CFG).* = @as(u32, 1) << @intCast(rx_ring);
@@ -395,8 +422,12 @@ pub fn diagnose() void {
     // descriptor block: a read pointer still at the ring's start has not fetched one descriptor.
     const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
     screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_SCB_BURST_SIZE).* & 0xffff), tstatus & DMA_DISABLED == 0);
+    // A read pointer still at the ring's start is an engine that has fetched nothing -- but it is
+    // also every board that has not been asked to send yet, and a row that is red for the first
+    // moments of every run is a row nobody believes.
     const read_ptr = ring(TDMA_RINGS, tx_ring, RING_POINTER).* & 0xffff;
-    screen.report(16, 0x0010, (read_ptr << 16) | (reg(TDMA_REGS + DMA_RING_CFG).* & 0xffff), read_ptr != 0);
+    const handed_any = (ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* & 0xffff) != tx_base;
+    screen.report(16, 0x0010, (read_ptr << 16) | (reg(TDMA_REGS + DMA_RING_CFG).* & 0xffff), read_ptr != 0 or !handed_any);
 
     const bmsr = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
     screen.report(9, 0x0009, bmsr, bmsr != 0xffff and bmsr & BMSR_LINK != 0);
