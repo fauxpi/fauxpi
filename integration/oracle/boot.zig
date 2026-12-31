@@ -51,10 +51,12 @@
 //!     000d  the picture the firmware had: its width in the top half, its height in the bottom
 //!     000e  the bytes from one scanline to the next, which is four times the width unless the
 //!           firmware padded the rows
-//!     000f  the transmit engine's status in the top half and its arbiter mode in the bottom.
-//!           An arbiter of zero is an engine that has not been told how to choose a ring
-//!     0010  the transmit engine's own read pointer and write pointer into the descriptor block.
-//!           A read pointer still at zero is an engine that has fetched nothing
+//!     000f  the transmit engine's status in the top half and its burst size in the bottom. The
+//!           status answers the control register bit for bit: a clear bit 0 is a running engine
+//!           and a clear bit 1 a running ring 0, and the fourteen set above them are the rings
+//!           this image leaves alone
+//!     0010  the transmit engine's read pointer into the descriptor block, and below it which
+//!           rings it has been configured for. A read pointer still at zero has fetched nothing
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!
 //! Rows are green when the value is what it should be and red when it is not, so the shape of the

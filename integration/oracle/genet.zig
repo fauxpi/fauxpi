@@ -124,15 +124,21 @@ const DMA_PRIORITY_2 = 0x38;
 const DMA_EN: u32 = 1 << 0;
 const DMA_RING_BUF_EN_SHIFT: u5 = 1;
 const DMA_DISABLED: u32 = 1 << 0;
-/// How much the DMA may move in one burst. Zero is not a working value.
-const DMA_BURST: u32 = 0x10;
+/// How much the DMA may move in one burst, in words. Every other chip in this family takes 0x10
+/// and the driver's own `DMA_MAX_BURST_LENGTH` says so, but the BCM2711 is given 0x08 and only the
+/// BCM2711: `bcm2711_plat_data` overrides the constant, and U-Boot's bare-metal driver, written
+/// for this board alone, hard-codes the same eight. A Pi 4's SCB bus is narrower than the part the
+/// family constant was chosen for, and an engine told to fetch twice what the bus will carry
+/// fetches nothing at all -- which looks exactly like an engine that was never enabled.
+const DMA_BURST: u32 = 0x08;
 
 /// Strict priority: the transmit engine serves the highest-ranked ring that has work.
 ///
-/// A mode has to be chosen. The engine arbitrates between seventeen rings whether or not a driver
-/// uses more than one of them, and until it is told how, a ring with frames waiting is not a ring
-/// it will serve: the producer index climbs, the consumer index stays at zero, and every register
-/// that describes the link reads exactly right. That is what a board did for thirty-eight frames.
+/// A mode has to be chosen, or at least the kernel chooses one before it uses the engine and this
+/// follows it. It is not what a silent board turned out to need -- one that had been told strict
+/// priority took no more frames than one that had not -- but round robin, the value a zero means,
+/// is a real mode and not the absence of one, so leaving the register as the firmware left it was
+/// never the thing to be sure of.
 const DMA_ARBITER_SP: u32 = 0x02;
 /// Ring 0's rank. The kernel gives queue 0 a one and the rest a zero, so ring 0 wins.
 const DMA_PRIORITY_RING0: u32 = 1;
@@ -165,12 +171,18 @@ const rx_count: u32 = 8;
 
 /// A ring of our own making, spanning `rx_count` descriptors from the first, at each end.
 ///
-/// Ring 0 on the transmit side, not ring 16. Ring 16 was the default queue in older kernels and
-/// this driver was written against that memory; the current one uses rings 0 upwards, and the
-/// enable field `DMA_RING_BUF_EN_MASK` covers sixteen bits, which does not reach a bit for ring
-/// 16. Matching the driver that is known to work on this chip removes the question.
+/// Ring 0 on the transmit side, which is the queue the current kernel uses. Ring 16 is the other
+/// defensible choice -- it is the block's default queue and U-Boot gives it all 256 descriptors --
+/// and the enable field reaches it after all, at bit 17, one past the sixteen `DMA_RING_BUF_EN_MASK`
+/// counts. Either is a ring the chip serves; following the driver that runs on this board daily is
+/// what makes a silent ring something other than this choice's fault.
 const tx_ring: u32 = 0;
 const rx_ring: u32 = 0;
+
+/// What each ring's indices counted when this image found them. Descriptor slots are counted from
+/// here rather than from zero, because the indices are not: see `initDma`.
+var tx_base: u32 = 0;
+var rx_base: u32 = 0;
 
 /// How many times to ask for a frame before giving up. Large, because asking costs two register
 /// reads: the controller has either already put a frame in memory or it has not. The Pi 3's link
@@ -316,13 +328,21 @@ fn initDma() void {
         ring(rings, idx, RING_END_ADDR).* = rx_count * DESC_WORDS - 1;
         ring(rings, idx, RING_BUF_SIZE).* = (rx_count << 16) | rx_stride;
         ring(rings, idx, RING_MBUF_DONE_THRESH).* = 1;
-        ring(rings, idx, RING_CHIP_INDEX).* = 0;
-        ring(rings, idx, RING_HOST_INDEX).* = 0;
         // The engine's own two pointers into the descriptor block, which start where the ring
         // does. They are not the indices above: those count frames, these address words.
         ring(rings, idx, RING_POINTER).* = 0;
         ring(rings, idx, RING_WRITE_PTR).* = 0;
     }
+
+    // Where each ring's pair of indices starts. The chip's own index is not ours to set -- U-Boot's
+    // driver, which brings this same controller up from bare metal, says in as many words that it
+    // cannot be initialised to zero -- so the index this code keeps is started wherever the chip's
+    // already stands. Two indices that disagree at the outset describe a ring that is already full
+    // of frames nobody wrote, or empty of frames that were never sent.
+    tx_base = ring(TDMA_RINGS, tx_ring, RING_CHIP_INDEX).* & 0xffff;
+    ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* = tx_base;
+    rx_base = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
+    ring(RDMA_RINGS, rx_ring, RING_HOST_INDEX).* = rx_base;
 
     // The two meanings of 0x28. Transmit wants no rate limiting, which is a zero and which the
     // kernel writes for ring 0 and only ring 0; receive wants the two water marks.
@@ -364,14 +384,16 @@ pub fn diagnose() void {
     // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
     // it means the chip is there but its MDIO is not, and no amount of DMA will help.
     // What the transmit engine itself is doing, for the case the indices have already shown: a
-    // ring with frames on it that the chip never takes. The status says whether the engine is
-    // running at all and the arbiter whether it has been told how to choose a ring; the pointers
-    // are the engine's own place in the descriptor block, and a read pointer still at the start
-    // is an engine that has not fetched a single descriptor.
+    // ring with frames on it that the chip never takes. `DMA_STATUS` answers `DMA_CTRL` bit for
+    // bit -- `bcmgenet_tdma_disable` waits for exactly the mask it cleared to appear there -- so
+    // bit 0 clear is a running engine and bit 1 clear a running ring 0, and the rest being set is
+    // only the sixteen rings nothing here uses. Beside it the burst size, which is the one number
+    // on this chip that differs from the rest of its family. Then the engine's own place in the
+    // descriptor block: a read pointer still at the ring's start has not fetched one descriptor.
     const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
-    screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_ARB_CTRL).* & 0xffff), tstatus & DMA_DISABLED == 0);
+    screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_SCB_BURST_SIZE).* & 0xffff), tstatus & DMA_DISABLED == 0);
     const read_ptr = ring(TDMA_RINGS, tx_ring, RING_POINTER).* & 0xffff;
-    screen.report(16, 0x0010, (read_ptr << 16) | (ring(TDMA_RINGS, tx_ring, RING_WRITE_PTR).* & 0xffff), read_ptr != 0);
+    screen.report(16, 0x0010, (read_ptr << 16) | (reg(TDMA_REGS + DMA_RING_CFG).* & 0xffff), read_ptr != 0);
 
     const bmsr = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
     screen.report(9, 0x0009, bmsr, bmsr != 0xffff and bmsr & BMSR_LINK != 0);
@@ -407,7 +429,7 @@ pub fn send(body: []const u8) void {
 
     const total: u32 = TSB + @as(u32, @intCast(body.len));
     const prod = ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* & 0xffff;
-    const index = prod % rx_count;
+    const index = ((prod -% tx_base) & 0xffff) % rx_count;
 
     desc(TDMA_DESC, index, 1).* = tx_buf;
     desc(TDMA_DESC, index, 2).* = 0;
@@ -428,7 +450,7 @@ pub fn recv(out: []u8) ?[]u8 {
     const cons = ring(RDMA_RINGS, rx_ring, RING_HOST_INDEX).* & 0xffff;
     if (prod == cons) return null;
 
-    const index = cons % rx_count;
+    const index = ((cons -% rx_base) & 0xffff) % rx_count;
     const at = rx_bufs + index * rx_stride;
     var length_status: u32 = 0;
     var b: u32 = 0;
