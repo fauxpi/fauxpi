@@ -9,25 +9,73 @@
 //! window -- so there are no rings to allocate and no descriptor coherency to get wrong. Only the
 //! frames themselves are in RAM.
 //!
-//! What it is not kind about is the status block. The chip skips 64 bytes at the front of every
-//! buffer it sends and writes 66 at the front of every buffer it fills, and the length of a
-//! received frame is read out of that block rather than out of the descriptor. A driver that
-//! forgets it sends the first 64 bytes of its own header as the frame.
+//! What it is not kind about is how much has to be true before a single byte moves, and none of it
+//! announces itself. The chip comes out of reset with its DMA engines off, with neither status
+//! block enabled, with the UniMAC clocked for ten-megabit and the RGMII block not connected to the
+//! PHY at all; a driver that writes an address and sets TX_EN gets silence, with no register
+//! anywhere reading back wrong. Every write in `init` below is there because the chip needs it,
+//! and the order is the kernel's own (`bcmgenet_open`: `init_umac`, `init_dma`, then the enables),
+//! because parts of it are order-dependent -- the UniMAC ignores a write to `UMAC_CMD` while its
+//! soft reset bit is still set, so enabling the MAC before clearing the reset enables nothing.
+//!
+//! The status blocks are the subtlest of those. The chip skips 64 bytes at the front of every
+//! buffer it sends and writes 66 at the front of every buffer it fills -- but only once
+//! `TBUF_64B_EN` and `RBUF_64B_EN` say so. A driver that assumes they are on and finds them off
+//! sends the first 64 bytes of its own scratch as the frame, and reads the first word of a frame
+//! as a length.
 //!
 //! Checksums are left to this code rather than asked of the chip: the offload wants a pseudo-header
 //! sum already in place and a byte range described in the status block, which is more apparatus
-//! than a handful of fixed-size packets is worth.
+//! than a handful of fixed-size packets is worth. The frame check sequence is the chip's, though
+//! (`DMA_TX_APPEND_CRC`), and so is padding a runt out to the minimum -- the UniMAC does both
+//! together, and a frame sent without that bit set is dropped by the first switch it meets.
+
+const timer = @import("timer.zig");
 
 const base: u32 = 0xfd58_0000;
 
+// The blocks inside the window, as the driver's own offsets name them.
+const SYS_PORT_CTRL = 0x004;
+const SYS_RBUF_FLUSH_CTRL = 0x008;
+const EXT = 0x080;
+const EXT_RGMII_OOB_CTRL = EXT + 0x00c;
+const RBUF = 0x300;
+const RBUF_CTRL = RBUF + 0x000;
+const RBUF_TBUF_SIZE_CTRL = RBUF + 0x0b4;
+const TBUF_CTRL = 0x600;
 const UMAC = 0x800;
 const UMAC_CMD = UMAC + 0x008;
 const UMAC_MAC0 = UMAC + 0x00c;
 const UMAC_MAC1 = UMAC + 0x010;
-const SYS_RBUF_FLUSH_CTRL = 0x008;
+const UMAC_MAX_FRAME_LEN = UMAC + 0x014;
+const UMAC_TX_FLUSH = UMAC + 0x334;
+const UMAC_MDIO_CMD = UMAC + 0x614;
+
+/// What the port is: an external gigabit PHY over RGMII, which is the only thing a Pi 4 has.
+/// `OOB_DISABLE` clear and `RGMII_MODE_EN` set are what join the MAC to it; `RGMII_LINK` is the
+/// driver telling the block the link is up, which it does not work out for itself. `ID_MODE_DIS`
+/// stays clear: the device tree says `rgmii-rxid`, so the internal transmit delay is wanted.
+const PORT_MODE_EXT_GPHY: u32 = 3;
+const RGMII_LINK: u32 = 1 << 4;
+const OOB_DISABLE: u32 = 1 << 5;
+const RGMII_MODE_EN: u32 = 1 << 6;
+const ID_MODE_DIS: u32 = 1 << 16;
+
+/// The status blocks, and the two bytes in front of a received frame that put its IP header on a
+/// four-byte boundary. `RX_PAD` below depends on `RBUF_ALIGN_2B` being set, so the two are written
+/// and read in one place.
+const TBUF_64B_EN: u32 = 1 << 0;
+const RBUF_64B_EN: u32 = 1 << 0;
+const RBUF_ALIGN_2B: u32 = 1 << 1;
 
 const CMD_TX_EN: u32 = 1 << 0;
 const CMD_RX_EN: u32 = 1 << 1;
+const CMD_SPEED_1000: u32 = 2 << 2;
+const CMD_SW_RESET: u32 = 1 << 13;
+
+/// The longest frame the UniMAC will pass. Its reset value is not this, and a chip that truncates
+/// at 64 bytes looks exactly like one that is not transmitting.
+const MAX_FRAME_LEN: u32 = 1536;
 
 const DESC_COUNT = 256;
 const DESC_WORDS = 3;
@@ -38,21 +86,45 @@ const RING_SIZE = 0x40;
 const RING_COUNT = 17;
 const RDMA_RINGS = RDMA_DESC + DESC_RAM;
 const TDMA_RINGS = TDMA_DESC + DESC_RAM;
+/// A DMA block's own registers sit after its seventeen rings.
+const RDMA_REGS = RDMA_RINGS + RING_SIZE * RING_COUNT;
+const TDMA_REGS = TDMA_RINGS + RING_SIZE * RING_COUNT;
 
+// A ring's registers.
+const RING_POINTER = 0x00;
 const RING_CHIP_INDEX = 0x08;
 const RING_HOST_INDEX = 0x0c;
 const RING_BUF_SIZE = 0x10;
 const RING_START_ADDR = 0x14;
 const RING_END_ADDR = 0x1c;
+const RING_MBUF_DONE_THRESH = 0x24;
 const RING_WRITE_PTR = 0x2c;
 
-const DESC_OWN: u32 = 0x8000;
+// A DMA block's registers.
+const DMA_RING_CFG = 0x00;
+const DMA_CTRL = 0x04;
+const DMA_STATUS = 0x08;
+const DMA_SCB_BURST_SIZE = 0x0c;
+
+/// Turning a DMA engine on, and turning one of its rings on. Both are needed: the engine arbitrates
+/// between rings and will not look at one that is not enabled.
+const DMA_EN: u32 = 1 << 0;
+const DMA_RING_BUF_EN_SHIFT: u5 = 1;
+const DMA_DISABLED: u32 = 1 << 0;
+/// How much the DMA may move in one burst. Zero is not a working value.
+const DMA_BURST: u32 = 0x10;
+
+// A descriptor's length and status word.
 const DESC_EOP: u32 = 0x4000;
 const DESC_SOP: u32 = 0x2000;
+const DESC_TX_APPEND_CRC: u32 = 0x0040;
 const DESC_LEN_SHIFT: u5 = 16;
+/// The queue tag every transmit descriptor carries. A v5's is six bits wide and the driver fills
+/// all of them.
+const DESC_TX_QTAG: u32 = 0x3f << 7;
 
 /// The chip's own 64 bytes in front of a frame going out, and the 66 in front of one coming in
-/// (the block, then two bytes of padding so an IP header lands on a four-byte boundary).
+/// (the block, then the two bytes `RBUF_ALIGN_2B` asks for).
 const TSB = 64;
 const RSB = 66;
 
@@ -78,6 +150,23 @@ pub const recv_limit: u32 = 1_000_000;
 
 pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x0a, 0xc1 };
 
+/// The PHY the device tree puts at address 1 of the MDIO bus, and the two registers worth reading
+/// there: `BMSR` says whether the link is up, and its link bit latches low, so a single read can
+/// report a link that has since come back.
+const phy_address: u32 = 1;
+const MII_BMSR: u32 = 0x01;
+const BMSR_LINK: u16 = 1 << 2;
+const MDIO_START_BUSY: u32 = 1 << 29;
+const MDIO_READ_FAIL: u32 = 1 << 28;
+const MDIO_RD: u32 = 2 << 26;
+const MDIO_PMD_SHIFT: u5 = 21;
+const MDIO_REG_SHIFT: u5 = 16;
+
+/// How long to give auto-negotiation. A gigabit link takes a second or two to come up from cold
+/// and the board boots in less than that, so this wait is the difference between a report that
+/// goes out and one that is spoken into a dead wire.
+const link_timeout_us: u64 = 6_000_000;
+
 fn reg(off: u32) *volatile u32 {
     return @ptrFromInt(base + off);
 }
@@ -98,18 +187,91 @@ fn poke(at: u32, i: u32, v: u8) void {
     mem(at + i).* = v;
 }
 
-/// Brings the MAC up: its address, a ring at each end, a buffer behind every receive descriptor,
-/// and then both directions enabled. Nothing here waits on the PHY -- the link is the board's
-/// business and a frame queued before it is up is simply sent late.
-/// Always succeeds: the MAC is in the chip and needs no bus walked to reach it. The answer is a
-/// bool only so that both boards' links look the same from above, where a Pi 3's USB can fail.
+/// One MDIO access, waited out. The bus is slow in a way nothing else here is -- a transfer is
+/// about 25 microseconds -- so this is the one place that polls a chip rather than trusting it.
+fn mdioRead(phy: u32, which: u32) ?u16 {
+    reg(UMAC_MDIO_CMD).* = MDIO_START_BUSY | MDIO_RD |
+        (phy << MDIO_PMD_SHIFT) | (which << MDIO_REG_SHIFT);
+    const until = timer.deadline(1000);
+    while (reg(UMAC_MDIO_CMD).* & MDIO_START_BUSY != 0) {
+        if (timer.expired(until)) return null;
+    }
+    const out = reg(UMAC_MDIO_CMD).*;
+    if (out & MDIO_READ_FAIL != 0) return null;
+    return @truncate(out);
+}
+
+/// Whether the PHY says it has a link. Read twice: the bit latches low, so the first read clears
+/// a link that dropped and came back and the second is the state now.
+pub fn linkUp() bool {
+    _ = mdioRead(phy_address, MII_BMSR);
+    const bmsr = mdioRead(phy_address, MII_BMSR) orelse return false;
+    return bmsr & BMSR_LINK != 0;
+}
+
+/// Brings the whole path up: the UniMAC out of reset, the port joined to its PHY, the status
+/// blocks on, a ring at each end with the DMA enabled behind it, and the MAC clocked for a
+/// gigabit. Then waits for the PHY to finish negotiating, because a frame handed to a MAC whose
+/// link is down is dropped without trace.
+///
+/// Returns whether the link came up. Everything before that always succeeds -- the MAC is in the
+/// chip and needs no bus walked to reach it -- but the wire is the board's business, and saying so
+/// is what lets the caller report a dead cable instead of sending into it.
 pub fn init() bool {
-    reg(UMAC_CMD).* = 0;
+    // The soft reset, held while the rest is written. `SYS_RBUF_FLUSH_CTRL` first: the driver
+    // clears it before the reset because some parts come up with its reset bit set.
     reg(SYS_RBUF_FLUSH_CTRL).* = 0;
+    timer.delayUs(10);
+    reg(UMAC_CMD).* = CMD_SW_RESET;
+    timer.delayUs(2);
+
+    // A flush of the transmit side, in case the firmware left anything queued.
+    reg(UMAC_TX_FLUSH).* = 1;
+    timer.delayUs(10);
+    reg(UMAC_TX_FLUSH).* = 0;
+
+    reg(UMAC_MAX_FRAME_LEN).* = MAX_FRAME_LEN;
+    reg(TBUF_CTRL).* |= TBUF_64B_EN;
+    reg(RBUF_CTRL).* |= RBUF_64B_EN | RBUF_ALIGN_2B;
+    reg(RBUF_TBUF_SIZE_CTRL).* = 1;
+
+    reg(SYS_PORT_CTRL).* = PORT_MODE_EXT_GPHY;
+    var oob = reg(EXT_RGMII_OOB_CTRL).*;
+    oob &= ~(OOB_DISABLE | ID_MODE_DIS);
+    oob |= RGMII_MODE_EN | RGMII_LINK;
+    reg(EXT_RGMII_OOB_CTRL).* = oob;
 
     reg(UMAC_MAC0).* = (@as(u32, mac[0]) << 24) | (@as(u32, mac[1]) << 16) |
         (@as(u32, mac[2]) << 8) | @as(u32, mac[3]);
     reg(UMAC_MAC1).* = (@as(u32, mac[4]) << 8) | @as(u32, mac[5]);
+
+    initDma();
+
+    // And the MAC itself, which is also where the soft reset is let go of. Until it is, the chip
+    // discards writes to this register, so this one write has to carry everything.
+    reg(UMAC_CMD).* = CMD_SPEED_1000 | CMD_TX_EN | CMD_RX_EN;
+
+    const until = timer.deadline(link_timeout_us);
+    while (!timer.expired(until)) {
+        if (linkUp()) return true;
+    }
+    return false;
+}
+
+/// Both DMA engines: a ring each, a buffer behind every receive descriptor, and the engine and
+/// that ring enabled. The order matters at the end -- a ring enabled behind a disabled engine
+/// moves nothing, and the engine's own bit is in the same register as the rings'.
+fn initDma() void {
+    // Halt whatever the firmware left running, and wait for each engine to say it has stopped.
+    // `DMA_STATUS` is the answer to `DMA_CTRL`, not a copy of it.
+    inline for (.{ RDMA_REGS, TDMA_REGS }) |regs| {
+        reg(regs + DMA_CTRL).* = 0;
+        const until = timer.deadline(10_000);
+        while (reg(regs + DMA_STATUS).* & DMA_DISABLED == 0) {
+            if (timer.expired(until)) break;
+        }
+        reg(regs + DMA_SCB_BURST_SIZE).* = DMA_BURST;
+    }
 
     // Each ring spans the first `rx_count` descriptors of its own block. END_ADDR is the last
     // word of the ring rather than one past it, which is a place to be off by three.
@@ -117,8 +279,12 @@ pub fn init() bool {
         ring(rings, idx, RING_START_ADDR).* = 0;
         ring(rings, idx, RING_END_ADDR).* = rx_count * DESC_WORDS - 1;
         ring(rings, idx, RING_BUF_SIZE).* = (rx_count << 16) | rx_stride;
+        ring(rings, idx, RING_MBUF_DONE_THRESH).* = 1;
         ring(rings, idx, RING_CHIP_INDEX).* = 0;
         ring(rings, idx, RING_HOST_INDEX).* = 0;
+        // The engine's own two pointers into the descriptor block, which start where the ring
+        // does. They are not the indices above: those count frames, these address words.
+        ring(rings, idx, RING_POINTER).* = 0;
         ring(rings, idx, RING_WRITE_PTR).* = 0;
     }
 
@@ -129,8 +295,10 @@ pub fn init() bool {
         desc(RDMA_DESC, i, 0).* = 0;
     }
 
-    reg(UMAC_CMD).* = CMD_TX_EN | CMD_RX_EN;
-    return true;
+    reg(RDMA_REGS + DMA_RING_CFG).* = @as(u32, 1) << @intCast(rx_ring);
+    reg(RDMA_REGS + DMA_CTRL).* = (@as(u32, 1) << @intCast(rx_ring + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
+    reg(TDMA_REGS + DMA_RING_CFG).* = @as(u32, 1) << @intCast(tx_ring);
+    reg(TDMA_REGS + DMA_CTRL).* = (@as(u32, 1) << @intCast(tx_ring + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
 }
 
 /// Puts one frame on the wire. `body` is the Ethernet frame itself; the status block in front of
@@ -146,7 +314,11 @@ pub fn send(body: []const u8) void {
 
     desc(TDMA_DESC, index, 1).* = tx_buf;
     desc(TDMA_DESC, index, 2).* = 0;
-    desc(TDMA_DESC, index, 0).* = (total << DESC_LEN_SHIFT) | DESC_SOP | DESC_EOP;
+    // The chip appends the frame check sequence and pads a runt up to the minimum, both of which
+    // follow from `APPEND_CRC`; without it a 42-byte ARP goes out short and unchecksummed and is
+    // thrown away by the first switch it reaches.
+    desc(TDMA_DESC, index, 0).* = (total << DESC_LEN_SHIFT) | DESC_TX_QTAG |
+        DESC_TX_APPEND_CRC | DESC_SOP | DESC_EOP;
 
     // Bumping the producer index is what sends: everything above is only preparation.
     ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* = (prod +% 1) & 0xffff;
