@@ -120,6 +120,10 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
     // EL2: hand over to EL1 in AArch64, as the firmware's kernel is handed to.
         \\ movz x0, #0x8000, lsl #16
         \\ msr hcr_el2, x0
+        // And let EL1 use the floating-point registers. 0x33ff is CPTR_EL2 with its RES1 bits
+        // set and every trap clear, which is the half of this that has to be done up here.
+        \\ mov x0, #0x33ff
+        \\ msr cptr_el2, x0
         \\ mov x0, #0x3c5
         \\ msr spsr_el2, x0
         \\ adr x0, 1f
@@ -132,6 +136,15 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
         // is indistinguishable from a halt: the screen keeps its last picture and the image is
         // never heard from again. That is how two bugs here were found by elimination rather
         // than read off, and it is a cost this pays once.
+        // The other half, and the one that was missing. A core comes out of reset with
+        // CPACR_EL1.FPEN clear, which traps every instruction that touches a floating-point or
+        // SIMD register straight to EL1 -- and nothing here asks for floating point, so it is
+        // easy to believe none is emitted. LLVM uses a `d` register to move eight bytes at a
+        // time in ordinary integer code, and one of those sat in the path a frame takes once the
+        // chip starts handing frames over. The board trapped on it with ESR 0x1fe00000.
+        \\ mov x0, #0x300000
+        \\ msr cpacr_el1, x0
+        \\ isb
         \\ adrp x0, __vectors
         \\ add x0, x0, #:lo12:__vectors
         \\ msr vbar_el1, x0
