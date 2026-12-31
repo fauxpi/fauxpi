@@ -151,6 +151,11 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
         .mac = wire.mac,
     }));
 
+    // How many frames the chip has handed over, and how long the last one was. Drawn before the
+    // frame is looked at, so that a board which dies reading one still says which one: a count
+    // that stands still with the beat beside it moving is a network with nothing to say, and a
+    // count that stops with the beat is this image dying on the frame whose length is beside it.
+    var seen: u32 = 0;
     var offered = false;
     var spins: u32 = 0;
     while (spins < spin_limit) : (spins += 1) {
@@ -164,6 +169,8 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
             screen.beat();
         }
         const got = wire.recv(&buf) orelse continue;
+        seen += 1;
+        screen.report(12, 0x000c, (seen << 16) | @as(u32, @intCast(got.len & 0xffff)), true);
         const payload = udpPayload(got, dhcp.client_port) orelse continue;
         const reply = dhcp.parse(payload, wire.mac) orelse continue;
         if (reply.xid != xid) continue;
