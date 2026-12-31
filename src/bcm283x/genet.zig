@@ -36,6 +36,11 @@ pub const Genet = struct {
     const UMAC_MAC0 = UMAC + 0x00c;
     const UMAC_MAC1 = UMAC + 0x010;
     const UMAC_MDIO_CMD = UMAC + 0x614;
+    /// The RGMII block, which is what joins the MAC to an external PHY, and the two buffer control
+    /// registers that decide whether a status block is there at all.
+    const EXT_RGMII_OOB_CTRL = 0x080 + 0x00c;
+    const RBUF_CTRL = 0x300;
+    const TBUF_CTRL = 0x600;
 
     // Each interrupt block: the status, two registers that set and clear it, and three more for
     // the mask. Reading either `set` register gives the status, as the driver's own reads expect.
@@ -95,10 +100,37 @@ pub const Genet = struct {
     const DESC_SOP: u32 = 0x2000;
     const DESC_LEN_SHIFT: u5 = 16;
     const DESC_LEN_MASK: u32 = 0x0fff;
+    /// What asks the UniMAC to append the frame check sequence, and to pad a runt up to the
+    /// minimum length while it is there. The driver sets it on every frame it sends.
+    const DESC_TX_APPEND_CRC: u32 = 0x0040;
 
-    // What `UMAC_CMD` has to say before anything moves.
+    // What `UMAC_CMD` has to say before anything moves. A direction enabled is not enough: the
+    // UniMAC is clocked for the speed in this register and the RGMII block takes its transmit
+    // clock from it, so a MAC left at the reset speed cannot talk to a PHY that negotiated a
+    // gigabit. `CMD_SW_RESET` holds the whole thing still, and the kernel is careful to clear it
+    // in a write of its own before enabling anything -- `bcmgenet_mii_setup` clears, waits two
+    // microseconds, then enables -- which is why clearing and enabling together does not work.
     const CMD_TX_EN: u32 = 1 << 0;
     const CMD_RX_EN: u32 = 1 << 1;
+    const CMD_SPEED_SHIFT: u5 = 2;
+    const CMD_SPEED_MASK: u32 = 3;
+    const CMD_SPEED_1000: u32 = 2;
+    const CMD_SW_RESET: u32 = 1 << 13;
+
+    /// The RGMII block as an external PHY needs it: the block switched on and the out-of-band
+    /// signalling that would otherwise drive it switched off.
+    const OOB_DISABLE: u32 = 1 << 5;
+    const RGMII_MODE_EN: u32 = 1 << 6;
+
+    /// The status blocks are not there until these say so, in each direction separately.
+    const TBUF_64B_EN: u32 = 1 << 0;
+    const RBUF_64B_EN: u32 = 1 << 0;
+    const RBUF_ALIGN_2B: u32 = 1 << 1;
+
+    /// A DMA engine, and one of its rings. Both bits are needed: the engine arbitrates between
+    /// rings and does not look at a ring that is not enabled.
+    const DMA_EN: u32 = 1 << 0;
+    const DMA_RING_BUF_EN_SHIFT: u5 = 1;
 
     /// GENET puts a 64-byte status block at the front of every buffer, in both directions: the
     /// driver turns both on (`TBUF_64B_EN` and `RBUF_64B_EN`) when it opens the interface and
@@ -227,6 +259,14 @@ pub const Genet = struct {
             SYS_REV_CTRL => {},
             // A flush of either buffer is over as soon as it is asked for
             SYS_PORT_CTRL, SYS_RBUF_FLUSH_CTRL => self.word(offset).* = val,
+            // Coming out of the soft reset and starting in one write does not start the chip.
+            // The kernel splits the two deliberately -- clear, `udelay(2)`, then enable -- and a
+            // model that let one write do both would let a driver which has not noticed look
+            // perfect here and say nothing on a board.
+            UMAC_CMD => {
+                const held = self.word(UMAC_CMD).* & CMD_SW_RESET != 0;
+                self.word(UMAC_CMD).* = if (held) val & ~(CMD_TX_EN | CMD_RX_EN) else val;
+            },
             UMAC_MDIO_CMD => self.mdio(val),
             UMAC_MAC0 => {
                 self.word(offset).* = val;
@@ -285,6 +325,41 @@ pub const Genet = struct {
         self.word(UMAC_MDIO_CMD).* = out;
     }
 
+    /// Whether the UniMAC is running at all: out of its soft reset, and clocked for the speed the
+    /// PHY settled on. The model's PHY always negotiates a gigabit, so that is the speed asked for
+    /// here; a MAC and a PHY disagreeing about speed is a wire that carries nothing.
+    fn macRunning(self: *Genet) bool {
+        const cmd = self.words[UMAC_CMD / 4];
+        if (cmd & CMD_SW_RESET != 0) return false;
+        return (cmd >> CMD_SPEED_SHIFT) & CMD_SPEED_MASK == CMD_SPEED_1000;
+    }
+
+    /// Whether the port is joined to its PHY. A Pi 4's is external and reached over RGMII, which
+    /// is a block of its own that has to be switched on; until it is, the MAC is talking to
+    /// nothing, however much of it is enabled.
+    fn portJoined(self: *Genet) bool {
+        const oob = self.words[EXT_RGMII_OOB_CTRL / 4];
+        return oob & RGMII_MODE_EN != 0 and oob & OOB_DISABLE == 0;
+    }
+
+    /// Whether a DMA engine will look at this ring.
+    fn dmaRunning(self: *Genet, regs: u32, ring: u32) bool {
+        const ctrl = self.words[(regs + DMA_CTRL) / 4];
+        if (ctrl & DMA_EN == 0) return false;
+        return ctrl & (@as(u32, 1) << @intCast(ring + DMA_RING_BUF_EN_SHIFT)) != 0;
+    }
+
+    /// How much the chip puts in front of a received frame, which is nothing until the driver asks
+    /// for it: the 64-byte status block and then the two bytes that land an IP header on a
+    /// four-byte boundary, each switched on separately.
+    fn rxPad(self: *Genet) u32 {
+        const rbuf = self.words[RBUF_CTRL / 4];
+        var pad: u32 = 0;
+        if (rbuf & RBUF_64B_EN != 0) pad += STATUS_BLOCK;
+        if (rbuf & RBUF_ALIGN_2B != 0) pad += 2;
+        return pad;
+    }
+
     fn ringWord(self: *Genet, rings: u32, ring: u32, reg: u32) *u32 {
         return self.word(rings + ring * RING_SIZE + reg);
     }
@@ -307,6 +382,8 @@ pub const Genet = struct {
     /// the descriptors are its own again.
     fn transmit(self: *Genet, ring: u32, ram: []u8) void {
         if (self.read32(UMAC_CMD) & CMD_TX_EN == 0) return;
+        if (!self.macRunning() or !self.portJoined()) return;
+        if (!self.dmaRunning(TDMA_REGS, ring)) return;
         const span = self.ringSpan(TDMA_RINGS, ring);
         const prod = self.ringWord(TDMA_RINGS, ring, RING_HOST_INDEX).* & 0xffff;
         var cons = self.ringWord(TDMA_RINGS, ring, RING_CHIP_INDEX).* & 0xffff;
@@ -322,7 +399,11 @@ pub const Genet = struct {
                 self.tx_len += len;
             }
             if (status & DESC_EOP != 0) {
-                self.send();
+                // The frame check sequence is the chip's to append, and a descriptor that does
+                // not ask for it gets a frame with no FCS and no padding -- which every switch
+                // and every receiver throws away. So it is thrown away here too, rather than
+                // arriving perfectly at a virtual network that does not check.
+                if (status & DESC_TX_APPEND_CRC != 0) self.send();
                 self.tx_len = 0;
             }
             cons = (cons +% 1) & 0xffff;
@@ -334,9 +415,15 @@ pub const Genet = struct {
     /// Puts the gathered frame on the network: past the status block the driver puts in front of
     /// it, and with the checksum that block asks for worked out.
     fn send(self: *Genet) void {
-        if (self.tx_len < STATUS_BLOCK + 14) return;
-        const info = std.mem.readInt(u32, self.tx_frame[TSB_CSUM_INFO..][0..4], .little);
-        const frame = self.tx_frame[STATUS_BLOCK..self.tx_len];
+        // Only if the driver turned the transmit status block on. With it off the chip has no
+        // reason to think the first 64 bytes are anything but the frame, so a driver that assumes
+        // the block is there sends 64 bytes of its own scratch and the network sees nonsense --
+        // which is what makes this worth modelling rather than always skipping.
+        const tsb = self.words[TBUF_CTRL / 4] & TBUF_64B_EN != 0;
+        const skip: usize = if (tsb) STATUS_BLOCK else 0;
+        if (self.tx_len < skip + 14) return;
+        const info = if (tsb) std.mem.readInt(u32, self.tx_frame[TSB_CSUM_INFO..][0..4], .little) else 0;
+        const frame = self.tx_frame[skip..self.tx_len];
         if (info & CSUM_LV != 0) {
             const from = (info >> CSUM_START_SHIFT) & CSUM_START_MASK;
             const at = info & CSUM_OFFSET_MASK;
@@ -358,6 +445,8 @@ pub const Genet = struct {
     pub fn poll(self: *Genet, ram: []u8) void {
         self.net.poll();
         if (self.read32(UMAC_CMD) & CMD_RX_EN == 0) return;
+        if (!self.macRunning() or !self.portJoined()) return;
+        if (!self.dmaRunning(RDMA_REGS, RX_RING)) return;
         const span = self.ringSpan(RDMA_RINGS, RX_RING);
         var delivered = false;
         while (self.net.hasRxFrame()) {
@@ -368,15 +457,16 @@ pub const Genet = struct {
             const frame = self.net.peekRxFrame() orelse break;
             const index = span.first + (prod % span.count);
             const addr = self.descWord(RDMA_DESC, index, 1).* & vc_bus.ramMask(ram.len);
-            const total = RX_PAD + frame.len;
+            const pad = self.rxPad();
+            const total = pad + frame.len;
             if (addr == 0 or addr + total > ram.len) break;
             // The status block goes at the front of the buffer, and the driver reads the length
             // and the flags out of its first word rather than out of the descriptor. A checksum
             // of zero in it says the chip checked nothing, and the host's stack does it instead.
             const length_status = (@as(u32, @intCast(total)) << DESC_LEN_SHIFT) | DESC_SOP | DESC_EOP;
-            @memset(ram[addr..][0..RX_PAD], 0);
-            std.mem.writeInt(u32, ram[addr..][0..4], length_status, .little);
-            @memcpy(ram[addr + RX_PAD ..][0..frame.len], frame);
+            @memset(ram[addr..][0..pad], 0);
+            if (pad >= STATUS_BLOCK) std.mem.writeInt(u32, ram[addr..][0..4], length_status, .little);
+            @memcpy(ram[addr + pad ..][0..frame.len], frame);
             self.descWord(RDMA_DESC, index, 0).* = length_status | DESC_OWN;
             self.net.dropRxFrame();
             self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* = (prod +% 1) & 0xffff;
@@ -385,6 +475,74 @@ pub const Genet = struct {
         if (delivered) self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << (IRQ1_RX_SHIFT + RX_RING);
     }
 };
+
+/// The bring-up a driver has to do before this chip moves a byte, as `bcmgenet_open` does it. It
+/// is a test helper because it is long, and it is long because the chip is: every write here is
+/// one the real controller needs, and the tests below that leave one out are there to say so.
+fn bringUp(g: *Genet, ram: []u8) void {
+    bringUpOmitting(g, ram, .nothing);
+}
+
+/// One step of the bring-up, to leave out. Each is a thing the chip needs and FauxPi used not to
+/// ask for, which is how an image that could not work on hardware passed here for weeks.
+const Omit = enum {
+    nothing,
+    /// Clear the soft reset and enable in one write, as a driver naturally would.
+    reset_and_start_together,
+    /// Leave the RGMII block switched off, so the MAC is joined to no PHY.
+    rgmii,
+    /// Leave the MAC at the speed it resets to, which no gigabit PHY will talk to.
+    speed,
+    /// Leave the transmit status block off, so the 64 bytes in front are sent as the frame.
+    tx_status_block,
+    /// Leave the transmit DMA engine off.
+    tdma,
+    /// Leave the receive DMA engine off.
+    rdma,
+};
+
+fn bringUpOmitting(g: *Genet, ram: []u8, omit: Omit) void {
+    const speed: u32 = if (omit == .speed) 0 else Genet.CMD_SPEED_1000 << Genet.CMD_SPEED_SHIFT;
+    g.write32(Genet.UMAC_CMD, Genet.CMD_SW_RESET, ram);
+    if (omit == .reset_and_start_together) {
+        g.write32(Genet.UMAC_CMD, speed | Genet.CMD_TX_EN | Genet.CMD_RX_EN, ram);
+    } else {
+        // Out of the soft reset first, in a write of its own, then the directions.
+        g.write32(Genet.UMAC_CMD, speed, ram);
+        g.write32(Genet.UMAC_CMD, speed | Genet.CMD_TX_EN | Genet.CMD_RX_EN, ram);
+    }
+
+    // The port joined to its external PHY.
+    if (omit != .rgmii) g.write32(Genet.EXT_RGMII_OOB_CTRL, Genet.RGMII_MODE_EN, ram);
+
+    // The status blocks, in both directions.
+    if (omit != .tx_status_block) g.write32(Genet.TBUF_CTRL, Genet.TBUF_64B_EN, ram);
+    g.write32(Genet.RBUF_CTRL, Genet.RBUF_64B_EN | Genet.RBUF_ALIGN_2B, ram);
+
+    // Both DMA engines, each with the one ring this chip's parameters give it.
+    if (omit != .rdma) g.write32(Genet.RDMA_REGS + Genet.DMA_CTRL, Genet.DMA_EN |
+        (@as(u32, 1) << (Genet.RX_RING + Genet.DMA_RING_BUF_EN_SHIFT)), ram);
+    if (omit != .tdma) g.write32(Genet.TDMA_REGS + Genet.DMA_CTRL, Genet.DMA_EN | (1 << Genet.DMA_RING_BUF_EN_SHIFT), ram);
+}
+
+/// Watches for a frame leaving the chip, which is the only thing these tests need to know.
+const SendProbe = struct {
+    frames: u32 = 0,
+    last: [net_mod.VirtualNetwork.MAX_FRAME_LEN]u8 = undefined,
+    last_len: usize = 0,
+
+    fn onFrame(ctx: *anyopaque, frame: []const u8) void {
+        const self: *SendProbe = @ptrCast(@alignCast(ctx));
+        self.frames += 1;
+        self.last_len = @min(frame.len, self.last.len);
+        @memcpy(self.last[0..self.last_len], frame[0..self.last_len]);
+    }
+};
+
+/// A transmit descriptor's length and status word, with everything the chip is asked for.
+fn txDesc(len: u32) u32 {
+    return (len << Genet.DESC_LEN_SHIFT) | Genet.DESC_SOP | Genet.DESC_EOP | Genet.DESC_TX_APPEND_CRC;
+}
 
 test "a Pi 4's PHY answers at the address its device tree gives, and nowhere else" {
     var g: Genet = undefined;
@@ -438,7 +596,7 @@ test "a frame the driver sends goes out past its status block" {
     var ram: [64 * 1024]u8 = @splat(0);
 
     // Bring the MAC up, and give the ring one descriptor at the start of the block
-    g.write32(Genet.UMAC_CMD, Genet.CMD_TX_EN | Genet.CMD_RX_EN, &ram);
+    bringUp(&g, &ram);
     g.write32(Genet.TDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
     g.write32(Genet.TDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
 
@@ -448,7 +606,7 @@ test "a frame the driver sends goes out past its status block" {
     @memcpy(frame[0..14], &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 3, 4, 5, 6, 7, 0x08, 0x06 });
     @memcpy(ram[frame_at + Genet.STATUS_BLOCK ..][0..frame.len], &frame);
     g.write32(Genet.TDMA_DESC + 4, frame_at, &ram);
-    g.write32(Genet.TDMA_DESC, ((Genet.STATUS_BLOCK + frame.len) << 16) | Genet.DESC_SOP | Genet.DESC_EOP, &ram);
+    g.write32(Genet.TDMA_DESC, txDesc(Genet.STATUS_BLOCK + frame.len), &ram);
 
     // Writing the driver's index is what sends it
     g.write32(Genet.TDMA_RINGS + Genet.RING_HOST_INDEX, 1, &ram);
@@ -463,7 +621,7 @@ test "a frame from the network is announced in the chip's own index" {
     g.init();
     var ram: [64 * 1024]u8 = @splat(0);
 
-    g.write32(Genet.UMAC_CMD, Genet.CMD_TX_EN | Genet.CMD_RX_EN, &ram);
+    bringUp(&g, &ram);
     g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
     g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
     const buf_at: u32 = 0x2000;
@@ -496,7 +654,7 @@ test "the receive ring comes round to its first descriptor again" {
 
     // Four descriptors, each with its own buffer a kilobyte apart
     const ring_len = 4;
-    g.write32(Genet.UMAC_CMD, Genet.CMD_RX_EN, &ram);
+    bringUp(&g, &ram);
     g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
     g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, ring_len * Genet.DESC_WORDS - 1, &ram);
     for (0..ring_len) |i| {
@@ -517,4 +675,107 @@ test "the receive ring comes round to its first descriptor again" {
         // The driver takes it, which is what makes room for the next
         g.write32(Genet.RDMA_RINGS + Genet.RING_HOST_INDEX, @intCast(n + 1), &ram);
     }
+}
+
+/// Sets a chip up with one frame ready to go, leaving out one step of the bring-up, and says what
+/// reached the network.
+fn probeSend(g: *Genet, ram: []u8, probe: *SendProbe, omit: Omit, ask_for_crc: bool) void {
+    g.init();
+    g.net.setTap(probe, SendProbe.onFrame);
+    bringUpOmitting(g, ram, omit);
+    g.write32(Genet.TDMA_RINGS + Genet.RING_START_ADDR, 0, ram);
+    g.write32(Genet.TDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, ram);
+
+    const frame_at: u32 = 0x1000;
+    var body: [60]u8 = @splat(0x5a);
+    @memcpy(body[0..14], &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 3, 4, 5, 6, 7, 0x08, 0x06 });
+    @memcpy(ram[frame_at + Genet.STATUS_BLOCK ..][0..body.len], &body);
+    g.write32(Genet.TDMA_DESC + 4, frame_at, ram);
+    var status = ((Genet.STATUS_BLOCK + @as(u32, body.len)) << Genet.DESC_LEN_SHIFT) | Genet.DESC_SOP | Genet.DESC_EOP;
+    if (ask_for_crc) status |= Genet.DESC_TX_APPEND_CRC;
+    g.write32(Genet.TDMA_DESC, status, ram);
+    g.write32(Genet.TDMA_RINGS + Genet.RING_HOST_INDEX, 1, ram);
+}
+
+test "nothing leaves the chip until everything the chip needs has been done" {
+    var g: Genet = undefined;
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    // The control: the whole sequence, and a frame goes out.
+    var probe: SendProbe = .{};
+    probeSend(&g, &ram, &probe, .nothing, true);
+    try std.testing.expectEqual(@as(u32, 1), probe.frames);
+
+    // And now each step left out on its own. None of these reads back wrong anywhere: a driver
+    // that skips one sets an address, enables transmit, bumps an index and is told nothing. That
+    // is why they are modelled -- the image in integration/oracle skipped four of them, worked
+    // perfectly here, and would have sat silent on a board.
+    for ([_]Omit{ .reset_and_start_together, .rgmii, .speed, .tdma }) |omit| {
+        var quiet: SendProbe = .{};
+        probeSend(&g, &ram, &quiet, omit, true);
+        try std.testing.expectEqual(@as(u32, 0), quiet.frames);
+    }
+
+    // A descriptor that does not ask for the frame check sequence gets a frame with none, and no
+    // padding either; every switch between here and anywhere throws it away.
+    var no_crc: SendProbe = .{};
+    probeSend(&g, &ram, &no_crc, .nothing, false);
+    try std.testing.expectEqual(@as(u32, 0), no_crc.frames);
+}
+
+test "with the transmit status block off, the chip sends what is actually in the buffer" {
+    var g: Genet = undefined;
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    // Not a failure to transmit but a failure to transmit the right thing, which is worse: the
+    // frame leaves, and its first 64 bytes are whatever the driver had put in front of it. A
+    // model that always skipped the block would turn this into a working link.
+    var probe: SendProbe = .{};
+    probeSend(&g, &ram, &probe, .tx_status_block, true);
+    try std.testing.expectEqual(@as(u32, 1), probe.frames);
+    try std.testing.expectEqual(@as(u8, 0), probe.last[0]);
+    try std.testing.expect(probe.last_len > Genet.STATUS_BLOCK);
+}
+
+test "a frame is delivered only once the receive DMA is running" {
+    var g: Genet = undefined;
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    for ([_]Omit{ .rdma, .rgmii, .speed }) |omit| {
+        g.init();
+        bringUpOmitting(&g, &ram, omit);
+        g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
+        g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
+        g.write32(Genet.RDMA_DESC + 4, 0x2000, &ram);
+
+        var frame: [60]u8 = @splat(0xcc);
+        g.net.enqueueRxFrame(&frame);
+        g.poll(&ram);
+
+        // Still waiting to be collected, and the chip's index has not moved
+        try std.testing.expect(g.net.hasRxFrame());
+        try std.testing.expectEqual(@as(u32, 0), g.read32(Genet.RDMA_RINGS + Genet.RING_CHIP_INDEX));
+    }
+}
+
+test "a received frame sits where the buffer control registers put it" {
+    var g: Genet = undefined;
+    var ram: [64 * 1024]u8 = @splat(0);
+
+    // With neither status block nor alignment asked for, the frame starts at the top of the
+    // buffer: a driver that assumed 66 bytes of preamble would read 66 bytes into its own frame.
+    g.init();
+    bringUp(&g, &ram);
+    g.write32(Genet.RBUF_CTRL, 0, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_START_ADDR, 0, &ram);
+    g.write32(Genet.RDMA_RINGS + Genet.RING_END_ADDR, 4 * Genet.DESC_WORDS - 1, &ram);
+    g.write32(Genet.RDMA_DESC + 4, 0x2000, &ram);
+
+    var frame: [60]u8 = @splat(0xdd);
+    frame[0] = 0x11;
+    g.net.enqueueRxFrame(&frame);
+    g.poll(&ram);
+
+    try std.testing.expectEqual(@as(u8, 0x11), ram[0x2000]);
+    try std.testing.expectEqualSlices(u8, &frame, ram[0x2000..][0..frame.len]);
 }

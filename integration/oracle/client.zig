@@ -159,6 +159,13 @@ pub fn main(init: std.process.Init) !u8 {
         };
         std.debug.print("found: {s}", .{found.said});
         address = found.address;
+        // A board that was granted no address beacons from 0.0.0.0, which is not somewhere a
+        // datagram can be sent. Commands go to everyone instead; the board answers whoever asked,
+        // by our address, so the exchange works with no lease at either end.
+        if (address == .ip4 and std.mem.eql(u8, &address.ip4.bytes, &[4]u8{ 0, 0, 0, 0 })) {
+            std.debug.print("it has no address of its own, so commands go out as broadcast\n", .{});
+            address = .{ .ip4 = try .parse("255.255.255.255", port) };
+        }
     }
 
     if (std.mem.eql(u8, command, "discover")) {

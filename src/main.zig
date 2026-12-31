@@ -2278,8 +2278,12 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         \\
     , observed.reply(0));
 
+    // LAN_ID is the USB link saying what it found: the Ethernet chip's own identity, read
+    // through the hub in front of it. The hub would answer plausibly to a good deal, so this is
+    // what says the control path reached the chip rather than stopping politely one device short.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
+        \\LAN_ID=78000002
         \\LINK
         \\DHCP=10.0.2.15
         \\ROUTER=10.0.2.2

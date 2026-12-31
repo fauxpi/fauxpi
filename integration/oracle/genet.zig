@@ -15,8 +15,10 @@
 //! PHY at all; a driver that writes an address and sets TX_EN gets silence, with no register
 //! anywhere reading back wrong. Every write in `init` below is there because the chip needs it,
 //! and the order is the kernel's own (`bcmgenet_open`: `init_umac`, `init_dma`, then the enables),
-//! because parts of it are order-dependent -- the UniMAC ignores a write to `UMAC_CMD` while its
-//! soft reset bit is still set, so enabling the MAC before clearing the reset enables nothing.
+//! because parts of it are order-dependent. The soft reset is the sharpest of those: the kernel
+//! clears it in a write of its own, waits two microseconds and only then enables transmit and
+//! receive, rather than doing both at once -- which says plainly that a chip asked to come out of
+//! reset and start in the same write does not start.
 //!
 //! The status blocks are the subtlest of those. The chip skips 64 bytes at the front of every
 //! buffer it sends and writes 66 at the front of every buffer it fills -- but only once
@@ -247,8 +249,13 @@ pub fn init() bool {
 
     initDma();
 
-    // And the MAC itself, which is also where the soft reset is let go of. Until it is, the chip
-    // discards writes to this register, so this one write has to carry everything.
+    // And the MAC itself, in the two writes the kernel is careful to use: the soft reset is let
+    // go of first, with the speed but with neither direction enabled, and only after a hold are
+    // TX and RX turned on. `bcmgenet_mii_setup` goes out of its way to do it in that order --
+    // clear, `udelay(2)`, then enable -- so a single write carrying both is a thing the chip is
+    // known not to accept.
+    reg(UMAC_CMD).* = CMD_SPEED_1000;
+    timer.delayUs(2);
     reg(UMAC_CMD).* = CMD_SPEED_1000 | CMD_TX_EN | CMD_RX_EN;
 
     const until = timer.deadline(link_timeout_us);
