@@ -104,9 +104,22 @@ pub fn build(b: *std.Build) void {
     // Imager or dd can write one without anybody having to assemble a boot partition by hand. A
     // bare kernel is of no use away from a card, so the build does not offer one.
     const card_step = b.step("v3d-oracle", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*-card.img)");
+    // The command language the board answers, tested on the host: its parser and its whole command
+    // set run against a fake bus, so what the board does with a datagram is checked without a boot.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("integration/oracle/agent.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }) })).step);
+
     const card_tool = oracleCardTool(b, test_step);
     card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle, .pi4), "integration/oracle-pi4-card.img").step);
     card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle_pi3, .pi3), "integration/oracle-pi3-card.img").step);
+
+    // And the program that drives a board once one is running, which is the other half of the
+    // same thing: the card holds no script, so without this there is nothing to ask it anything
+    // with. Installed by the same step for that reason.
+    card_step.dependOn(&b.addInstallArtifact(oracleClient(b), .{}).step);
 
     // The integration tests' QPU programs: each encodes (one that doesn't would panic on the
     // board).
@@ -195,6 +208,24 @@ fn oracleCardTool(b: *std.Build, test_step: *std.Build.Step) *std.Build.Step.Com
     }));
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     return b.addExecutable(.{ .name = "fauxpi-oracle-card", .root_module = mod });
+}
+
+/// The program that drives a board: it discovers one by its beacon and speaks the command
+/// language `integration/oracle/agent.zig` defines, which it shares with the board so that the two
+/// cannot disagree about what a request looks like.
+fn oracleClient(b: *std.Build) *std.Build.Step.Compile {
+    const host = b.graph.host;
+    const mod = b.createModule(.{
+        .root_source_file = b.path("integration/oracle/client.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    });
+    mod.addImport("agent", b.createModule(.{
+        .root_source_file = b.path("integration/oracle/agent.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    }));
+    return b.addExecutable(.{ .name = "fauxpi-oracle-client", .root_module = mod });
 }
 
 /// The card image for one board's oracle: its kernel, a config.txt and Raspberry Pi's firmware.

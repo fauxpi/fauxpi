@@ -97,6 +97,101 @@ pub const RunObserved = struct {
     /// and a buffer that truncated it would turn a wrong value into a missing one.
     uart_tx: [2048]u8 = @splat(0),
     uart_tx_len: usize = 0,
+
+    /// A conversation to have with the guest over its own Ethernet, for a guest that answers
+    /// commands rather than reporting: each request is sent as a UDP datagram once the one before
+    /// it has been answered, and the answers are kept.
+    ///
+    /// This exists because the oracle is no longer a program that prints what it found. It is a
+    /// board that waits to be told what to read, so the only way to test it is to tell it
+    /// something -- which means a test has to be able to put a datagram on the wire mid-run and
+    /// see what comes back. Nothing in the simulator proper does that.
+    requests: []const []const u8 = &.{},
+    replies: [8][512]u8 = undefined,
+    reply_lens: [8]usize = @splat(0),
+    answered: usize = 0,
+    sent: usize = 0,
+    /// Whether the guest has been heard beaconing, which is what says it has reached its loop.
+    /// Sending before that would be sending to a board that is still bringing its link up.
+    beaconed: bool = false,
+    beacon: [128]u8 = @splat(0),
+    beacon_len: usize = 0,
+    net: ?*usb_net.VirtualNetwork = null,
+
+    /// Which port the test speaks from. Any port but the board's own does.
+    const client_port: u16 = 40000;
+    const board_port: u16 = 9000;
+
+    pub fn reply(self: *const RunObserved, i: usize) []const u8 {
+        return self.replies[i][0..self.reply_lens[i]];
+    }
+
+    pub fn heardBeacon(self: *const RunObserved) []const u8 {
+        return self.beacon[0..self.beacon_len];
+    }
+
+    /// Picks the UDP payload, source port and destination port out of a frame the guest sent.
+    fn guestUdp(frame: []const u8) ?struct { src: u16, dst: u16, data: []const u8 } {
+        if (frame.len < 42) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x0800) return null;
+        const ip_at: usize = 14;
+        const ihl: usize = @as(usize, frame[ip_at] & 0x0f) * 4;
+        if (frame[ip_at] >> 4 != 4 or ihl < 20) return null;
+        if (frame[ip_at + 9] != 17) return null;
+        const udp_at = ip_at + ihl;
+        if (udp_at + 8 > frame.len) return null;
+        const length: usize = std.mem.readInt(u16, frame[udp_at + 4 ..][0..2], .big);
+        if (length < 8 or udp_at + length > frame.len) return null;
+        return .{
+            .src = std.mem.readInt(u16, frame[udp_at..][0..2], .big),
+            .dst = std.mem.readInt(u16, frame[udp_at + 2 ..][0..2], .big),
+            .data = frame[udp_at + 8 .. udp_at + length],
+        };
+    }
+
+    fn onFrame(ctx: *anyopaque, frame: []const u8) void {
+        const self: *RunObserved = @ptrCast(@alignCast(ctx));
+        const udp = guestUdp(frame) orelse return;
+        if (udp.dst == board_port and udp.src == board_port) {
+            if (!self.beaconed) {
+                self.beacon_len = @min(udp.data.len, self.beacon.len);
+                @memcpy(self.beacon[0..self.beacon_len], udp.data[0..self.beacon_len]);
+            }
+            self.beaconed = true;
+            return;
+        }
+        if (udp.dst != client_port) return;
+        if (self.answered >= self.sent or self.answered >= self.replies.len) return;
+        const n = @min(udp.data.len, self.replies[self.answered].len);
+        @memcpy(self.replies[self.answered][0..n], udp.data[0..n]);
+        self.reply_lens[self.answered] = n;
+        self.answered += 1;
+    }
+
+    /// Called as the simulation runs: attaches the tap the first time, then sends the next request
+    /// when the one before it has been answered. One in flight at a time, so that a reply can only
+    /// belong to the request it follows.
+    pub fn pump(self: *RunObserved, network: *usb_net.VirtualNetwork) void {
+        if (self.requests.len == 0) return;
+        if (self.net == null) {
+            self.net = network;
+            network.setTap(self, onFrame);
+        }
+        if (!self.beaconed) return;
+        if (self.sent >= self.requests.len or self.sent != self.answered) return;
+        network.sendUdpPacket(
+            network.gatewayIp(),
+            client_port,
+            network.defaultGuestIp(),
+            board_port,
+            self.requests[self.sent],
+        );
+        self.sent += 1;
+    }
+
+    pub fn done(self: *const RunObserved) bool {
+        return self.requests.len != 0 and self.answered == self.requests.len;
+    }
 };
 
 const CliOptions = struct {
@@ -1433,6 +1528,15 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         }
         if (opts.max_steps != 0 and cpus[0].cycles >= opts.max_steps) break;
 
+        // A test's conversation with the guest, if it asked for one. Stopping as soon as the last
+        // answer is in keeps a test that passes from costing the whole step budget.
+        if (opts.observed) |o| {
+            if (o.requests.len != 0) {
+                o.pump(soc.guestNetwork());
+                if (o.done()) break;
+            }
+        }
+
         // Check secondary core wakeup via bcm2836-l1-intc mailbox 3 or spin-table at 0xd8..0xf0
         for (1..num_cores) |i| {
             if (cpus[i].halted_spin) {
@@ -2015,7 +2119,7 @@ test "a Pi 4 boots and takes its first interrupt" {
     try std.testing.expectEqualStrings("WY\n", observed.uart_tx[0..observed.uart_tx_len]);
 }
 
-test "a bare-metal guest powers the V3D up and reads back what it is" {
+test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     const mkimage = @import("mkimage");
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2031,7 +2135,31 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         .{ .name = "bcm2711-rpi-4-b.dtb", .data = try tree.serialize(arena) },
     });
 
-    var observed: RunObserved = .{};
+    // The whole point of the image, exercised the way it is meant to be used: the board is told
+    // what to read, over its own Ethernet, and says what it found. Nothing about a GPU is compiled
+    // into the card -- these addresses come from the test, which is what makes a new question a
+    // new line here rather than a new image.
+    //
+    // The two async bridges and the graphics domain first, then V3D's own identity: core and hub.
+    // `fec04000` is core 0's IDENT0 and `fec00008` the hub's, which answer the same word.
+    var observed: RunObserved = .{ .requests = &.{
+        \\fauxpi-cmd 1
+        \\r fe00a020
+        \\r fec11020
+        \\r fe10010c
+        \\
+        ,
+        \\fauxpi-cmd 2
+        \\r fec04000
+        \\r fec04004
+        \\r fec04008
+        \\r fec00008
+        \\r fec0000c
+        \\r fec00010
+        \\r fec00014
+        \\
+        ,
+    } };
     try runSimulator(gpa, .empty, .{
         .sd_image = card,
         .board_model = .pi_4_b,
@@ -2039,68 +2167,60 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
-        .max_steps = 60_000_000,
+        .max_steps = 400_000_000,
         .observed = &observed,
     });
 
-    // This keeps the oracle honest about the *model*, and nothing more. Every value below is
-    // one FauxPi chose, so a green run means the image still reads what the model still says --
-    // not that either agrees with a real chip. That comparison needs the same image on a board,
-    // which is the whole reason the image exists. What this catches is the image rotting away
-    // from the model while nobody is running it.
-    //
-    // GRAFX_BEFORE is the model's own reset value, every bit but MEMREP: FauxPi starts all three
-    // power domains on, where a real board's firmware may leave the graphics one off. That gap
-    // is deliberately visible here rather than papered over, and it is what the first run on
-    // hardware is for.
-    //
-    // The three lines after the idents are what give the power-up sequence something to prove.
-    // Everywhere this can be run today the domain is already on, so a sequence that powered
-    // nothing up would pass unnoticed; the guest therefore drops the domain itself first.
-    // GRAFX_OFF keeping only MRDONE is the domain actually down, and IDENT0_AGAIN is the V3D
-    // answering after being brought back.
-    //
-    // ARP_REPLY is the way home working: a frame out through the transmit ring and the gateway's
-    // answer back through the receive one, with no kernel between. It is here because a board
-    // with no serial console the user can reach has to say what it found over Ethernet, and a
-    // driver that only appears to send is the failure that would waste a trip to the hardware.
-    //
-    // ANNOUNCED is the GPU report leaving before any of that, from 0.0.0.0: the measurement is
-    // complete before the link is, and a board that never gets a lease would otherwise have found
-    // the answer and told nobody.
-    //
-    // DHCP is the address being granted, which takes four messages and so proves UDP in both
-    // directions: the server parsed what was sent, which a wrong length or checksum would have
-    // stopped. REPORTED is the report itself leaving as a datagram. ROUTER repeating the address
-    // whose MAC the ARP reply gave is the two halves agreeing about the same gateway.
+    // That the board said where it was at all is the first thing to check: a beacon means the
+    // link came up, the DMA is moving frames and the address was granted. Before this image
+    // beaconed, a board that failed anywhere in that chain was indistinguishable from one that
+    // was never plugged in.
+    try std.testing.expectEqualStrings(
+        "fauxpi-oracle pi4 mac=b827eb000ac1 ip=10.0.2.15 port=9000\n",
+        observed.heardBeacon(),
+    );
+
+    // `62726467` is "brdg" little-endian, which is how the power driver satisfies itself that an
+    // async bridge is there at all. `f7` is FauxPi's own reset value for the graphics domain --
+    // every bit but MEMREP -- and is the measurement a real board is for: the simulator starts all
+    // three domains on, and what a board's firmware leaves behind is the thing nobody here knows.
+    try std.testing.expectEqualStrings(
+        \\fauxpi-rsp 1
+        \\r fe00a020 62726467
+        \\r fec11020 62726467
+        \\r fe10010c 000000f7
+        \\end
+        \\
+    , observed.reply(0));
+
+    // V3D 4.2: `04443356` is the magic, and `10001422` the core's version -- 4 and 2 in its
+    // middle digits. The hub's `000e1124` and the two after it are what the kernel's driver reads
+    // to size the thing before it will touch it.
+    try std.testing.expectEqualStrings(
+        \\fauxpi-rsp 2
+        \\r fec04000 04443356
+        \\r fec04004 10001422
+        \\r fec04008 00000000
+        \\r fec00008 04443356
+        \\r fec0000c 000e1124
+        \\r fec00010 00000100
+        \\r fec00014 00000e00
+        \\end
+        \\
+    , observed.reply(1));
+
+    // And what the board said on a serial port nobody has: the link, then the lease. Everything
+    // else it knows, it now says over the wire.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
-        \\BRDG_ASB=62726467
-        \\BRDG_V3D=62726467
-        \\GRAFX_BEFORE=000000f7
-        \\GRAFX_AFTER=000000ff
-        \\CTL_IDENT0=04443356
-        \\CTL_IDENT1=10001422
-        \\CTL_IDENT2=00000000
-        \\HUB_IDENT0=04443356
-        \\HUB_IDENT1=000e1124
-        \\HUB_IDENT2=00000100
-        \\HUB_IDENT3=00000e00
-        \\GRAFX_OFF=00000010
-        \\GRAFX_BACK=000000ff
-        \\IDENT0_AGAIN=04443356
-        \\ANNOUNCED
-        \\ARP_REPLY=52:55:0a:00:02:02
+        \\LINK
         \\DHCP=10.0.2.15
-        \\MASK=255.255.255.0
         \\ROUTER=10.0.2.2
-        \\REPORTED
-        \\END
         \\
     , observed.uart_tx[0..observed.uart_tx_len]);
 }
 
-test "a bare-metal guest on a Pi 3 reaches its GPU and its Ethernet over USB" {
+test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
     const mkimage = @import("mkimage");
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2116,7 +2236,18 @@ test "a bare-metal guest on a Pi 3 reaches its GPU and its Ethernet over USB" {
         .{ .name = "bcm2710-rpi-3-b-plus.dtb", .data = try tree.serialize(arena) },
     });
 
-    var observed: RunObserved = .{};
+    // A VideoCore IV's three identity words, at the Pi 3's own peripheral base. The board is told
+    // where to look by the same client that tells a Pi 4, over a link that could hardly be more
+    // different: there is no MAC in a BCM2837 at all, so every one of these datagrams crossed a
+    // USB host stack -- root port, hub, the hub's port 1, the LAN7515 behind it.
+    var observed: RunObserved = .{ .requests = &.{
+        \\fauxpi-cmd 1
+        \\r 3fc00000
+        \\r 3fc00004
+        \\r 3fc00008
+        \\
+        ,
+    } };
     try runSimulator(gpa, .empty, .{
         .sd_image = card,
         .board_model = .pi_3_b_plus,
@@ -2124,38 +2255,34 @@ test "a bare-metal guest on a Pi 3 reaches its GPU and its Ethernet over USB" {
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
-        .max_steps = 60_000_000,
+        .max_steps = 400_000_000,
         .observed = &observed,
     });
 
-    // The other half of the oracle, and a different machine in every respect that matters. The
-    // GPU is a VideoCore IV rather than a VI, so there are three identity words and no hub; the
-    // power domain belongs to the firmware rather than to a register, so it is asked for over the
-    // mailbox; and there is no MAC in the chip at all, so LAN_ID through REPORTED is a USB host
-    // stack -- root port, hub, the hub's port 1, the chip behind it -- carrying ARP and DHCP.
-    //
-    // LAN_ID is the load-bearing line. The hub would answer plausibly to a good deal, so reading
-    // the Ethernet chip's own identity is what says the control path reached the chip rather than
-    // stopping politely at the hub in front of it.
-    //
-    // DOMAIN_BEFORE reads as powered because FauxPi's mailbox answers every domain question that
-    // way and stores nothing. It is here for the same reason GRAFX_BEFORE is on the other board:
-    // on real hardware it is a measurement, and it is the one thing here the model cannot teach us.
+    try std.testing.expectEqualStrings(
+        // A different MAC from the Pi 4's, because it is a different chip: this address belongs
+        // to the LAN7515 behind the USB hub, where the other belongs to the GENET in the SoC.
+        "fauxpi-oracle pi3 mac=b827eb0003b1 ip=10.0.2.15 port=9000\n",
+        observed.heardBeacon(),
+    );
+
+    // V3D 2.1: `02443356` against the Pi 4's `04443356`, and a version word that says 2.1 where
+    // the other says 4.2. Reading both boards with one client is the reason the seam between them
+    // is a link rather than a GPU -- nothing above `wire.zig` knows which board it is on.
+    try std.testing.expectEqualStrings(
+        \\fauxpi-rsp 1
+        \\r 3fc00000 02443356
+        \\r 3fc00004 41101411
+        \\r 3fc00008 0000010f
+        \\end
+        \\
+    , observed.reply(0));
+
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
-        \\DOMAIN_BEFORE=00000001
-        \\DOMAIN_AFTER=00000001
-        \\V3D_IDENT0=02443356
-        \\V3D_IDENT1=41101411
-        \\V3D_IDENT2=0000010f
-        \\LAN_ID=78000002
-        \\ANNOUNCED
-        \\ARP_REPLY=52:55:0a:00:02:02
+        \\LINK
         \\DHCP=10.0.2.15
-        \\MASK=255.255.255.0
         \\ROUTER=10.0.2.2
-        \\REPORTED
-        \\END
         \\
     , observed.uart_tx[0..observed.uart_tx_len]);
 }

@@ -23,3 +23,10 @@ pub const periph: u32 = switch (which) {
 };
 
 pub const uart: u32 = periph + 0x20_1000;
+
+/// What the board calls itself when it announces where it is. Short, and the same word the build
+/// uses, so that a beacon on the wire names the image that is running.
+pub const name = switch (which) {
+    .pi4 => "pi4",
+    .pi3 => "pi3",
+};

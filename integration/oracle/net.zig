@@ -83,6 +83,15 @@ pub fn sendUdp(src_ip: [4]u8, dst_ip: [4]u8, src_port: u16, dst_port: u16, paylo
     wire.send(frame[0 .. data_at + payload.len]);
 }
 
+/// A datagram that arrived: who sent it, and what they said. The sender's address is kept because
+/// a board that answers commands has to answer the machine that gave them, which it learns no
+/// other way -- the first thing it hears from a client is the client's own address.
+pub const Datagram = struct {
+    src_ip: [4]u8,
+    src_port: u16,
+    payload: []const u8,
+};
+
 /// Where a received UDP payload starts, and how long it is, if the frame is one at all and is
 /// addressed to `port`. Nothing here checks the destination address: everything is broadcast.
 pub fn udpPayload(got: []const u8, port: u16) ?[]const u8 {
@@ -100,6 +109,20 @@ pub fn udpPayload(got: []const u8, port: u16) ?[]const u8 {
     if (udp_len < 8) return null;
     const end = @min(udp_at + udp_len, got.len);
     return got[udp_at + 8 .. end];
+}
+
+/// The same, with the sender kept. Written over `udpPayload` rather than beside it so that there
+/// is one place that decides what a UDP frame is.
+pub fn udpFrom(got: []const u8, port: u16) ?Datagram {
+    const payload = udpPayload(got, port) orelse return null;
+    const ip_at: usize = 14;
+    const ihl: usize = @as(usize, got[ip_at] & 0x0f) * 4;
+    const udp_at = ip_at + ihl;
+    return .{
+        .src_ip = got[ip_at + 12 ..][0..4].*,
+        .src_port = (@as(u16, got[udp_at]) << 8) | got[udp_at + 1],
+        .payload = payload,
+    };
 }
 
 pub const dhcp_client_port = dhcp.client_port;
