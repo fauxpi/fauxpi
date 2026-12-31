@@ -297,6 +297,7 @@ fn reportGpuVI() void {
 }
 
 export fn main() callconv(.c) void {
+    uart.init();
     puts("V3D-ORACLE\n");
 
     switch (board.which) {

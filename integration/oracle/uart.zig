@@ -7,6 +7,11 @@
 
 const board = @import("board.zig");
 
+/// How long to wait for room in the transmit FIFO. A character takes about 87 microseconds to go
+/// out at 115200 baud, so this is thousands of characters' worth and never reached by a working
+/// port -- its job is to let a dead one go.
+const tx_wait: u32 = 100_000;
+
 var log_buf: [2048]u8 = undefined;
 var log_len: usize = 0;
 
@@ -19,13 +24,41 @@ fn mmio(at: u32) *volatile u32 {
     return @ptrFromInt(at);
 }
 
+/// Brings the PL011 up and puts it on the header's pins, rather than trusting the firmware to have
+/// done either.
+///
+/// On a Pi 3 and a Pi 4 the PL011 belongs to Bluetooth and GPIO 14 carries the mini UART instead,
+/// so an image that only writes the data register can be talking to a transmitter that is switched
+/// off. A switched-off transmitter never empties its FIFO, which is how a polite wait for room
+/// becomes a hang -- and the hang arrives after the first few characters, far from the line that
+/// caused it. FauxPi's PL011 reports room whatever its control register says, so no test here can
+/// fail on this: it is a fix for the board, and `tx_wait` is the belt to this pair of braces.
+pub fn init() void {
+    // GPIO 14 and 15 to ALT0, which is the PL011's TXD and RXD.
+    const gpfsel1 = mmio(board.periph + 0x20_0004);
+    gpfsel1.* = (gpfsel1.* & ~@as(u32, 0x3f << 12)) | (0b100 << 12) | (0b100 << 15);
+    // 115200 baud from the 48 MHz the firmware gives the port: 48e6 / (16 * 115200) is 26 and
+    // 2.67 sixty-fourths.
+    mmio(board.uart + 0x30).* = 0; // CR: off while the rest is set
+    mmio(board.uart + 0x44).* = 0x7ff; // ICR: clear what the firmware left pending
+    mmio(board.uart + 0x24).* = 26; // IBRD
+    mmio(board.uart + 0x28).* = 3; // FBRD
+    mmio(board.uart + 0x2c).* = (3 << 5) | (1 << 4); // LCRH: eight bits, no parity, FIFOs on
+    mmio(board.uart + 0x30).* = (1 << 0) | (1 << 8) | (1 << 9); // CR: UARTEN, TXE, RXE
+}
+
 pub fn putc(c: u8) void {
     if (log_len < log_buf.len) {
         log_buf[log_len] = c;
         log_len += 1;
     }
     const fr = mmio(board.uart + 0x18);
-    while (fr.* & (1 << 5) != 0) {} // TXFF: wait for room
+    var spins: u32 = 0;
+    while (fr.* & (1 << 5) != 0) : (spins += 1) { // TXFF: wait for room
+        // A port that never makes room is a port nobody is reading. The log has the character
+        // already and the wire carries the same text, so give up on it rather than on the report.
+        if (spins == tx_wait) return;
+    }
     mmio(board.uart).* = c;
 }
 
