@@ -31,6 +31,12 @@
 //!           below 6 is where the board stopped
 //!     00ff  a number that goes up once a second while the board is serving. Frozen beside phase
 //!           6 means the loop itself has stopped; absent means it never reached the loop
+//!
+//! The last two rows of the picture carry the same two facts as plain blocks rather than digits:
+//! the phase as that many blocks, and below it a block or two changing every second. A font has
+//! two ways to say nothing -- a glyph drawn wrong, and a glyph too small to make out across a
+//! room -- and neither can be told from a board that stopped before it drew. Blocks are the fill
+//! that painted the background, so a screen with any colour on it can draw them.
 //!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
 //!     0004  TDMA_CTRL, 0005 RDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
@@ -42,6 +48,9 @@
 //!           stays at zero is a chip that is not running
 //!     000b  the receive ring's, the other way about: what arrived over what has been read
 //!     000c  the address DHCP granted, or zero
+//!     000d  the picture the firmware had: its width in the top half, its height in the bottom
+//!     000e  the bytes from one scanline to the next, which is four times the width unless the
+//!           firmware padded the rows
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!
 //! Rows are green when the value is what it should be and red when it is not, so the shape of the
@@ -258,6 +267,9 @@ export fn main() callconv(.c) void {
     // and has no serial anybody can reach, is the fact that was missing.
     if (screen.init()) {
         screen.phase(1);
+        // What the firmware's own picture turned out to be. Adopted rather than asked for, so this
+        // is the one thing about the report that nothing else can report.
+        screen.describe();
         puts("SCREEN\n");
     } else {
         puts("TIMEOUT=screen\n");

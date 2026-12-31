@@ -42,15 +42,39 @@ const depth: u32 = 32;
 const fallback_width: u32 = 640;
 const fallback_height: u32 = 480;
 
-/// Each glyph is eight by eight, drawn at this many pixels to the dot.
-const scale: u32 = 4;
-const glyph_w: u32 = 8 * scale;
-const glyph_h: u32 = 8 * scale;
+/// Each glyph is eight by eight, drawn at this many pixels to the dot, which the picture decides.
+///
+/// What matters is not how many pixels a glyph is but how much of the screen it covers: this gets
+/// read by somebody looking at a television from the other side of a room. A fixed dot is a
+/// different size on every display, and the difference is the whole screen. The first card to be
+/// readable asked for 640 by 480 and the firmware scaled that small picture up to fill the glass,
+/// so a glyph four pixels to the dot was an inch tall; the first card to take the firmware's own
+/// mode drew exactly the same glyphs into three times as many pixels, where an inch of television
+/// became a smudge a few millimetres across, and the board that drew them looked from the sofa
+/// like a board that had drawn nothing. So the dot is sized from the picture: enough rows to carry
+/// the report, as large as that allows.
+var scale: u32 = min_scale;
+var glyph_w: u32 = 8 * min_scale;
+var glyph_h: u32 = 8 * min_scale;
+
+/// The smallest dot worth drawing, and so the smallest picture worth accepting. Below two pixels
+/// to the dot a glyph is eight pixels of hairline and the gap inside a `0` closes up.
+const min_scale: u32 = 2;
+
+/// How many of those rows belong to the blocks rather than to digits.
+const pip_rows: u32 = 2;
+
+/// How many rows of digits the picture is divided into, and how many glyphs wide a row is: a tag,
+/// a space and eight digits, with one to spare so the last digit is not against the margin.
+const rows_wanted: u32 = 16;
+const cols_wanted: u32 = 14;
 
 /// A margin, because a television that overscans crops the edges of the picture and says nothing
 /// about having done it. Nothing in the card's config.txt touches the display mode, so this and
-/// the white band across the top of the picture are what show cropping.
-const margin: u32 = 16;
+/// the white band across the top of the picture are what show cropping. A share of the picture
+/// rather than a fixed count, because what overscan takes is a share of it: the firmware's own
+/// default, when it crops at all, is a fortieth of the width at each edge.
+var margin: u32 = 16;
 
 /// How many rows there is room for, which is also how many facts this can carry. Known only once
 /// the firmware has said how tall its picture is.
@@ -165,8 +189,9 @@ fn request(want_w: u32, want_h: u32) bool {
     height = word(get_size + 4).*;
     if (width == 0 or height == 0) return false;
     // A picture too small to carry a row of eight hex digits is no use, and a size far larger than
-    // any display is the firmware answering with something other than a size.
-    if (width < 13 * glyph_w + 2 * margin or height < margin + glyph_h) return false;
+    // any display is the firmware answering with something other than a size. Measured against the
+    // smallest dot, since how large a dot this picture gets is not known until it is accepted.
+    if (width < cols_wanted * 8 * min_scale or height < rows_wanted * 8 * min_scale) return false;
     if (width > 4096 or height > 2160) return false;
 
     frame_at = bus & 0x3fff_ffff;
@@ -177,10 +202,30 @@ fn request(want_w: u32, want_h: u32) bool {
     // firmware keeps there.
     if (pitch * height > size) return false;
 
+    layOut();
+    // Two rows at the bottom are the blocks', so that the two cannot be drawn over each other.
     slots = (height - margin) / glyph_h;
+    slots = if (slots > pip_rows) slots - pip_rows else 0;
 
     clear();
     return true;
+}
+
+/// Works out how large to draw in the picture the firmware gave us.
+///
+/// The margin comes first because it is what the rows have to fit inside, and then the dot is
+/// whichever of the two dimensions runs out first: a row has to fit across the picture and the
+/// report has to fit down it.
+fn layOut() void {
+    margin = width / 40;
+    if (margin < 8) margin = 8;
+    if (margin > 64) margin = 64;
+    const across = (width - 2 * margin) / (cols_wanted * 8);
+    const down = (height - 2 * margin) / (rows_wanted * 8);
+    scale = if (across < down) across else down;
+    if (scale < min_scale) scale = min_scale;
+    glyph_w = 8 * scale;
+    glyph_h = 8 * scale;
 }
 
 pub fn ready() bool {
@@ -202,7 +247,7 @@ pub fn clear() void {
     // offset says so. Colour alone cannot show that the top of the framebuffer is where the top
     // of the picture is.
     var band_y: u32 = 0;
-    while (band_y < 4) : (band_y += 1) {
+    while (band_y < scale) : (band_y += 1) {
         var x: u32 = 0;
         while (x < width) : (x += 1) pixel(x, band_y, 0xffff_ffff);
     }
@@ -278,10 +323,61 @@ pub fn report(slot: u32, tag: u16, value: u32, good: bool) void {
     drawHex(value, 8, margin + 5 * glyph_w, at_y, if (good) good_colour else bad_colour);
 }
 
+/// A count drawn as blocks instead of digits, in a row along the bottom of the picture.
+///
+/// Everything else here goes through the font, and a font has two ways to say nothing: a glyph
+/// that draws wrong, and a glyph too small to make out. Neither can be told apart from a board
+/// that stopped before it drew anything. A block is the same fill that painted the background, so
+/// any screen with a background on it can draw these, and they are sized from the picture like
+/// everything else. Rows count up from the bottom edge.
+pub fn pips(row: u32, n: u32, colour: u32) void {
+    if (!ready() or row >= pip_rows) return;
+    const step = glyph_h;
+    const side = step - step / 4;
+    // On the same grid as the rows of digits, in the places kept back from them: anchoring these
+    // to the bottom edge instead would have them land on the last row on some pictures and not
+    // others, which is the kind of thing that is only ever found on the hardware.
+    if (height < margin + (slots + row + 1) * step) return;
+    const at_y = margin + (slots + row) * step;
+    // Blanked first, so that a count which has gone down does not read as the count before it.
+    var y: u32 = at_y;
+    while (y < at_y + step and y < height) : (y += 1) {
+        var x: u32 = margin;
+        while (x < width) : (x += 1) pixel(x, y, background);
+    }
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const at_x = margin + i * step;
+        if (at_x + side > width) return;
+        y = at_y;
+        while (y < at_y + side) : (y += 1) {
+            var x: u32 = at_x;
+            while (x < at_x + side) : (x += 1) pixel(x, y, colour);
+        }
+    }
+}
+
 /// How far the image has got. A row of registers says what the chip is doing; this says whether
 /// anybody is still asking it, which is the question a board that has stopped cannot answer.
+///
+/// Drawn twice, as digits and as blocks. The blocks are what answers when the digits cannot be
+/// read, which is the case the phase matters most in.
 pub fn phase(which: u32) void {
+    pips(0, which, 0xffff_ffff);
     report(0, 0x0000, which, true);
+}
+
+/// What the firmware's picture turned out to be: its size, and the bytes between one scanline and
+/// the next.
+///
+/// This is the oracle reporting on itself, and it earns its two rows. Every size here is the
+/// firmware's own, adopted rather than asked for, so until the board says what it adopted nobody
+/// knows what it drew into -- and a report that cannot be read is exactly what a picture of an
+/// unexpected size produces. A pitch that is not four times the width says the firmware padded
+/// the rows, which is the other thing that quietly ruins a drawing.
+pub fn describe() void {
+    report(13, 0x000d, (width << 16) | height, true);
+    report(14, 0x000e, pitch, pitch >= width * 4);
 }
 
 /// A number that goes up. A frozen heartbeat beside a phase is the difference between a board that
@@ -289,5 +385,10 @@ pub fn phase(which: u32) void {
 /// otherwise -- which is why eleven rows of perfectly good registers settled nothing.
 pub fn beat() void {
     beats +%= 1;
+    // One block or two, changing every beat. A still picture cannot say whether a board is waiting
+    // or has stopped, and a number that only a reader of the font can see does not say it either;
+    // something that visibly moves does. White, like the phase below it, so that nothing counts as
+    // a row of the report.
+    pips(1, 1 + (beats & 1), 0xffff_ffff);
     report(1, 0x00ff, beats, true);
 }

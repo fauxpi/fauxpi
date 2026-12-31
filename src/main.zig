@@ -101,6 +101,8 @@ pub const RunObserved = struct {
     screen_pixels: usize = 0,
     /// How many bands of lit scanlines it is showing, which is how many rows of text.
     screen_rows: usize = 0,
+    /// How tall the tallest of those bands is, which is how tall a row of the report is drawn.
+    screen_row_px: usize = 0,
     /// How many of its pixels are green, which is the colour a good reading is drawn in.
     screen_green: usize = 0,
     /// How many are the tag's blue, which is the colour that is not itself read backwards.
@@ -2035,7 +2037,16 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             // written to cannot be mistaken for a monitor with no signal, and that makes every
             // scanline lit. Text is what is green or what is the tag's blue; the white band across
             // the top is neither, being white.
+            //
+            // How thick a band is matters as much as how many there are. What a person reads is a
+            // share of the screen, not a count of pixels, and a report drawn at a fixed number of
+            // pixels to the dot is a different size on every display: the rows that filled a
+            // 640 by 480 picture became, in the firmware's own mode, a few millimetres of
+            // television that read from a sofa as a board which had drawn nothing at all. So the
+            // thickest band is measured, and the test says what share of the picture a row owes.
             var bands: usize = 0;
+            var band_px: usize = 0;
+            var tallest: usize = 0;
             var in_band = false;
             var y: usize = 0;
             while (y < opts.height) : (y += 1) {
@@ -2054,9 +2065,14 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
                     }
                 }
                 if (texty and !in_band) bands += 1;
+                if (texty) {
+                    band_px += 1;
+                    if (band_px > tallest) tallest = band_px;
+                } else band_px = 0;
                 in_band = texty;
             }
             o.screen_rows = bands;
+            o.screen_row_px = tallest;
 
             // Pixels drawn in a colour that is not the same read backwards. A count of lit pixels
             // cannot tell one colour from another, which is how the report's constants came to be
@@ -2275,14 +2291,21 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // The board also drew all of that on a monitor, which is the output that depends on nothing
     // this image brings up -- and so the only one that can report a failure to bring up Ethernet.
     //
-    // Thirteen rows: how far it got, a heartbeat, ten registers off the chip and the address it
-    // was granted. The count is fixed by design, each fact keeping its own row, so that the
-    // number on the screen is never itself a thing to interpret.
+    // Fifteen rows: how far it got, a heartbeat, ten registers off the chip, the address it was
+    // granted, and the size and pitch of the picture the firmware turned out to have. The count is
+    // fixed by design, each fact keeping its own row, so that the number on the screen is never
+    // itself a thing to interpret.
     // Almost the whole screen is lit, because the background is painted rather than left black.
     // That is the check that the firmware granted a framebuffer and this image filled it, which is
     // the one thing a person can tell from the other side of a room with nothing else working.
     try std.testing.expect(observed.screen_pixels > 500_000);
-    try std.testing.expectEqual(@as(usize, 13), observed.screen_rows);
+    try std.testing.expectEqual(@as(usize, 15), observed.screen_rows);
+    // A row has to be worth a twenty-fourth of the picture's height. This is the one thing the
+    // screen's own geometry has to get right that no count of pixels or of rows can see: the
+    // report is sized from the picture so that it reads the same on any display the firmware
+    // happens to have brought up, and a dot fixed at four pixels fails here by a few scanlines.
+    // 720 is the headless display's height, which is the picture the oracle adopts here.
+    try std.testing.expect(observed.screen_row_px * 24 >= 720);
 
     // And the colours in the channels they belong in. Every reading on this board is as it should
     // be, so what is drawn is green and the tags beside it blue; the point of both checks is the
@@ -2349,11 +2372,11 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         observed.heardBeacon(),
     );
 
-    // Four rows where the Pi 4 shows thirteen: how far it got, a heartbeat, the Ethernet chip's
-    // identity and the address. The USB link has nothing else to show -- almost none of it is
-    // ours, being a chip behind a hub behind a host controller, and there is no register window
-    // to read the way there is on the other board.
-    try std.testing.expectEqual(@as(usize, 4), observed.screen_rows);
+    // Six rows where the Pi 4 shows fifteen: how far it got, a heartbeat, the Ethernet chip's
+    // identity, the address, and the picture's size and pitch. The USB link has nothing else to
+    // show -- almost none of it is ours, being a chip behind a hub behind a host controller, and
+    // there is no register window to read the way there is on the other board.
+    try std.testing.expectEqual(@as(usize, 6), observed.screen_rows);
 
     // V3D 2.1: `02443356` against the Pi 4's `04443356`, and a version word that says 2.1 where
     // the other says 4.2. Reading both boards with one client is the reason the seam between them
