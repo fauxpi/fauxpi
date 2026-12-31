@@ -39,7 +39,8 @@
 //! that painted the background, so a screen with any colour on it can draw them.
 //!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
-//!     0004  TDMA_CTRL, 0005 RDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
+//!     0004  RDMA_CTRL above TDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
+//!     0011  frames the MAC counted off the wire, and of those, frames with a bad checksum
 //!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
 //!     0007  `RBUF_CTRL` in the top half and `TBUF_CTRL` in the bottom -- the status blocks,
 //!           bit 0 of each, on one row because each is worth one bit and rows are scarce
@@ -437,6 +438,9 @@ export fn main() callconv(.c) void {
         screen.report(12, 0x000c, 0, false);
         puts("TIMEOUT=dhcp\n");
     }
+    // One last look at the chip now the exchange is over, so the counters on the screen are the
+    // ones the attempt ended with rather than the ones it started from.
+    wire.diagnose();
     screen.phase(5);
 
     serve(ip);

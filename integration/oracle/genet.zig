@@ -52,6 +52,11 @@ const UMAC_MAC0 = UMAC + 0x00c;
 const UMAC_MAC1 = UMAC + 0x010;
 const UMAC_MAX_FRAME_LEN = UMAC + 0x014;
 const UMAC_TX_FLUSH = UMAC + 0x334;
+/// The MAC's own counters, which count what arrived at the wire rather than what the DMA engine
+/// did about it. Together they settle the question the ring indices cannot: whether a silent
+/// receive path is one that nothing reaches, or one that is handed frames and drops them.
+const UMAC_MIB_RX_PKT = UMAC + 0x428;
+const UMAC_MIB_RX_FCS = UMAC + 0x438;
 const UMAC_MIB_CTRL = UMAC + 0x580;
 const UMAC_MDIO_CMD = UMAC + 0x614;
 /// The three counter blocks, held in reset and then let go. Both reference drivers do this before
@@ -402,8 +407,13 @@ fn initDma() void {
 pub fn diagnose() void {
     screen.report(2, 0x0002, reg(0x000).*, true); // SYS_REV_CTRL: the window answers at all
     screen.report(3, 0x0003, reg(UMAC_CMD).*, reg(UMAC_CMD).* & (CMD_TX_EN | CMD_RX_EN) != 0);
-    screen.report(4, 0x0004, reg(TDMA_REGS + DMA_CTRL).*, reg(TDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
-    screen.report(5, 0x0005, reg(RDMA_REGS + DMA_CTRL).*, reg(RDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
+    // Both engines' control registers share a row, receive above transmit, to spend the row saved
+    // on what the MAC counted: frames seen on the wire, and of those, frames with a bad checksum.
+    const tctl = reg(TDMA_REGS + DMA_CTRL).*;
+    const rctl = reg(RDMA_REGS + DMA_CTRL).*;
+    screen.report(4, 0x0004, ((rctl & 0xffff) << 16) | (tctl & 0xffff), rctl & DMA_EN != 0 and tctl & DMA_EN != 0);
+    screen.report(5, 0x0011, ((reg(UMAC_MIB_RX_PKT).* & 0xffff) << 16) |
+        (reg(UMAC_MIB_RX_FCS).* & 0xffff), reg(UMAC_MIB_RX_PKT).* != 0);
     screen.report(6, 0x0006, reg(EXT_RGMII_OOB_CTRL).*, reg(EXT_RGMII_OOB_CTRL).* & RGMII_MODE_EN != 0);
     // Both buffer blocks on one row, receive above transmit, because each is one interesting bit
     // and a row is the scarcest thing on a 640 by 480 picture.

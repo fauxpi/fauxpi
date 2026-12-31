@@ -35,6 +35,13 @@ pub const Genet = struct {
     const UMAC_CMD = UMAC + 0x008;
     const UMAC_MAC0 = UMAC + 0x00c;
     const UMAC_MAC1 = UMAC + 0x010;
+    /// The MAC's own counters. Only the count of received frames is kept, because only that one
+    /// answers a question the ring indices cannot: a driver that sees nothing arrive wants to
+    /// know whether the wire was quiet or the engine refused what came off it. The rest of the
+    /// block reads zero, which is what an invented number would be worth.
+    const UMAC_MIB_RX_PKT = UMAC + 0x428;
+    const UMAC_MIB_RX_END = UMAC + 0x570;
+    const UMAC_MIB_CTRL = UMAC + 0x580;
     const UMAC_MDIO_CMD = UMAC + 0x614;
     /// The RGMII block, which is what joins the MAC to an external PHY, and the two buffer control
     /// registers that decide whether a status block is there at all.
@@ -268,6 +275,12 @@ pub const Genet = struct {
                 self.word(UMAC_CMD).* = if (held) val & ~(CMD_TX_EN | CMD_RX_EN) else val;
             },
             UMAC_MDIO_CMD => self.mdio(val),
+            // The counters are read-only; the only way to move one is to hold its block in reset.
+            UMAC_MIB_RX_PKT...UMAC_MIB_RX_END => {},
+            UMAC_MIB_CTRL => {
+                self.word(offset).* = val;
+                if (val != 0) self.word(UMAC_MIB_RX_PKT).* = 0;
+            },
             UMAC_MAC0 => {
                 self.word(offset).* = val;
                 self.mac[0] = @truncate(val >> 24);
@@ -470,6 +483,7 @@ pub const Genet = struct {
             self.descWord(RDMA_DESC, index, 0).* = length_status | DESC_OWN;
             self.net.dropRxFrame();
             self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* = (prod +% 1) & 0xffff;
+            self.word(UMAC_MIB_RX_PKT).* +%= 1;
             delivered = true;
         }
         if (delivered) self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << (IRQ1_RX_SHIFT + RX_RING);
