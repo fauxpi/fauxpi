@@ -165,6 +165,12 @@ fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
 /// steps there is nothing to say which image is on it -- a run that looks unchanged is then as
 /// likely to be the old card as a fix that did nothing. Zero when there is no git to ask.
 fn buildStamp(b: *std.Build) u32 {
+    // Asking git which commit this is happens while the build is being configured, and the build
+    // system caches that configuration: it cannot see a side effect it did not perform, so it
+    // served the first answer forever. The stamp froze at the commit that introduced it, and
+    // three cards went to the board announcing a commit they were not built from. Poisoning the
+    // cache costs one configure pass per build, which is nothing beside a stamp that lies.
+    b.graph.poisonCache();
     var code: u8 = 0;
     const sha = b.runAllowFail(&.{ "git", "rev-parse", "--short=7", "HEAD" }, &code, .ignore) catch return 0;
     if (code != 0) return 0;
