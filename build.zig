@@ -83,9 +83,6 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("v3d_oracle_kernel", .{ .root_source_file = v3d_oracle.getOutput() });
     const v3d_oracle_pi3 = addV3dOracleKernel(b, .pi3);
     test_mod.addAnonymousImport("v3d_oracle_kernel_pi3", .{ .root_source_file = v3d_oracle_pi3.getOutput() });
-    const oracle_step = b.step("v3d-oracle", "Build the hardware oracle's kernels (zig-out/integration/oracle-pi*.img)");
-    oracle_step.dependOn(&b.addInstallFile(v3d_oracle.getOutput(), "integration/oracle-pi4.img").step);
-    oracle_step.dependOn(&b.addInstallFile(v3d_oracle_pi3.getOutput(), "integration/oracle-pi3.img").step);
     b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/integration/kernel8.img)")
         .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "integration/kernel8.img").step);
 
@@ -102,10 +99,11 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
 
-    // And the cards those kernels go on, for a real board: the same kernel, plus the firmware the
-    // board's ROM boots from. Written as whole images so that the Raspberry Pi Imager, or dd, can
-    // install one without anybody having to assemble a boot partition by hand.
-    const card_step = b.step("v3d-oracle-card", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*-card.img)");
+    // The cards those kernels go on, which is the only form of them anyone installs: the kernel
+    // plus the firmware the board's ROM boots from, as whole images, so that the Raspberry Pi
+    // Imager or dd can write one without anybody having to assemble a boot partition by hand. A
+    // bare kernel is of no use away from a card, so the build does not offer one.
+    const card_step = b.step("v3d-oracle", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*-card.img)");
     const card_tool = oracleCardTool(b, test_step);
     card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle, .pi4), "integration/oracle-pi4-card.img").step);
     card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle_pi3, .pi3), "integration/oracle-pi3-card.img").step);

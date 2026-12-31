@@ -118,13 +118,15 @@ pub fn main(init: std.process.Init) !u8 {
     const file = try cwd.createFile(io, out, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, image);
-    std.debug.print("wrote {s}: {d} KiB, the oracle for a {s}\n", .{
-        out,
-        image.len >> 10,
+    // The board and the size, and deliberately not `out`: the build hands this a path inside its
+    // cache and installs the result somewhere else afterwards, so naming it here would send people
+    // to a file that is not the one they asked for.
+    std.debug.print("built the oracle card for a {s}: {d} KiB\n", .{
         switch (which) {
             .pi4 => "Raspberry Pi 4 B or 400",
             .pi3 => "Raspberry Pi 3 Model B+",
         },
+        image.len >> 10,
     });
     return 0;
 }
