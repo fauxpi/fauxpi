@@ -99,6 +99,12 @@ pub const RunObserved = struct {
     uart_tx_len: usize = 0,
     /// How many pixels the display is showing that are not black, filled in headless.
     screen_pixels: usize = 0,
+    /// How many bands of lit scanlines it is showing, which is how many rows of text.
+    screen_rows: usize = 0,
+    /// How many of its pixels are green, which is the colour a good reading is drawn in.
+    screen_green: usize = 0,
+    /// How many are the tag's blue, which is the colour that is not itself read backwards.
+    screen_tag_blue: usize = 0,
 
     /// A conversation to have with the guest over its own Ethernet, for a guest that answers
     /// commands rather than reporting: each request is sent as a UDP datagram once the one before
@@ -2017,7 +2023,46 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         // What a test sees of the display. The oracle draws its findings on HDMI for a board that
         // cannot be reached over the wire, and a count of lit pixels is enough to say that the
         // firmware granted a framebuffer and something was drawn into it.
-        if (opts.observed) |o| o.screen_pixels = non_black;
+        //
+        // The bands of lit scanlines are counted too, because that is the number of rows the
+        // report is showing. A count is what a person reads off the screen first, and a report
+        // whose rows go missing at the bottom reads exactly like a board that stopped before
+        // drawing them -- so the count is worth a test of its own.
+        if (opts.observed) |o| {
+            o.screen_pixels = non_black;
+            var bands: usize = 0;
+            var in_band = false;
+            var y: usize = 0;
+            while (y < opts.height) : (y += 1) {
+                var lit = false;
+                for (test_fb[y * opts.width ..][0..opts.width]) |px| {
+                    if ((px & 0x00FF_FFFF) != 0) {
+                        lit = true;
+                        break;
+                    }
+                }
+                if (lit and !in_band) bands += 1;
+                in_band = lit;
+            }
+            o.screen_rows = bands;
+
+            // Pixels drawn in a colour that is not the same read backwards. A count of lit pixels
+            // cannot tell one colour from another, which is how the report's constants came to be
+            // stored back to front and red reached a real board as blue with every test passing --
+            // and green could not have caught it either, green being the middle byte and so the one
+            // byte a red-blue swap leaves alone. The tag is blue and tells them apart.
+            var green: usize = 0;
+            var tag_blue: usize = 0;
+            for (test_fb) |px| {
+                const r = (px >> 16) & 0xff;
+                const g = (px >> 8) & 0xff;
+                const b = px & 0xff;
+                if (g > 0x80 and r < 0x60 and b < 0x60) green += 1;
+                if (b > r + 0x40 and g > 0x40) tag_blue += 1;
+            }
+            o.screen_green = green;
+            o.screen_tag_blue = tag_blue;
+        }
         std.debug.print(
             "  hvs displist=[0x{x},0x{x},0x{x}] active={} non_black_pixels={d}/{d}\n",
             .{
@@ -2217,9 +2262,19 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
 
     // The board also drew all of that on a monitor, which is the output that depends on nothing
     // this image brings up -- and so the only one that can report a failure to bring up Ethernet.
-    // A count of lit pixels says the firmware granted a framebuffer and the rows went into it;
-    // what they say is checked where the glyphs are, not from here.
+    //
+    // Thirteen rows: how far it got, a heartbeat, ten registers off the chip and the address it
+    // was granted. The count is fixed by design, each fact keeping its own row, so that the
+    // number on the screen is never itself a thing to interpret.
     try std.testing.expect(observed.screen_pixels > 10_000);
+    try std.testing.expectEqual(@as(usize, 13), observed.screen_rows);
+
+    // And the colours in the channels they belong in. Every reading on this board is as it should
+    // be, so what is drawn is green and the tags beside it blue; the point of both checks is the
+    // channel, not the amount. Blue is the one that matters: a tag is red when the words of a
+    // colour are stored in the opposite order, and green would look the same either way.
+    try std.testing.expect(observed.screen_green > 1_000);
+    try std.testing.expect(observed.screen_tag_blue > 1_000);
 
     // And what the board said on a serial port nobody has: the link, then the lease. Everything
     // else it knows, it now says over the wire.
@@ -2278,6 +2333,12 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         "fauxpi-oracle pi3 mac=b827eb0003b1 ip=10.0.2.15 port=9000\n",
         observed.heardBeacon(),
     );
+
+    // Four rows where the Pi 4 shows thirteen: how far it got, a heartbeat, the Ethernet chip's
+    // identity and the address. The USB link has nothing else to show -- almost none of it is
+    // ours, being a chip behind a hub behind a host controller, and there is no register window
+    // to read the way there is on the other board.
+    try std.testing.expectEqual(@as(usize, 4), observed.screen_rows);
 
     // V3D 2.1: `02443356` against the Pi 4's `04443356`, and a version word that says 2.1 where
     // the other says 4.2. Reading both boards with one client is the reason the seam between them

@@ -13,6 +13,12 @@
 //!
 //! The rows are drawn large -- each glyph a block of pixels -- because the way this gets read is
 //! somebody looking at a television from the other side of a room, or photographing it.
+//!
+//! Every row has a fixed place on the screen and is rewritten where it stands, rather than being
+//! appended as it is found. A report that scrolls cannot be read: eleven rows where fifteen were
+//! expected means either that the board stopped at the eleventh or that the last four are below
+//! what the monitor shows, and nothing on the screen says which. With a row to a fact the count
+//! never changes, so what changes is only ever the readings.
 
 const mailbox = @import("mailbox.zig");
 
@@ -31,9 +37,28 @@ const scale: u32 = 4;
 const glyph_w: u32 = 8 * scale;
 const glyph_h: u32 = 8 * scale;
 
+/// A margin, because a television that overscans crops the edges of the picture and says nothing
+/// about having done it. `disable_overscan=1` is in the card's config.txt as well; this is the
+/// belt to that brace, and costs a row nobody needed.
+const margin: u32 = 16;
+
+/// How many rows there is room for, which is also how many facts this can carry.
+pub const slots: u32 = (height - margin) / glyph_h;
+
+/// The colours, in the order the firmware was asked to store them.
+///
+/// With `set_pixel_order = 1` a 32-bit pixel is R, G, B, A in memory, so a little-endian store of
+/// a `u32` puts the low byte in the red channel: these read as 0xAABBGGRR, not the 0xAARRGGBB that
+/// a colour constant usually is. Green sits in the middle byte and is the same either way, which is
+/// how the first board to draw a red row showed it in blue and nothing before that looked wrong.
+const black: u32 = 0xff00_0000;
+const tag_colour: u32 = 0xffff_8080; // a soft blue
+const good_colour: u32 = 0xff00_ff00;
+const bad_colour: u32 = 0xff4040_ff;
+
 var frame_at: u32 = 0;
 var pitch: u32 = 0;
-var row: u32 = 0;
+var beats: u32 = 0;
 
 fn word(i: u32) *volatile u32 {
     return @ptrFromInt(message_at + i * 4);
@@ -124,9 +149,18 @@ pub fn clear() void {
     var y: u32 = 0;
     while (y < height) : (y += 1) {
         var x: u32 = 0;
-        while (x < width) : (x += 1) pixel(x, y, 0x0000_0000);
+        while (x < width) : (x += 1) pixel(x, y, black);
     }
-    row = 0;
+}
+
+/// Blanks one row, so that what is written over it does not read as a mixture of the two.
+fn clearRow(slot: u32) void {
+    const at_y = margin + slot * glyph_h;
+    var y: u32 = at_y;
+    while (y < at_y + glyph_h and y < height) : (y += 1) {
+        var x: u32 = margin;
+        while (x < width) : (x += 1) pixel(x, y, black);
+    }
 }
 
 /// The sixteen glyphs, eight by eight, a byte to a scanline with the high bit at the left. Written
@@ -178,13 +212,27 @@ fn drawHex(value: u32, digits: u32, at_x: u32, at_y: u32, colour: u32) void {
     }
 }
 
-/// One line of the report: a tag that says which reading this is, and the reading. Green unless
-/// the caller says otherwise -- a value that is wrong on its face is worth seeing from the door.
-pub fn report(tag: u16, value: u32, good: bool) void {
-    if (!ready()) return;
-    const at_y = row * glyph_h;
-    if (at_y + glyph_h > height) return;
-    drawHex(tag, 4, 0, at_y, 0x0080_80ff);
-    drawHex(value, 8, 5 * glyph_w, at_y, if (good) 0x0000_ff00 else 0x00ff_4040);
-    row += 1;
+/// One line of the report, in the place that line always occupies: a tag saying which reading this
+/// is, and the reading. Green unless the caller says otherwise -- a value that is wrong on its
+/// face is worth seeing from the door.
+pub fn report(slot: u32, tag: u16, value: u32, good: bool) void {
+    if (!ready() or slot >= slots) return;
+    const at_y = margin + slot * glyph_h;
+    clearRow(slot);
+    drawHex(tag, 4, margin, at_y, tag_colour);
+    drawHex(value, 8, margin + 5 * glyph_w, at_y, if (good) good_colour else bad_colour);
+}
+
+/// How far the image has got. A row of registers says what the chip is doing; this says whether
+/// anybody is still asking it, which is the question a board that has stopped cannot answer.
+pub fn phase(which: u32) void {
+    report(0, 0x0000, which, true);
+}
+
+/// A number that goes up. A frozen heartbeat beside a phase is the difference between a board that
+/// is waiting for something and a board that has stopped, and no still picture shows that
+/// otherwise -- which is why eleven rows of perfectly good registers settled nothing.
+pub fn beat() void {
+    beats +%= 1;
+    report(1, 0x00ff, beats, true);
 }

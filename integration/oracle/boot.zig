@@ -26,14 +26,21 @@
 //! serial console anybody can get at. So the image also draws its findings on HDMI, as rows of
 //! `tttt vvvvvvvv`: a tag and a register. The tags are
 //!
-//!     0001  fa11c0de, if the kernel runs and the firmware gave us a framebuffer
+//!     0000  how far the image has got: 1 screen up, 2 bringing the link up, 3 link returned,
+//!           4 asking for an address, 5 got an answer or gave up, 6 serving. A phase that stays
+//!           below 6 is where the board stopped
+//!     00ff  a number that goes up once a second while the board is serving. Frozen beside phase
+//!           6 means the loop itself has stopped; absent means it never reached the loop
 //!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
 //!     0004  TDMA_CTRL, 0005 RDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
 //!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
 //!     0007  RBUF_CTRL, 0008 TBUF_CTRL -- the status blocks, bit 0 each
 //!     0009  the PHY's BMSR over MDIO: bit 2 is the link. ffff means MDIO did not answer
-//!     000a  how many descriptors the transmit DMA has taken, 000b the receive one
+//!     000a  the transmit ring's two indices, handed over in the top half and taken by the chip
+//!           in the bottom. Equal is a chip keeping up; a top half that climbs while the bottom
+//!           stays at zero is a chip that is not running
+//!     000b  the receive ring's, the other way about: what arrived over what has been read
 //!     000c  the address DHCP granted, or zero
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!
@@ -216,9 +223,14 @@ fn serve(ip: [4]u8) noreturn {
     var reply: [1400]u8 = undefined;
     var next = timer.now();
 
+    screen.phase(6);
     while (true) {
         if (timer.expired(next)) {
             beacon(ip);
+            // The screen is brought up to date on the same tick as the beacon: one of the two is
+            // reaching somebody.
+            screen.beat();
+            wire.diagnose();
             next = timer.deadline(beacon_interval_us);
         }
 
@@ -245,7 +257,7 @@ export fn main() callconv(.c) void {
     // the firmware gave us a framebuffer -- which, when a board has said nothing over Ethernet
     // and has no serial anybody can reach, is the fact that was missing.
     if (screen.init()) {
-        screen.report(0x0001, 0xfa11_c0de, true);
+        screen.phase(1);
         puts("SCREEN\n");
     } else {
         puts("TIMEOUT=screen\n");
@@ -255,7 +267,9 @@ export fn main() callconv(.c) void {
     // Ethernet, so until the link is up there is no one to report to and nothing else is worth
     // attempting -- which is also why a failure here is the one failure the board cannot tell
     // anybody about.
+    screen.phase(2);
     const up = wire.init();
+    screen.phase(3);
     wire.diagnose();
     if (!up) {
         puts("TIMEOUT=link\n");
@@ -269,9 +283,10 @@ export fn main() callconv(.c) void {
     // from 0.0.0.0 and a client's stack will take a reply from there -- so this is bounded and its
     // failure is not fatal.
     var ip: [4]u8 = @splat(0);
+    screen.phase(4);
     if (net.dhcpAcquire(recv_limit)) |lease| {
         ip = lease.ip;
-        screen.report(0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
+        screen.report(12, 0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
             (@as(u32, lease.ip[2]) << 8) | lease.ip[3], true);
         puts("DHCP=");
         putDotted(lease.ip);
@@ -282,14 +297,10 @@ export fn main() callconv(.c) void {
             putc('\n');
         }
     } else {
-        screen.report(0x000c, 0, false);
+        screen.report(12, 0x000c, 0, false);
         puts("TIMEOUT=dhcp\n");
     }
-
-    // And the link's own registers again, now that frames have been attempted: the indices in
-    // 000a and 000b move only if the DMA engines took a descriptor, so a second reading says
-    // whether anything happened between the two.
-    wire.diagnose();
+    screen.phase(5);
 
     serve(ip);
 }

@@ -232,7 +232,7 @@ var last_id: u32 = 0;
 /// ours: the chip is behind a hub behind a host controller, and if the identity came back the
 /// control path works end to end.
 pub fn diagnose() void {
-    screen.report(0x0100, last_id, last_id != 0);
+    screen.report(2, 0x0100, last_id, last_id != 0);
 }
 
 pub fn init() bool {

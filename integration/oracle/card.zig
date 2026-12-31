@@ -51,6 +51,10 @@ fn configTxt(board: Board) []const u8 {
         \\# on after the board is the same as no display at all, and the screen is the channel that
         \\# matters most precisely when nothing else is reporting.
         \\hdmi_force_hotplug=1
+        \\# And show the whole picture. A television that overscans crops the edges and says
+        \\# nothing about having done it, so rows drawn at the bottom of the report simply are not
+        \\# there -- which looks exactly like a board that stopped before drawing them.
+        \\disable_overscan=1
         \\
     ;
     return switch (board) {
