@@ -101,6 +101,11 @@ const RING_BUF_SIZE = 0x10;
 const RING_START_ADDR = 0x14;
 const RING_END_ADDR = 0x1c;
 const RING_MBUF_DONE_THRESH = 0x24;
+/// One register, two meanings: on the transmit side it is how fast a ring may send and on the
+/// receive side where flow control kicks in. Both have to be written. Whatever the firmware left
+/// in the transmit one is a rate limit this never asked for.
+const RING_FLOW_PERIOD = 0x28;
+const RING_XON_XOFF = 0x28;
 const RING_WRITE_PTR = 0x2c;
 
 // A DMA block's registers.
@@ -108,6 +113,11 @@ const DMA_RING_CFG = 0x00;
 const DMA_CTRL = 0x04;
 const DMA_STATUS = 0x08;
 const DMA_SCB_BURST_SIZE = 0x0c;
+/// Transmit only: which ring the engine serves when more than one has work, and how they rank.
+const DMA_ARB_CTRL = 0x2c;
+const DMA_PRIORITY_0 = 0x30;
+const DMA_PRIORITY_1 = 0x34;
+const DMA_PRIORITY_2 = 0x38;
 
 /// Turning a DMA engine on, and turning one of its rings on. Both are needed: the engine arbitrates
 /// between rings and will not look at one that is not enabled.
@@ -116,6 +126,20 @@ const DMA_RING_BUF_EN_SHIFT: u5 = 1;
 const DMA_DISABLED: u32 = 1 << 0;
 /// How much the DMA may move in one burst. Zero is not a working value.
 const DMA_BURST: u32 = 0x10;
+
+/// Strict priority: the transmit engine serves the highest-ranked ring that has work.
+///
+/// A mode has to be chosen. The engine arbitrates between seventeen rings whether or not a driver
+/// uses more than one of them, and until it is told how, a ring with frames waiting is not a ring
+/// it will serve: the producer index climbs, the consumer index stays at zero, and every register
+/// that describes the link reads exactly right. That is what a board did for thirty-eight frames.
+const DMA_ARBITER_SP: u32 = 0x02;
+/// Ring 0's rank. The kernel gives queue 0 a one and the rest a zero, so ring 0 wins.
+const DMA_PRIORITY_RING0: u32 = 1;
+/// Where the receive engine asks the other end to pause, and where it lets it go on again,
+/// counted in descriptors out of the two hundred and fifty-six the block holds.
+const DMA_FC_THRESH_LO: u32 = 5;
+const DMA_FC_THRESH_HI: u32 = 16;
 
 // A descriptor's length and status word.
 const DESC_EOP: u32 = 0x4000;
@@ -300,6 +324,18 @@ fn initDma() void {
         ring(rings, idx, RING_WRITE_PTR).* = 0;
     }
 
+    // The two meanings of 0x28. Transmit wants no rate limiting, which is a zero and which the
+    // kernel writes for ring 0 and only ring 0; receive wants the two water marks.
+    ring(TDMA_RINGS, tx_ring, RING_FLOW_PERIOD).* = 0;
+    ring(RDMA_RINGS, rx_ring, RING_XON_XOFF).* = (DMA_FC_THRESH_LO << 16) | DMA_FC_THRESH_HI;
+
+    // How the transmit engine chooses a ring. Nothing here uses a second one, but the engine does
+    // not know that, and an arbiter left in whatever state the firmware wanted serves nobody.
+    reg(TDMA_REGS + DMA_ARB_CTRL).* = DMA_ARBITER_SP;
+    reg(TDMA_REGS + DMA_PRIORITY_0).* = DMA_PRIORITY_RING0;
+    reg(TDMA_REGS + DMA_PRIORITY_1).* = 0;
+    reg(TDMA_REGS + DMA_PRIORITY_2).* = 0;
+
     var i: u32 = 0;
     while (i < rx_count) : (i += 1) {
         desc(RDMA_DESC, i, 1).* = rx_bufs + i * rx_stride;
@@ -327,6 +363,16 @@ pub fn diagnose() void {
 
     // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
     // it means the chip is there but its MDIO is not, and no amount of DMA will help.
+    // What the transmit engine itself is doing, for the case the indices have already shown: a
+    // ring with frames on it that the chip never takes. The status says whether the engine is
+    // running at all and the arbiter whether it has been told how to choose a ring; the pointers
+    // are the engine's own place in the descriptor block, and a read pointer still at the start
+    // is an engine that has not fetched a single descriptor.
+    const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
+    screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_ARB_CTRL).* & 0xffff), tstatus & DMA_DISABLED == 0);
+    const read_ptr = ring(TDMA_RINGS, tx_ring, RING_POINTER).* & 0xffff;
+    screen.report(16, 0x0010, (read_ptr << 16) | (ring(TDMA_RINGS, tx_ring, RING_WRITE_PTR).* & 0xffff), read_ptr != 0);
+
     const bmsr = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
     screen.report(9, 0x0009, bmsr, bmsr != 0xffff and bmsr & BMSR_LINK != 0);
 

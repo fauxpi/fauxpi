@@ -2243,6 +2243,12 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
         .sd_image = card,
         .board_model = .pi_4_b,
         .headless = true,
+        // The picture a real board turned out to have, which it reports in row 000d: the oracle
+        // asks for no size and takes the firmware's own, and on a Pi 400 that is 640 by 480. A
+        // simulator showing a different picture draws a report nobody can hold up against a
+        // photograph of the board.
+        .width = 640,
+        .height = 480,
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
@@ -2291,21 +2297,24 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // The board also drew all of that on a monitor, which is the output that depends on nothing
     // this image brings up -- and so the only one that can report a failure to bring up Ethernet.
     //
-    // Fifteen rows: how far it got, a heartbeat, ten registers off the chip, the address it was
-    // granted, and the size and pitch of the picture the firmware turned out to have. The count is
-    // fixed by design, each fact keeping its own row, so that the number on the screen is never
-    // itself a thing to interpret.
+    // Seventeen rows: how far it got, a heartbeat, twelve registers off the chip, the address it
+    // was granted, and the size and pitch of the picture the firmware turned out to have. The
+    // count is fixed by design, each fact keeping its own row, so that the number on the screen is
+    // never itself a thing to interpret.
     // Almost the whole screen is lit, because the background is painted rather than left black.
     // That is the check that the firmware granted a framebuffer and this image filled it, which is
     // the one thing a person can tell from the other side of a room with nothing else working.
-    try std.testing.expect(observed.screen_pixels > 500_000);
-    try std.testing.expectEqual(@as(usize, 15), observed.screen_rows);
-    // A row has to be worth a twenty-fourth of the picture's height. This is the one thing the
-    // screen's own geometry has to get right that no count of pixels or of rows can see: the
-    // report is sized from the picture so that it reads the same on any display the firmware
-    // happens to have brought up, and a dot fixed at four pixels fails here by a few scanlines.
-    // 720 is the headless display's height, which is the picture the oracle adopts here.
-    try std.testing.expect(observed.screen_row_px * 24 >= 720);
+    try std.testing.expect(observed.screen_pixels > 250_000);
+    try std.testing.expectEqual(@as(usize, 17), observed.screen_rows);
+    // A row has to be worth between a twenty-fourth and a twentieth of the picture's height, and
+    // both halves of that are requirements: smaller and nobody reads it from across a room,
+    // larger and the rows below it run off the bottom. This is the one thing the screen's
+    // geometry has to get right that no count of pixels or of rows can see, because the report is
+    // sized from the picture rather than fixed -- and a dot fixed at four pixels, which is what
+    // the first screens drew, is too large here and fails the second half.
+    // 480 is the headless display's height, which is the picture the oracle adopts.
+    try std.testing.expect(observed.screen_row_px * 24 >= 480);
+    try std.testing.expect(observed.screen_row_px * 20 <= 480);
 
     // And the colours in the channels they belong in. Every reading on this board is as it should
     // be, so what is drawn is green and the tags beside it blue; the point of both checks is the
@@ -2358,6 +2367,8 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         .sd_image = card,
         .board_model = .pi_3_b_plus,
         .headless = true,
+        .width = 640,
+        .height = 480,
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
@@ -2372,7 +2383,7 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         observed.heardBeacon(),
     );
 
-    // Six rows where the Pi 4 shows fifteen: how far it got, a heartbeat, the Ethernet chip's
+    // Six rows where the Pi 4 shows seventeen: how far it got, a heartbeat, the Ethernet chip's
     // identity, the address, and the picture's size and pitch. The USB link has nothing else to
     // show -- almost none of it is ours, being a chip behind a hub behind a host controller, and
     // there is no register window to read the way there is on the other board.
