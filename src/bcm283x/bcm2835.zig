@@ -31,6 +31,7 @@ const bus_log = @import("../devices/bus_log.zig");
 const audio_mod = @import("audio.zig");
 const pwm_mod = @import("pwm.zig");
 const gic_mod = @import("gic400.zig");
+const net_mod = @import("../usb/net.zig");
 const genet_mod = @import("genet.zig");
 const pcie_mod = @import("pcie.zig");
 const xhci_mod = @import("../usb/xhci.zig");
@@ -2375,6 +2376,13 @@ pub const Bcm2835 = struct {
     /// Hands GENET whatever the virtual network has for it, and tells the GIC whether it is
     /// asking for its line. The chip is not on the `armctrl` banks the other peripherals report
     /// through -- a Pi 4's device tree wires it straight to the GIC -- so its line is its own.
+    /// The virtual network the guest's Ethernet is on, whichever Ethernet the board has: a Pi 4's
+    /// is in the GENET and every earlier board's behind the USB hub. One accessor, so that a test
+    /// which drives a guest over the wire does not have to know which board it booted.
+    pub fn guestNetwork(self: *Bcm2835) *net_mod.VirtualNetwork {
+        return if (self.soc.hasGenet()) &self.genet.net else &self.usb.hid.net;
+    }
+
     pub fn pollGenet(self: *Bcm2835) void {
         if (!self.soc.hasGenet()) return;
         self.genet.poll(self.vc_ram);

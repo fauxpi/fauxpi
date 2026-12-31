@@ -135,6 +135,10 @@ pub const VirtualNetwork = struct {
     /// How many of `connects` have not been taken from it
     connects_pending: usize = 0,
 
+    /// See `setTap`.
+    tap: ?*const fn (ctx: *anyopaque, frame: []const u8) void = null,
+    tap_ctx: ?*anyopaque = null,
+
     pub const ConnectDone = union(enum) {
         done: Connected,
     };
@@ -198,6 +202,14 @@ pub const VirtualNetwork = struct {
         s.* = .{};
     }
 
+    /// A test's wire tap: every frame the guest sends, as it sent it. Nothing in the simulator
+    /// proper sets this, and it is left out of the window entirely -- it exists so that a test can
+    /// assert on what a guest transmitted rather than on what this stack decided to do with it.
+    pub fn setTap(self: *VirtualNetwork, ctx: *anyopaque, tap: *const fn (ctx: *anyopaque, frame: []const u8) void) void {
+        self.tap_ctx = ctx;
+        self.tap = tap;
+    }
+
     pub fn hasRxFrame(self: *const VirtualNetwork) bool {
         return self.rx_count > 0;
     }
@@ -235,6 +247,11 @@ pub const VirtualNetwork = struct {
 
     /// Processes a complete Ethernet frame transmitted by the guest over USB Bulk OUT.
     pub fn handleTxFrame(self: *VirtualNetwork, frame: []const u8) void {
+        // Shown to the tap before anything is made of it. A test that drives a bare-metal guest
+        // has to see what the guest actually put on the wire: this stack is a NAT, so a datagram
+        // it understands is forwarded to a real socket on the host and one it does not is dropped,
+        // and in neither case is the frame itself still available to look at afterwards.
+        if (self.tap) |tap| tap(self.tap_ctx.?, frame);
         if (frame.len < 14) return;
         const src_mac = frame[6..12];
         if ((src_mac[0] & 1) == 0) {
