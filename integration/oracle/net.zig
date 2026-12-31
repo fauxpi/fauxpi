@@ -16,6 +16,7 @@
 
 const wire = @import("wire.zig");
 const dhcp = @import("dhcp.zig");
+const screen = @import("screen.zig");
 
 pub const broadcast_mac: [6]u8 = @splat(0xff);
 pub const broadcast_ip: [4]u8 = @splat(0xff);
@@ -153,6 +154,15 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
     var offered = false;
     var spins: u32 = 0;
     while (spins < spin_limit) : (spins += 1) {
+        // Say something while waiting. This wait is the longest thing the board does before it
+        // starts serving, and a board part-way through it looks exactly like a board that has
+        // stopped: the rows above were drawn before the first frame went out and will not change
+        // again by themselves. A beat every so often separates the two, and refreshing the two
+        // index rows says whether the chip is taking what it is handed while nobody is listening.
+        if (spins % 0x1_0000 == 0) {
+            wire.diagnose();
+            screen.beat();
+        }
         const got = wire.recv(&buf) orelse continue;
         const payload = udpPayload(got, dhcp.client_port) orelse continue;
         const reply = dhcp.parse(payload, wire.mac) orelse continue;

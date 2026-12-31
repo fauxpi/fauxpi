@@ -86,8 +86,18 @@ pub fn build(b: *std.Build) void {
     b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/integration/kernel8.img)")
         .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "integration/kernel8.img").step);
 
+    // Running one test rather than all of them. The suite is minutes long because several of its
+    // cases boot a whole board, so iterating on one of those without a way to name it means
+    // waiting out every other case to see the one line that changed.
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Only run tests whose name contains this",
+    ) orelse &.{};
+
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
+        .filters = test_filters,
         // See the `use_llvm` comment on `exe` (https://codeberg.org/ziglang/zig/issues/37289).
         .use_llvm = true,
     });

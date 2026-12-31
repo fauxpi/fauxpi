@@ -107,6 +107,14 @@ pub const RunObserved = struct {
     screen_green: usize = 0,
     /// How many are the tag's blue, which is the colour that is not itself read backwards.
     screen_tag_blue: usize = 0,
+    /// Pixels the report drew in its colour for a reading that is wrong. Counting these is what
+    /// makes a test fail when the board gets as far as drawing and the thing it drew is bad news:
+    /// the number of rows and the amount of green both survive a report that is all complaint.
+    screen_red: usize = 0,
+    /// Which rows carried that colour, one bit each, counted from the top. A reading is the only
+    /// thing the oracle produces, and whether a particular one is good is the only question worth
+    /// asking of it; a count of red pixels says a report is unhappy without saying about what.
+    screen_bad_rows: u32 = 0,
 
     /// A conversation to have with the guest over its own Ethernet, for a guest that answers
     /// commands rather than reporting: each request is sent as a UDP datagram once the one before
@@ -2048,31 +2056,37 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             var band_px: usize = 0;
             var tallest: usize = 0;
             var in_band = false;
+            var bad_rows: u32 = 0;
             var y: usize = 0;
             while (y < opts.height) : (y += 1) {
                 var texty = false;
+                var redy = false;
                 for (test_fb[y * opts.width ..][0..opts.width]) |px| {
                     const r = (px >> 16) & 0xff;
                     const g = (px >> 8) & 0xff;
                     const b = px & 0xff;
+                    if (r > 0xc0 and g < 0x80 and b < 0x80) redy = true;
                     if (g > 0x80 and r < 0xc0) {
                         texty = true;
-                        break;
-                    }
-                    if (b > 0xc0 and r < 0xc0) {
+                    } else if (b > 0xc0 and r < 0xc0) {
                         texty = true;
-                        break;
                     }
+                    if (texty and redy) break;
                 }
                 if (texty and !in_band) bands += 1;
                 if (texty) {
                     band_px += 1;
                     if (band_px > tallest) tallest = band_px;
+                    // Which row this is, counted the way a person counts them down the screen,
+                    // so that a test can name the reading it cares about rather than only say
+                    // that something somewhere is wrong.
+                    if (redy and bands <= 32) bad_rows |= @as(u32, 1) << @intCast(bands - 1);
                 } else band_px = 0;
                 in_band = texty;
             }
             o.screen_rows = bands;
             o.screen_row_px = tallest;
+            o.screen_bad_rows = bad_rows;
 
             // Pixels drawn in a colour that is not the same read backwards. A count of lit pixels
             // cannot tell one colour from another, which is how the report's constants came to be
@@ -2081,15 +2095,18 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
             // byte a red-blue swap leaves alone. The tag is blue and tells them apart.
             var green: usize = 0;
             var tag_blue: usize = 0;
+            var red: usize = 0;
             for (test_fb) |px| {
                 const r = (px >> 16) & 0xff;
                 const g = (px >> 8) & 0xff;
                 const b = px & 0xff;
                 if (g > 0x80 and r < 0x60 and b < 0x60) green += 1;
                 if (b > r + 0x40 and g > 0x40) tag_blue += 1;
+                if (r > 0xc0 and g < 0x80 and b < 0x80) red += 1;
             }
             o.screen_green = green;
             o.screen_tag_blue = tag_blue;
+            o.screen_red = red;
         }
         std.debug.print(
             "  hvs displist=[0x{x},0x{x},0x{x}] active={} non_black_pixels={d}/{d}\n",
@@ -2323,6 +2340,15 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     try std.testing.expect(observed.screen_green > 1_000);
     try std.testing.expect(observed.screen_tag_blue > 1_000);
 
+    // And not one reading comes back bad. Counting pixels cannot say this: a report whose every
+    // network row is a complaint still has nine happy rows above them, which is green enough to
+    // pass any threshold, and that is how a transmit path that moved nothing went on passing. The
+    // rows themselves have to be named. Bit 16 is the one exception, and an honest one: it is the
+    // transmit engine's own read pointer into the descriptor block, which this simulator does not
+    // model at all, so it reads zero here however well the rest works.
+    const read_pointer_row: u32 = 1 << 16;
+    try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows & ~read_pointer_row);
+
     // And what the board said on a serial port nobody has: the link, then the lease. Everything
     // else it knows, it now says over the wire.
     try std.testing.expectEqualStrings(
@@ -2388,6 +2414,8 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
     // show -- almost none of it is ours, being a chip behind a hub behind a host controller, and
     // there is no register window to read the way there is on the other board.
     try std.testing.expectEqual(@as(usize, 6), observed.screen_rows);
+    // Every row of the Pi 3's report is good news, there being no read pointer among them.
+    try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows);
 
     // V3D 2.1: `02443356` against the Pi 4's `04443356`, and a version word that says 2.1 where
     // the other says 4.2. Reading both boards with one client is the reason the seam between them
