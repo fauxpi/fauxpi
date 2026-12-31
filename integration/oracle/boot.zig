@@ -58,6 +58,11 @@
 //!     0010  the transmit engine's read pointer into the descriptor block, and below it which
 //!           rings it has been configured for. A read pointer still at zero has fetched nothing
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
+//!     00f1  a fault was taken, and this is `ESR_EL1`: what kind. These three rows appear only
+//!           when something has gone wrong, in place of the three below the top, and the board
+//!           stops as soon as they are drawn
+//!     00f2  `FAR_EL1`: the address the faulting access asked for
+//!     00f3  `ELR_EL1`: the instruction that asked, which the image's disassembly names
 //!
 //! Rows are green when the value is what it should be and red when it is not, so the shape of the
 //! answer carries from across a room before any of it is read.
@@ -121,6 +126,15 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
         \\ eret
         \\
         \\1:
+        // Somewhere to go when something goes wrong. With no vectors installed a fault branches
+        // into whatever the firmware left in VBAR_EL1, which on a board with nothing to print to
+        // is indistinguishable from a halt: the screen keeps its last picture and the image is
+        // never heard from again. That is how two bugs here were found by elimination rather
+        // than read off, and it is a cost this pays once.
+        \\ adrp x0, __vectors
+        \\ add x0, x0, #:lo12:__vectors
+        \\ msr vbar_el1, x0
+        \\ isb
         // Only the first core goes on; the firmware releases all four at one address, and four
         // cores writing one UART would interleave their lines.
         \\ mrs x0, mpidr_el1
@@ -153,6 +167,75 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
         :
         : [main] "S" (&main),
     );
+}
+
+/// Where every exception lands. All sixteen entries go to one place: which of them was taken says
+/// only where the fault came from, and `ESR_EL1` says what it was, which is the more useful half.
+/// The architecture wants the table 2048-byte aligned and each entry 128 bytes long, which is what
+/// the padding is for; the linker script gives the section the alignment, since a `.balign` here
+/// would only move the table away from the symbol `VBAR_EL1` is given.
+export fn __vectors() linksection(".vectors") callconv(.naked) noreturn {
+    asm volatile (
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        \\ b %[fault]
+        \\ .balign 128
+        :
+        : [fault] "S" (&faulted),
+    );
+}
+
+/// Draws the fault and stops. The three registers are the whole of what the processor is willing
+/// to say: `ESR_EL1` is the class of fault (0x96000021 and its neighbours are an alignment fault
+/// on a data access, 0x02000000 an instruction that does not exist), `FAR_EL1` the address asked
+/// for, and `ELR_EL1` the instruction that asked. An address in `ELR_EL1` can be looked up in the
+/// image's disassembly, which turns a board that stopped into a line of source.
+///
+/// The rows land on top of the beat and the two registers under it, which are the least worth
+/// keeping once something has gone wrong -- and never on the row above them, so that a board which
+/// faults still says which image it was running.
+fn faulted() callconv(.c) noreturn {
+    const esr = asm volatile ("mrs %[out], esr_el1"
+        : [out] "=r" (-> u64),
+    );
+    const far = asm volatile ("mrs %[out], far_el1"
+        : [out] "=r" (-> u64),
+    );
+    const elr = asm volatile ("mrs %[out], elr_el1"
+        : [out] "=r" (-> u64),
+    );
+    screen.report(2, 0x00f1, @truncate(esr), false);
+    screen.report(3, 0x00f2, @truncate(far), false);
+    screen.report(4, 0x00f3, @truncate(elr), false);
+    while (true) asm volatile ("wfe");
 }
 
 fn mmio(at: u32) *volatile u32 {

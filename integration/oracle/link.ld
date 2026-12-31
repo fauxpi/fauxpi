@@ -10,6 +10,12 @@ SECTIONS
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
+    /* The exception vectors, which VBAR_EL1 points at and the architecture requires to be aligned
+       to 2048 bytes. Their own section, because `.text.*` above would otherwise swallow them and
+       put them wherever they fell. */
+    .vectors : ALIGN(2048) {
+        KEEP(*(.vectors))
+    }
     .rodata : ALIGN(16) {
         *(.rodata .rodata.*)
     }
