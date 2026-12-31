@@ -83,8 +83,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("v3d_oracle_kernel", .{ .root_source_file = v3d_oracle.getOutput() });
     const v3d_oracle_pi3 = addV3dOracleKernel(b, .pi3);
     test_mod.addAnonymousImport("v3d_oracle_kernel_pi3", .{ .root_source_file = v3d_oracle_pi3.getOutput() });
-    const oracle_step = b.step("v3d-oracle", "Build the hardware oracle's kernels (zig-out/integration/oracle*.img)");
-    oracle_step.dependOn(&b.addInstallFile(v3d_oracle.getOutput(), "integration/oracle.img").step);
+    const oracle_step = b.step("v3d-oracle", "Build the hardware oracle's kernels (zig-out/integration/oracle-pi*.img)");
+    oracle_step.dependOn(&b.addInstallFile(v3d_oracle.getOutput(), "integration/oracle-pi4.img").step);
     oracle_step.dependOn(&b.addInstallFile(v3d_oracle_pi3.getOutput(), "integration/oracle-pi3.img").step);
     b.step("pi4-kernel", "Build the Pi 4 boot test's kernel (zig-out/integration/kernel8.img)")
         .dependOn(&b.addInstallFile(pi4_kernel.getOutput(), "integration/kernel8.img").step);
@@ -101,6 +101,14 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // And the cards those kernels go on, for a real board: the same kernel, plus the firmware the
+    // board's ROM boots from. Written as whole images so that the Raspberry Pi Imager, or dd, can
+    // install one without anybody having to assemble a boot partition by hand.
+    const card_step = b.step("v3d-oracle-card", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*-card.img)");
+    const card_tool = oracleCardTool(b, test_step);
+    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle, .pi4), "integration/oracle-pi4-card.img").step);
+    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle_pi3, .pi3), "integration/oracle-pi3-card.img").step);
 
     // The integration tests' QPU programs: each encodes (one that doesn't would panic on the
     // board).
@@ -154,7 +162,7 @@ fn addV3dOracleKernel(b: *std.Build, which: enum { pi4, pi3 }) *std.Build.Step.O
     mod.addOptions("board_options", board_options);
     const guest = b.addExecutable(.{
         .name = switch (which) {
-            .pi4 => "fauxpi-v3d-oracle",
+            .pi4 => "fauxpi-v3d-oracle-pi4",
             .pi3 => "fauxpi-v3d-oracle-pi3",
         },
         .root_module = mod,
@@ -168,6 +176,50 @@ fn addV3dOracleKernel(b: *std.Build, which: enum { pi4, pi3 }) *std.Build.Step.O
 /// CPU, the DMA engine, V3D and the HVS, a Linux init that tests the same through a real kernel,
 /// and a runner that boots them in FauxPi (headless, a test a boot), checks each finished and
 /// reports where the time went, as JSON. `zig build integration -- --help` says how to use them.
+/// The program that writes an oracle card, and its own tests, which `zig build test` runs: what
+/// goes on a card is decided here and nowhere a boot can reach.
+fn oracleCardTool(b: *std.Build, test_step: *std.Build.Step) *std.Build.Step.Compile {
+    const host = b.graph.host;
+    const mod = b.createModule(.{
+        .root_source_file = b.path("integration/oracle/card.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    });
+    mod.addImport("firmware", b.createModule(.{
+        .root_source_file = b.path("integration/firmware.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    }));
+    mod.addImport("mkimage", b.createModule(.{
+        .root_source_file = b.path("integration/mkimage.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    }));
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    return b.addExecutable(.{ .name = "fauxpi-oracle-card", .root_module = mod });
+}
+
+/// The card image for one board's oracle: its kernel, a config.txt and Raspberry Pi's firmware.
+///
+/// The firmware is downloaded (once, into ~/.cache/fauxpi-integration) rather than kept in the
+/// repository, because it is Broadcom's to license and not ours to redistribute at will. So this
+/// step, alone among the build's steps, wants a network the first time it runs.
+fn oracleCard(b: *std.Build, tool: *std.Build.Step.Compile, kernel: *std.Build.Step.ObjCopy, which: enum { pi4, pi3 }) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    // Say what is being downloaded while it downloads. Captured output would be held back until
+    // the step ended and then framed as a failed command, which is the opposite of both.
+    run.stdio = .inherit;
+    run.addArg(switch (which) {
+        .pi4 => "--board=pi4",
+        .pi3 => "--board=pi3",
+    });
+    run.addPrefixedFileArg("--kernel=", kernel.getOutput());
+    return run.addPrefixedOutputFileArg("--out=", switch (which) {
+        .pi4 => "oracle-pi4-card.img",
+        .pi3 => "oracle-pi3-card.img",
+    });
+}
+
 fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
     const tests_mod = b.createModule(.{ .root_source_file = b.path("integration/tests.zig") });
 
@@ -253,6 +305,11 @@ fn addIntegration(b: *std.Build, fauxpi: *std.Build.Step.Compile, test_step: *st
         .optimize = .ReleaseSafe,
     });
     runner_mod.addImport("integration_tests", tests_mod);
+    runner_mod.addImport("firmware", b.createModule(.{
+        .root_source_file = b.path("integration/firmware.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    }));
     const runner = b.addExecutable(.{ .name = "fauxpi-integration", .root_module = runner_mod });
 
     const run = b.addRunArtifact(runner);
