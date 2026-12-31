@@ -119,7 +119,13 @@ pub const Mmu = struct {
     scr_el3: u64 = (1 << 10) | (1 << 8) | (1 << 0), // RW=1, HCE=1, NS=1
     cptr_el2: u64 = 0,
     cptr_el3: u64 = 0,
-    cpacr_el1: u64 = 3 << 20, // FPEN=0b11
+    /// Zero at reset, as the architecture says: FPEN=0b00 traps every access to a floating-point
+    /// or SIMD register. This simulator does not act on it -- the check would have to sit inside
+    /// the decoded-instruction cache and the JIT's traces, and until it does, FP works here
+    /// whatever this says. The value is still worth being right, because a guest that reads it to
+    /// decide whether to turn FP on is told the truth, and one that skipped the write on the
+    /// strength of the old 0b11 found out on a real board instead.
+    cpacr_el1: u64 = 0,
     tpidr_el0: u64 = 0,
     tpidrro_el0: u64 = 0,
     tpidr_el1: u64 = 0,
