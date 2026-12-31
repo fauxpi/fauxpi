@@ -378,8 +378,11 @@ pub fn diagnose() void {
     screen.report(4, 0x0004, reg(TDMA_REGS + DMA_CTRL).*, reg(TDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
     screen.report(5, 0x0005, reg(RDMA_REGS + DMA_CTRL).*, reg(RDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
     screen.report(6, 0x0006, reg(EXT_RGMII_OOB_CTRL).*, reg(EXT_RGMII_OOB_CTRL).* & RGMII_MODE_EN != 0);
-    screen.report(7, 0x0007, reg(RBUF_CTRL).*, reg(RBUF_CTRL).* & RBUF_64B_EN != 0);
-    screen.report(8, 0x0008, reg(TBUF_CTRL).*, reg(TBUF_CTRL).* & TBUF_64B_EN != 0);
+    // Both buffer blocks on one row, receive above transmit, because each is one interesting bit
+    // and a row is the scarcest thing on a 640 by 480 picture.
+    const rbuf = reg(RBUF_CTRL).*;
+    const tbuf = reg(TBUF_CTRL).*;
+    screen.report(7, 0x0007, ((rbuf & 0xffff) << 16) | (tbuf & 0xffff), rbuf & RBUF_64B_EN != 0 and tbuf & TBUF_64B_EN != 0);
 
     // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
     // it means the chip is there but its MDIO is not, and no amount of DMA will help.

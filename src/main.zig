@@ -2413,7 +2413,7 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
     // identity, the address, and the picture's size and pitch. The USB link has nothing else to
     // show -- almost none of it is ours, being a chip behind a hub behind a host controller, and
     // there is no register window to read the way there is on the other board.
-    try std.testing.expectEqual(@as(usize, 6), observed.screen_rows);
+    try std.testing.expectEqual(@as(usize, 7), observed.screen_rows);
     // Every row of the Pi 3's report is good news, there being no read pointer among them.
     try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows);
 

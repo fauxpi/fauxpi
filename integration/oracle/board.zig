@@ -12,6 +12,11 @@
 
 const options = @import("board_options");
 
+/// Which commit this image was built from: seven hex digits of it, then `d` if the tree was
+/// dirty. Drawn on the screen so that a card in a board can be told from the card before it,
+/// which is otherwise a thing nobody can check from across a room.
+pub const stamp: u32 = options.stamp;
+
 pub const Which = enum { pi4, pi3 };
 
 pub const which: Which = if (options.pi4) .pi4 else .pi3;

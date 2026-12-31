@@ -41,7 +41,8 @@
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
 //!     0004  TDMA_CTRL, 0005 RDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
 //!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
-//!     0007  RBUF_CTRL, 0008 TBUF_CTRL -- the status blocks, bit 0 each
+//!     0007  `RBUF_CTRL` in the top half and `TBUF_CTRL` in the bottom -- the status blocks,
+//!           bit 0 of each, on one row because each is worth one bit and rows are scarce
 //!     0009  the PHY's BMSR over MDIO: bit 2 is the link. ffff means MDIO did not answer
 //!     000a  the transmit ring's two indices, handed over in the top half and taken by the chip
 //!           in the bottom. Equal is a chip keeping up; a top half that climbs while the bottom
@@ -375,6 +376,12 @@ export fn main() callconv(.c) void {
         // What the firmware's own picture turned out to be. Adopted rather than asked for, so this
         // is the one thing about the report that nothing else can report.
         screen.describe();
+        // Which image this is, before anything else is attempted. It is the one row that is worth
+        // drawing even if everything below it fails, and the first one to read when a board looks
+        // the same as it did before a fix.
+        // Green whatever it says. A dirty tree is not a reading that is wrong, and a row whose
+        // colour depended on it would turn the whole suite red for anyone with an unsaved edit.
+        screen.report(8, 0x0001, board.stamp, true);
         puts("SCREEN\n");
     } else {
         puts("TIMEOUT=screen\n");

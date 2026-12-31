@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     // plus the firmware the board's ROM boots from, as whole images, so that the Raspberry Pi
     // Imager or dd can write one without anybody having to assemble a boot partition by hand. A
     // bare kernel is of no use away from a card, so the build does not offer one.
-    const card_step = b.step("v3d-oracle", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*-card.img)");
+    const card_step = b.step("v3d-oracle", "Build the hardware oracle's SD card images (zig-out/integration/oracle-pi*.img)");
     // The command language the board answers, tested on the host: its parser and its whole command
     // set run against a fake bus, so what the board does with a datagram is checked without a boot.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -123,8 +123,8 @@ pub fn build(b: *std.Build) void {
     }) })).step);
 
     const card_tool = oracleCardTool(b, test_step);
-    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle, .pi4), "integration/oracle-pi4-card.img").step);
-    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle_pi3, .pi3), "integration/oracle-pi3-card.img").step);
+    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle, .pi4), "integration/oracle-pi4.img").step);
+    card_step.dependOn(&b.addInstallFile(oracleCard(b, card_tool, v3d_oracle_pi3, .pi3), "integration/oracle-pi3.img").step);
 
     // And the program that drives a board once one is running, which is the other half of the
     // same thing: the card holds no script, so without this there is nothing to ask it anything
@@ -159,6 +159,21 @@ fn addPi4BootKernel(b: *std.Build) *std.Build.Step.ObjCopy {
     return b.addObjCopy(guest.getEmittedBin(), .{ .format = .binary, .basename = "kernel8.img" });
 }
 
+/// Which commit an oracle image was built from, as one 32-bit number the board can draw: seven
+/// hex digits of HEAD, then a nibble that is `d` when the tree had uncommitted changes and `0`
+/// when it did not. A card is flashed, carried to a board and photographed, and between those
+/// steps there is nothing to say which image is on it -- a run that looks unchanged is then as
+/// likely to be the old card as a fix that did nothing. Zero when there is no git to ask.
+fn buildStamp(b: *std.Build) u32 {
+    var code: u8 = 0;
+    const sha = b.runAllowFail(&.{ "git", "rev-parse", "--short=7", "HEAD" }, &code, .ignore) catch return 0;
+    if (code != 0) return 0;
+    const bits = std.fmt.parseInt(u28, std.mem.trim(u8, sha, " \n\r\t"), 16) catch return 0;
+    const status = b.runAllowFail(&.{ "git", "status", "--porcelain" }, &code, .ignore) catch return @as(u32, bits) << 4;
+    const dirty: u32 = if (code == 0 and std.mem.trim(u8, status, " \n\r\t").len != 0) 0xd else 0;
+    return (@as(u32, bits) << 4) | dirty;
+}
+
 /// The hardware oracle's guest (integration/oracle): a bare-metal `kernel8.img` for a BCM2711 that
 /// powers the V3D up and reports what it says it is. It is built the same way as the boot test's
 /// kernel because it is meant to run in the same two places -- here, and on a real board.
@@ -191,6 +206,7 @@ fn addV3dOracleKernel(b: *std.Build, which: enum { pi4, pi3 }) *std.Build.Step.O
     });
     const board_options = b.addOptions();
     board_options.addOption(bool, "pi4", which == .pi4);
+    board_options.addOption(u32, "stamp", buildStamp(b));
     mod.addOptions("board_options", board_options);
     const guest = b.addExecutable(.{
         .name = switch (which) {
@@ -265,8 +281,8 @@ fn oracleCard(b: *std.Build, tool: *std.Build.Step.Compile, kernel: *std.Build.S
     });
     run.addPrefixedFileArg("--kernel=", kernel.getOutput());
     return run.addPrefixedOutputFileArg("--out=", switch (which) {
-        .pi4 => "oracle-pi4-card.img",
-        .pi3 => "oracle-pi3-card.img",
+        .pi4 => "oracle-pi4.img",
+        .pi3 => "oracle-pi3.img",
     });
 }
 
