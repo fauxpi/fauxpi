@@ -221,6 +221,22 @@ fn arpForGateway() void {
 
 /// Gets an address and sends everything said so far to whoever is listening. This is the point of
 /// the image: on the real board nothing above has been seen by anyone until this works.
+/// Says what was found before there is any address to say it from.
+///
+/// Every register this image exists to read has been read by the time the link comes up, so
+/// holding the report back until a DHCP server answers makes the measurement hostage to a lease --
+/// and a board that never gets one would sit there having learnt the answer and told nobody. A
+/// host with no address may send from 0.0.0.0, which is the road DHCP's own first datagram takes,
+/// so the report takes it too: a broadcast to the same port the later one uses, so that one filter
+/// finds the board whether or not it is ever given an address.
+///
+/// The later report is still worth sending. This one cannot say what the lease was, and a second
+/// copy from a real address is also the proof that the address works.
+fn announce() void {
+    net.sendUdp(@splat(0), net.broadcast_ip, report_port, report_port, uart.log());
+    puts("ANNOUNCED\n");
+}
+
 fn reportHome() void {
     const lease = net.dhcpAcquire(recv_limit) orelse {
         puts("TIMEOUT=dhcp\n");
@@ -309,6 +325,7 @@ export fn main() callconv(.c) void {
     // one exchange shows both directions working without IP, UDP or DHCP above them -- the
     // smallest thing that can fail for a real reason.
     if (wire.init()) {
+        announce();
         arpForGateway();
         reportHome();
     }

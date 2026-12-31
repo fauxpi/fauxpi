@@ -2065,6 +2065,10 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
     // with no serial console the user can reach has to say what it found over Ethernet, and a
     // driver that only appears to send is the failure that would waste a trip to the hardware.
     //
+    // ANNOUNCED is the GPU report leaving before any of that, from 0.0.0.0: the measurement is
+    // complete before the link is, and a board that never gets a lease would otherwise have found
+    // the answer and told nobody.
+    //
     // DHCP is the address being granted, which takes four messages and so proves UDP in both
     // directions: the server parsed what was sent, which a wrong length or checksum would have
     // stopped. REPORTED is the report itself leaving as a datagram. ROUTER repeating the address
@@ -2085,6 +2089,7 @@ test "a bare-metal guest powers the V3D up and reads back what it is" {
         \\GRAFX_OFF=00000010
         \\GRAFX_BACK=000000ff
         \\IDENT0_AGAIN=04443356
+        \\ANNOUNCED
         \\ARP_REPLY=52:55:0a:00:02:02
         \\DHCP=10.0.2.15
         \\MASK=255.255.255.0
@@ -2144,6 +2149,7 @@ test "a bare-metal guest on a Pi 3 reaches its GPU and its Ethernet over USB" {
         \\V3D_IDENT1=41101411
         \\V3D_IDENT2=0000010f
         \\LAN_ID=78000002
+        \\ANNOUNCED
         \\ARP_REPLY=52:55:0a:00:02:02
         \\DHCP=10.0.2.15
         \\MASK=255.255.255.0
