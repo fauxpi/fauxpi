@@ -49,6 +49,35 @@ fn reg(off: u32) *volatile u32 {
     return @ptrFromInt(base + off);
 }
 
+/// Posts a property-channel message that somebody else built, at a physical address they chose,
+/// and waits for the firmware to hand it back. Returns whether it answered and said yes.
+///
+/// This exists because one message may carry several tags, and some things can only be asked for
+/// that way: a framebuffer is a size, a depth and a request to allocate, and the firmware wants
+/// them together -- asked one message at a time it will allocate against whatever size it had
+/// before. So the buffer is the caller's to lay out, and this only does the handshake.
+///
+/// `at` must be 16-byte aligned: its low four bits are where the channel number goes, so an
+/// unaligned buffer is posted to a different channel entirely.
+pub fn postAt(at: u32) bool {
+    var spins: u32 = 0;
+    while (reg(STATUS1).* & FULL != 0) : (spins += 1) {
+        if (spins >= spin_limit) return false;
+    }
+    reg(WRITE).* = (bus_alias | at) | channel_property;
+
+    spins = 0;
+    while (true) : (spins += 1) {
+        if (spins >= spin_limit) return false;
+        if (reg(STATUS0).* & EMPTY != 0) continue;
+        const got = reg(READ).*;
+        if (got & 0xf == channel_property) break;
+    }
+
+    const status: *volatile u32 = @ptrFromInt(at + 4);
+    return status.* & 0x8000_0000 != 0;
+}
+
 fn word(i: u32) *volatile u32 {
     return @ptrFromInt(buf_at + i * 4);
 }

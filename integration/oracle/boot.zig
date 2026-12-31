@@ -22,6 +22,24 @@
 //! thinks to look, and is also the only evidence available that the board is still alive after a
 //! command that did not come back.
 //!
+//! When Ethernet is the thing that is broken, Ethernet is no way to report it, and a Pi 400 has no
+//! serial console anybody can get at. So the image also draws its findings on HDMI, as rows of
+//! `tttt vvvvvvvv`: a tag and a register. The tags are
+//!
+//!     0001  fa11c0de, if the kernel runs and the firmware gave us a framebuffer
+//!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
+//!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
+//!     0004  TDMA_CTRL, 0005 RDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
+//!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
+//!     0007  RBUF_CTRL, 0008 TBUF_CTRL -- the status blocks, bit 0 each
+//!     0009  the PHY's BMSR over MDIO: bit 2 is the link. ffff means MDIO did not answer
+//!     000a  how many descriptors the transmit DMA has taken, 000b the receive one
+//!     000c  the address DHCP granted, or zero
+//!     0100  on a Pi 3, the USB Ethernet chip's identity
+//!
+//! Rows are green when the value is what it should be and red when it is not, so the shape of the
+//! answer carries from across a room before any of it is read.
+//!
 //! Every wait is bounded. An oracle that hangs tells you nothing and costs a power cycle.
 //!
 //! The MMU stays off, so every access is Device-nGnRnE: a register read is a register read and no
@@ -35,6 +53,7 @@ const wire = @import("wire.zig");
 const net = @import("net.zig");
 const agent = @import("agent.zig");
 const timer = @import("timer.zig");
+const screen = @import("screen.zig");
 
 const putc = uart.putc;
 const puts = uart.puts;
@@ -75,6 +94,21 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
         \\3:
         // A stack below the image, which is loaded at 0x80000 and is far smaller than that.
         \\ mov sp, #0x80000
+        // Zero .bss, which nothing else will. The image is loaded raw, so the section is not in
+        // the file at all, and a real board's DRAM comes up holding whatever it held: a global
+        // the compiler put there because it starts at zero does not start at zero. FauxPi hands
+        // out zeroed memory, so this is a fix that only hardware can need and only hardware can
+        // show -- which is the same shape as everything else that went wrong here.
+        \\ adrp x0, __bss_start
+        \\ add x0, x0, #:lo12:__bss_start
+        \\ adrp x1, __bss_end
+        \\ add x1, x1, #:lo12:__bss_end
+        \\5:
+        \\ cmp x0, x1
+        \\ b.hs 6f
+        \\ str xzr, [x0], #8
+        \\ b 5b
+        \\6:
         \\ bl %[main]
         \\4:
         \\ b 4b
@@ -205,11 +239,25 @@ export fn main() callconv(.c) void {
     uart.init();
     puts("V3D-ORACLE\n");
 
+    // A monitor first, because it is the only output that does not depend on anything this image
+    // brings up. The rows it draws are register readings, each with a tag; what the tags mean is
+    // listed above. `fa11c0de` is the first of them and says only that the kernel is running and
+    // the firmware gave us a framebuffer -- which, when a board has said nothing over Ethernet
+    // and has no serial anybody can reach, is the fact that was missing.
+    if (screen.init()) {
+        screen.report(0x0001, 0xfa11_c0de, true);
+        puts("SCREEN\n");
+    } else {
+        puts("TIMEOUT=screen\n");
+    }
+
     // The link first, and nothing before it. Everything this image can report has to leave over
     // Ethernet, so until the link is up there is no one to report to and nothing else is worth
     // attempting -- which is also why a failure here is the one failure the board cannot tell
     // anybody about.
-    if (!wire.init()) {
+    const up = wire.init();
+    wire.diagnose();
+    if (!up) {
         puts("TIMEOUT=link\n");
         // Nothing can be said, and nothing can be done about it from here. Halting would at least
         // not pretend otherwise, but the beacon loop below costs nothing and a cable plugged in a
@@ -223,6 +271,8 @@ export fn main() callconv(.c) void {
     var ip: [4]u8 = @splat(0);
     if (net.dhcpAcquire(recv_limit)) |lease| {
         ip = lease.ip;
+        screen.report(0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
+            (@as(u32, lease.ip[2]) << 8) | lease.ip[3], true);
         puts("DHCP=");
         putDotted(lease.ip);
         putc('\n');
@@ -232,8 +282,14 @@ export fn main() callconv(.c) void {
             putc('\n');
         }
     } else {
+        screen.report(0x000c, 0, false);
         puts("TIMEOUT=dhcp\n");
     }
+
+    // And the link's own registers again, now that frames have been attempted: the indices in
+    // 000a and 000b move only if the DMA engines took a descriptor, so a second reading says
+    // whether anything happened between the two.
+    wire.diagnose();
 
     serve(ip);
 }

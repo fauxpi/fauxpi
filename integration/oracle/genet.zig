@@ -33,6 +33,7 @@
 //! together, and a frame sent without that bit set is dropped by the first switch it meets.
 
 const timer = @import("timer.zig");
+const screen = @import("screen.zig");
 
 const base: u32 = 0xfd58_0000;
 
@@ -138,9 +139,13 @@ const rx_bufs: u32 = 0x11_0000;
 const rx_stride: u32 = 0x800;
 const rx_count: u32 = 8;
 
-/// A ring of our own making, spanning `rx_count` descriptors from the first. The transmit side
-/// uses ring 16, which is the one a driver treats as the default queue.
-const tx_ring: u32 = 16;
+/// A ring of our own making, spanning `rx_count` descriptors from the first, at each end.
+///
+/// Ring 0 on the transmit side, not ring 16. Ring 16 was the default queue in older kernels and
+/// this driver was written against that memory; the current one uses rings 0 upwards, and the
+/// enable field `DMA_RING_BUF_EN_MASK` covers sixteen bits, which does not reach a bit for ring
+/// 16. Matching the driver that is known to work on this chip removes the question.
+const tx_ring: u32 = 0;
 const rx_ring: u32 = 0;
 
 /// How many times to ask for a frame before giving up. Large, because asking costs two register
@@ -306,6 +311,31 @@ fn initDma() void {
     reg(RDMA_REGS + DMA_CTRL).* = (@as(u32, 1) << @intCast(rx_ring + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
     reg(TDMA_REGS + DMA_RING_CFG).* = @as(u32, 1) << @intCast(tx_ring);
     reg(TDMA_REGS + DMA_CTRL).* = (@as(u32, 1) << @intCast(tx_ring + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
+}
+
+/// Draws what this chip has to say about itself, for a board with no other way to say it. Each
+/// line is one register, and together they answer the question a silent board raises: how far did
+/// the bring-up get, and did anything move afterwards.
+pub fn diagnose() void {
+    screen.report(0x0002, reg(0x000).*, true); // SYS_REV_CTRL: the window answers at all
+    screen.report(0x0003, reg(UMAC_CMD).*, reg(UMAC_CMD).* & (CMD_TX_EN | CMD_RX_EN) != 0);
+    screen.report(0x0004, reg(TDMA_REGS + DMA_CTRL).*, reg(TDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
+    screen.report(0x0005, reg(RDMA_REGS + DMA_CTRL).*, reg(RDMA_REGS + DMA_CTRL).* & DMA_EN != 0);
+    screen.report(0x0006, reg(EXT_RGMII_OOB_CTRL).*, reg(EXT_RGMII_OOB_CTRL).* & RGMII_MODE_EN != 0);
+    screen.report(0x0007, reg(RBUF_CTRL).*, reg(RBUF_CTRL).* & RBUF_64B_EN != 0);
+    screen.report(0x0008, reg(TBUF_CTRL).*, reg(TBUF_CTRL).* & TBUF_64B_EN != 0);
+
+    // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
+    // it means the chip is there but its MDIO is not, and no amount of DMA will help.
+    const bmsr = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
+    screen.report(0x0009, bmsr, bmsr != 0xffff and bmsr & BMSR_LINK != 0);
+
+    // And whether anything actually moved: the engine's own index at each end. The transmit one
+    // advancing means the DMA took a descriptor, which is as far as this board can see.
+    const consumed = ring(TDMA_RINGS, tx_ring, RING_CHIP_INDEX).* & 0xffff;
+    const produced = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
+    screen.report(0x000a, consumed, consumed != 0);
+    screen.report(0x000b, produced, produced != 0);
 }
 
 /// Puts one frame on the wire. `body` is the Ethernet frame itself; the status block in front of

@@ -47,6 +47,12 @@ pub fn init() bool {
     return link.init();
 }
 
+/// Draws what this link has to say about itself. Each board reports its own registers, because
+/// the two have nothing in common below this file: there is no shared set of facts to report.
+pub fn diagnose() void {
+    link.diagnose();
+}
+
 pub fn send(frame: []const u8) void {
     link.send(frame);
 }

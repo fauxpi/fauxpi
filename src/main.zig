@@ -97,6 +97,8 @@ pub const RunObserved = struct {
     /// and a buffer that truncated it would turn a wrong value into a missing one.
     uart_tx: [2048]u8 = @splat(0),
     uart_tx_len: usize = 0,
+    /// How many pixels the display is showing that are not black, filled in headless.
+    screen_pixels: usize = 0,
 
     /// A conversation to have with the guest over its own Ethernet, for a guest that answers
     /// commands rather than reporting: each request is sent as a UDP datagram once the one before
@@ -2012,6 +2014,10 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         for (test_fb) |px| {
             if ((px & 0x00FF_FFFF) != 0) non_black += 1;
         }
+        // What a test sees of the display. The oracle draws its findings on HDMI for a board that
+        // cannot be reached over the wire, and a count of lit pixels is enough to say that the
+        // firmware granted a framebuffer and something was drawn into it.
+        if (opts.observed) |o| o.screen_pixels = non_black;
         std.debug.print(
             "  hvs displist=[0x{x},0x{x},0x{x}] active={} non_black_pixels={d}/{d}\n",
             .{
@@ -2209,10 +2215,17 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
         \\
     , observed.reply(1));
 
+    // The board also drew all of that on a monitor, which is the output that depends on nothing
+    // this image brings up -- and so the only one that can report a failure to bring up Ethernet.
+    // A count of lit pixels says the firmware granted a framebuffer and the rows went into it;
+    // what they say is checked where the glyphs are, not from here.
+    try std.testing.expect(observed.screen_pixels > 10_000);
+
     // And what the board said on a serial port nobody has: the link, then the lease. Everything
     // else it knows, it now says over the wire.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
+        \\SCREEN
         \\LINK
         \\DHCP=10.0.2.15
         \\ROUTER=10.0.2.2
@@ -2283,6 +2296,7 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
     // what says the control path reached the chip rather than stopping politely one device short.
     try std.testing.expectEqualStrings(
         \\V3D-ORACLE
+        \\SCREEN
         \\LAN_ID=78000002
         \\LINK
         \\DHCP=10.0.2.15

@@ -18,6 +18,7 @@
 //! sitting in a dirty line when the controller reads the memory.
 
 const uart = @import("uart.zig");
+const screen = @import("screen.zig");
 
 /// BCM2837 puts its peripherals at 0x3f000000, where a BCM2711 puts them at 0xfe000000. The
 /// controller itself is at 0x7e980000 on the VideoCore bus, which is this from the ARM's side.
@@ -223,6 +224,17 @@ fn setRegisterBits(at: u16, bits: u32) bool {
 
 /// Brings the controller up and walks the bus to the Ethernet: root port, hub, hub port 1, chip.
 /// Says where it stopped if it stops, because "no frame arrived" is not a diagnosis.
+/// The Ethernet chip's identity, kept so that the screen can say it on a board whose only
+/// working output is a monitor.
+var last_id: u32 = 0;
+
+/// What this link has to say about itself. Far less than the Pi 4's, because far less of it is
+/// ours: the chip is behind a hub behind a host controller, and if the identity came back the
+/// control path works end to end.
+pub fn diagnose() void {
+    screen.report(0x0100, last_id, last_id != 0);
+}
+
 pub fn init() bool {
     reg(GAHBCFG).* = GAHBCFG_DMA_EN;
     _ = reg(GUSBCFG).*;
@@ -274,6 +286,7 @@ pub fn init() bool {
         uart.puts("TIMEOUT=eth_id\n");
         return false;
     };
+    last_id = id;
     uart.puts("LAN_ID=");
     uart.putHex(id);
     uart.putc('\n');

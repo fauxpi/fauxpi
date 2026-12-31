@@ -39,12 +39,18 @@ const Board = enum { pi4, pi3 };
 /// costs nothing we measure: the oracle reads power and identity registers, not timings.
 fn configTxt(board: Board) []const u8 {
     const common =
-        \\# FauxPi's hardware oracle: a bare-metal kernel that reads the GPU and reports what it
-        \\# found, over Ethernet (broadcast UDP to port 9000) and on the serial port.
+        \\# FauxPi's hardware oracle: a bare-metal kernel that waits to be told which registers to
+        \\# read. It announces itself by broadcast UDP to port 9000, says the same on the serial
+        \\# port, and draws its findings on HDMI -- which is the only one of the three that works
+        \\# when Ethernet is what has gone wrong.
         \\arm_64bit=1
         \\kernel=kernel8.img
         \\enable_uart=1
         \\init_uart_clock=48000000
+        \\# Drive HDMI whether or not a monitor was found at boot. Without this a display switched
+        \\# on after the board is the same as no display at all, and the screen is the channel that
+        \\# matters most precisely when nothing else is reporting.
+        \\hdmi_force_hotplug=1
         \\
     ;
     return switch (board) {
