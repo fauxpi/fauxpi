@@ -51,10 +51,11 @@ fn configTxt(board: Board) []const u8 {
         \\# on after the board is the same as no display at all, and the screen is the channel that
         \\# matters most precisely when nothing else is reporting.
         \\hdmi_force_hotplug=1
-        \\# And show the whole picture. A television that overscans crops the edges and says
-        \\# nothing about having done it, so rows drawn at the bottom of the report simply are not
-        \\# there -- which looks exactly like a board that stopped before drawing them.
-        \\disable_overscan=1
+        \\# Nothing here changes the display mode. A board that drew eleven rows and then, with
+        \\# disable_overscan=1 added, drew nothing at all is not evidence against that line -- but
+        \\# it is the only line that touches mode setup, and a report nobody can see is worth less
+        \\# than a cropped one. The margin and the white band at the top of the picture show
+        \\# cropping without asking the firmware for anything.
         \\
     ;
     return switch (board) {

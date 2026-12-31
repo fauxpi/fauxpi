@@ -2030,19 +2030,31 @@ fn runSimulator(gpa: std.mem.Allocator, environ: std.process.Environ, opts: CliO
         // drawing them -- so the count is worth a test of its own.
         if (opts.observed) |o| {
             o.screen_pixels = non_black;
+            // Bands of scanlines carrying text, rather than bands carrying any light at all: the
+            // report's background is deliberately not black, so that a framebuffer granted and
+            // written to cannot be mistaken for a monitor with no signal, and that makes every
+            // scanline lit. Text is what is green or what is the tag's blue; the white band across
+            // the top is neither, being white.
             var bands: usize = 0;
             var in_band = false;
             var y: usize = 0;
             while (y < opts.height) : (y += 1) {
-                var lit = false;
+                var texty = false;
                 for (test_fb[y * opts.width ..][0..opts.width]) |px| {
-                    if ((px & 0x00FF_FFFF) != 0) {
-                        lit = true;
+                    const r = (px >> 16) & 0xff;
+                    const g = (px >> 8) & 0xff;
+                    const b = px & 0xff;
+                    if (g > 0x80 and r < 0xc0) {
+                        texty = true;
+                        break;
+                    }
+                    if (b > 0xc0 and r < 0xc0) {
+                        texty = true;
                         break;
                     }
                 }
-                if (lit and !in_band) bands += 1;
-                in_band = lit;
+                if (texty and !in_band) bands += 1;
+                in_band = texty;
             }
             o.screen_rows = bands;
 
@@ -2266,7 +2278,10 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // Thirteen rows: how far it got, a heartbeat, ten registers off the chip and the address it
     // was granted. The count is fixed by design, each fact keeping its own row, so that the
     // number on the screen is never itself a thing to interpret.
-    try std.testing.expect(observed.screen_pixels > 10_000);
+    // Almost the whole screen is lit, because the background is painted rather than left black.
+    // That is the check that the firmware granted a framebuffer and this image filled it, which is
+    // the one thing a person can tell from the other side of a room with nothing else working.
+    try std.testing.expect(observed.screen_pixels > 500_000);
     try std.testing.expectEqual(@as(usize, 13), observed.screen_rows);
 
     // And the colours in the channels they belong in. Every reading on this board is as it should
