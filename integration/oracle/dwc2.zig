@@ -231,6 +231,14 @@ var last_id: u32 = 0;
 /// What this link has to say about itself. Far less than the Pi 4's, because far less of it is
 /// ours: the chip is behind a hub behind a host controller, and if the identity came back the
 /// control path works end to end.
+/// Nothing to do on this board. A LAN78xx carries its own MAC and its own PHY behind one USB
+/// device and settles the speed between them without telling the host, so there is no register
+/// here to bring up to date when a cable arrives. On a Pi 4 the MAC is the host's and has to be
+/// told; that asymmetry is the whole reason this call exists.
+pub fn relink() bool {
+    return true;
+}
+
 pub fn diagnose() void {
     screen.report(2, 0x0100, last_id, last_id != 0);
 }

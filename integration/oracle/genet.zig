@@ -228,8 +228,18 @@ pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x0a, 0xc1 };
 /// there: `BMSR` says whether the link is up, and its link bit latches low, so a single read can
 /// report a link that has since come back.
 const phy_address: u32 = 1;
+const MII_BMCR: u32 = 0x00;
 const MII_BMSR: u32 = 0x01;
 const BMSR_LINK: u16 = 1 << 2;
+/// Auto-negotiation has finished. Live rather than latching, unlike the link bit beside it, and
+/// the two together are the only honest answer to "is there a speed to be had yet".
+const BMSR_ANEGCOMPLETE: u16 = 1 << 5;
+/// The three things a PHY can be that look, from outside, exactly like an unplugged cable:
+/// isolated from the bus, powered down, or simply not negotiating.
+const BMCR_ANRESTART: u16 = 1 << 9;
+const BMCR_ISOLATE: u16 = 1 << 10;
+const BMCR_PDOWN: u16 = 1 << 11;
+const BMCR_ANENABLE: u16 = 1 << 12;
 /// The four registers auto-negotiation settles itself in: what this end offered and what the
 /// other end offered, once for gigabit and once for everything slower. The two ends take the
 /// fastest mode both of them named, and nothing reports the answer -- it has to be worked out
@@ -246,9 +256,17 @@ const ADVERTISE_1000HALF: u16 = 1 << 8;
 const ADVERTISE_1000FULL: u16 = 1 << 9;
 const LPA_1000HALF: u16 = 1 << 10;
 const LPA_1000FULL: u16 = 1 << 11;
+/// Everything this board can do, which is everything the PHY can do. The low five bits name the
+/// standard being negotiated under; a zero there is an advertisement the other end discards.
+/// Pause is deliberately left out: offering flow control this image would not act on would have
+/// the other end hold frames for a board that never asked it to stop.
+const ADVERTISE_ALL: u16 = 0x0001 | ADVERTISE_10HALF | ADVERTISE_10FULL |
+    ADVERTISE_100HALF | ADVERTISE_100FULL;
+const CTRL1000_ALL: u16 = ADVERTISE_1000HALF | ADVERTISE_1000FULL;
 const MDIO_START_BUSY: u32 = 1 << 29;
 const MDIO_READ_FAIL: u32 = 1 << 28;
 const MDIO_RD: u32 = 2 << 26;
+const MDIO_WR: u32 = 1 << 26;
 const MDIO_PMD_SHIFT: u5 = 21;
 const MDIO_REG_SHIFT: u5 = 16;
 
@@ -256,6 +274,14 @@ const MDIO_REG_SHIFT: u5 = 16;
 /// and the board boots in less than that, so this wait is the difference between a report that
 /// goes out and one that is spoken into a dead wire.
 const link_timeout_us: u64 = 6_000_000;
+
+/// The least time between one negotiation being started and the next. A restart throws away
+/// whatever the last attempt had reached, so two of them closer together than a negotiation takes
+/// are a link that can never come up -- and that is not a hypothetical: a PHY that will not accept
+/// some bit this image offers would ask to be restarted on every pass, for ever, and the board
+/// would sit there with a cable in it looking exactly like a board with none.
+const restart_interval_us: u64 = 5_000_000;
+var restart_after: u64 = 0;
 
 fn reg(off: u32) *volatile u32 {
     return @ptrFromInt(base + off);
@@ -291,39 +317,122 @@ fn mdioRead(phy: u32, which: u32) ?u16 {
     return @truncate(out);
 }
 
-/// Whether the PHY says it has a link. Read twice: the bit latches low, so the first read clears
-/// a link that dropped and came back and the second is the state now.
-pub fn linkUp() bool {
-    _ = mdioRead(phy_address, MII_BMSR);
-    const bmsr = mdioRead(phy_address, MII_BMSR) orelse return false;
-    return bmsr & BMSR_LINK != 0;
+/// The same access the other way. Nothing comes back, and nothing can be read to check it took,
+/// so the only error this can report is a bus that never went idle -- which the next read will
+/// find anyway.
+fn mdioWrite(phy: u32, which: u32, val: u16) void {
+    reg(UMAC_MDIO_CMD).* = MDIO_START_BUSY | MDIO_WR |
+        (phy << MDIO_PMD_SHIFT) | (which << MDIO_REG_SHIFT) | val;
+    const until = timer.deadline(1000);
+    while (reg(UMAC_MDIO_CMD).* & MDIO_START_BUSY != 0) {
+        if (timer.expired(until)) return;
+    }
 }
 
-/// What the two ends settled on, in the bits `UMAC_CMD` wants. The standard gives the order:
-/// the fastest mode both of them advertised, gigabit resolved from its own pair of registers
-/// because it was added after the others ran out of room. No register reports the result, so
-/// this is worked out rather than read, exactly as `bcmgenet_mac_config` is handed it.
+/// Puts the PHY where the kernel puts it before anyone waits on a link: advertising everything
+/// this board can do, negotiating, and neither isolated from the bus nor powered down. A firmware
+/// that used the port before us and parked it afterwards reads exactly like a cable nobody
+/// plugged in -- both are a link that never arrives -- so the only way to tell the two apart is to
+/// take the PHY out of every state that has a name.
 ///
-/// A MAC told the wrong speed is a quiet failure of the worst kind: the descriptors drain, the
-/// counters move, and nothing the chip puts on the wire can be read at the other end.
-fn speedBits() u32 {
+/// What it does not do is reset the PHY. `BMCR_RESET` clears the shadow registers with everything
+/// else, and on this board one of them carries the receive skew that `rgmii-rxid` in the device
+/// tree is asking for. The kernel can afford the reset because `bcm54xx_config_init` writes the
+/// skew back afterwards; an image that reset and did not would have a link and no frames, which is
+/// a worse place to be than this one.
+///
+/// Only a missing bit counts as a difference. A PHY is free to report capabilities nobody asked
+/// for, and a comparison that called those a change would restart negotiation on every pass --
+/// and negotiation that restarts every second never finishes, which looks from the outside
+/// precisely like the fault this is here to clear.
+fn phyConfigure() void {
+    if (!timer.expired(restart_after)) return;
+    const bmcr = mdioRead(phy_address, MII_BMCR) orelse return;
+    var restart = false;
+
+    const adv = mdioRead(phy_address, MII_ADVERTISE) orelse 0;
+    if (adv & ADVERTISE_ALL != ADVERTISE_ALL) {
+        mdioWrite(phy_address, MII_ADVERTISE, adv | ADVERTISE_ALL);
+        restart = true;
+    }
+    const gig = mdioRead(phy_address, MII_CTRL1000) orelse 0;
+    if (gig & CTRL1000_ALL != CTRL1000_ALL) {
+        mdioWrite(phy_address, MII_CTRL1000, gig | CTRL1000_ALL);
+        restart = true;
+    }
+
+    // Restarting costs the seconds negotiation takes to run again, so it is worth doing only when
+    // something being negotiated over has moved, or when it was never going to happen at all.
+    // `genphy_config_aneg` weighs it the same way.
+    const parked = (bmcr & (BMCR_PDOWN | BMCR_ISOLATE) != 0) or (bmcr & BMCR_ANENABLE == 0);
+    if (restart or parked) {
+        mdioWrite(phy_address, MII_BMCR, (bmcr & ~(BMCR_PDOWN | BMCR_ISOLATE)) |
+            BMCR_ANENABLE | BMCR_ANRESTART);
+        restart_after = timer.deadline(restart_interval_us);
+    }
+}
+
+/// What the two ends settled on, in the bits `UMAC_CMD` wants, or null while there is nothing to
+/// tell the MAC yet. The standard gives the order: the fastest mode both of them advertised,
+/// gigabit resolved from its own pair of registers because it was added after the others ran out
+/// of room. No register reports the result, so this is worked out rather than read, exactly as
+/// `bcmgenet_mac_config` is handed it.
+///
+/// A link that is down has no answer, and that is the whole reason for the null. Asked anyway,
+/// this would find nothing in common with a partner that never spoke and fall out at the bottom
+/// of the list holding ten megabits, half duplex -- the slowest thing the standard describes --
+/// and hand it to the MAC as fact. A MAC told the wrong speed is a quiet failure of the worst
+/// kind: the descriptors drain, the counters move, and nothing the chip puts on the wire can be
+/// read at the other end.
+///
+/// Pause is ignored in both directions because this image advertises no pause, which is the rule
+/// the kernel applies: whichever direction was not negotiated gets its ignore bit.
+fn negotiated() ?u32 {
+    _ = mdioRead(phy_address, MII_BMSR);
+    const bmsr = mdioRead(phy_address, MII_BMSR) orelse return null;
+    const ready = BMSR_LINK | BMSR_ANEGCOMPLETE;
+    if (bmsr & ready != ready) return null;
+
     const ctrl1000 = mdioRead(phy_address, MII_CTRL1000) orelse 0;
     const stat1000 = mdioRead(phy_address, MII_STAT1000) orelse 0;
-    if (ctrl1000 & ADVERTISE_1000FULL != 0 and stat1000 & LPA_1000FULL != 0) return CMD_SPEED_1000;
+    if (ctrl1000 & ADVERTISE_1000FULL != 0 and stat1000 & LPA_1000FULL != 0) return CMD_SPEED_1000 | CMD_PAUSE_IGNORE;
     if (ctrl1000 & ADVERTISE_1000HALF != 0 and stat1000 & LPA_1000HALF != 0) return CMD_SPEED_1000 | CMD_HD_EN | CMD_PAUSE_IGNORE;
     const mine = mdioRead(phy_address, MII_ADVERTISE) orelse 0;
     const theirs = mdioRead(phy_address, MII_LPA) orelse 0;
     const common = mine & theirs;
-    if (common & ADVERTISE_100FULL != 0) return CMD_SPEED_100;
+    if (common & ADVERTISE_100FULL != 0) return CMD_SPEED_100 | CMD_PAUSE_IGNORE;
     if (common & ADVERTISE_100HALF != 0) return CMD_SPEED_100 | CMD_HD_EN | CMD_PAUSE_IGNORE;
-    if (common & ADVERTISE_10FULL != 0) return CMD_SPEED_10;
+    if (common & ADVERTISE_10FULL != 0) return CMD_SPEED_10 | CMD_PAUSE_IGNORE;
     return CMD_SPEED_10 | CMD_HD_EN | CMD_PAUSE_IGNORE;
 }
 
+/// What the MAC was last told, so that the telling can be skipped when nothing has moved.
+var applied: u32 = 0;
+
+/// Brings the PHY up to date and, if the link now says something different, tells the MAC. Returns
+/// whether there is a link to speak over.
+///
+/// The kernel runs this from the PHY's state machine on every link event rather than once at open,
+/// and this board needs it for the same reason and one of its own: there is no keyboard here. A
+/// cable plugged in ten minutes after power-on has to start working by itself, because the only
+/// other way to pick it up is a power cycle, and a board that has to be power-cycled to notice a
+/// cable is a board that looks broken.
+pub fn relink() bool {
+    phyConfigure();
+    const cmd = (negotiated() orelse return false) | CMD_TX_EN | CMD_RX_EN;
+    if (cmd == applied) return true;
+    // The two writes the chip is known to want: the speed on its own, then the directions.
+    reg(UMAC_CMD).* = cmd & ~(CMD_TX_EN | CMD_RX_EN);
+    timer.delayUs(2);
+    reg(UMAC_CMD).* = cmd;
+    applied = cmd;
+    return true;
+}
+
 /// Brings the whole path up: the UniMAC out of reset, the port joined to its PHY, the status
-/// blocks on, a ring at each end with the DMA enabled behind it, and the MAC clocked for a
-/// gigabit. Then waits for the PHY to finish negotiating, because a frame handed to a MAC whose
-/// link is down is dropped without trace.
+/// blocks on, a ring at each end with the DMA enabled behind it, and the MAC clocked. Then the
+/// PHY is set negotiating and waited on, because a frame handed to a MAC whose link is down is
+/// dropped without trace.
 ///
 /// Returns whether the link came up. Everything before that always succeeds -- the MAC is in the
 /// chip and needs no bus walked to reach it -- but the wire is the board's business, and saying so
@@ -370,24 +479,25 @@ pub fn init() bool {
     // TX and RX turned on. `bcmgenet_mii_setup` goes out of its way to do it in that order --
     // clear, `udelay(2)`, then enable -- so a single write carrying both is a thing the chip is
     // known not to accept.
-    reg(UMAC_CMD).* = CMD_SPEED_1000;
+    // A gigabit, full duplex, as the standing guess. It is what this PHY and any switch it is
+    // likely to meet will settle on, and it is what the MAC holds until negotiation has an answer
+    // of its own -- held from here rather than from the end of the wait, so that a link which
+    // comes up while this is still counting is a link that already works.
+    const guess = CMD_SPEED_1000 | CMD_PAUSE_IGNORE;
+    reg(UMAC_CMD).* = guess;
     timer.delayUs(2);
+    reg(UMAC_CMD).* = guess | CMD_TX_EN | CMD_RX_EN;
+    applied = guess | CMD_TX_EN | CMD_RX_EN;
 
-    // The speed cannot be asked for until there is a link to have one, and a board that powers
-    // up with the cable already in spends a second or two negotiating. So the wait comes first
-    // and the MAC is told afterwards what was settled on, which is the order the kernel takes:
-    // the PHY arrives at a speed and `bcmgenet_mac_config` writes it here. Until this image did
-    // that it simply declared a gigabit and hoped.
+    // Then the PHY, and the wait. A board that powers up with the cable already in spends a
+    // second or two negotiating, and the speed cannot be asked for until there is a link to have
+    // one. The loop keeps asking rather than sleeping, so the MAC is told the moment there is
+    // something to tell it.
     const until = timer.deadline(link_timeout_us);
-    var up = false;
     while (!timer.expired(until)) {
-        if (linkUp()) {
-            up = true;
-            break;
-        }
+        if (relink()) return true;
     }
-    reg(UMAC_CMD).* = speedBits() | CMD_TX_EN | CMD_RX_EN;
-    return up;
+    return false;
 }
 
 /// Both DMA engines: a ring each, a buffer behind every receive descriptor, and the engine and
@@ -466,7 +576,16 @@ pub fn diagnose() void {
     screen.report(4, 0x0004, ((rctl & 0xffff) << 16) | (tctl & 0xffff), rctl & DMA_EN != 0 and tctl & DMA_EN != 0);
     screen.report(5, 0x0011, ((reg(UMAC_MIB_RX_PKT).* & 0xffff) << 16) |
         (reg(UMAC_MIB_RX_FCS).* & 0xffff), reg(UMAC_MIB_RX_PKT).* != 0);
-    screen.report(6, 0x0006, reg(EXT_RGMII_OOB_CTRL).*, reg(EXT_RGMII_OOB_CTRL).* & RGMII_MODE_EN != 0);
+    // The PHY's own control register above what the other end offered. `EXT_RGMII_OOB_CTRL` had
+    // this row and gave it up: this image writes that register itself and has twice watched it
+    // read back what was written, while these two are the board's only account of why a link is
+    // or is not there. A `BMCR` without `BMCR_ANENABLE`, or with the power-down or isolate bit
+    // set, is a PHY that was parked and will never negotiate; an `LPA` of zero with negotiation
+    // finished is nobody on the other end of the cable.
+    const bmcr = mdioRead(phy_address, MII_BMCR) orelse 0xffff;
+    const lpa = mdioRead(phy_address, MII_LPA) orelse 0xffff;
+    screen.report(6, 0x0012, (@as(u32, bmcr) << 16) | lpa, bmcr != 0xffff and
+        (bmcr & (BMCR_PDOWN | BMCR_ISOLATE) == 0) and (bmcr & BMCR_ANENABLE != 0));
     // Both buffer blocks on one row, receive above transmit, because each is one interesting bit
     // and a row is the scarcest thing on a 640 by 480 picture.
     const rbuf = reg(RBUF_CTRL).*;

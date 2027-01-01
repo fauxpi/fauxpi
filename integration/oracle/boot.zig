@@ -41,7 +41,10 @@
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
 //!     0004  RDMA_CTRL above TDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
 //!     0011  frames the MAC counted off the wire, and of those, frames with a bad checksum
-//!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
+//!     0012  the PHY's `BMCR` above what the other end advertised. Bit 12 of the upper half
+//!           is auto-negotiation enabled, bits 10 and 11 are isolate and power-down -- a PHY
+//!           with either set is parked and will never find a link. A zero lower half with
+//!           negotiation finished is nobody on the other end of the cable
 //!     0007  `RBUF_CTRL` in the top half and `TBUF_CTRL` in the bottom -- the status blocks,
 //!           bit 0 of each, on one row because each is worth one bit and rows are scarce
 //!     0009  `BMSR` read twice, latched above current -- halves that differ are a flapping link
@@ -360,6 +363,10 @@ fn serve(ip: [4]u8) noreturn {
             // The screen is brought up to date on the same tick as the beacon: one of the two is
             // reaching somebody.
             screen.beat();
+            // The link is looked at again on every tick, because a cable can arrive at any
+            // moment and the MAC has to be told the speed it arrived at. Before the screen, so
+            // what is drawn is the state the board has already acted on.
+            _ = wire.relink();
             wire.diagnose();
             next = timer.deadline(beacon_interval_us);
         }

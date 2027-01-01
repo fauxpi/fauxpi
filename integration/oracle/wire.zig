@@ -47,6 +47,13 @@ pub fn init() bool {
     return link.init();
 }
 
+/// Brings the link up to date with whatever the wire is doing now, and says whether there is one.
+/// Called on every beacon tick rather than once at start-up, because a cable plugged in after the
+/// board booted has to start working on its own: there is no keyboard here to prompt a retry.
+pub fn relink() bool {
+    return link.relink();
+}
+
 /// Draws what this link has to say about itself. Each board reports its own registers, because
 /// the two have nothing in common below this file: there is no shared set of facts to report.
 pub fn diagnose() void {
