@@ -183,11 +183,32 @@ pub const Genet = struct {
         advertise: u16 = 0x01e1,
         gig_control: u16 = 0x0300,
 
-        /// `BMSR`: the link is up, auto-negotiation is done, and it can do everything.
-        fn status(_: *const Phy) u16 {
-            // Extended capability, link up, auto-negotiation able and complete, and the extended
-            // status register that says a gigabit link is there.
-            return 0x0001 | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 14);
+        /// The two bits of `BMCR` that take a PHY off the wire: isolated from the MII bus, or
+        /// powered down. Both are how a driver parks a port it is not using, and both leave the
+        /// PHY answering MDIO perfectly while the link behind it is gone.
+        const PDOWN: u16 = 1 << 11;
+        const ISOLATE: u16 = 1 << 10;
+
+        /// `BMSR`: auto-negotiation is able, and unless the PHY has been parked the link is up,
+        /// negotiation is done, and it can do everything.
+        ///
+        /// Parking has to be honoured here or it is not modelled at all. A driver that powers the
+        /// PHY down and then waits for the link to drop would wait for ever against a status that
+        /// always says yes -- and, worse, one that leaves a PHY parked by mistake would be told it
+        /// has a link and never find out why nothing crosses it.
+        /// Whether there is a link behind this PHY. There always is, unless the driver has
+        /// parked it: a simulated socket has no cable to come out.
+        fn linkUp(self: *const Phy) bool {
+            return self.control & (PDOWN | ISOLATE) == 0;
+        }
+
+        fn status(self: *const Phy) u16 {
+            // Extended capability, auto-negotiation able, and the extended status register that
+            // says a gigabit link is there. These hold whatever the port is doing.
+            const caps: u16 = 0x0001 | (1 << 3) | (1 << 8) | (1 << 14);
+            if (!self.linkUp()) return caps;
+            // Link up and negotiation complete.
+            return caps | (1 << 2) | (1 << 5);
         }
 
         fn read(self: *const Phy, reg: u5) u16 {
@@ -344,6 +365,10 @@ pub const Genet = struct {
     fn macRunning(self: *Genet) bool {
         const cmd = self.words[UMAC_CMD / 4];
         if (cmd & CMD_SW_RESET != 0) return false;
+        // A MAC behind a parked PHY reaches nothing, however it is clocked. Without this the
+        // model would carry frames for a driver that had powered its own PHY down, and the one
+        // mistake it would never help anybody find is the one it was making itself.
+        if (!self.phy.linkUp()) return false;
         return (cmd >> CMD_SPEED_SHIFT) & CMD_SPEED_MASK == CMD_SPEED_1000;
     }
 
