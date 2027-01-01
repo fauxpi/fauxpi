@@ -44,7 +44,8 @@
 //!     0006  EXT_RGMII_OOB_CTRL: bit 6 joins the MAC to an external PHY
 //!     0007  `RBUF_CTRL` in the top half and `TBUF_CTRL` in the bottom -- the status blocks,
 //!           bit 0 of each, on one row because each is worth one bit and rows are scarce
-//!     0009  the PHY's BMSR over MDIO: bit 2 is the link. ffff means MDIO did not answer
+//!     0009  `BMSR` read twice, latched above current -- halves that differ are a flapping link
+//!           in either half. ffff means MDIO did not answer at all
 //!     000a  the transmit ring's two indices, handed over in the top half and taken by the chip
 //!           in the bottom. Equal is a chip keeping up; a top half that climbs while the bottom
 //!           stays at zero is a chip that is not running

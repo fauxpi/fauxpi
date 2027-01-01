@@ -83,7 +83,13 @@ const RBUF_ALIGN_2B: u32 = 1 << 1;
 
 const CMD_TX_EN: u32 = 1 << 0;
 const CMD_RX_EN: u32 = 1 << 1;
+const CMD_SPEED_10: u32 = 0 << 2;
+const CMD_SPEED_100: u32 = 1 << 2;
 const CMD_SPEED_1000: u32 = 2 << 2;
+const CMD_HD_EN: u32 = 1 << 10;
+/// Flow control both ways, turned off together. The kernel does this whenever the link came out
+/// half duplex, where pause frames have no meaning.
+const CMD_PAUSE_IGNORE: u32 = (1 << 8) | (1 << 28);
 const CMD_SW_RESET: u32 = 1 << 13;
 
 /// The longest frame the UniMAC will pass. Its reset value is not this, and a chip that truncates
@@ -224,6 +230,22 @@ pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x0a, 0xc1 };
 const phy_address: u32 = 1;
 const MII_BMSR: u32 = 0x01;
 const BMSR_LINK: u16 = 1 << 2;
+/// The four registers auto-negotiation settles itself in: what this end offered and what the
+/// other end offered, once for gigabit and once for everything slower. The two ends take the
+/// fastest mode both of them named, and nothing reports the answer -- it has to be worked out
+/// from these, which is what `genphy_read_status` does and what the MAC has to be told.
+const MII_ADVERTISE: u32 = 0x04;
+const MII_LPA: u32 = 0x05;
+const MII_CTRL1000: u32 = 0x09;
+const MII_STAT1000: u32 = 0x0a;
+const ADVERTISE_10HALF: u16 = 1 << 5;
+const ADVERTISE_10FULL: u16 = 1 << 6;
+const ADVERTISE_100HALF: u16 = 1 << 7;
+const ADVERTISE_100FULL: u16 = 1 << 8;
+const ADVERTISE_1000HALF: u16 = 1 << 8;
+const ADVERTISE_1000FULL: u16 = 1 << 9;
+const LPA_1000HALF: u16 = 1 << 10;
+const LPA_1000FULL: u16 = 1 << 11;
 const MDIO_START_BUSY: u32 = 1 << 29;
 const MDIO_READ_FAIL: u32 = 1 << 28;
 const MDIO_RD: u32 = 2 << 26;
@@ -275,6 +297,27 @@ pub fn linkUp() bool {
     _ = mdioRead(phy_address, MII_BMSR);
     const bmsr = mdioRead(phy_address, MII_BMSR) orelse return false;
     return bmsr & BMSR_LINK != 0;
+}
+
+/// What the two ends settled on, in the bits `UMAC_CMD` wants. The standard gives the order:
+/// the fastest mode both of them advertised, gigabit resolved from its own pair of registers
+/// because it was added after the others ran out of room. No register reports the result, so
+/// this is worked out rather than read, exactly as `bcmgenet_mac_config` is handed it.
+///
+/// A MAC told the wrong speed is a quiet failure of the worst kind: the descriptors drain, the
+/// counters move, and nothing the chip puts on the wire can be read at the other end.
+fn speedBits() u32 {
+    const ctrl1000 = mdioRead(phy_address, MII_CTRL1000) orelse 0;
+    const stat1000 = mdioRead(phy_address, MII_STAT1000) orelse 0;
+    if (ctrl1000 & ADVERTISE_1000FULL != 0 and stat1000 & LPA_1000FULL != 0) return CMD_SPEED_1000;
+    if (ctrl1000 & ADVERTISE_1000HALF != 0 and stat1000 & LPA_1000HALF != 0) return CMD_SPEED_1000 | CMD_HD_EN | CMD_PAUSE_IGNORE;
+    const mine = mdioRead(phy_address, MII_ADVERTISE) orelse 0;
+    const theirs = mdioRead(phy_address, MII_LPA) orelse 0;
+    const common = mine & theirs;
+    if (common & ADVERTISE_100FULL != 0) return CMD_SPEED_100;
+    if (common & ADVERTISE_100HALF != 0) return CMD_SPEED_100 | CMD_HD_EN | CMD_PAUSE_IGNORE;
+    if (common & ADVERTISE_10FULL != 0) return CMD_SPEED_10;
+    return CMD_SPEED_10 | CMD_HD_EN | CMD_PAUSE_IGNORE;
 }
 
 /// Brings the whole path up: the UniMAC out of reset, the port joined to its PHY, the status
@@ -329,13 +372,22 @@ pub fn init() bool {
     // known not to accept.
     reg(UMAC_CMD).* = CMD_SPEED_1000;
     timer.delayUs(2);
-    reg(UMAC_CMD).* = CMD_SPEED_1000 | CMD_TX_EN | CMD_RX_EN;
 
+    // The speed cannot be asked for until there is a link to have one, and a board that powers
+    // up with the cable already in spends a second or two negotiating. So the wait comes first
+    // and the MAC is told afterwards what was settled on, which is the order the kernel takes:
+    // the PHY arrives at a speed and `bcmgenet_mac_config` writes it here. Until this image did
+    // that it simply declared a gigabit and hoped.
     const until = timer.deadline(link_timeout_us);
+    var up = false;
     while (!timer.expired(until)) {
-        if (linkUp()) return true;
+        if (linkUp()) {
+            up = true;
+            break;
+        }
     }
-    return false;
+    reg(UMAC_CMD).* = speedBits() | CMD_TX_EN | CMD_RX_EN;
+    return up;
 }
 
 /// Both DMA engines: a ring each, a buffer behind every receive descriptor, and the engine and
@@ -439,8 +491,12 @@ pub fn diagnose() void {
     const handed_any = (ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* & 0xffff) != tx_base;
     screen.report(16, 0x0010, (read_ptr << 16) | (reg(TDMA_REGS + DMA_RING_CFG).* & 0xffff), read_ptr != 0 or !handed_any);
 
-    const bmsr = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
-    screen.report(9, 0x0009, bmsr, bmsr != 0xffff and bmsr & BMSR_LINK != 0);
+    // Both reads of the link bit, because it latches low: the first says whether the link has
+    // dropped since anyone last looked, the second says where it stands now. Two halves that
+    // disagree are a link that is flapping, which no single read could ever have shown.
+    const latched = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
+    const now = mdioRead(phy_address, MII_BMSR) orelse 0xffff;
+    screen.report(9, 0x0009, (@as(u32, latched) << 16) | now, now != 0xffff and now & BMSR_LINK != 0);
 
     // And whether anything has actually moved. Each engine keeps two indices: what this image has
     // handed it, and what it has taken. Handed-without-taken is a chip that is not running; both
