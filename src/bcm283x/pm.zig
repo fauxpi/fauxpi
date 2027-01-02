@@ -28,6 +28,26 @@ pub const PowerManager = struct {
     pub const PM_ISFUNC: u32 = 1 << 5;
     pub const PM_V3DRSTN: u32 = 1 << 6;
     pub const PM_PERIRSTN: u32 = 1 << 7;
+    /// Set in every domain register a Raspberry Pi 400 was read with, and in none of the values
+    /// this used to start them at.
+    pub const PM_ENAB: u32 = 1 << 12;
+
+    /// What a Raspberry Pi 400's firmware leaves the three domain registers holding, read off a
+    /// board over Ethernet before anything else had touched them.
+    ///
+    /// `PM_GRAFX` is `PM_ENAB` and nothing else: no `POWUP`, no `POWOK`, no `ISPOW`, no `MEMREP`,
+    /// no `MRDONE`, no `ISFUNC`, and `V3DRSTN` clear. The 3D core comes up powered down and held
+    /// in reset, and it is the driver's job to bring it out. `PM_PROC` beside it reads every bit
+    /// it has, the VideoCore being the thing that is running, so this is not a register that
+    /// reads low for want of being implemented.
+    ///
+    /// This file used to start all three at `0xf7` -- powered, repaired and out of reset, with
+    /// `PM_ENAB` clear. That is not the board's value and not the board's meaning: it said the
+    /// GPU was on before anybody asked for it, so a driver that never powers V3D up worked here
+    /// and would hang on a board. Which is the whole reason the oracle exists.
+    pub const PM_IMAGE_RESET: u32 = 0x0000_13c0;
+    pub const PM_GRAFX_RESET: u32 = 0x0000_1000;
+    pub const PM_PROC_RESET: u32 = 0x0000_1fff;
 
     regs: [SIZE / 4]u32 = initRegs(),
     wdog_rem_fp: u64 = 0,
@@ -35,11 +55,10 @@ pub const PowerManager = struct {
 
     fn initRegs() [SIZE / 4]u32 {
         var r: [SIZE / 4]u32 = @splat(0);
-        const default_domain = PM_POWUP | PM_POWOK | PM_ISPOW | PM_MRDONE | PM_ISFUNC | PM_V3DRSTN | PM_PERIRSTN;
         r[PM_RSTC / 4] = PM_RSTC_RESET;
-        r[PM_IMAGE / 4] = default_domain;
-        r[PM_GRAFX / 4] = default_domain;
-        r[PM_PROC / 4] = default_domain;
+        r[PM_IMAGE / 4] = PM_IMAGE_RESET;
+        r[PM_GRAFX / 4] = PM_GRAFX_RESET;
+        r[PM_PROC / 4] = PM_PROC_RESET;
         return r;
     }
 
@@ -112,10 +131,12 @@ pub const PowerManager = struct {
                 } else {
                     v &= ~(PM_POWOK | PM_ISPOW);
                 }
+                // Only once the repair has been asked for. This used to set `MRDONE` on every
+                // write whatever was in it, which a board does not: a Pi 400 reads `MRDONE`
+                // clear in all three domain registers.
                 if ((v & PM_MEMREP) != 0) {
                     v |= PM_MRDONE;
                 }
-                v |= PM_MRDONE;
             },
             else => {},
         }
@@ -134,17 +155,47 @@ pub const AsbBridge = struct {
     pub const RPIVID_BASE_ADDR: u32 = 0x20c11000;
     pub const SIZE: u32 = 0x24;
 
+    pub const ASB_BRDG_VERSION: u32 = 0x00;
+    pub const ASB_CPR_CTRL: u32 = 0x04;
+    pub const ASB_V3D_S_CTRL: u32 = 0x08;
+    pub const ASB_V3D_M_CTRL: u32 = 0x0c;
+    pub const ASB_ISP_S_CTRL: u32 = 0x10;
+    pub const ASB_ISP_M_CTRL: u32 = 0x14;
+    pub const ASB_H264_S_CTRL: u32 = 0x18;
+    pub const ASB_H264_M_CTRL: u32 = 0x1c;
     pub const ASB_AXI_BRDG_ID: u32 = 0x20;
     pub const BRDG_ID_VAL: u32 = 0x62726467; // "brdg"
     pub const ASB_REQ_STOP: u32 = 1 << 0;
     pub const ASB_ACK: u32 = 1 << 1;
+    pub const ASB_EMPTY: u32 = 1 << 2;
+    pub const ASB_FULL: u32 = 1 << 3;
 
-    regs: [SIZE / 4]u32 = initRegs(),
+    /// What each bridge holds at reset, read off a Raspberry Pi 400 over Ethernet.
+    ///
+    /// These used to be zero, which says a bridge that is running, has not been asked to stop and
+    /// has something in it. A board says the opposite and says it differently for each bridge, in
+    /// a pattern nobody would have guessed: on the second bridge only the V3D pair is stopped and
+    /// everything else is idle and running, while on the first the V3D and ISP pairs are stopped
+    /// without acknowledging it and the rest have acknowledged. The first bridge's V3D registers
+    /// are not wired to anything on a BCM2711 -- the power driver takes V3D's from the second --
+    /// which is why one pair answers a stop and the other does not.
+    ///
+    /// A BCM2835's single bridge has never been read; it is given the first bridge's values here
+    /// because that is the one it is.
+    const main_reset = [_]u32{ 0x0000_0000, 0x0000_0007, 0x0000_0005, 0x0000_0005, 0x0000_0005, 0x0000_0005, 0x0000_0007, 0x0000_0007, BRDG_ID_VAL };
+    const rpivid_reset = [_]u32{ 0x0000_0000, 0x0000_0004, 0x0000_0007, 0x0000_0007, 0x0000_0004, 0x0000_0004, 0x0000_0004, 0x0000_0004, BRDG_ID_VAL };
 
-    fn initRegs() [SIZE / 4]u32 {
-        var r: [SIZE / 4]u32 = @splat(0);
-        r[ASB_AXI_BRDG_ID / 4] = BRDG_ID_VAL;
-        return r;
+    regs: [SIZE / 4]u32 = main_reset,
+
+    /// The bridge in the main peripheral range, which every one of these chips has.
+    pub fn main() AsbBridge {
+        return .{ .regs = main_reset };
+    }
+
+    /// The BCM2711's second bridge, beside the V3D, which its device tree calls `rpivid_asb` and
+    /// from which the power driver takes V3D's two control registers.
+    pub fn rpivid() AsbBridge {
+        return .{ .regs = rpivid_reset };
     }
 
     pub fn read32(self: *const AsbBridge, offset: u32) u32 {

@@ -2252,6 +2252,9 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
             \\
             ,
             \\fauxpi-cmd 2
+            \\w fe10010c 5a001040
+            \\w fec11008 5a000004
+            \\w fec1100c 5a000004
             \\r fec04000
             \\r fec04004
             \\r fec04008
@@ -2301,23 +2304,37 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     );
 
     // `62726467` is "brdg" little-endian, which is how the power driver satisfies itself that an
-    // async bridge is there at all. `f7` is FauxPi's own reset value for the graphics domain --
-    // every bit but MEMREP -- and is the measurement a real board is for: the simulator starts all
-    // three domains on, and what a board's firmware leaves behind is the thing nobody here knows.
+    // async bridge is there at all.
+    //
+    // `00001000` is the answer the oracle was built to fetch, and it is a Raspberry Pi 400's own:
+    // `PM_ENAB` and nothing else in the graphics domain, which is to say powered down and held in
+    // reset with `V3DRSTN` clear. This line used to read `000000f7` -- every bit but MEMREP, and
+    // no ENAB -- which was FauxPi's invention and said the opposite. A simulator that starts the
+    // 3D core powered lets a driver that never powers it up work here and hang on a board.
     try std.testing.expectEqualStrings(
         \\fauxpi-rsp 1
         \\r fe00a020 62726467
         \\r fec11020 62726467
-        \\r fe10010c 000000f7
+        \\r fe10010c 00001000
         \\end
         \\
     , observed.reply(0));
 
+    // The three writes are the power-up a Pi 4 needs, sent from the client over Ethernet: let the
+    // core out of reset in `PM_GRAFX`, keeping the enable bit the firmware leaves set, and then
+    // take the stop off each half of the second AXI bridge. `bcm2835_asb_power_on` does exactly
+    // this and nothing else on a BCM2711 -- the `POWUP` handshake beneath it is skipped on this
+    // chip. Without them every read that follows comes back zero, which is the state a board
+    // hands over and which this simulator now hands over too.
+    //
     // V3D 4.2: `04443356` is the magic, and `10001422` the core's version -- 4 and 2 in its
     // middle digits. The hub's `000e1124` and the two after it are what the kernel's driver reads
     // to size the thing before it will touch it.
     try std.testing.expectEqualStrings(
         \\fauxpi-rsp 2
+        \\w fe10010c 5a001040
+        \\w fec11008 5a000004
+        \\w fec1100c 5a000004
         \\r fec04000 04443356
         \\r fec04004 10001422
         \\r fec04008 00000000

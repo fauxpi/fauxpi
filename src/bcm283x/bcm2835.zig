@@ -144,9 +144,10 @@ pub const Bcm2835 = struct {
     mailbox: mailbox_mod.Mailbox = .{},
     cprman: cprman_mod.Cprman = .{},
     pm: pm_mod.PowerManager = .{},
-    asb: pm_mod.AsbBridge = .{},
-    /// The BCM2711's second bridge, beside the V3D; left alone on the earlier chips.
-    rpivid_asb: pm_mod.AsbBridge = .{},
+    asb: pm_mod.AsbBridge = pm_mod.AsbBridge.main(),
+    /// The BCM2711's second bridge, beside the V3D; left alone on the earlier chips. It comes up
+    /// holding different values from the first, which is measured rather than assumed.
+    rpivid_asb: pm_mod.AsbBridge = pm_mod.AsbBridge.rpivid(),
     rng: pm_mod.Rng = .{},
     thermal: pm_mod.Thermal = .{},
     gpio: gpio_mod.Gpio = .{},
@@ -267,8 +268,8 @@ pub const Bcm2835 = struct {
         self.mailbox = .{};
         self.cprman = .{};
         self.pm = .{};
-        self.asb = .{};
-        self.rpivid_asb = .{};
+        self.asb = pm_mod.AsbBridge.main();
+        self.rpivid_asb = pm_mod.AsbBridge.rpivid();
         self.rng = .{ .rng200 = self.rng.rng200 };
         self.thermal = .{ .offset_mc = self.thermal.offset_mc };
         self.gpio = .{};
@@ -1808,8 +1809,35 @@ pub const Bcm2835 = struct {
     /// VideoCore IV's single page of registers, or a VideoCore VI's hub and core 0, which is four
     /// times as much. So a board with the earlier core answers only in that first page, and the
     /// rest of the window is as unemulated for it as any other address.
+    /// Whether the 3D core is out of reset and joined to the bus, which on a BCM2711 is three
+    /// things rather than one.
+    ///
+    /// `bcm2835_power_power_on` is not the sequence this chip uses -- the driver returns out of
+    /// it immediately once it has found the second bridge -- so `POWUP` and the handshake that
+    /// follows it never happen here. What happens instead is `bcm2835_asb_power_on`: set
+    /// `V3DRSTN` in `PM_GRAFX` to let the core out of reset, then clear `REQ_STOP` in each of the
+    /// second bridge's two V3D registers and wait for `ACK` to go with it. Until all three are
+    /// done the core is not on the bus.
+    ///
+    /// What a board does when it is read anyway has not been measured, and may be worse than
+    /// this: an access to an unpowered domain can stall the bus rather than answer. Zero is the
+    /// kinder failure and still the right shape of one -- a driver reading for the V3D magic
+    /// gets something that is not it, and stops.
+    fn v3dAttached(self: *const Bcm2835) bool {
+        if (self.soc != .bcm2711) return true;
+        if (self.pm.regs[pm_mod.PowerManager.PM_GRAFX / 4] & pm_mod.PowerManager.PM_V3DRSTN == 0) {
+            return false;
+        }
+        const stopped = pm_mod.AsbBridge.ASB_ACK | pm_mod.AsbBridge.ASB_REQ_STOP;
+        if (self.rpivid_asb.read32(pm_mod.AsbBridge.ASB_V3D_S_CTRL) & stopped != 0) return false;
+        return self.rpivid_asb.read32(pm_mod.AsbBridge.ASB_V3D_M_CTRL) & stopped == 0;
+    }
+
     fn readV3d(self: *Bcm2835, addr: u32) u32 {
-        if (self.soc == .bcm2711) return self.v3d42.read32(addr - v3d42_mod.V3d42.BASE_ADDR);
+        if (self.soc == .bcm2711) {
+            if (!self.v3dAttached()) return 0;
+            return self.v3d42.read32(addr - v3d42_mod.V3d42.BASE_ADDR);
+        }
         if (addr -% v3d_mod.V3d.BASE_ADDR >= v3d_mod.V3d.SIZE) {
             self.reportUnmappedMmio(addr);
             return 0;
@@ -1819,6 +1847,7 @@ pub const Bcm2835 = struct {
 
     fn writeV3d(self: *Bcm2835, addr: u32, val: u32) void {
         if (self.soc == .bcm2711) {
+            if (!self.v3dAttached()) return;
             self.v3d42.write32(addr - v3d42_mod.V3d42.BASE_ADDR, val, self.vc_ram);
             return;
         }
@@ -3463,6 +3492,62 @@ test "a chip with no EMMC2 says so rather than answering for one" {
     try std.testing.expectEqual(@as(u32, 0), soc.emmc2.regs[1]);
 }
 
+/// Brings a BCM2711's 3D core out of reset the way `bcm2835_asb_power_on` does, which anything
+/// wanting to read V3D at all has to do first: a board's firmware hands the core over powered
+/// down, and this simulator hands it over the same way.
+fn powerUpV3d(soc: *Bcm2835) void {
+    const password: u32 = 0x5a00_0000;
+    // `PM_GRAFX`: out of reset, keeping the enable bit the firmware leaves set.
+    soc.write32(0xfe10010c, password | 0x1000 | pm_mod.PowerManager.PM_V3DRSTN);
+    // Both halves of the second bridge: no stop asked for, and the queue still reads empty.
+    soc.write32(0xfec11008, password | pm_mod.AsbBridge.ASB_EMPTY);
+    soc.write32(0xfec1100c, password | pm_mod.AsbBridge.ASB_EMPTY);
+}
+
+test "a Pi 4's 3D core answers nothing until each part of its power-up has been done" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ram);
+    @memset(ram, 0);
+
+    var soc = Bcm2835.init(ram, 1280, 720);
+    soc.setSoc(.bcm2711);
+
+    const password: u32 = 0x5a00_0000;
+    const core = 0xfec04000;
+
+    // A Raspberry Pi 400 reads `00001000` from `PM_GRAFX` before anything has touched it: the
+    // enable bit and nothing else, which is to say powered down with `V3DRSTN` clear. Both halves
+    // of the second bridge read `00000007` beside it -- stopped, and acknowledging the stop.
+    try std.testing.expectEqual(@as(u32, 0x0000_1000), soc.read32(0xfe10010c));
+    try std.testing.expectEqual(@as(u32, 0x0000_0007), soc.read32(0xfec11008));
+    try std.testing.expectEqual(@as(u32, 0x0000_0007), soc.read32(0xfec1100c));
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(core));
+
+    // Each of the three steps is needed and none is enough alone. Out of reset, and the core is
+    // still off the bus
+    soc.write32(0xfe10010c, password | 0x1000 | pm_mod.PowerManager.PM_V3DRSTN);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(core));
+
+    // The slave half started, and still nothing
+    soc.write32(0xfec11008, password | pm_mod.AsbBridge.ASB_EMPTY);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(core));
+
+    // The master half as well, and the core is there
+    soc.write32(0xfec1100c, password | pm_mod.AsbBridge.ASB_EMPTY);
+    try std.testing.expectEqual(@as(u32, 0x0444_3356), soc.read32(core));
+
+    // A stop asked for again takes it away, which is how the driver powers the thing down
+    soc.write32(0xfec1100c, password | pm_mod.AsbBridge.ASB_REQ_STOP);
+    try std.testing.expectEqual(@as(u32, 0), soc.read32(core));
+
+    // A board with the earlier core has none of this: V3D there is the firmware's to power rather
+    // than the graphics domain's, and the core answers from the start
+    var older = Bcm2835.init(ram, 1280, 720);
+    older.setSoc(.bcm2837);
+    try std.testing.expectEqual(@as(u32, 0x0244_3356), older.read32(0x3fc00000));
+}
+
 test "a Pi 4's 3D core is the VideoCore VI, in the window the earlier boards' core has" {
     const gpa = std.testing.allocator;
     const ram = try gpa.alloc(u8, 64 * 1024);
@@ -3471,6 +3556,9 @@ test "a Pi 4's 3D core is the VideoCore VI, in the window the earlier boards' co
 
     var soc = Bcm2835.init(ram, 1280, 720);
     soc.setSoc(.bcm2711);
+
+    // Powered up first, because a board hands the core over in reset and so does this
+    powerUpV3d(&soc);
 
     // `v3d@7ec04000`, whose two blocks the ARM sees at 0xfec00000 and 0xfec04000. The hub says
     // which core this is, and the core's own identity says it again for userspace
@@ -3527,6 +3615,7 @@ test "the 3D core's interrupt reaches a Pi 4's core as GIC_SPI 74" {
 
     var soc = Bcm2835.init(ram, 1280, 720);
     soc.setSoc(.bcm2711);
+    powerUpV3d(&soc);
 
     const gicd = Bcm2835.BCM2711_LOCAL_PHYS + 0x41000;
     const gicc = Bcm2835.BCM2711_LOCAL_PHYS + 0x42000;
