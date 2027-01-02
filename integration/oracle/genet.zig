@@ -21,10 +21,11 @@
 //! reset and start in the same write does not start.
 //!
 //! The status blocks are the subtlest of those. The chip skips 64 bytes at the front of every
-//! buffer it sends and writes 66 at the front of every buffer it fills -- but only once
-//! `TBUF_64B_EN` and `RBUF_64B_EN` say so. A driver that assumes they are on and finds them off
-//! sends the first 64 bytes of its own scratch as the frame, and reads the first word of a frame
-//! as a length.
+//! buffer it sends, but only once `TBUF_64B_EN` says so, and a driver that assumes it is on and
+//! finds it off sends the first 64 bytes of its own scratch as the frame. The receive side has
+//! the matching bit and this image does not set it: the block there is what the checksum engine
+//! writes into, and asking for one without starting that engine is asking the chip for something
+//! nothing produces.
 //!
 //! Checksums are left to this code rather than asked of the chip: the offload wants a pseudo-header
 //! sum already in place and a byte range described in the status block, which is more apparatus
@@ -66,6 +67,11 @@ const UMAC_MIB_RX_PKT = UMAC + 0x428;
 const UMAC_MIB_RX_FCS = UMAC + 0x438;
 const UMAC_MIB_CTRL = UMAC + 0x580;
 const UMAC_MDIO_CMD = UMAC + 0x614;
+/// Which of the destination-address filters are in use. The kernel's promiscuous path is two
+/// writes, not one: it sets `CMD_PROMISC` and then clears this, and the order of those two lines
+/// in `bcmgenet_set_rx_mode` is not decoration. A filter left enabled by the firmware is a filter
+/// this image never asked for and cannot see, deciding which frames reach the buffer.
+const UMAC_MDF_CTRL = UMAC + 0x650;
 /// The three counter blocks, held in reset and then let go. Both reference drivers do this before
 /// they touch anything else, and a counter block left in whatever state the firmware's own use of
 /// this controller left it in is not a thing worth inheriting.
@@ -85,6 +91,12 @@ const ID_MODE_DIS: u32 = 1 << 16;
 /// four-byte boundary. `RX_PAD` below depends on `RBUF_ALIGN_2B` being set, so the two are written
 /// and read in one place.
 const TBUF_64B_EN: u32 = 1 << 0;
+/// The receive status block, which this image deliberately does not turn on. The kernel sets it
+/// only inside `bcmgenet_set_rx_csum`, in the same breath as `RBUF_RXCHK_EN` in `RBUF_CHK_CTRL`:
+/// the block is what the checksum engine writes its findings into, and the two are one feature.
+/// This image asked for the block and never started the engine that fills it. U-Boot, which is
+/// the other driver that brings this chip up from cold and which receives frames on this board,
+/// asks for neither.
 const RBUF_64B_EN: u32 = 1 << 0;
 const RBUF_ALIGN_2B: u32 = 1 << 1;
 
@@ -202,10 +214,13 @@ const DESC_LEN_SHIFT: u5 = 16;
 /// all of them.
 const DESC_TX_QTAG: u32 = 0x3f << 7;
 
-/// The chip's own 64 bytes in front of a frame going out, and the 66 in front of one coming in
-/// (the block, then the two bytes `RBUF_ALIGN_2B` asks for).
+/// The chip's own 64 bytes in front of a frame going out, which `TBUF_64B_EN` asks for and the
+/// transmit path has been sending through for some time.
 const TSB = 64;
-const RSB = 66;
+/// And the two in front of one coming in, which are `RBUF_ALIGN_2B` and nothing else. The 64-byte
+/// receive status block that used to sit in front of them is no longer asked for; see the note on
+/// `RBUF_64B_EN`.
+const RSB = 2;
 
 /// Where the frames live. The image is loaded at 0x80000 and is a few hundred bytes, so anything
 /// above a megabyte is ours. With the MMU off these are physical addresses, which is what the
@@ -485,7 +500,7 @@ pub fn init() bool {
 
     reg(UMAC_MAX_FRAME_LEN).* = MAX_FRAME_LEN;
     reg(TBUF_CTRL).* |= TBUF_64B_EN;
-    reg(RBUF_CTRL).* |= RBUF_64B_EN | RBUF_ALIGN_2B;
+    reg(RBUF_CTRL).* |= RBUF_ALIGN_2B;
     reg(RBUF_TBUF_SIZE_CTRL).* = 1;
 
     reg(SYS_PORT_CTRL).* = PORT_MODE_EXT_GPHY;
@@ -497,6 +512,8 @@ pub fn init() bool {
     reg(UMAC_MAC0).* = (@as(u32, mac[0]) << 24) | (@as(u32, mac[1]) << 16) |
         (@as(u32, mac[2]) << 8) | @as(u32, mac[3]);
     reg(UMAC_MAC1).* = (@as(u32, mac[4]) << 8) | @as(u32, mac[5]);
+    // And no filtering on top of the address, which is the other half of asking for every frame.
+    reg(UMAC_MDF_CTRL).* = 0;
 
     initDma();
 
@@ -706,12 +723,12 @@ pub fn recv(out: []u8) ?[]u8 {
 
     const index = ((cons -% rx_base) & 0xffff) % rx_count;
     const at = rx_bufs + index * rx_stride;
-    var length_status: u32 = 0;
-    var b: u32 = 0;
-    while (b < 4) : (b += 1) {
-        length_status |= @as(u32, mem(at + b).*) << @intCast(b * 8);
-    }
-    const total = (length_status >> DESC_LEN_SHIFT) & 0x0fff;
+    // The length comes out of the descriptor, which is where both reference drivers read it and
+    // where the chip writes it whatever else is switched on. This used to read the first word of
+    // the buffer instead -- the front of the receive status block -- which only holds a length
+    // while that block is being produced, and made the one thing every frame needs depend on a
+    // feature the image had no other use for.
+    const total = (desc(RDMA_DESC, index, 0).* >> DESC_LEN_SHIFT) & 0x0fff;
 
     var n: usize = 0;
     if (total > RSB) {
