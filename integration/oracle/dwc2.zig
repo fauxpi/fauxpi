@@ -335,23 +335,56 @@ pub fn send(frame: []const u8) void {
 
 /// Takes one frame if the chip has one. Bulk IN is endpoint 1, and the length is in the command
 /// words rather than in anything the controller reports.
-pub fn recv(out: []u8) ?[]u8 {
-    const want: u32 = 2048;
-    chan(1, HCSPLT).* = 0;
-    chan(1, HCDMA).* = bus_alias | rx_buf;
-    chan(1, HCTSIZ).* = tsizeFor(PID_DATA1, (want + 511) / 512, want);
-    if (!run(1, charFor(eth_addr, 1, true, EP_BULK, 512))) return null;
+/// What the last Bulk IN transfer brought back, and how far through it this has read.
+///
+/// The chip packs as many frames as will fit into one transfer, which is the point of a bulk
+/// endpoint and is what the kernel's driver walks in a loop. This code read the first record of
+/// a transfer and threw the rest away, which on a quiet link is invisible -- frames arrive one
+/// at a time and every transfer holds exactly one -- and on a busy one loses most of them. It
+/// cost an ARP reply that had been packed in behind a DHCP acknowledgement, and nothing at all
+/// said so: the frame had been delivered to this board and discarded inside it.
+var rx_len: u32 = 0;
+var rx_at: u32 = 0;
 
+/// The next frame, from the transfer in hand or from a new one when that is used up.
+pub fn recv(out: []u8) ?[]u8 {
+    if (rx_at >= rx_len) {
+        const want: u32 = 2048;
+        chan(1, HCSPLT).* = 0;
+        chan(1, HCDMA).* = bus_alias | rx_buf;
+        chan(1, HCTSIZ).* = tsizeFor(PID_DATA1, (want + 511) / 512, want);
+        if (!run(1, charFor(eth_addr, 1, true, EP_BULK, 512))) return null;
+        // How much came back, which the controller reports as how much of the transfer it did
+        // not use. Without this there is no way to tell a second record from whatever the buffer
+        // happened to hold before.
+        const left = chan(1, HCTSIZ).* & 0x7ffff;
+        rx_len = if (left > want) 0 else want - left;
+        rx_at = 0;
+        if (rx_len == 0) return null;
+    }
+
+    // Records begin on a four-byte boundary, so one may be preceded by up to three bytes of
+    // nothing.
+    const at = rx_at + ((4 - (rx_at % 4)) % 4);
+    if (at + RX_CMD_LEN > rx_len) {
+        rx_at = rx_len;
+        return null;
+    }
     var cmd_a: u32 = 0;
     var i: u32 = 0;
-    while (i < 4) : (i += 1) cmd_a |= @as(u32, mem(rx_buf + i).*) << @intCast(i * 8);
+    while (i < 4) : (i += 1) cmd_a |= @as(u32, mem(rx_buf + at + i).*) << @intCast(i * 8);
     const size = cmd_a & 0x3fff;
-    // A transfer with nothing in it reads as a zero length, which is the usual answer
-    if (size <= 4) return null;
+    // A transfer with nothing in it reads as a zero length, which is the usual answer. A size
+    // that runs off the end of what came back is the padding after the last record.
+    if (size <= 4 or at + RX_CMD_LEN + size > rx_len) {
+        rx_at = rx_len;
+        return null;
+    }
+    rx_at = at + RX_CMD_LEN + size;
 
     // The reported size counts the four-byte frame check sequence the chip leaves on the end
     const frame_len = @min(size - 4, @as(u32, @intCast(out.len)));
     var k: u32 = 0;
-    while (k < frame_len) : (k += 1) out[k] = mem(rx_buf + RX_CMD_LEN + k).*;
+    while (k < frame_len) : (k += 1) out[k] = mem(rx_buf + at + RX_CMD_LEN + k).*;
     return out[0..frame_len];
 }
