@@ -131,6 +131,10 @@ pub const Genet = struct {
 
     /// The status blocks are not there until these say so, in each direction separately.
     const TBUF_64B_EN: u32 = 1 << 0;
+    /// Ties the transmit side of the UniMAC to its own receive side, inside the chip. A driver
+    /// with no cable, or no trust in the one it has, uses this to find out whether its rings work
+    /// at all: the frame never reaches the PHY and arrives back as one received.
+    const CMD_LCL_LOOP_EN: u32 = 1 << 15;
     const RBUF_64B_EN: u32 = 1 << 0;
     const RBUF_ALIGN_2B: u32 = 1 << 1;
 
@@ -474,6 +478,18 @@ pub const Genet = struct {
                 if (sum == 0 and info & CSUM_PROTO_UDP != 0) sum = 0xffff;
                 std.mem.writeInt(u16, frame[at..][0..2], sum, .big);
             }
+        }
+        // In local loopback the frame never leaves the chip. Modelling it is what lets a driver
+        // ask the one question the wire cannot answer -- whether its own receive ring works --
+        // and a model that quietly put the frame on the network instead would answer yes to a
+        // driver whose ring was broken.
+        // In local loopback the frame never leaves the chip. Modelling it is what lets a driver
+        // ask the one question the wire cannot answer -- whether its own receive ring works --
+        // and a model that quietly put the frame on the network instead would answer yes to a
+        // driver whose ring was broken.
+        if (self.words[UMAC_CMD / 4] & CMD_LCL_LOOP_EN != 0) {
+            self.net.enqueueRxFrame(frame);
+            return;
         }
         self.net.handleTxFrame(frame);
     }

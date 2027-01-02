@@ -2340,14 +2340,16 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     try std.testing.expect(observed.screen_green > 1_000);
     try std.testing.expect(observed.screen_tag_blue > 1_000);
 
-    // And not one reading comes back bad. Counting pixels cannot say this: a report whose every
-    // network row is a complaint still has nine happy rows above them, which is green enough to
-    // pass any threshold, and that is how a transmit path that moved nothing went on passing. The
-    // rows themselves have to be named. Bit 16 is the one exception, and an honest one: it is the
-    // transmit engine's own read pointer into the descriptor block, which this simulator does not
-    // model at all, so it reads zero here however well the rest works.
-    const read_pointer_row: u32 = 1 << 16;
-    try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows & ~read_pointer_row);
+    // And not one reading comes back bad -- every row, with no exception. Counting pixels cannot
+    // say this: a report whose every network row is a complaint still has nine happy rows above
+    // them, which is green enough to pass any threshold, and that is how a transmit path that
+    // moved nothing went on passing. The rows themselves have to be named.
+    //
+    // The last row used to be exempt, because it held the transmit engine's read pointer, which
+    // this simulator does not model and which therefore read zero however well the rest worked.
+    // That exemption outlived the row: it now holds the loopback self-test, which the simulator
+    // does model, and leaving the exemption in place meant a broken loopback passed in silence.
+    try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows);
 
     // And what the board said on a serial port nobody has: the link, then the lease. Everything
     // else it knows, it now says over the wire.
