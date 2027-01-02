@@ -42,6 +42,15 @@ const depth: u32 = 32;
 const fallback_width: u32 = 640;
 const fallback_height: u32 = 480;
 
+/// The picture this asks for before it will settle for what is already up.
+///
+/// A board was adopting 640 by 480, which at a readable dot is seventeen rows, and seventeen rows
+/// was all there was room for: a new fact could only go on the screen by pushing an old one off,
+/// and one was. Asking for more pixels is the way out of that, but only with `max_scale` below,
+/// because without it the dot grows with the picture and the row count does not move.
+const preferred_width: u32 = 1280;
+const preferred_height: u32 = 720;
+
 /// Each glyph is eight by eight, drawn at this many pixels to the dot, which the picture decides.
 ///
 /// What matters is not how many pixels a glyph is but how much of the screen it covers: this gets
@@ -60,6 +69,13 @@ var glyph_h: u32 = 8 * min_scale;
 /// The smallest dot worth drawing, and so the smallest picture worth accepting. Below two pixels
 /// to the dot a glyph is eight pixels of hairline and the gap inside a `0` closes up.
 const min_scale: u32 = 2;
+
+/// The largest dot worth drawing, which is what turns a bigger picture into more rows instead of
+/// bigger digits. Without a cap the dot is whatever fills the picture, so 1280 by 720 draws the
+/// same sixteen rows at five pixels to the dot that 640 by 480 draws at three, and asking for more
+/// pixels buys nothing. Four keeps a digit about the size it was on a 480-tall board -- a
+/// thirtieth of the picture either way -- which is the size it has been read at in photographs.
+const max_scale: u32 = 4;
 
 /// How many of those rows belong to the blocks rather than to digits.
 const pip_rows: u32 = 2;
@@ -107,13 +123,24 @@ fn word(i: u32) *volatile u32 {
 
 /// Asks the firmware for a framebuffer and works out what it gave us.
 ///
-/// Tried twice. The first attempt names no size at all: a request that sets no size is served
-/// against the size already in force, so the picture the firmware has brought up is taken as it
-/// stands and no mode is changed. The second names one, for a firmware that has brought nothing up
-/// to adopt.
+/// Tried three times. The first asks for a picture big enough to carry every row this has to say,
+/// since what the firmware brings up on its own is a good deal smaller than what a monitor can
+/// show. The second names no size at all: a request that sets no size is served against the size
+/// already in force, so whatever the firmware has brought up is taken as it stands and no mode is
+/// changed -- which is where a board lands if it cannot do the first. The third names the smallest
+/// size worth having, for a firmware that has brought nothing up to adopt.
+///
+/// Asking first and adopting second is the other way round from how this started. Adopting is the
+/// safer of the two, because it changes no mode and so cannot ask a monitor for something it
+/// cannot show, and when the screen is the only way the board can say anything that matters. It is
+/// second now because a size the firmware chose by itself turned out to be the thing deciding how
+/// much the board was allowed to report, and 1280 by 720 is a mode no monitor with an HDMI socket
+/// refuses. If one does, the attempt fails on the size it reads back and the old behaviour is
+/// still underneath it.
 ///
 /// Returns whether there is now somewhere to draw.
 pub fn init() bool {
+    if (request(preferred_width, preferred_height)) return true;
     if (request(0, 0)) return true;
     return request(fallback_width, fallback_height);
 }
@@ -226,6 +253,7 @@ fn layOut() void {
     const across = (width - 2 * margin) / (cols_wanted * 8);
     const down = (height - 2 * margin) / (rows_wanted * 8);
     scale = if (across < down) across else down;
+    if (scale > max_scale) scale = max_scale;
     if (scale < min_scale) scale = min_scale;
     glyph_w = 8 * scale;
     glyph_h = 8 * scale;
@@ -379,11 +407,12 @@ pub fn phase(which: u32) void {
 /// What the firmware's picture turned out to be: its size, and the bytes between one scanline and
 /// the next.
 ///
-/// This is the oracle reporting on itself, and it earns its two rows. Every size here is the
-/// firmware's own, adopted rather than asked for, so until the board says what it adopted nobody
-/// knows what it drew into -- and a report that cannot be read is exactly what a picture of an
-/// unexpected size produces. A pitch that is not four times the width says the firmware padded
-/// the rows, which is the other thing that quietly ruins a drawing.
+/// This is the oracle reporting on itself. The size here is the firmware's own, adopted rather
+/// than asked for, so until the board says what it adopted nobody knows what it drew into -- and
+/// a report that cannot be read is exactly what a picture of an unexpected size produces.
+///
+/// A pitch that is not four times the width says the firmware padded the rows, which is the other
+/// thing that quietly ruins a drawing.
 pub fn describe() void {
     report(13, 0x000d, (width << 16) | height, true);
     report(14, 0x000e, pitch, pitch >= width * 4);

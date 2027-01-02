@@ -2323,12 +2323,14 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
         .sd_image = card,
         .board_model = .pi_4_b,
         .headless = true,
-        // The picture a real board turned out to have, which it reports in row 000d: the oracle
-        // asks for no size and takes the firmware's own, and on a Pi 400 that is 640 by 480. A
-        // simulator showing a different picture draws a report nobody can hold up against a
-        // photograph of the board.
-        .width = 640,
-        .height = 480,
+        // The picture the oracle asks its firmware for, which it reports in row 000d. It used to
+        // ask for nothing and take what was already up, and on a Pi 400 that is 640 by 480 -- a
+        // picture with room for seventeen rows at a dot large enough to photograph, which is one
+        // row fewer than it now has to say. A monitor that cannot do this is a monitor the image
+        // falls back to adopting from, so the display here is the one a board is plugged into
+        // rather than the smallest one that works.
+        .width = 1280,
+        .height = 720,
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
@@ -2412,24 +2414,34 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // The board also drew all of that on a monitor, which is the output that depends on nothing
     // this image brings up -- and so the only one that can report a failure to bring up Ethernet.
     //
-    // Seventeen rows: how far it got, a heartbeat, twelve registers off the chip, the address it
-    // was granted, and the size and pitch of the picture the firmware turned out to have. The
-    // count is fixed by design, each fact keeping its own row, so that the number on the screen is
-    // never itself a thing to interpret.
+    // Eighteen rows: how far it got, a heartbeat, twelve registers off the chip, the address it
+    // was granted, the size and pitch of the picture, and what the firmware had left in the PHY's
+    // two clock delays. The count is fixed by design, each fact keeping its own row, so that the
+    // number on the screen is never itself a thing to interpret.
+    //
+    // Seventeen was the count for as long as the board drew into 640 by 480, which is what the
+    // firmware brings up when nobody asks it for anything: at a dot large enough to photograph,
+    // that picture holds seventeen rows and no more, and the eighteenth fact had to push one off.
+    // The image asks for 1280 by 720 now and caps the dot, so the extra pixels turn into rows
+    // rather than into larger digits.
     // Almost the whole screen is lit, because the background is painted rather than left black.
     // That is the check that the firmware granted a framebuffer and this image filled it, which is
     // the one thing a person can tell from the other side of a room with nothing else working.
     try std.testing.expect(observed.screen_pixels > 250_000);
-    try std.testing.expectEqual(@as(usize, 17), observed.screen_rows);
+    try std.testing.expectEqual(@as(usize, 18), observed.screen_rows);
     // A row has to be worth between a twenty-fourth and a twentieth of the picture's height, and
     // both halves of that are requirements: smaller and nobody reads it from across a room,
     // larger and the rows below it run off the bottom. This is the one thing the screen's
     // geometry has to get right that no count of pixels or of rows can see, because the report is
     // sized from the picture rather than fixed -- and a dot fixed at four pixels, which is what
     // the first screens drew, is too large here and fails the second half.
-    // 480 is the headless display's height, which is the picture the oracle adopts.
-    try std.testing.expect(observed.screen_row_px * 24 >= 480);
-    try std.testing.expect(observed.screen_row_px * 20 <= 480);
+    // 720 is the height the oracle asks the firmware for, and a row is 28 pixels of it: the dot
+    // is capped at four and a glyph inks seven of its eight rows. That is a twenty-sixth of the
+    // picture where it used to be a twenty-third of a shorter one, so a digit is about a tenth
+    // smaller against the screen than the one in the photographs this was read from, and larger
+    // in pixels. The lower bound is a twenty-eighth to allow exactly that and no more.
+    try std.testing.expect(observed.screen_row_px * 28 >= 720);
+    try std.testing.expect(observed.screen_row_px * 20 <= 720);
 
     // And the colours in the channels they belong in. Every reading on this board is as it should
     // be, so what is drawn is green and the tags beside it blue; the point of both checks is the
@@ -2493,8 +2505,9 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         .sd_image = card,
         .board_model = .pi_3_b_plus,
         .headless = true,
-        .width = 640,
-        .height = 480,
+        // The same picture the Pi 4's test gives it: one image draws both boards' reports.
+        .width = 1280,
+        .height = 720,
         .power = true,
         .clock = .instructions,
         .sequential_cores = true,
