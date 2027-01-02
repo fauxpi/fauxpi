@@ -93,8 +93,8 @@ pub const Genet = struct {
     const RING_END_ADDR = 0x1c;
     const RING_WRITE_PTR = 0x2c;
 
-    /// The receive ring. The chip has seventeen, but a v5's parameters give it one queue, so the
-    /// driver makes just this one and has it span every descriptor.
+    /// The receive ring a driver gets if it enables none, which is only ever a fallback: every
+    /// driver worth running enables one.
     const RX_RING = 0;
 
     // A DMA block's own registers, after its rings.
@@ -494,18 +494,39 @@ pub const Genet = struct {
         self.net.handleTxFrame(frame);
     }
 
+    /// Which ring a received frame goes in. Real hardware decides this in the hardware filter
+    /// block: a frame that matches no filter goes to the chip's own default ring, and a driver
+    /// that wants it elsewhere says so with a filter. That is why the two reference drivers look
+    /// so different here -- U-Boot enables ring 16 and programs no filters at all, while Linux
+    /// enables ring 0 and then, at the end of `bcmgenet_hfb_clear`, turns on filter 0 for the
+    /// sole purpose of sending the default flow there.
+    ///
+    /// Modelling the filter block to tell those two apart would be a great deal of apparatus for
+    /// one answer, so this takes the lowest ring the driver enabled: ring 0 for the first and
+    /// ring 16 for the second, which is what each of them expects. A driver that enables a ring
+    /// and leaves the frames to reach it by themselves gets nothing, here and on the board.
+    fn rxRing(self: *Genet) ?u32 {
+        const ctrl = self.words[(RDMA_REGS + DMA_CTRL) / 4];
+        if (ctrl & DMA_EN == 0) return null;
+        var i: u32 = 0;
+        while (i < RING_COUNT) : (i += 1) {
+            if (ctrl & (@as(u32, 1) << @intCast(i + DMA_RING_BUF_EN_SHIFT)) != 0) return i;
+        }
+        return null;
+    }
+
     /// Hands the driver whatever the network has for it, a frame to a descriptor of the receive
     /// ring, and moves the ring's producer index on so that it looks.
     pub fn poll(self: *Genet, ram: []u8) void {
         self.net.poll();
         if (self.read32(UMAC_CMD) & CMD_RX_EN == 0) return;
         if (!self.macRunning() or !self.portJoined()) return;
-        if (!self.dmaRunning(RDMA_REGS, RX_RING)) return;
-        const span = self.ringSpan(RDMA_RINGS, RX_RING);
+        const rx = self.rxRing() orelse return;
+        const span = self.ringSpan(RDMA_RINGS, rx);
         var delivered = false;
         while (self.net.hasRxFrame()) {
-            const prod = self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* & 0xffff;
-            const cons = self.ringWord(RDMA_RINGS, RX_RING, RING_HOST_INDEX).* & 0xffff;
+            const prod = self.ringWord(RDMA_RINGS, rx, RING_CHIP_INDEX).* & 0xffff;
+            const cons = self.ringWord(RDMA_RINGS, rx, RING_HOST_INDEX).* & 0xffff;
             // Full while the driver has not taken what it was given
             if ((prod -% cons) & 0xffff >= span.count) break;
             const frame = self.net.peekRxFrame() orelse break;
@@ -523,11 +544,16 @@ pub const Genet = struct {
             @memcpy(ram[addr + pad ..][0..frame.len], frame);
             self.descWord(RDMA_DESC, index, 0).* = length_status | DESC_OWN;
             self.net.dropRxFrame();
-            self.ringWord(RDMA_RINGS, RX_RING, RING_CHIP_INDEX).* = (prod +% 1) & 0xffff;
+            self.ringWord(RDMA_RINGS, rx, RING_CHIP_INDEX).* = (prod +% 1) & 0xffff;
             self.word(UMAC_MIB_RX_PKT).* +%= 1;
             delivered = true;
         }
-        if (delivered) self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << (IRQ1_RX_SHIFT + RX_RING);
+        // The second block has a bit for each of rings 0 to 15. Ring 16 is the default ring and
+        // is announced in the first block instead, which nothing here drives yet -- a driver
+        // that uses ring 16 polls, as both of the ones that do are happy to.
+        if (delivered and rx < IRQ1_RX_SHIFT) {
+            self.word(INTRL2_1 + L2_CPU_STAT).* |= @as(u32, 1) << @intCast(IRQ1_RX_SHIFT + rx);
+        }
     }
 };
 
