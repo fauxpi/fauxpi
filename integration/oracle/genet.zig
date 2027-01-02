@@ -284,6 +284,35 @@ const MII_ADVERTISE: u32 = 0x04;
 const MII_LPA: u32 = 0x05;
 const MII_CTRL1000: u32 = 0x09;
 const MII_STAT1000: u32 = 0x0a;
+
+/// The BCM54213PE's two windows onto registers that have no numbers of their own: a shadow is
+/// picked by what is written to the window, and then read or written through it.
+///
+/// This is where the RGMII clock delays live, and they are the reason this code exists. `rgmii-rxid`
+/// splits them between the two ends: the MAC delays transmit, which is `ID_MODE_DIS` staying clear
+/// above, and the PHY delays receive. For that to be the whole story the PHY's own transmit delay
+/// has to be off, and nothing here was turning it off -- the oracle runs no PHY driver, so whatever
+/// the firmware left in these registers is what the link ran with.
+///
+/// A delay at both ends is four nanoseconds where two were wanted. At 25 MHz that is inside the
+/// window and a hundred-megabit link carries it without complaint; at 125 MHz the window is four
+/// nanoseconds wide altogether and every frame the board sends is a frame nobody can read. Which
+/// is exactly what a board did: gigabit, 1477 frames received with not one checksum error, 793
+/// frames handed to the transmitter, and 311 beacons that nothing on the segment ever heard.
+const MII_AUX_CTL: u32 = 0x18;
+const MII_SHADOW: u32 = 0x1c;
+
+const AUXCTL_SHDWSEL_MASK: u16 = 0x0007;
+const AUXCTL_SHDWSEL_READ_SHIFT: u4 = 12;
+const AUXCTL_SHDWSEL_MISC: u16 = 0x0007;
+const AUXCTL_MISC_WREN: u16 = 0x8000;
+/// Receive: the delay the PHY adds, which `rgmii-rxid` wants on.
+const AUXCTL_MISC_RGMII_SKEW_EN: u16 = 0x0100;
+
+const SHADOW_WRITE: u16 = 0x8000;
+const SHADOW_CLK_CTL: u16 = 0x3;
+/// Transmit: the delay the PHY adds, which `rgmii-rxid` wants off, the MAC having added it.
+const SHADOW_CLK_CTL_GTXCLK_EN: u16 = 1 << 9;
 const ADVERTISE_10HALF: u16 = 1 << 5;
 const ADVERTISE_10FULL: u16 = 1 << 6;
 const ADVERTISE_100HALF: u16 = 1 << 7;
@@ -318,6 +347,11 @@ const link_timeout_us: u64 = 6_000_000;
 /// would sit there with a cable in it looking exactly like a board with none.
 const restart_interval_us: u64 = 5_000_000;
 var restart_after: u64 = 0;
+
+/// What the RGMII clock delays held before this touched them, and whether they have been touched.
+/// Kept so the board can say what its firmware left, which is the only way anyone finds out.
+var skew_written: bool = false;
+var skew_was: ?u32 = null;
 
 fn reg(off: u32) *volatile u32 {
     return @ptrFromInt(base + off);
@@ -356,6 +390,43 @@ fn mdioRead(phy: u32, which: u32) ?u16 {
 /// The same access the other way. Nothing comes back, and nothing can be read to check it took,
 /// so the only error this can report is a bus that never went idle -- which the next read will
 /// find anyway.
+/// Reads one of the auxiliary control shadows. The selector goes in twice, once where a write
+/// would take it and once in the read field beside it, which is what the register wants.
+fn auxctlRead(which: u16) ?u16 {
+    mdioWrite(phy_address, MII_AUX_CTL, AUXCTL_SHDWSEL_MASK |
+        (which << AUXCTL_SHDWSEL_READ_SHIFT));
+    return mdioRead(phy_address, MII_AUX_CTL);
+}
+
+fn auxctlWrite(which: u16, val: u16) void {
+    mdioWrite(phy_address, MII_AUX_CTL, which | val);
+}
+
+fn shadowRead(which: u16) ?u16 {
+    mdioWrite(phy_address, MII_SHADOW, (which & 0x1f) << 10);
+    return (mdioRead(phy_address, MII_SHADOW) orelse return null) & 0x3ff;
+}
+
+fn shadowWrite(which: u16, val: u16) void {
+    mdioWrite(phy_address, MII_SHADOW, SHADOW_WRITE | ((which & 0x1f) << 10) | (val & 0x3ff));
+}
+
+/// Puts the two RGMII delays where `rgmii-rxid` wants them -- receive delayed by the PHY, transmit
+/// left to the MAC -- and answers with what it found before it touched either, so that a board can
+/// say what its firmware had left there.
+///
+/// This is `bcm54xx_config_clock_delay` for the one mode a Pi 4 uses. The kernel runs it out of the
+/// PHY driver at probe; nothing was running it here.
+fn configureSkew() ?u32 {
+    const was_rx = auxctlRead(AUXCTL_SHDWSEL_MISC) orelse return null;
+    auxctlWrite(AUXCTL_SHDWSEL_MISC, was_rx | AUXCTL_MISC_WREN | AUXCTL_MISC_RGMII_SKEW_EN);
+
+    const was_tx = shadowRead(SHADOW_CLK_CTL) orelse return null;
+    shadowWrite(SHADOW_CLK_CTL, was_tx & ~SHADOW_CLK_CTL_GTXCLK_EN);
+
+    return (@as(u32, was_rx) << 16) | was_tx;
+}
+
 fn mdioWrite(phy: u32, which: u32, val: u16) void {
     reg(UMAC_MDIO_CMD).* = MDIO_START_BUSY | MDIO_WR |
         (phy << MDIO_PMD_SHIFT) | (which << MDIO_REG_SHIFT) | val;
@@ -372,16 +443,28 @@ fn mdioWrite(phy: u32, which: u32, val: u16) void {
 /// take the PHY out of every state that has a name.
 ///
 /// What it does not do is reset the PHY. `BMCR_RESET` clears the shadow registers with everything
-/// else, and on this board one of them carries the receive skew that `rgmii-rxid` in the device
-/// tree is asking for. The kernel can afford the reset because `bcm54xx_config_init` writes the
-/// skew back afterwards; an image that reset and did not would have a link and no frames, which is
-/// a worse place to be than this one.
+/// else, and on this board they carry the RGMII clock delays. The kernel can afford the reset
+/// because `bcm54xx_config_init` writes them back afterwards.
+///
+/// This now writes them too, which it should have done from the start. Leaving them alone was only
+/// ever safe if the firmware left them where `rgmii-rxid` wants them, and on a Raspberry Pi 400 it
+/// does not: the link came up at a gigabit and every frame the board sent went nowhere, while not
+/// one of the 1477 frames it received had a bad checksum. A delay at both ends of the transmit
+/// clock is the one fault that looks like that, and it hides at a hundred megabit because the
+/// window there is ten times wider -- which is why the same image worked on the run before.
 ///
 /// Only a missing bit counts as a difference. A PHY is free to report capabilities nobody asked
 /// for, and a comparison that called those a change would restart negotiation on every pass --
 /// and negotiation that restarts every second never finishes, which looks from the outside
 /// precisely like the fault this is here to clear.
 fn phyConfigure() void {
+    // Once, before anything waits on the link, and before the gate below can return early: the
+    // delays decide whether a frame is readable at the other end, not whether a link appears, so
+    // a pass that skips them is a pass that leaves the board mute.
+    if (!skew_written) {
+        skew_written = true;
+        skew_was = configureSkew();
+    }
     if (!timer.expired(restart_after)) return;
     const bmcr = mdioRead(phy_address, MII_BMCR) orelse return;
     var restart = false;
@@ -657,6 +740,13 @@ pub fn diagnose() void {
     // on this chip that differs from the rest of its family. Then the engine's own place in the
     // descriptor block: a read pointer still at the ring's start has not fetched one descriptor.
     const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
+    // What the firmware had left in the two RGMII clock delays, which is the one thing on this
+    // screen that nobody could have found out any other way. The top half is the auxiliary
+    // control shadow, whose `0100` is the receive delay; the bottom is the clock control shadow,
+    // whose `0200` is the transmit delay that has to be off for `rgmii-rxid` to mean anything.
+    // Green says the PHY answered, not that what it answered was right.
+    screen.report(17, 0x0018, skew_was orelse 0, skew_was != null);
+
     screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_SCB_BURST_SIZE).* & 0xffff), tstatus & DMA_DISABLED == 0);
     // Row 16 is the board's own, not this file's: `0016`, whether anything on the wire has
     // answered it. The loopback self-test had it, and has been retired now that it has given its
