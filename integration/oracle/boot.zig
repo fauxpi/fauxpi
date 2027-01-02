@@ -39,9 +39,9 @@
 //! that painted the background, so a screen with any colour on it can draw them.
 //!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
-//!     0013  the receive engine's status above its control register. The status answers the
-//!           control bit for bit: a clear bit 0 is a running engine and a clear bit 1 a running
-//!           ring 0. The control register on its own only ever said what this image wrote
+//!     0013  the receive engine's status, all of it. It answers the control register bit for
+//!           bit: a clear bit 0 is a running engine, and a clear bit n+1 a running ring n, so
+//!           for the ring this image uses that is bit 17
 //!     0011  frames the MAC counted off the wire, and of those, frames with a bad checksum
 //!     0012  the PHY's `BMCR` above what the other end advertised. Bit 12 of the upper half
 //!           is auto-negotiation enabled, bits 10 and 11 are isolate and power-down -- a PHY
@@ -65,11 +65,12 @@
 //!           status answers the control register bit for bit: a clear bit 0 is a running engine
 //!           and a clear bit 1 a running ring 0, and the fourteen set above them are the rings
 //!           this image leaves alone
-//!     0015  the loopback self-test: where the receive ring's producer index got to, over where
-//!           it started. The MAC was tied to itself inside the chip and sent one frame, so the
-//!           two halves differing mean the ring, its descriptors and the receive DMA all work
-//!           and whatever is wrong is in front of them. Two halves the same mean the reverse,
-//!           and say it without the wire being involved at all
+//!     0015  the loopback self-test, with the MAC tied to itself inside the chip and one frame
+//!           sent: how far the receive ring moved, over how many frames the MAC counted while
+//!           it ran. A top half above zero is a working ring, descriptors and receive DMA. A
+//!           zero top half over a bottom half above zero is a frame that came back into the
+//!           MAC and never reached the ring. Both halves zero means the chip did not loop it
+//!           and the test measured nothing
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!     00f1  a fault was taken, and this is `ESR_EL1`: what kind. These three rows appear only
 //!           when something has gone wrong, in place of the three below the top, and the board

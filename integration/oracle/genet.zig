@@ -236,13 +236,21 @@ const rx_count: u32 = DESC_COUNT;
 
 /// A ring of our own making, spanning `rx_count` descriptors from the first, at each end.
 ///
-/// Ring 0 on the transmit side, which is the queue the current kernel uses. Ring 16 is the other
-/// defensible choice -- it is the block's default queue and U-Boot gives it all 256 descriptors --
-/// and the enable field reaches it after all, at bit 17, one past the sixteen `DMA_RING_BUF_EN_MASK`
-/// counts. Either is a ring the chip serves; following the driver that runs on this board daily is
-/// what makes a silent ring something other than this choice's fault.
+/// Transmit picks its own ring, so ring 0 there, and it has worked from the first card.
 const tx_ring: u32 = 0;
-const rx_ring: u32 = 0;
+
+/// Receive does not pick its own ring, and this took four cards to find out. A frame that matches
+/// no filter goes to the chip's default ring, which is ring 16; the hardware filter block is the
+/// only thing that can send it anywhere else. U-Boot enables ring 16 and programs no filters.
+/// Linux enables ring 0 -- and then, in the last two lines of `bcmgenet_hfb_clear`, turns on
+/// filter 0 with the comment "Enable filter 0 to send default flow to ring 0", which is the whole
+/// reason ring 0 receives anything at all.
+///
+/// This image had ring 0 and no filter block, so every frame went to a ring nobody had set up.
+/// The kernel's own comment that "Queue 0 is also the default Rx queue" was read here as a fact
+/// about the chip; it is a fact about the driver, and the driver makes it true with that filter.
+/// Ring 16 needs no filter block, which is the better trade for an image this size.
+const rx_ring: u32 = 16;
 
 /// What each ring's indices counted when this image found them. Descriptor slots are counted from
 /// here rather than from zero, because the indices are not: see `initDma`.
@@ -471,6 +479,7 @@ fn loopbackTest() void {
     probe[12] = 0x88;
     probe[13] = 0xb5;
     const started = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
+    const counted = reg(UMAC_MIB_RX_PKT).*;
     send(&probe);
 
     const until = timer.deadline(100_000);
@@ -478,7 +487,12 @@ fn loopbackTest() void {
         if (ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff != started) break;
     }
     const arrived = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
-    loopback = (arrived << 16) | started;
+    // Both halves, because one of them alone cannot be read. A ring that did not move tells us
+    // nothing unless we also know the frame came back into the MAC at all: a chip that never
+    // looped it and a ring that dropped it look identical from the ring's side, and the first
+    // would make this whole test a measurement of nothing.
+    loopback = (((arrived -% started) & 0xffff) << 16) |
+        ((reg(UMAC_MIB_RX_PKT).* -% counted) & 0xffff);
 
     // Take back whatever the test put in the ring, so that a frame this board sent itself cannot
     // later be read as one that came off the wire.
@@ -666,9 +680,13 @@ pub fn diagnose() void {
     // that made the transmit engine's row worth having. The control register alone was this row
     // for a long time and said only what this image had written into it; the status is the chip
     // speaking. A clear bit 0 is a running engine and a clear bit 1 a running ring 0.
+    // All thirty-two bits of it, and not the control register beside it as this row first had:
+    // the ring bits run to bit 17 and a ring past the fifteenth has nothing to say in a half
+    // word. The control register was this image's own writing read back anyway, and the status
+    // answers it bit for bit.
     const rstatus = reg(RDMA_REGS + DMA_STATUS).*;
-    const rctl = reg(RDMA_REGS + DMA_CTRL).*;
-    screen.report(4, 0x0013, ((rstatus & 0xffff) << 16) | (rctl & 0xffff), rstatus & (DMA_DISABLED | (1 << 1)) == 0);
+    const rx_bit = @as(u32, 1) << @intCast(rx_ring + DMA_RING_BUF_EN_SHIFT);
+    screen.report(4, 0x0013, rstatus, rstatus & (DMA_DISABLED | rx_bit) == 0);
     screen.report(5, 0x0011, ((reg(UMAC_MIB_RX_PKT).* & 0xffff) << 16) |
         (reg(UMAC_MIB_RX_FCS).* & 0xffff), reg(UMAC_MIB_RX_PKT).* != 0);
     // The PHY's own control register above what the other end offered. `EXT_RGMII_OOB_CTRL` had
@@ -706,7 +724,7 @@ pub fn diagnose() void {
     // What the loopback self-test found, which does not change after boot and is the one row here
     // that reports an experiment rather than a register. `0010` had this place and held the
     // transmit read pointer, which has been right on every card since transmit started working.
-    screen.report(16, 0x0015, loopback, loopback >> 16 != loopback & 0xffff);
+    screen.report(16, 0x0015, loopback, loopback >> 16 != 0);
 
     // Both reads of the link bit, because it latches low: the first says whether the link has
     // dropped since anyone last looked, the second says where it stands now. Two halves that
