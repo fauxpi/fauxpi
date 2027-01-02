@@ -65,8 +65,11 @@
 //!           status answers the control register bit for bit: a clear bit 0 is a running engine
 //!           and a clear bit 1 a running ring 0, and the fourteen set above them are the rings
 //!           this image leaves alone
-//!     0010  the transmit engine's read pointer into the descriptor block, and below it which
-//!           rings it has been configured for. A read pointer still at zero has fetched nothing
+//!     0015  the loopback self-test: where the receive ring's producer index got to, over where
+//!           it started. The MAC was tied to itself inside the chip and sent one frame, so the
+//!           two halves differing mean the ring, its descriptors and the receive DMA all work
+//!           and whatever is wrong is in front of them. Two halves the same mean the reverse,
+//!           and say it without the wire being involved at all
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!     00f1  a fault was taken, and this is `ESR_EL1`: what kind. These three rows appear only
 //!           when something has gone wrong, in place of the three below the top, and the board

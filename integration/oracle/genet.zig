@@ -440,6 +440,52 @@ fn negotiated() ?u32 {
     return CMD_SPEED_10 | CMD_HD_EN | CMD_PAUSE_IGNORE;
 }
 
+/// Where the receive ring's producer index got to during the loopback self-test, over where it
+/// started. Equal means nothing came back.
+var loopback: u32 = 0;
+
+/// Sends one frame into the MAC with the wire taken out of the question, and looks to see whether
+/// it comes back.
+///
+/// `CMD_LCL_LOOP_EN` ties the UniMAC's transmit side to its own receive side inside the chip:
+/// no PHY, no cable, no switch, and nothing that depends on what some other machine decided to
+/// send. The transmit path is known to work on this board, so a frame that goes out and turns up
+/// in the receive ring proves the ring, its descriptors, the buffers behind them and the receive
+/// DMA engine all work, and puts the fault upstream of every one of them. A frame that does not
+/// turn up proves the reverse. Either answer is worth more than the whole screen of registers,
+/// because every register on it can be right while the path through them is not.
+///
+/// It runs before the link is waited for, so it answers even on a board with nothing plugged in.
+fn loopbackTest() void {
+    const saved = reg(UMAC_CMD).*;
+    reg(UMAC_CMD).* = (saved & ~CMD_ALWAYS) | CMD_LCL_LOOP_EN;
+    timer.delayUs(2);
+    reg(UMAC_CMD).* = saved | CMD_LCL_LOOP_EN;
+
+    // A frame from this board to itself. The contents do not matter and nothing will read them;
+    // what matters is that it is long enough to be a frame at all and is addressed somewhere the
+    // receive side will not think to refuse.
+    var probe: [60]u8 = @splat(0);
+    probe[0..6].* = mac;
+    probe[6..12].* = mac;
+    probe[12] = 0x88;
+    probe[13] = 0xb5;
+    const started = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
+    send(&probe);
+
+    const until = timer.deadline(100_000);
+    while (!timer.expired(until)) {
+        if (ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff != started) break;
+    }
+    const arrived = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
+    loopback = (arrived << 16) | started;
+
+    // Take back whatever the test put in the ring, so that a frame this board sent itself cannot
+    // later be read as one that came off the wire.
+    ring(RDMA_RINGS, rx_ring, RING_HOST_INDEX).* = arrived;
+    reg(UMAC_CMD).* = saved;
+}
+
 /// What the MAC was last told, so that the telling can be skipped when nothing has moved.
 var applied: u32 = 0;
 
@@ -531,6 +577,8 @@ pub fn init() bool {
     timer.delayUs(2);
     reg(UMAC_CMD).* = guess | CMD_ALWAYS;
     applied = guess | CMD_ALWAYS;
+
+    loopbackTest();
 
     // Then the PHY, and the wait. A board that powers up with the cable already in spends a
     // second or two negotiating, and the speed cannot be asked for until there is a link to have
@@ -655,12 +703,10 @@ pub fn diagnose() void {
     // descriptor block: a read pointer still at the ring's start has not fetched one descriptor.
     const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
     screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_SCB_BURST_SIZE).* & 0xffff), tstatus & DMA_DISABLED == 0);
-    // A read pointer still at the ring's start is an engine that has fetched nothing -- but it is
-    // also every board that has not been asked to send yet, and a row that is red for the first
-    // moments of every run is a row nobody believes.
-    const read_ptr = ring(TDMA_RINGS, tx_ring, RING_POINTER).* & 0xffff;
-    const handed_any = (ring(TDMA_RINGS, tx_ring, RING_HOST_INDEX).* & 0xffff) != tx_base;
-    screen.report(16, 0x0010, (read_ptr << 16) | (reg(TDMA_REGS + DMA_RING_CFG).* & 0xffff), read_ptr != 0 or !handed_any);
+    // What the loopback self-test found, which does not change after boot and is the one row here
+    // that reports an experiment rather than a register. `0010` had this place and held the
+    // transmit read pointer, which has been right on every card since transmit started working.
+    screen.report(16, 0x0015, loopback, loopback >> 16 != loopback & 0xffff);
 
     // Both reads of the link bit, because it latches low: the first says whether the link has
     // dropped since anyone last looked, the second says where it stands now. Two halves that
