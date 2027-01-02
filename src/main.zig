@@ -135,6 +135,10 @@ pub const RunObserved = struct {
     beacon: [128]u8 = @splat(0),
     beacon_len: usize = 0,
     net: ?*usb_net.VirtualNetwork = null,
+    /// How many of the guest's DHCP messages the network swallows before it answers any. The
+    /// default of none is an attentive network; a test that wants to watch a board cope with an
+    /// inattentive one sets it.
+    dhcp_ignore: u32 = 0,
 
     /// Which port the test speaks from. Any port but the board's own does.
     const client_port: u16 = 40000;
@@ -194,6 +198,7 @@ pub const RunObserved = struct {
         if (self.net == null) {
             self.net = network;
             network.setTap(self, onFrame);
+            network.dhcp_ignore_first = self.dhcp_ignore;
         }
         if (!self.beaconed) return;
         if (self.sent >= self.requests.len or self.sent != self.answered) return;
@@ -2238,24 +2243,32 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     //
     // The two async bridges and the graphics domain first, then V3D's own identity: core and hub.
     // `fec04000` is core 0's IDENT0 and `fec00008` the hub's, which answer the same word.
-    var observed: RunObserved = .{ .requests = &.{
-        \\fauxpi-cmd 1
-        \\r fe00a020
-        \\r fec11020
-        \\r fe10010c
-        \\
-        ,
-        \\fauxpi-cmd 2
-        \\r fec04000
-        \\r fec04004
-        \\r fec04008
-        \\r fec00008
-        \\r fec0000c
-        \\r fec00010
-        \\r fec00014
-        \\
-        ,
-    } };
+    var observed: RunObserved = .{
+        .requests = &.{
+            \\fauxpi-cmd 1
+            \\r fe00a020
+            \\r fec11020
+            \\r fe10010c
+            \\
+            ,
+            \\fauxpi-cmd 2
+            \\r fec04000
+            \\r fec04004
+            \\r fec04008
+            \\r fec00008
+            \\r fec0000c
+            \\r fec00010
+            \\r fec00014
+            \\
+            ,
+        },
+        // The network swallows the board's first request for an address, which is what a switch
+        // port does for the first seconds after a link comes up. A board that asks once and waits
+        // gets nothing on such a port, and a real one got nothing for exactly that reason: every
+        // row of its screen said the controller was working and it still had no address. With
+        // this set, the beacon below is only sent if the board asked a second time.
+        .dhcp_ignore = 1,
+    };
     try runSimulator(gpa, .empty, .{
         .sd_image = card,
         .board_model = .pi_4_b,
@@ -2277,6 +2290,11 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // link came up, the DMA is moving frames and the address was granted. Before this image
     // beaconed, a board that failed anywhere in that chain was indistinguishable from one that
     // was never plugged in.
+    //
+    // The address in it is granted only on a second request, the network above having swallowed
+    // the first, and is asked for from inside the serving loop rather than before it. Both are
+    // the same lesson from the same board: the one moment a machine is certain to ask for an
+    // address is the moment its network is least able to answer.
     try std.testing.expectEqualStrings(
         "fauxpi-oracle pi4 mac=b827eb000ac1 ip=10.0.2.15 port=9000\n",
         observed.heardBeacon(),

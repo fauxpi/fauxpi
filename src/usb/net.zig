@@ -111,6 +111,11 @@ pub const VirtualNetwork = struct {
     guest_mac: [6]u8 = DEFAULT_GUEST_MAC,
     guest_ip: [4]u8 = DEFAULT_GUEST_IP,
     dhcp_enabled: bool = true,
+    /// How many DHCP messages to swallow before answering any, which models the thing a board
+    /// cannot tell from a broken controller: a switch port that has not finished coming into
+    /// forwarding and carries nothing at all for the first seconds after a link comes up. A
+    /// client that asks once and waits gets no address on such a port however well it works.
+    dhcp_ignore_first: u32 = 0,
     ip_id: u16 = 1,
     tick_count: u64 = 0,
     dns_resolved: bool = false,
@@ -368,7 +373,9 @@ pub const VirtualNetwork = struct {
 
         // DHCP (client port 68 -> server port 67)
         if (src_port == 68 and dst_port == 67) {
-            if (self.dhcp_enabled) {
+            if (self.dhcp_ignore_first > 0) {
+                self.dhcp_ignore_first -= 1;
+            } else if (self.dhcp_enabled) {
                 self.handleDhcp(data);
             }
             return;

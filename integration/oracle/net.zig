@@ -16,23 +16,21 @@
 
 const wire = @import("wire.zig");
 const dhcp = @import("dhcp.zig");
-const screen = @import("screen.zig");
 const timer = @import("timer.zig");
 
-/// How long to spend asking for an address, and how often to ask again inside that.
+/// How long to wait before asking for an address again, and the longest that may grow to.
 ///
-/// This used to be a count of polls, which is a thing no network has ever been measured in. On
-/// the simulator a million of them is a long while, because a poll there costs a pass of the
-/// machine; on the board a poll is two register reads, so the same number went by in under a
-/// second and the board gave up before any server had finished thinking. The two differed by
-/// four orders of magnitude and the number had been chosen against the wrong one.
+/// A discover is a single broadcast, and the moment a link comes up is the least reliable moment
+/// to send one: a switch that has not finished bringing the port into forwarding drops it and
+/// nothing says so. Real clients retransmit, and for the same reason.
 ///
-/// Asking again matters as much as waiting longer. A discover is a single broadcast sent at the
-/// moment a link comes up, which is the least reliable moment there is: a switch that has not
-/// finished bringing the port into forwarding drops it and nothing says so. Real clients
-/// retransmit, and for the same reason.
-const dhcp_timeout_us: u64 = 10_000_000;
-const dhcp_retry_us: u64 = 2_000_000;
+/// The first retry is quick because a server that is listening at all answers in milliseconds,
+/// so a hundred milliseconds of silence already means the first one was lost. Past that the board
+/// is waiting on something slower than a server -- a port coming into forwarding, a cable being
+/// plugged in -- and asking ten times a second for as long as that takes would be rude, so the
+/// wait doubles to a couple of seconds and stays there.
+const dhcp_first_retry_us: u64 = 100_000;
+const dhcp_max_retry_us: u64 = 2_000_000;
 
 pub const broadcast_mac: [6]u8 = @splat(0xff);
 pub const broadcast_ip: [4]u8 = @splat(0xff);
@@ -157,79 +155,77 @@ var dhcp_out: [dhcp.max_message_size]u8 = undefined;
 
 /// Asks for an address and waits for one: the four messages RFC 2131 wants, DISCOVER and REQUEST
 /// out, OFFER and ACK back. Returns nothing if the network never answered.
-pub fn dhcpAcquire() ?Lease {
-    const xid: u32 = 0xfa_11_c0_de;
-    var buf: [1536]u8 = undefined;
+/// An exchange with a DHCP server, carried a frame at a time.
+///
+/// The board used to stand still until it had an address and then never ask again, which is the
+/// wrong way round for a machine plugged into a switch as it boots. A port that has not finished
+/// coming into forwarding carries nothing for the first several seconds, so the one window the
+/// board gave itself was the window in which no answer could arrive -- the board then served for
+/// half a minute, taking frames the whole time, with nothing left that would ask for an address.
+/// A frame at a time lets it serve while it is still asking, and keep asking for as long as the
+/// network takes to start listening.
+pub const Exchange = struct {
+    /// One identifier for the life of the board. A server that has already offered an address
+    /// against it will offer the same one again, which is what should happen: the board asking
+    /// again is the same board, not a new one.
+    xid: u32 = 0xfa_11_c0_de,
+    offered: bool = false,
+    yiaddr: [4]u8 = @splat(0),
+    server_id: ?[4]u8 = null,
+    /// How many frames have been handed to `consider`, which is every frame the board has seen.
+    seen: u32 = 0,
+    ask_again: u64 = 0,
+    retry_us: u64 = dhcp_first_retry_us,
 
-    // How many frames the chip has handed over, and how long the last one was. Drawn before the
-    // frame is looked at, so that a board which dies reading one still says which one: a count
-    // that stands still with the beat beside it moving is a network with nothing to say, and a
-    // count that stops with the beat is this image dying on the frame whose length is beside it.
-    var seen: u32 = 0;
-    var offered = false;
-    var yiaddr: [4]u8 = @splat(0);
-    var server_id: ?[4]u8 = null;
+    /// Sends the next message, if one is due.
+    ///
+    /// The request once there has been an offer and the discover until then: starting over with
+    /// a discover would throw away the address the server has already set aside, and a lost ack
+    /// is at least as likely as a lost offer.
+    pub fn ask(self: *Exchange) void {
+        if (!timer.expired(self.ask_again)) return;
+        const out = if (self.offered) dhcp.build(&dhcp_out, .{
+            .type = .request,
+            .xid = self.xid,
+            .mac = wire.mac,
+            .requested_ip = self.yiaddr,
+            .server_id = self.server_id,
+        }) else dhcp.build(&dhcp_out, .{
+            .type = .discover,
+            .xid = self.xid,
+            .mac = wire.mac,
+        });
+        sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, out);
+        self.ask_again = timer.deadline(self.retry_us);
+        self.retry_us = @min(self.retry_us * 2, dhcp_max_retry_us);
+    }
 
-    const give_up = timer.deadline(dhcp_timeout_us);
-    var ask_again = timer.now();
-    while (!timer.expired(give_up)) {
-        if (timer.expired(ask_again)) {
-            // The request once there has been an offer, the discover until then. Sending the
-            // discover again after an offer would start the exchange over and throw away the
-            // address the server has already set aside.
-            const out = if (offered) dhcp.build(&dhcp_out, .{
-                .type = .request,
-                .xid = xid,
-                .mac = wire.mac,
-                .requested_ip = yiaddr,
-                .server_id = server_id,
-            }) else dhcp.build(&dhcp_out, .{
-                .type = .discover,
-                .xid = xid,
-                .mac = wire.mac,
-            });
-            sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, out);
-            ask_again = timer.deadline(dhcp_retry_us);
-            // Say something while waiting. This wait is the longest thing the board does before
-            // it starts serving, and a board part-way through it looks exactly like a board that
-            // has stopped: the rows above were drawn before the first frame went out and will not
-            // change again by themselves. A beat separates the two, and refreshing the rows says
-            // whether the chip is taking what it is handed while nobody is listening.
-            wire.diagnose();
-            screen.beat();
-        }
-
-        const got = wire.recv(&buf) orelse continue;
-        seen += 1;
-        screen.report(12, 0x000c, (seen << 16) | @as(u32, @intCast(got.len & 0xffff)), true);
-        const payload = udpPayload(got, dhcp.client_port) orelse continue;
-        const reply = dhcp.parse(payload, wire.mac) orelse continue;
-        if (reply.xid != xid) continue;
+    /// What a frame is worth to the exchange, which for almost all of them is nothing: the board
+    /// hears every broadcast on the segment.
+    pub fn consider(self: *Exchange, got: []const u8) ?Lease {
+        self.seen += 1;
+        const payload = udpPayload(got, dhcp.client_port) orelse return null;
+        const reply = dhcp.parse(payload, wire.mac) orelse return null;
+        if (reply.xid != self.xid) return null;
         switch (reply.type) {
-            .offer => if (!offered) {
-                offered = true;
-                yiaddr = reply.yiaddr;
-                server_id = reply.server_id;
-                sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, dhcp.build(&dhcp_out, .{
-                    .type = .request,
-                    .xid = xid,
-                    .mac = wire.mac,
-                    .requested_ip = yiaddr,
-                    .server_id = server_id,
-                }));
-                ask_again = timer.deadline(dhcp_retry_us);
+            .offer => {
+                if (!self.offered) {
+                    self.offered = true;
+                    self.yiaddr = reply.yiaddr;
+                    self.server_id = reply.server_id;
+                    // Answer it now rather than on the next retry: a server holds an offer open
+                    // for a little while and there is nothing to gain by using that time up.
+                    self.ask_again = 0;
+                    self.ask();
+                }
+                return null;
             },
             .ack => return .{
                 .ip = reply.yiaddr,
                 .mask = reply.subnet_mask,
                 .router = reply.router,
             },
-            else => {},
+            else => return null,
         }
     }
-    // What the wait saw, rather than the zero this used to leave behind. A board that heard
-    // nothing at all and a board that heard the whole segment and no server are different
-    // faults, and the row that could tell them apart was being wiped on the way out.
-    screen.report(12, 0x000c, seen << 16, false);
-    return null;
-}
+};

@@ -27,8 +27,9 @@
 //! `tttt vvvvvvvv`: a tag and a register. The tags are
 //!
 //!     0000  how far the image has got: 1 screen up, 2 bringing the link up, 3 link returned,
-//!           4 asking for an address, 5 got an answer or gave up, 6 serving. A phase that stays
-//!           below 6 is where the board stopped
+//!           4 asking for an address, 5 serving without one, 6 serving with one. A phase that
+//!           stays below 5 is where the board stopped, and one that sits at 5 is a board nobody
+//!           has given an address to -- which it goes on asking for, so 5 can still become 6
 //!     00ff  a number that goes up once a second while the board is serving. Frozen beside phase
 //!           6 means the loop itself has stopped; absent means it never reached the loop
 //!
@@ -114,6 +115,14 @@ const screen = @import("screen.zig");
 
 const putc = uart.putc;
 const puts = uart.puts;
+
+/// How long the first beacon is held back for, in the hope of having an address to put in it.
+///
+/// The board beacons from 0.0.0.0 happily enough and a client's stack will answer it, but an
+/// address is the more useful thing to announce and one usually arrives within a few tens of
+/// milliseconds of the link coming up. Waiting a moment for it costs nothing; waiting for it is
+/// what the board used to do, and that is what went wrong.
+const first_beacon_us: u64 = 1_000_000;
 
 /// Where the board listens and where it beacons. Nothing claims this port; it is simply one to
 /// listen on, and the user picks it up with a packet capture or anything that will read a datagram.
@@ -354,13 +363,18 @@ fn putDotted(ip: [4]u8) void {
 /// The loop: beacon when it is time to, answer a command when one arrives, and otherwise ask the
 /// link for a frame. It does not end. A board that stopped serving would have to be power-cycled
 /// to be useful again, so there is nothing it could usefully do instead.
-fn serve(ip: [4]u8) noreturn {
+fn serve(exchange: *net.Exchange) noreturn {
     var buf: [1536]u8 = undefined;
     var reply: [1400]u8 = undefined;
-    var next = timer.now();
+    var ip: [4]u8 = @splat(0);
+    var next = timer.deadline(first_beacon_us);
 
-    screen.phase(6);
+    screen.phase(5);
     while (true) {
+        // Asking, for as long as there is nothing to ask with. The retries space themselves out,
+        // so a network that never answers costs a broadcast every couple of seconds.
+        if (unset(ip)) exchange.ask();
+
         if (timer.expired(next)) {
             beacon(ip);
             // The screen is brought up to date on the same tick as the beacon: one of the two is
@@ -375,6 +389,22 @@ fn serve(ip: [4]u8) noreturn {
         }
 
         const got = wire.recv(&buf) orelse continue;
+        if (unset(ip)) {
+            // How many frames the board has seen and how long the last one was, until there is an
+            // address to put here instead. A count that stands still with the beat beside it
+            // moving is a network with nothing to say; a count that climbs with no address at the
+            // end of it is a segment with no server on it.
+            screen.report(12, 0x000c, (exchange.seen << 16) |
+                @as(u32, @intCast(got.len & 0xffff)), false);
+            if (exchange.consider(got)) |lease| {
+                ip = lease.ip;
+                announce(lease);
+                screen.phase(6);
+                // Say so at once rather than at the next tick. The address is the thing a
+                // listener is waiting for, and it has waited long enough by definition.
+                next = timer.now();
+            }
+        }
         const datagram = net.udpFrom(got, port) orelse continue;
         const n = agent.handle(bus(), datagram.payload, &reply);
         // Zero means it was not a command: the board hears every broadcast on the segment, its own
@@ -428,31 +458,32 @@ export fn main() callconv(.c) void {
     }
     puts("LINK\n");
 
-    // An address, if the network grants one. The board works without it -- a datagram may be sent
-    // from 0.0.0.0 and a client's stack will take a reply from there -- so this is bounded and its
-    // failure is not fatal.
-    var ip: [4]u8 = @splat(0);
+    // An address is asked for from inside the serving loop rather than before it. The board used
+    // to stand still until it had one and then never ask again, which is the wrong way round: a
+    // board that comes up faster than the switch it is plugged into gets nothing in that window,
+    // and then serves for as long as it is powered with no way left to ask. It works without one
+    // -- a datagram may be sent from 0.0.0.0 and a client's stack will take a reply from there --
+    // so there is nothing worth standing still for.
     screen.phase(4);
-    if (net.dhcpAcquire()) |lease| {
-        ip = lease.ip;
-        screen.report(12, 0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
-            (@as(u32, lease.ip[2]) << 8) | lease.ip[3], true);
-        puts("DHCP=");
-        putDotted(lease.ip);
-        putc('\n');
-        if (lease.router) |router| {
-            puts("ROUTER=");
-            putDotted(router);
-            putc('\n');
-        }
-    } else {
-        // The row is left as `dhcpAcquire` drew it: how many frames the wait saw.
-        puts("TIMEOUT=dhcp\n");
-    }
-    // One last look at the chip now the exchange is over, so the counters on the screen are the
-    // ones the attempt ended with rather than the ones it started from.
-    wire.diagnose();
-    screen.phase(5);
+    var exchange: net.Exchange = .{};
+    serve(&exchange);
+}
 
-    serve(ip);
+/// Whether the board still has no address of its own.
+fn unset(ip: [4]u8) bool {
+    return ip[0] | ip[1] | ip[2] | ip[3] == 0;
+}
+
+/// Says an address out loud, whenever in the board's life it arrives.
+fn announce(lease: net.Lease) void {
+    screen.report(12, 0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
+        (@as(u32, lease.ip[2]) << 8) | lease.ip[3], true);
+    puts("DHCP=");
+    putDotted(lease.ip);
+    putc('\n');
+    if (lease.router) |router| {
+        puts("ROUTER=");
+        putDotted(router);
+        putc('\n');
+    }
 }
