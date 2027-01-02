@@ -178,6 +178,46 @@ const arp_max_retry_us: u64 = 1_000_000;
 ///
 /// The request gives 0.0.0.0 as its sender, which is what a machine without an address is
 /// supposed to send, is answered all the same, and cannot collide with anybody.
+/// Answers somebody asking who holds this board's address.
+///
+/// Without this the board is only reachable by broadcasting at the whole segment: a client's own
+/// stack has nothing to resolve the address to, so it never puts the datagram on the wire at all
+/// and the send fails before anything is sent. The board asks after its router and is answered;
+/// answering in turn is the other half of that, and is what makes a plain unicast command work.
+///
+/// Nothing is answered before the board has an address of its own, because until then there is no
+/// address to claim. A request for somebody else's is left alone, as is a reply, which is what the
+/// opcode check is for -- a reply carries the same addresses in the same places and answering one
+/// would have two boards talking past each other forever.
+pub fn answerArp(got: []const u8, ip: [4]u8) bool {
+    if (ip[0] == 0 or got.len < 42) return false;
+    if (got[12] != 0x08 or got[13] != 0x06) return false;
+    if (got[20] != 0 or got[21] != 1) return false;
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        if (got[38 + i] != ip[i]) return false;
+    }
+
+    // 60 rather than 42 for the same reason the request is: a shorter frame is a runt, and the
+    // first switch it reaches drops it.
+    var out: [60]u8 = @splat(0);
+    out[0..6].* = got[22..28].*; // straight back to whoever asked
+    out[6..12].* = wire.mac;
+    out[12] = 0x08;
+    out[13] = 0x06;
+    out[15] = 1;
+    out[16] = 0x08;
+    out[18] = 6;
+    out[19] = 4;
+    out[21] = 2; // a reply
+    out[22..28].* = wire.mac;
+    out[28..32].* = ip;
+    out[32..38].* = got[22..28].*;
+    out[38..42].* = got[28..32].*;
+    wire.send(&out);
+    return true;
+}
+
 pub const Neighbour = struct {
     ip: [4]u8 = @splat(0),
     asked: u32 = 0,

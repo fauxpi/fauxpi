@@ -394,6 +394,9 @@ fn serve(exchange: *net.Exchange) noreturn {
 
         const got = wire.recv(&buf) orelse continue;
         neighbour.learn(got);
+        // Answered before anything else is done with the frame, so that a client waiting on the
+        // answer is not kept behind a command the board is still reading registers for.
+        _ = net.answerArp(got, ip);
         // Drawn when it changes rather than on the beacon's tick alone. The tick is a second
         // apart, and an answer that arrives between two of them would otherwise not be on the
         // screen at all until the next one -- which is how this row first read as a dead wire.

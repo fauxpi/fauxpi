@@ -139,6 +139,14 @@ pub const RunObserved = struct {
     /// default of none is an attentive network; a test that wants to watch a board cope with an
     /// inattentive one sets it.
     dhcp_ignore: u32 = 0,
+    /// Whether the board has been asked who holds its address, and whether it said. A client that
+    /// cannot resolve the address never puts its datagram on the wire, so a board that answers
+    /// nothing is reachable only by broadcasting at the whole segment.
+    arp_asked: bool = false,
+    arp_answered: bool = false,
+    /// How many answers it sent in all. The board is asked twice -- once about an address that is
+    /// not its own -- and exactly one of those deserves a reply.
+    arp_replies: u32 = 0,
 
     /// Which port the test speaks from. Any port but the board's own does.
     const client_port: u16 = 40000;
@@ -173,6 +181,15 @@ pub const RunObserved = struct {
 
     fn onFrame(ctx: *anyopaque, frame: []const u8) void {
         const self: *RunObserved = @ptrCast(@alignCast(ctx));
+        if (frame.len >= 42 and frame[12] == 0x08 and frame[13] == 0x06) {
+            const network = self.net orelse return;
+            const mine = network.defaultGuestIp();
+            if (frame[20] == 0 and frame[21] == 2) {
+                self.arp_replies += 1;
+                if (std.mem.eql(u8, frame[28..32], &mine)) self.arp_answered = true;
+            }
+            return;
+        }
         const udp = guestUdp(frame) orelse return;
         if (udp.dst == board_port and udp.src == board_port) {
             if (!self.beaconed) {
@@ -201,6 +218,16 @@ pub const RunObserved = struct {
             network.dhcp_ignore_first = self.dhcp_ignore;
         }
         if (!self.beaconed) return;
+        // Asked once every command has been answered, by which point the board is certain to hold
+        // the address the question is about.
+        if (self.sent == self.requests.len and self.answered == self.sent and !self.arp_asked) {
+            self.arp_asked = true;
+            // The router's address first, which is not the board's to claim and must go
+            // unanswered. Before the board's own, so that a wrong answer is on the wire ahead of
+            // the right one rather than after the run has already finished.
+            askWhoHas(network, network.gatewayIp());
+            askWhoHas(network, network.defaultGuestIp());
+        }
         if (self.sent >= self.requests.len or self.sent != self.answered) return;
         network.sendUdpPacket(
             network.gatewayIp(),
@@ -212,8 +239,28 @@ pub const RunObserved = struct {
         self.sent += 1;
     }
 
+    /// Broadcasts a request for whoever holds the board's address, the way a client's own stack
+    /// does before it will send anything to it.
+    fn askWhoHas(network: *usb_net.VirtualNetwork, target: [4]u8) void {
+        const mine = network.gatewayMac();
+        const my_ip = network.gatewayIp();
+        var frame: [60]u8 = @splat(0);
+        @memset(frame[0..6], 0xff);
+        @memcpy(frame[6..12], &mine);
+        std.mem.writeInt(u16, frame[12..14], 0x0806, .big);
+        std.mem.writeInt(u16, frame[14..16], 1, .big);
+        std.mem.writeInt(u16, frame[16..18], 0x0800, .big);
+        frame[18] = 6;
+        frame[19] = 4;
+        std.mem.writeInt(u16, frame[20..22], 1, .big);
+        @memcpy(frame[22..28], &mine);
+        @memcpy(frame[28..32], &my_ip);
+        @memcpy(frame[38..42], &target);
+        network.enqueueRxFrame(&frame);
+    }
+
     pub fn done(self: *const RunObserved) bool {
-        return self.requests.len != 0 and self.answered == self.requests.len;
+        return self.requests.len != 0 and self.answered == self.requests.len and self.arp_answered;
     }
 };
 
@@ -2303,6 +2350,16 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
         observed.heardBeacon(),
     );
 
+    // And it said who it was when asked. Without this a client cannot resolve the address the
+    // beacon just gave it, so the only way to reach the board is to broadcast at everybody.
+    //
+    // One answer, not two: the board is asked about its router's address first and its own after,
+    // and the first is not its to answer. A reply to it would not be a lie -- the board can only
+    // claim the address it holds -- but it is a frame nobody asked this board for, sent to a
+    // machine that is waiting to hear from somebody else.
+    try std.testing.expect(observed.arp_answered);
+    try std.testing.expectEqual(@as(u32, 1), observed.arp_replies);
+
     // `62726467` is "brdg" little-endian, which is how the power driver satisfies itself that an
     // async bridge is there at all.
     //
@@ -2451,6 +2508,16 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         "fauxpi-oracle pi3 mac=b827eb0003b1 ip=10.0.2.15 port=9000\n",
         observed.heardBeacon(),
     );
+
+    // And it said who it was when asked. Without this a client cannot resolve the address the
+    // beacon just gave it, so the only way to reach the board is to broadcast at everybody.
+    //
+    // One answer, not two: the board is asked about its router's address first and its own after,
+    // and the first is not its to answer. A reply to it would not be a lie -- the board can only
+    // claim the address it holds -- but it is a frame nobody asked this board for, sent to a
+    // machine that is waiting to hear from somebody else.
+    try std.testing.expect(observed.arp_answered);
+    try std.testing.expectEqual(@as(u32, 1), observed.arp_replies);
 
     // Nine rows where the Pi 4 shows seventeen: how far it got, a heartbeat, the Ethernet chip's
     // identity, the address, the picture's size and pitch, and the two that are the board's own
