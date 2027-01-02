@@ -44,6 +44,13 @@ const EXT = 0x080;
 const EXT_RGMII_OOB_CTRL = EXT + 0x00c;
 const RBUF = 0x300;
 const RBUF_CTRL = RBUF + 0x000;
+/// What the receive buffer could not take, and what arrived in it broken. These are the two
+/// numbers that say which side of the buffer a missing frame went missing on: a frame the MAC
+/// counted off the wire either reached here, in which case an overflow means the DMA behind it
+/// never drained it, or it did not, in which case it was thrown away in front of the buffer and
+/// neither of these moves. No other register on the chip distinguishes those two.
+const RBUF_OVFL_CNT = RBUF + 0x094;
+const RBUF_ERR_CNT = RBUF + 0x098;
 const RBUF_TBUF_SIZE_CTRL = RBUF + 0x0b4;
 const TBUF_CTRL = 0x600;
 const UMAC = 0x800;
@@ -91,6 +98,18 @@ const CMD_HD_EN: u32 = 1 << 10;
 /// half duplex, where pause frames have no meaning.
 const CMD_PAUSE_IGNORE: u32 = (1 << 8) | (1 << 28);
 const CMD_SW_RESET: u32 = 1 << 13;
+/// Take every frame off the wire, whoever it was addressed to. The kernel's alternative is a
+/// table of destination addresses in `UMAC_MDF_ADDR`, which it fills with the broadcast address
+/// and its own before it opens the interface; this image has no use for a table, and a board
+/// whose whole purpose is to report what it sees has no business refusing frames. It also takes
+/// the address filter off the list of things that can be wrong, which on a receive path that has
+/// never once worked is worth more than the frames it lets through.
+const CMD_PROMISC: u32 = 1 << 4;
+/// Loop the MAC back on itself. Only ever set while the UniMAC is held in reset, which is where
+/// U-Boot sets it.
+const CMD_LCL_LOOP_EN: u32 = 1 << 15;
+/// What `UMAC_CMD` carries besides the speed whenever the MAC is turned on.
+const CMD_ALWAYS: u32 = CMD_PROMISC | CMD_TX_EN | CMD_RX_EN;
 
 /// The longest frame the UniMAC will pass. Its reset value is not this, and a chip that truncates
 /// at 64 bytes looks exactly like one that is not transmitting.
@@ -419,10 +438,10 @@ var applied: u32 = 0;
 /// cable is a board that looks broken.
 pub fn relink() bool {
     phyConfigure();
-    const cmd = (negotiated() orelse return false) | CMD_TX_EN | CMD_RX_EN;
+    const cmd = (negotiated() orelse return false) | CMD_ALWAYS;
     if (cmd == applied) return true;
     // The two writes the chip is known to want: the speed on its own, then the directions.
-    reg(UMAC_CMD).* = cmd & ~(CMD_TX_EN | CMD_RX_EN);
+    reg(UMAC_CMD).* = cmd & ~CMD_ALWAYS;
     timer.delayUs(2);
     reg(UMAC_CMD).* = cmd;
     applied = cmd;
@@ -443,12 +462,19 @@ pub fn init() bool {
     // U-Boot drives this register through a full cycle rather than writing a zero: bit 1 is the
     // UniMAC's own reset on this part, and the firmware has used this controller before we get
     // here. The kernel can skip it because the kernel is not the first thing to run.
-    reg(SYS_RBUF_FLUSH_CTRL).* = 1 << 1;
+    const flush = reg(SYS_RBUF_FLUSH_CTRL).*;
+    reg(SYS_RBUF_FLUSH_CTRL).* = flush | (1 << 1);
+    timer.delayUs(10);
+    reg(SYS_RBUF_FLUSH_CTRL).* = flush & ~@as(u32, 1 << 1);
     timer.delayUs(10);
     reg(SYS_RBUF_FLUSH_CTRL).* = 0;
     timer.delayUs(10);
-    reg(UMAC_CMD).* = CMD_SW_RESET;
+    // The reset is held with loopback on, which is what U-Boot does and the kernel does not.
+    // U-Boot is the one of the two that starts from a cold chip, as this image does.
+    reg(UMAC_CMD).* = 0;
+    reg(UMAC_CMD).* = CMD_SW_RESET | CMD_LCL_LOOP_EN;
     timer.delayUs(2);
+    reg(UMAC_CMD).* = 0;
     reg(UMAC_MIB_CTRL).* = MIB_RESET_ALL;
     reg(UMAC_MIB_CTRL).* = 0;
 
@@ -486,8 +512,8 @@ pub fn init() bool {
     const guess = CMD_SPEED_1000 | CMD_PAUSE_IGNORE;
     reg(UMAC_CMD).* = guess;
     timer.delayUs(2);
-    reg(UMAC_CMD).* = guess | CMD_TX_EN | CMD_RX_EN;
-    applied = guess | CMD_TX_EN | CMD_RX_EN;
+    reg(UMAC_CMD).* = guess | CMD_ALWAYS;
+    applied = guess | CMD_ALWAYS;
 
     // Then the PHY, and the wait. A board that powers up with the cable already in spends a
     // second or two negotiating, and the speed cannot be asked for until there is a link to have
@@ -571,9 +597,13 @@ pub fn diagnose() void {
     screen.report(3, 0x0003, reg(UMAC_CMD).*, reg(UMAC_CMD).* & (CMD_TX_EN | CMD_RX_EN) != 0);
     // Both engines' control registers share a row, receive above transmit, to spend the row saved
     // on what the MAC counted: frames seen on the wire, and of those, frames with a bad checksum.
-    const tctl = reg(TDMA_REGS + DMA_CTRL).*;
+    // The receive engine's status above the control register it answers, which is the pairing
+    // that made the transmit engine's row worth having. The control register alone was this row
+    // for a long time and said only what this image had written into it; the status is the chip
+    // speaking. A clear bit 0 is a running engine and a clear bit 1 a running ring 0.
+    const rstatus = reg(RDMA_REGS + DMA_STATUS).*;
     const rctl = reg(RDMA_REGS + DMA_CTRL).*;
-    screen.report(4, 0x0004, ((rctl & 0xffff) << 16) | (tctl & 0xffff), rctl & DMA_EN != 0 and tctl & DMA_EN != 0);
+    screen.report(4, 0x0013, ((rstatus & 0xffff) << 16) | (rctl & 0xffff), rstatus & (DMA_DISABLED | (1 << 1)) == 0);
     screen.report(5, 0x0011, ((reg(UMAC_MIB_RX_PKT).* & 0xffff) << 16) |
         (reg(UMAC_MIB_RX_FCS).* & 0xffff), reg(UMAC_MIB_RX_PKT).* != 0);
     // The PHY's own control register above what the other end offered. `EXT_RGMII_OOB_CTRL` had
@@ -586,11 +616,16 @@ pub fn diagnose() void {
     const lpa = mdioRead(phy_address, MII_LPA) orelse 0xffff;
     screen.report(6, 0x0012, (@as(u32, bmcr) << 16) | lpa, bmcr != 0xffff and
         (bmcr & (BMCR_PDOWN | BMCR_ISOLATE) == 0) and (bmcr & BMCR_ANENABLE != 0));
-    // Both buffer blocks on one row, receive above transmit, because each is one interesting bit
-    // and a row is the scarcest thing on a 640 by 480 picture.
-    const rbuf = reg(RBUF_CTRL).*;
-    const tbuf = reg(TBUF_CTRL).*;
-    screen.report(7, 0x0007, ((rbuf & 0xffff) << 16) | (tbuf & 0xffff), rbuf & RBUF_64B_EN != 0 and tbuf & TBUF_64B_EN != 0);
+    // What the receive buffer overflowed by, above what arrived in it broken. `RBUF_CTRL` and
+    // `TBUF_CTRL` had this row and gave it up: this image writes both of them and has watched
+    // them read back what it wrote, whereas these two answer the question the screen could not.
+    // The MAC counts a frame off the wire before anything decides whether to keep it, so a count
+    // that climbs on row 0011 proves only that frames reached the chip. An overflow here means
+    // they reached the buffer as well and the DMA behind it left them there; an overflow that
+    // stays at zero while row 0011 climbs means they were thrown away in front of the buffer,
+    // which on this chip means the address filter and nothing else.
+    screen.report(7, 0x0014, ((reg(RBUF_OVFL_CNT).* & 0xffff) << 16) |
+        (reg(RBUF_ERR_CNT).* & 0xffff), reg(RBUF_OVFL_CNT).* == 0 and reg(RBUF_ERR_CNT).* == 0);
 
     // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
     // it means the chip is there but its MDIO is not, and no amount of DMA will help.

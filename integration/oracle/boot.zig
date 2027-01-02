@@ -39,14 +39,18 @@
 //! that painted the background, so a screen with any colour on it can draw them.
 //!     0002  GENET SYS_REV_CTRL -- 06000000 on a v5, and proof the register window answers
 //!     0003  UMAC_CMD after bring-up: bit 0 transmit, bit 1 receive, bits 3:2 the speed
-//!     0004  RDMA_CTRL above TDMA_CTRL -- bit 0 is the engine, the rest a bit per ring
+//!     0013  the receive engine's status above its control register. The status answers the
+//!           control bit for bit: a clear bit 0 is a running engine and a clear bit 1 a running
+//!           ring 0. The control register on its own only ever said what this image wrote
 //!     0011  frames the MAC counted off the wire, and of those, frames with a bad checksum
 //!     0012  the PHY's `BMCR` above what the other end advertised. Bit 12 of the upper half
 //!           is auto-negotiation enabled, bits 10 and 11 are isolate and power-down -- a PHY
 //!           with either set is parked and will never find a link. A zero lower half with
 //!           negotiation finished is nobody on the other end of the cable
-//!     0007  `RBUF_CTRL` in the top half and `TBUF_CTRL` in the bottom -- the status blocks,
-//!           bit 0 of each, on one row because each is worth one bit and rows are scarce
+//!     0014  what the receive buffer overflowed by, above what arrived in it broken. Read
+//!           against 0011: frames counted off the wire that never show up here were thrown
+//!           away in front of the buffer, and frames that show up here as overflow reached it
+//!           and were not drained by the DMA behind it
 //!     0009  `BMSR` read twice, latched above current -- halves that differ are a flapping link
 //!           in either half. ffff means MDIO did not answer at all
 //!     000a  the transmit ring's two indices, handed over in the top half and taken by the chip
