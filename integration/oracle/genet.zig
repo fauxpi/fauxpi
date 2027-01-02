@@ -50,8 +50,6 @@ const RBUF_CTRL = RBUF + 0x000;
 /// counted off the wire either reached here, in which case an overflow means the DMA behind it
 /// never drained it, or it did not, in which case it was thrown away in front of the buffer and
 /// neither of these moves. No other register on the chip distinguishes those two.
-const RBUF_OVFL_CNT = RBUF + 0x094;
-const RBUF_ERR_CNT = RBUF + 0x098;
 const RBUF_TBUF_SIZE_CTRL = RBUF + 0x0b4;
 const TBUF_CTRL = 0x600;
 const UMAC = 0x800;
@@ -117,9 +115,12 @@ const CMD_SW_RESET: u32 = 1 << 13;
 /// the address filter off the list of things that can be wrong, which on a receive path that has
 /// never once worked is worth more than the frames it lets through.
 const CMD_PROMISC: u32 = 1 << 4;
+
+/// Ties the MAC's transmit side to its own receive side inside the chip. Only the reset
+/// sequence uses it, which is where U-Boot holds it and the kernel does not.
+const CMD_LCL_LOOP_EN: u32 = 1 << 15;
 /// Loop the MAC back on itself. Only ever set while the UniMAC is held in reset, which is where
 /// U-Boot sets it.
-const CMD_LCL_LOOP_EN: u32 = 1 << 15;
 /// What `UMAC_CMD` carries besides the speed whenever the MAC is turned on.
 const CMD_ALWAYS: u32 = CMD_PROMISC | CMD_TX_EN | CMD_RX_EN;
 
@@ -441,58 +442,6 @@ fn negotiated() ?u32 {
     return CMD_SPEED_10 | CMD_HD_EN | CMD_PAUSE_IGNORE;
 }
 
-/// Where the receive ring's producer index got to during the loopback self-test, over where it
-/// started. Equal means nothing came back.
-var loopback: u32 = 0;
-
-/// Sends one frame into the MAC with the wire taken out of the question, and looks to see whether
-/// it comes back.
-///
-/// `CMD_LCL_LOOP_EN` ties the UniMAC's transmit side to its own receive side inside the chip:
-/// no PHY, no cable, no switch, and nothing that depends on what some other machine decided to
-/// send. The transmit path is known to work on this board, so a frame that goes out and turns up
-/// in the receive ring proves the ring, its descriptors, the buffers behind them and the receive
-/// DMA engine all work, and puts the fault upstream of every one of them. A frame that does not
-/// turn up proves the reverse. Either answer is worth more than the whole screen of registers,
-/// because every register on it can be right while the path through them is not.
-///
-/// It runs before the link is waited for, so it answers even on a board with nothing plugged in.
-fn loopbackTest() void {
-    const saved = reg(UMAC_CMD).*;
-    reg(UMAC_CMD).* = (saved & ~CMD_ALWAYS) | CMD_LCL_LOOP_EN;
-    timer.delayUs(2);
-    reg(UMAC_CMD).* = saved | CMD_LCL_LOOP_EN;
-
-    // A frame from this board to itself. The contents do not matter and nothing will read them;
-    // what matters is that it is long enough to be a frame at all and is addressed somewhere the
-    // receive side will not think to refuse.
-    var probe: [60]u8 = @splat(0);
-    probe[0..6].* = mac;
-    probe[6..12].* = mac;
-    probe[12] = 0x88;
-    probe[13] = 0xb5;
-    const started = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
-    const counted = reg(UMAC_MIB_RX_PKT).*;
-    send(&probe);
-
-    const until = timer.deadline(100_000);
-    while (!timer.expired(until)) {
-        if (ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff != started) break;
-    }
-    const arrived = ring(RDMA_RINGS, rx_ring, RING_CHIP_INDEX).* & 0xffff;
-    // Both halves, because one of them alone cannot be read. A ring that did not move tells us
-    // nothing unless we also know the frame came back into the MAC at all: a chip that never
-    // looped it and a ring that dropped it look identical from the ring's side, and the first
-    // would make this whole test a measurement of nothing.
-    loopback = (((arrived -% started) & 0xffff) << 16) |
-        ((reg(UMAC_MIB_RX_PKT).* -% counted) & 0xffff);
-
-    // Take back whatever the test put in the ring, so that a frame this board sent itself cannot
-    // later be read as one that came off the wire.
-    ring(RDMA_RINGS, rx_ring, RING_HOST_INDEX).* = arrived;
-    reg(UMAC_CMD).* = saved;
-}
-
 /// What the MAC was last told, so that the telling can be skipped when nothing has moved.
 var applied: u32 = 0;
 
@@ -584,8 +533,6 @@ pub fn init() bool {
     timer.delayUs(2);
     reg(UMAC_CMD).* = guess | CMD_ALWAYS;
     applied = guess | CMD_ALWAYS;
-
-    loopbackTest();
 
     // Then the PHY, and the wait. A board that powers up with the cable already in spends a
     // second or two negotiating, and the speed cannot be asked for until there is a link to have
@@ -695,13 +642,10 @@ pub fn diagnose() void {
     // What the receive buffer overflowed by, above what arrived in it broken. `RBUF_CTRL` and
     // `TBUF_CTRL` had this row and gave it up: this image writes both of them and has watched
     // them read back what it wrote, whereas these two answer the question the screen could not.
-    // The MAC counts a frame off the wire before anything decides whether to keep it, so a count
-    // that climbs on row 0011 proves only that frames reached the chip. An overflow here means
-    // they reached the buffer as well and the DMA behind it left them there; an overflow that
-    // stays at zero while row 0011 climbs means they were thrown away in front of the buffer,
-    // which on this chip means the address filter and nothing else.
-    screen.report(7, 0x0014, ((reg(RBUF_OVFL_CNT).* & 0xffff) << 16) |
-        (reg(RBUF_ERR_CNT).* & 0xffff), reg(RBUF_OVFL_CNT).* == 0 and reg(RBUF_ERR_CNT).* == 0);
+    // Row 7 is the board's own as well: `0017`, which machine on the wire it is asking after.
+    // `0014` had it and counted frames the receive buffer had no room for, which has read zero on
+    // every card since the receive ring started working and is a solved problem taking up a row
+    // that an open one needs.
 
     // The PHY, read over MDIO. All ones is the bus not answering, which is itself worth seeing:
     // it means the chip is there but its MDIO is not, and no amount of DMA will help.
@@ -714,10 +658,10 @@ pub fn diagnose() void {
     // descriptor block: a read pointer still at the ring's start has not fetched one descriptor.
     const tstatus = reg(TDMA_REGS + DMA_STATUS).*;
     screen.report(15, 0x000f, ((tstatus & 0xffff) << 16) | (reg(TDMA_REGS + DMA_SCB_BURST_SIZE).* & 0xffff), tstatus & DMA_DISABLED == 0);
-    // What the loopback self-test found, which does not change after boot and is the one row here
-    // that reports an experiment rather than a register. `0010` had this place and held the
-    // transmit read pointer, which has been right on every card since transmit started working.
-    screen.report(16, 0x0015, loopback, loopback >> 16 != 0);
+    // Row 16 is the board's own, not this file's: `0016`, whether anything on the wire has
+    // answered it. The loopback self-test had it, and has been retired now that it has given its
+    // answer -- it tied the MAC to itself inside the chip, which says nothing about the wire and
+    // left the transmit side in a mode nothing else here puts it in.
 
     // Both reads of the link bit, because it latches low: the first says whether the link has
     // dropped since anyone last looked, the second says where it stands now. Two halves that

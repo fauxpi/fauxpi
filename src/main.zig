@@ -2429,11 +2429,13 @@ test "a client drives a bare-metal Pi 3 over USB Ethernet and reads its GPU" {
         observed.heardBeacon(),
     );
 
-    // Six rows where the Pi 4 shows seventeen: how far it got, a heartbeat, the Ethernet chip's
-    // identity, the address, and the picture's size and pitch. The USB link has nothing else to
-    // show -- almost none of it is ours, being a chip behind a hub behind a host controller, and
-    // there is no register window to read the way there is on the other board.
-    try std.testing.expectEqual(@as(usize, 7), observed.screen_rows);
+    // Nine rows where the Pi 4 shows seventeen: how far it got, a heartbeat, the Ethernet chip's
+    // identity, the address, the picture's size and pitch, and the two that are the board's own
+    // rather than any chip's -- who on the wire it is asking after and who has answered. The USB
+    // link has nothing else to show: almost none of it is ours, being a chip behind a hub behind
+    // a host controller, and there is no register window to read the way there is on the other
+    // board. Which is the reason those two rows matter more here, not less.
+    try std.testing.expectEqual(@as(usize, 9), observed.screen_rows);
     // Every row of the Pi 3's report is good news, there being no read pointer among them.
     try std.testing.expectEqual(@as(u32, 0), observed.screen_bad_rows);
 

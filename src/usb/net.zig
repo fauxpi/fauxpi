@@ -116,6 +116,12 @@ pub const VirtualNetwork = struct {
     /// forwarding and carries nothing at all for the first seconds after a link comes up. A
     /// client that asks once and waits gets no address on such a port however well it works.
     dhcp_ignore_first: u32 = 0,
+    /// Whether everything the guest sends is thrown away. A controller whose transmit path has
+    /// been left in the wrong mode takes frames, retires their descriptors and puts nothing on
+    /// the wire, and from inside the guest that is indistinguishable from a working one: the
+    /// ring indices agree, the counters climb and nobody answers. A driver can only tell the two
+    /// apart by provoking a reply, so this is here for tests that check it does.
+    tx_black_hole: bool = false,
     ip_id: u16 = 1,
     tick_count: u64 = 0,
     dns_resolved: bool = false,
@@ -252,6 +258,7 @@ pub const VirtualNetwork = struct {
 
     /// Processes a complete Ethernet frame transmitted by the guest over USB Bulk OUT.
     pub fn handleTxFrame(self: *VirtualNetwork, frame: []const u8) void {
+        if (self.tx_black_hole) return;
         // Shown to the tap before anything is made of it. A test that drives a bare-metal guest
         // has to see what the guest actually put on the wire: this stack is a NAT, so a datagram
         // it understands is forwarded to a real socket on the host and one it does not is dropped,

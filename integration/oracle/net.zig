@@ -155,6 +155,88 @@ var dhcp_out: [dhcp.max_message_size]u8 = undefined;
 
 /// Asks for an address and waits for one: the four messages RFC 2131 wants, DISCOVER and REQUEST
 /// out, OFFER and ACK back. Returns nothing if the network never answered.
+/// How long between one ARP request and the next, and the longest that may grow to. Quick at
+/// first for the same reason the address is: the answer comes back in microseconds when it comes
+/// at all, and a board that has to wait a second to find out nothing heard it is a board whose
+/// screen is a second behind the fault.
+const arp_first_retry_us: u64 = 100_000;
+const arp_max_retry_us: u64 = 1_000_000;
+
+/// A machine the board has heard of, and whether it will answer.
+///
+/// Transmit is the one part of this chip the board has never been able to check. The loopback
+/// self-test tied the MAC to itself inside the chip, which proves the rings and the DMA behind
+/// them and deliberately proves nothing beyond: a board can pass it and still be shouting into a
+/// dead wire. Receiving proves only that frames come in. Every card so far has shown a board
+/// that hears the whole segment and has no way of telling whether anything hears it.
+///
+/// So the board picks a machine out of the traffic it hears -- any source address on a frame
+/// that arrived is a machine that exists and is near enough to reach -- and asks the one question
+/// every stack on earth answers: who has this address? A reply addressed to this board's own MAC
+/// is a frame that left the chip, crossed the wire, was understood by something, and came back.
+/// Nothing else the board can do alone says that, and no register on the screen says it either.
+///
+/// The request gives 0.0.0.0 as its sender, which is what a machine without an address is
+/// supposed to send, is answered all the same, and cannot collide with anybody.
+pub const Neighbour = struct {
+    ip: [4]u8 = @splat(0),
+    asked: u32 = 0,
+    answered: u32 = 0,
+    ask_again: u64 = 0,
+    retry_us: u64 = arp_first_retry_us,
+
+    /// Takes the sender of an IPv4 frame as somebody worth asking after, if nobody has been
+    /// picked yet. The first one will do: the point is not who answers but that anyone does.
+    pub fn learn(self: *Neighbour, got: []const u8) void {
+        if (self.ip[0] != 0 or got.len < 34) return;
+        if (got[12] != 0x08 or got[13] != 0x00) return;
+        const src = got[26..30];
+        // Nobody who cannot answer: not an unset address, not a broadcast, not a multicast group.
+        if (src[0] == 0 or src[0] == 255 or (src[0] >= 224 and src[0] <= 239)) return;
+        self.ip = src.*;
+    }
+
+    /// Whether it asked, so that a caller can redraw the count rather than poll it.
+    pub fn ask(self: *Neighbour) bool {
+        if (self.ip[0] == 0 or !timer.expired(self.ask_again)) return false;
+        // Sixty bytes, not the forty-two an ARP request needs. The minimum an Ethernet frame may
+        // be on the wire is sixty before its checksum, and a MAC that does not pad a short one
+        // sends a runt that the first switch it reaches throws away without a word. The Pi 4's
+        // UniMAC pads; whether the Pi 3's USB chip does is not worth finding out the hard way.
+        var out: [60]u8 = @splat(0);
+        out[0..6].* = broadcast_mac;
+        out[6..12].* = wire.mac;
+        out[12] = 0x08;
+        out[13] = 0x06;
+        out[15] = 1; // over Ethernet
+        out[16] = 0x08; // asking after an IPv4 address
+        out[18] = 6;
+        out[19] = 4;
+        out[21] = 1; // a request rather than a reply
+        out[22..28].* = wire.mac;
+        out[38..42].* = self.ip;
+        wire.send(&out);
+        self.asked += 1;
+        self.ask_again = timer.deadline(self.retry_us);
+        self.retry_us = @min(self.retry_us * 2, arp_max_retry_us);
+        return true;
+    }
+
+    /// Counts a reply, if the frame is one and is this board's, and says whether it did.
+    pub fn consider(self: *Neighbour, got: []const u8) bool {
+        if (got.len < 42) return false;
+        if (got[12] != 0x08 or got[13] != 0x06) return false;
+        if (got[20] != 0 or got[21] != 2) return false;
+        // Addressed to this board, rather than somebody else's exchange overheard.
+        var i: usize = 0;
+        while (i < 6) : (i += 1) {
+            if (got[32 + i] != wire.mac[i]) return false;
+        }
+        self.answered += 1;
+        return true;
+    }
+};
+
 /// An exchange with a DHCP server, carried a frame at a time.
 ///
 /// The board used to stand still until it had an address and then never ask again, which is the

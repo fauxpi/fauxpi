@@ -48,10 +48,8 @@
 //!           is auto-negotiation enabled, bits 10 and 11 are isolate and power-down -- a PHY
 //!           with either set is parked and will never find a link. A zero lower half with
 //!           negotiation finished is nobody on the other end of the cable
-//!     0014  what the receive buffer overflowed by, above what arrived in it broken. Read
-//!           against 0011: frames counted off the wire that never show up here were thrown
-//!           away in front of the buffer, and frames that show up here as overflow reached it
-//!           and were not drained by the DMA behind it
+//!     0017  which machine on the wire the board is asking after, picked out of the traffic it
+//!           hears. Zero is a board that has heard nothing it could ask about
 //!     0009  `BMSR` read twice, latched above current -- halves that differ are a flapping link
 //!           in either half. ffff means MDIO did not answer at all
 //!     000a  the transmit ring's two indices, handed over in the top half and taken by the chip
@@ -66,12 +64,11 @@
 //!           status answers the control register bit for bit: a clear bit 0 is a running engine
 //!           and a clear bit 1 a running ring 0, and the fourteen set above them are the rings
 //!           this image leaves alone
-//!     0015  the loopback self-test, with the MAC tied to itself inside the chip and one frame
-//!           sent: how far the receive ring moved, over how many frames the MAC counted while
-//!           it ran. A top half above zero is a working ring, descriptors and receive DMA. A
-//!           zero top half over a bottom half above zero is a frame that came back into the
-//!           MAC and never reached the ring. Both halves zero means the chip did not loop it
-//!           and the test measured nothing
+//!     0016  how many machines on the wire have answered the board, over how many times it has
+//!           asked. This is the only row that says anything goes out: an ARP reply addressed to
+//!           this board left the chip, crossed the wire, was understood and came back. A top
+//!           half at zero beside a bottom half that climbs is a board nothing can hear, however
+//!           well every register above it reads
 //!     0100  on a Pi 3, the USB Ethernet chip's identity
 //!     00f1  a fault was taken, and this is `ESR_EL1`: what kind. These three rows appear only
 //!           when something has gone wrong, in place of the three below the top, and the board
@@ -368,12 +365,16 @@ fn serve(exchange: *net.Exchange) noreturn {
     var reply: [1400]u8 = undefined;
     var ip: [4]u8 = @splat(0);
     var next = timer.deadline(first_beacon_us);
+    var neighbour: net.Neighbour = .{};
 
     screen.phase(5);
     while (true) {
         // Asking, for as long as there is nothing to ask with. The retries space themselves out,
         // so a network that never answers costs a broadcast every couple of seconds.
         if (unset(ip)) exchange.ask();
+        // Asked after for as long as the board runs, not only until it answers once. A wire that
+        // stops carrying is worth seeing as plainly as one that never did.
+        if (neighbour.ask()) report(&neighbour);
 
         if (timer.expired(next)) {
             beacon(ip);
@@ -385,10 +386,18 @@ fn serve(exchange: *net.Exchange) noreturn {
             // what is drawn is the state the board has already acted on.
             _ = wire.relink();
             wire.diagnose();
+            // After it, because these two rows are the board's own and `diagnose` draws the ones
+            // around them from the chip.
+            report(&neighbour);
             next = timer.deadline(beacon_interval_us);
         }
 
         const got = wire.recv(&buf) orelse continue;
+        neighbour.learn(got);
+        // Drawn when it changes rather than on the beacon's tick alone. The tick is a second
+        // apart, and an answer that arrives between two of them would otherwise not be on the
+        // screen at all until the next one -- which is how this row first read as a dead wire.
+        if (neighbour.consider(got)) report(&neighbour);
         if (unset(ip)) {
             // How many frames the board has seen and how long the last one was, until there is an
             // address to put here instead. A count that stands still with the beat beside it
@@ -467,6 +476,15 @@ export fn main() callconv(.c) void {
     screen.phase(4);
     var exchange: net.Exchange = .{};
     serve(&exchange);
+}
+
+/// The two rows that are the board's own rather than the chip's: who it is asking after, and
+/// who has answered.
+fn report(neighbour: *const net.Neighbour) void {
+    screen.report(16, 0x0016, (neighbour.answered << 16) |
+        (neighbour.asked & 0xffff), neighbour.answered != 0);
+    screen.report(7, 0x0017, (@as(u32, neighbour.ip[0]) << 24) | (@as(u32, neighbour.ip[1]) << 16) |
+        (@as(u32, neighbour.ip[2]) << 8) | neighbour.ip[3], neighbour.ip[0] != 0);
 }
 
 /// Whether the board still has no address of its own.
