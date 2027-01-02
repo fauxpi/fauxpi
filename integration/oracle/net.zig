@@ -17,6 +17,22 @@
 const wire = @import("wire.zig");
 const dhcp = @import("dhcp.zig");
 const screen = @import("screen.zig");
+const timer = @import("timer.zig");
+
+/// How long to spend asking for an address, and how often to ask again inside that.
+///
+/// This used to be a count of polls, which is a thing no network has ever been measured in. On
+/// the simulator a million of them is a long while, because a poll there costs a pass of the
+/// machine; on the board a poll is two register reads, so the same number went by in under a
+/// second and the board gave up before any server had finished thinking. The two differed by
+/// four orders of magnitude and the number had been chosen against the wrong one.
+///
+/// Asking again matters as much as waiting longer. A discover is a single broadcast sent at the
+/// moment a link comes up, which is the least reliable moment there is: a switch that has not
+/// finished bringing the port into forwarding drops it and nothing says so. Real clients
+/// retransmit, and for the same reason.
+const dhcp_timeout_us: u64 = 10_000_000;
+const dhcp_retry_us: u64 = 2_000_000;
 
 pub const broadcast_mac: [6]u8 = @splat(0xff);
 pub const broadcast_ip: [4]u8 = @splat(0xff);
@@ -141,15 +157,9 @@ var dhcp_out: [dhcp.max_message_size]u8 = undefined;
 
 /// Asks for an address and waits for one: the four messages RFC 2131 wants, DISCOVER and REQUEST
 /// out, OFFER and ACK back. Returns nothing if the network never answered.
-pub fn dhcpAcquire(spin_limit: u32) ?Lease {
+pub fn dhcpAcquire() ?Lease {
     const xid: u32 = 0xfa_11_c0_de;
     var buf: [1536]u8 = undefined;
-
-    sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, dhcp.build(&dhcp_out, .{
-        .type = .discover,
-        .xid = xid,
-        .mac = wire.mac,
-    }));
 
     // How many frames the chip has handed over, and how long the last one was. Drawn before the
     // frame is looked at, so that a board which dies reading one still says which one: a count
@@ -157,17 +167,38 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
     // count that stops with the beat is this image dying on the frame whose length is beside it.
     var seen: u32 = 0;
     var offered = false;
-    var spins: u32 = 0;
-    while (spins < spin_limit) : (spins += 1) {
-        // Say something while waiting. This wait is the longest thing the board does before it
-        // starts serving, and a board part-way through it looks exactly like a board that has
-        // stopped: the rows above were drawn before the first frame went out and will not change
-        // again by themselves. A beat every so often separates the two, and refreshing the two
-        // index rows says whether the chip is taking what it is handed while nobody is listening.
-        if (spins % 0x1_0000 == 0) {
+    var yiaddr: [4]u8 = @splat(0);
+    var server_id: ?[4]u8 = null;
+
+    const give_up = timer.deadline(dhcp_timeout_us);
+    var ask_again = timer.now();
+    while (!timer.expired(give_up)) {
+        if (timer.expired(ask_again)) {
+            // The request once there has been an offer, the discover until then. Sending the
+            // discover again after an offer would start the exchange over and throw away the
+            // address the server has already set aside.
+            const out = if (offered) dhcp.build(&dhcp_out, .{
+                .type = .request,
+                .xid = xid,
+                .mac = wire.mac,
+                .requested_ip = yiaddr,
+                .server_id = server_id,
+            }) else dhcp.build(&dhcp_out, .{
+                .type = .discover,
+                .xid = xid,
+                .mac = wire.mac,
+            });
+            sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, out);
+            ask_again = timer.deadline(dhcp_retry_us);
+            // Say something while waiting. This wait is the longest thing the board does before
+            // it starts serving, and a board part-way through it looks exactly like a board that
+            // has stopped: the rows above were drawn before the first frame went out and will not
+            // change again by themselves. A beat separates the two, and refreshing the rows says
+            // whether the chip is taking what it is handed while nobody is listening.
             wire.diagnose();
             screen.beat();
         }
+
         const got = wire.recv(&buf) orelse continue;
         seen += 1;
         screen.report(12, 0x000c, (seen << 16) | @as(u32, @intCast(got.len & 0xffff)), true);
@@ -177,13 +208,16 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
         switch (reply.type) {
             .offer => if (!offered) {
                 offered = true;
+                yiaddr = reply.yiaddr;
+                server_id = reply.server_id;
                 sendUdp(@splat(0), broadcast_ip, dhcp.client_port, dhcp.server_port, dhcp.build(&dhcp_out, .{
                     .type = .request,
                     .xid = xid,
                     .mac = wire.mac,
-                    .requested_ip = reply.yiaddr,
-                    .server_id = reply.server_id,
+                    .requested_ip = yiaddr,
+                    .server_id = server_id,
                 }));
+                ask_again = timer.deadline(dhcp_retry_us);
             },
             .ack => return .{
                 .ip = reply.yiaddr,
@@ -193,5 +227,9 @@ pub fn dhcpAcquire(spin_limit: u32) ?Lease {
             else => {},
         }
     }
+    // What the wait saw, rather than the zero this used to leave behind. A board that heard
+    // nothing at all and a board that heard the whole segment and no server are different
+    // faults, and the row that could tell them apart was being wiped on the way out.
+    screen.report(12, 0x000c, seen << 16, false);
     return null;
 }

@@ -37,10 +37,6 @@ const link = switch (board.which) {
 /// Raspberry Pi's own prefix is what a network expects to see from a board like this.
 pub const mac = link.mac;
 
-/// How many times to ask this link for a frame before giving up. It belongs to the link because
-/// the cost of asking differs by three orders of magnitude between the two boards.
-pub const recv_limit = link.recv_limit;
-
 /// Whether the link came up at all. GENET needs nothing but its own registers; USB has a bus to
 /// walk first and can fail partway, so this answer is not always yes.
 pub fn init() bool {

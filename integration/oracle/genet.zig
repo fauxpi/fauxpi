@@ -257,13 +257,6 @@ const rx_ring: u32 = 16;
 var tx_base: u32 = 0;
 var rx_base: u32 = 0;
 
-/// How many times to ask for a frame before giving up. Large, because asking costs two register
-/// reads: the controller has either already put a frame in memory or it has not. The Pi 3's link
-/// sets this three orders of magnitude lower, each of its polls being a USB transfer rather than a
-/// load, and getting the two the same way round is not optional -- too few here and the guest
-/// gives up inside a single pass of the simulator, before a frame can be handed over at all.
-pub const recv_limit: u32 = 1_000_000;
-
 pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x0a, 0xc1 };
 
 /// The PHY the device tree puts at address 1 of the MDIO bus, and the two registers worth reading

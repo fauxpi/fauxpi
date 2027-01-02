@@ -104,11 +104,6 @@ const RFE_CTL_BCAST_EN: u32 = 1 << 10;
 const TX_CMD_LEN: u32 = 8;
 const RX_CMD_LEN: u32 = 10;
 
-/// How many times to ask for a frame before giving up. Small, because each ask is a bulk transfer
-/// and an empty one does not always halt the channel, so it costs the whole wait above. The Pi 4's
-/// link, where a poll is two register reads, sets this far higher.
-pub const recv_limit: u32 = 2_000;
-
 /// A Raspberry Pi's own prefix, so the address looks like what it is on a network.
 pub const mac: [6]u8 = .{ 0xb8, 0x27, 0xeb, 0x00, 0x03, 0xb1 };
 

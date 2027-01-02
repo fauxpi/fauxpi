@@ -115,11 +115,6 @@ const screen = @import("screen.zig");
 const putc = uart.putc;
 const puts = uart.puts;
 
-/// How many times to ask the link for a frame before giving up, which the link decides: a GENET
-/// poll is two register reads and a USB one is a transfer, so the two budgets differ by three
-/// orders of magnitude and neither number serves the other board.
-const recv_limit: u32 = wire.recv_limit;
-
 /// Where the board listens and where it beacons. Nothing claims this port; it is simply one to
 /// listen on, and the user picks it up with a packet capture or anything that will read a datagram.
 const port: u16 = 9000;
@@ -438,7 +433,7 @@ export fn main() callconv(.c) void {
     // failure is not fatal.
     var ip: [4]u8 = @splat(0);
     screen.phase(4);
-    if (net.dhcpAcquire(recv_limit)) |lease| {
+    if (net.dhcpAcquire()) |lease| {
         ip = lease.ip;
         screen.report(12, 0x000c, (@as(u32, lease.ip[0]) << 24) | (@as(u32, lease.ip[1]) << 16) |
             (@as(u32, lease.ip[2]) << 8) | lease.ip[3], true);
@@ -451,7 +446,7 @@ export fn main() callconv(.c) void {
             putc('\n');
         }
     } else {
-        screen.report(12, 0x000c, 0, false);
+        // The row is left as `dhcpAcquire` drew it: how many frames the wait saw.
         puts("TIMEOUT=dhcp\n");
     }
     // One last look at the chip now the exchange is over, so the counters on the screen are the
