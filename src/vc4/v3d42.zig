@@ -199,6 +199,11 @@ pub const V3d42 = struct {
     /// one from `CTL_IDENT1`'s revision.
     pub const IDENT0_VALUE: u32 = 0x0444_3356;
 
+    /// `HUB_IDENT0` is not that. A Raspberry Pi 400 reads `42554856` there, which is "VHUB" little
+    /// endian: the hub has a magic of its own and says what it is rather than repeating the core.
+    /// This file used to answer "V3D" in both places, which no board does.
+    pub const HUB_IDENT0_VALUE: u32 = 0x4255_4856;
+
     /// `HUB_IDENT1`. The driver reads the technology version and revision as one number -- four
     /// and two make the 42 its device tree promised, and it warns if they disagree -- and takes
     /// the core count from here as well, which has to be the one core a BCM2711 has: zero would
@@ -222,12 +227,19 @@ pub const V3d42 = struct {
     /// `CTL_IDENT1`: two slices, each with four QPUs and one TMU -- the eight QPUs and two TMUs
     /// debugfs reports, it multiplying both by the slice count -- revision 2, and no semaphores.
     /// The top nibble is the VPM's size, which only userspace reads.
-    pub const CORE_IDENT1_VALUE: u32 = (1 << 28) | // VPM size
+    pub const CORE_IDENT1_VALUE: u32 = (8 << 28) | // VPM size
+        (1 << 24) | // set on a board, and in no field the kernel's header names
         (0 << 16) | // no semaphores
         (1 << 12) | // one TMU a slice
         (4 << 8) | //  four QPUs a slice
         (2 << 4) | //  two slices
         2; //          revision 2
+
+    /// `CTL_IDENT2`, which a Raspberry Pi 400 reads `40078121` from and which this used to answer
+    /// zero for. The kernel's header names one bit of it, `BCG_INT`, and a board has that bit
+    /// clear; the rest is undocumented here and is carried as the number the board gives, because
+    /// anything reading it for a capability got nothing back before.
+    pub const CORE_IDENT2_VALUE: u32 = 0x4007_8121;
 
     /// `MMU_DEBUG_INFO`. The driver reads both widths as `30 + field`: a 32-bit virtual address
     /// space, which is the 4 GiB the driver's single-level page table covers, and 36 bits of
@@ -255,13 +267,14 @@ pub const V3d42 = struct {
     pub fn init(self: *V3d42) void {
         self.* = .{};
         self.words[HUB_AXICFG / 4] = 0xf;
-        self.words[HUB_IDENT0 / 4] = IDENT0_VALUE;
+        self.words[HUB_IDENT0 / 4] = HUB_IDENT0_VALUE;
         self.words[HUB_IDENT1 / 4] = IDENT1_VALUE;
         self.words[HUB_IDENT2 / 4] = IDENT2_VALUE;
         self.words[HUB_IDENT3 / 4] = IDENT3_VALUE;
         self.words[MMU_DEBUG_INFO / 4] = MMU_DEBUG_INFO_VALUE;
         self.words[(CORE0 + CTL_IDENT0) / 4] = IDENT0_VALUE;
         self.words[(CORE0 + CTL_IDENT1) / 4] = CORE_IDENT1_VALUE;
+        self.words[(CORE0 + CTL_IDENT2) / 4] = CORE_IDENT2_VALUE;
         // The core comes out of reset with every interrupt masked off, so that nothing asks for
         // the line before the driver has said which ones it wants.
         self.words[HUB_INT_MSK_STS / 4] = 0xffff_ffff;
@@ -400,7 +413,7 @@ pub const V3d42 = struct {
     fn readHub(self: *V3d42, offset: u32) u32 {
         return switch (offset) {
             // What the core is, which the driver checks against its device tree.
-            HUB_IDENT0 => IDENT0_VALUE,
+            HUB_IDENT0 => HUB_IDENT0_VALUE,
             HUB_IDENT1 => IDENT1_VALUE,
             HUB_IDENT2 => IDENT2_VALUE,
             HUB_IDENT3 => IDENT3_VALUE,

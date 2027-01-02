@@ -2327,18 +2327,24 @@ test "a client drives a bare-metal Pi 4 over Ethernet and reads its GPU" {
     // chip. Without them every read that follows comes back zero, which is the state a board
     // hands over and which this simulator now hands over too.
     //
-    // V3D 4.2: `04443356` is the magic, and `10001422` the core's version -- 4 and 2 in its
-    // middle digits. The hub's `000e1124` and the two after it are what the kernel's driver reads
-    // to size the thing before it will touch it.
+    // V3D 4.2: `04443356` is the core's magic, and `81001422` its version -- 4 and 2 in the middle
+    // digits. The hub's `000e1124` and the two after it are what the kernel's driver reads to size
+    // the thing before it will touch it.
+    //
+    // All seven are a Raspberry Pi 400's own, read back off a board through this same command, and
+    // three of them were wrong here until it said so. `42554856` is "VHUB": the hub has a magic of
+    // its own and this answered "V3D" in both places. `81001422` has a VPM size of 8 where this
+    // said 1. And `40078121` was zero, so anything reading the core's second identity word for a
+    // capability got nothing at all.
     try std.testing.expectEqualStrings(
         \\fauxpi-rsp 2
         \\w fe10010c 5a001040
         \\w fec11008 5a000004
         \\w fec1100c 5a000004
         \\r fec04000 04443356
-        \\r fec04004 10001422
-        \\r fec04008 00000000
-        \\r fec00008 04443356
+        \\r fec04004 81001422
+        \\r fec04008 40078121
+        \\r fec00008 42554856
         \\r fec0000c 000e1124
         \\r fec00010 00000100
         \\r fec00014 00000e00
